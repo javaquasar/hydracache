@@ -178,6 +178,7 @@ pub fn run(args: Vec<String>) -> RunResult<()> {
                     "run": label,
                     "source_commit": source,
                     "failure": record["failure"],
+                    "idle_rtt_us": record["idle_rtt_us"],
                     "measured_cells": record["cells"],
                 });
                 fs::write(

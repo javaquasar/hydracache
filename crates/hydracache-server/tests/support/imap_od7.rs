@@ -166,16 +166,19 @@ pub async fn measure(env: &Od7Env, cluster: Od7Cluster<'_>) -> RunRecord {
                 };
                 let saturation = match workload.saturation(env.samples).await {
                     Ok(saturation) => saturation,
-                    Err(error) => stop_run(env, &cells, failure("saturation", None, error)),
+                    Err(error) => stop_run(env, &idle, &cells, failure("saturation", None, error)),
                 };
                 if family == "write" && endpoint == "owner" && payload == PAYLOADS[0] {
                     write_owner_small_saturation = Some(saturation);
                 }
                 let inflight = match workload.closed_loop(env.samples).await {
                     Ok(latencies) => latencies,
-                    Err(error) => {
-                        stop_run(env, &cells, failure("inflight_1", Some(saturation), error))
-                    }
+                    Err(error) => stop_run(
+                        env,
+                        &idle,
+                        &cells,
+                        failure("inflight_1", Some(saturation), error),
+                    ),
                 };
                 cells.push(cell(
                     family,
@@ -190,9 +193,12 @@ pub async fn measure(env: &Od7Env, cluster: Od7Cluster<'_>) -> RunRecord {
                     let rate = saturation.ops_per_sec * percent / 100.0;
                     let paced = match workload.paced(env.samples, rate).await {
                         Ok(latencies) => latencies,
-                        Err(error) => {
-                            stop_run(env, &cells, failure(load_point, Some(saturation), error))
-                        }
+                        Err(error) => stop_run(
+                            env,
+                            &idle,
+                            &cells,
+                            failure(load_point, Some(saturation), error),
+                        ),
                     };
                     cells.push(cell(
                         family,
@@ -242,7 +248,7 @@ pub async fn measure(env: &Od7Env, cluster: Od7Cluster<'_>) -> RunRecord {
 }
 
 /// Write the cells measured so far and the failure to `run.json`, then fail.
-fn stop_run(env: &Od7Env, cells: &[CellRecord], failure: FailureRecord) -> ! {
+fn stop_run(env: &Od7Env, idle: &[u64], cells: &[CellRecord], failure: FailureRecord) -> ! {
     let message = format!(
         "OD-7 {}/{}/{}B {} was refused: {}",
         failure.family, failure.endpoint, failure.payload_bytes, failure.phase, failure.error
@@ -251,6 +257,11 @@ fn stop_run(env: &Od7Env, cells: &[CellRecord], failure: FailureRecord) -> ! {
         "run_version": 1,
         "emulated_rtt_us": env.emulated_rtt_us,
         "rtt": null,
+        "idle_rtt_us": {
+            "p50": nearest_rank_us(idle, 50),
+            "p99": nearest_rank_us(idle, 99),
+            "samples": idle.len(),
+        },
         "cells": cells,
         "failure": failure,
     });
