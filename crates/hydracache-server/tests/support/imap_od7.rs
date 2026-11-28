@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use hydracache_client_hc2::{BatchOperation, Hc2Client};
+use hydracache_client_hc2::{BatchOperation, ClientError, Hc2Client};
 use serde::Serialize;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
@@ -21,7 +21,10 @@ use tokio::time::Instant;
 pub const FAMILIES: [&str; 4] = ["read", "write", "conditional", "bulk_group"];
 pub const ENDPOINTS: [&str; 2] = ["owner", "non_owner"];
 pub const PAYLOADS: [usize; 2] = [128, 4096];
-const SATURATION_CONCURRENCY: usize = 32;
+/// Closed-loop concurrency levels tried when searching for saturation.
+const SATURATION_LEVELS: [usize; 6] = [1, 2, 4, 8, 16, 32];
+/// A level must raise throughput by at least this factor to count as progress.
+const SATURATION_GAIN: f64 = 1.05;
 const MAX_IN_FLIGHT: usize = 1024;
 const CAPABILITIES_PATH: &str = "/cluster/management/capabilities";
 
@@ -107,6 +110,7 @@ pub struct CellRecord {
     pub samples: u64,
     pub member_p99_us: f64,
     pub saturation_ops_per_sec: f64,
+    pub saturation_concurrency: usize,
     pub offered_ops_per_sec: Option<f64>,
 }
 
@@ -150,7 +154,7 @@ pub async fn measure(env: &Od7Env, cluster: Od7Cluster<'_>) -> RunRecord {
                     None,
                 ));
                 for (load_point, percent) in [("util_50", 50.0), ("util_80", 80.0)] {
-                    let rate = saturation * percent / 100.0;
+                    let rate = saturation.ops_per_sec * percent / 100.0;
                     let paced = workload.paced(env.samples, rate).await;
                     cells.push(cell(
                         family,
@@ -163,7 +167,8 @@ pub async fn measure(env: &Od7Env, cluster: Od7Cluster<'_>) -> RunRecord {
                     ));
                 }
                 println!(
-                    "OD-7 measured {family}/{endpoint}/{payload}B saturation={saturation:.0} ops/s"
+                    "OD-7 measured {family}/{endpoint}/{payload}B saturation={:.0} ops/s at concurrency {}",
+                    saturation.ops_per_sec, saturation.concurrency
                 );
             }
         }
@@ -172,7 +177,7 @@ pub async fn measure(env: &Od7Env, cluster: Od7Cluster<'_>) -> RunRecord {
     // RTT under load: the probe runs while owner writes are paced at util_50.
     let saturation = write_owner_small_saturation.expect("write owner cell was measured");
     let workload = Workload::new("write", "owner", PAYLOADS[0], &cluster, env.seed).await;
-    let background = workload.paced_until_stopped(saturation * 0.5);
+    let background = workload.paced_until_stopped(saturation.ops_per_sec * 0.5);
     let under_load = probe.sample(env.samples).await;
     background.stop().await;
 
@@ -246,7 +251,7 @@ fn cell(
     payload: usize,
     load_point: &'static str,
     latencies: &[u64],
-    saturation: f64,
+    saturation: Saturation,
     offered: Option<f64>,
 ) -> CellRecord {
     CellRecord {
@@ -256,7 +261,8 @@ fn cell(
         payload_bytes: payload as u64,
         samples: latencies.len() as u64,
         member_p99_us: nearest_rank_us(latencies, 99),
-        saturation_ops_per_sec: saturation,
+        saturation_ops_per_sec: saturation.ops_per_sec,
+        saturation_concurrency: saturation.concurrency,
         offered_ops_per_sec: offered,
     }
 }
@@ -414,17 +420,20 @@ impl Workload {
     }
 
     /// Run operation `sequence` and return its latency in nanoseconds.
-    async fn operation(&self, sequence: u64) -> u64 {
+    ///
+    /// A client error is returned, not retried. A mutation that fails leaves its
+    /// key out of the pool, because its outcome is unknown.
+    async fn operation(&self, sequence: u64) -> Result<u64, ClientError> {
         let target = &self.targets[(sequence % self.targets.len() as u64) as usize];
         let round = sequence / self.targets.len() as u64;
         match self.family {
             "read" => {
                 let key = pick(&target.point, round);
                 let started = Instant::now();
-                let value = target.client.get(key, None).await.expect("OD-7 get");
+                let value = target.client.get(key, None).await?;
                 let elapsed = started.elapsed();
                 assert!(value.is_some(), "OD-7 read found no preloaded value");
-                elapsed.as_nanos() as u64
+                Ok(elapsed.as_nanos() as u64)
             }
             "write" => {
                 // A present key is deleted and an absent key is put, so put and
@@ -438,8 +447,7 @@ impl Workload {
                     client
                         .put(entry.key.clone(), self.payload.clone(), None, None)
                         .await
-                }
-                .expect("OD-7 write");
+                }?;
                 let elapsed = started.elapsed();
                 assert!(result.applied, "OD-7 write was not applied");
                 entry.value = match entry.value {
@@ -447,7 +455,7 @@ impl Workload {
                     None => Some(self.payload.clone()),
                 };
                 self.give_back(entry).await;
-                elapsed.as_nanos() as u64
+                Ok(elapsed.as_nanos() as u64)
             }
             "conditional" => self.conditional_operation(sequence).await,
             "bulk_group" => {
@@ -461,11 +469,7 @@ impl Workload {
                     })
                     .collect();
                 let started = Instant::now();
-                let items = target
-                    .client
-                    .batch(operations, None)
-                    .await
-                    .expect("OD-7 batch");
+                let items = target.client.batch(operations, None).await?;
                 let elapsed = started.elapsed();
                 assert!(
                     items
@@ -473,7 +477,7 @@ impl Workload {
                         .all(|item| item.mutation.is_some_and(|m| m.applied)),
                     "OD-7 batch item was not applied"
                 );
-                elapsed.as_nanos() as u64
+                Ok(elapsed.as_nanos() as u64)
             }
             other => panic!("unknown OD-7 family {other}"),
         }
@@ -484,7 +488,7 @@ impl Workload {
     /// Each in-flight operation takes a distinct key, so no measured request
     /// loses a race. After a removal an unmeasured put restores the key; that
     /// put adds load beyond the labelled rate, never less.
-    async fn conditional_operation(&self, sequence: u64) -> u64 {
+    async fn conditional_operation(&self, sequence: u64) -> Result<u64, ClientError> {
         let PoolEntry { owner, key, value } = self.take().await;
         let current = value.expect("OD-7 conditional keys always hold a value");
         let client = &self.targets[owner].client;
@@ -494,25 +498,18 @@ impl Workload {
         let started = Instant::now();
         let elapsed;
         if sequence % 4 == 3 {
-            let removed = client
-                .remove_if_value(key.clone(), current, None)
-                .await
-                .expect("OD-7 remove_if_value");
+            let removed = client.remove_if_value(key.clone(), current, None).await?;
             elapsed = started.elapsed();
             assert!(
                 removed.applied,
                 "OD-7 remove_if_value lost its expected value"
             );
-            let restored = client
-                .put(key.clone(), next.clone(), None, None)
-                .await
-                .expect("OD-7 restoring put");
+            let restored = client.put(key.clone(), next.clone(), None, None).await?;
             assert!(restored.applied, "OD-7 restoring put was not applied");
         } else {
             let swapped = client
                 .compare_and_set(key.clone(), current, next.clone(), None, None)
-                .await
-                .expect("OD-7 compare_and_set");
+                .await?;
             elapsed = started.elapsed();
             assert!(
                 swapped.applied,
@@ -525,24 +522,58 @@ impl Workload {
             value: Some(next),
         })
         .await;
-        elapsed.as_nanos() as u64
+        Ok(elapsed.as_nanos() as u64)
     }
 
     /// Closed loop with one request in flight.
     async fn closed_loop(&self, samples: usize) -> Vec<u64> {
         let mut latencies = Vec::with_capacity(samples);
         for sequence in 0..samples as u64 {
-            latencies.push(self.operation(sequence).await);
+            latencies.push(
+                self.operation(sequence)
+                    .await
+                    .unwrap_or_else(|error| panic!("OD-7 {} request failed: {error}", self.family)),
+            );
         }
         latencies
     }
 
-    /// Highest completed rate with a fixed number of closed-loop workers.
-    async fn saturation(&self, samples: usize) -> f64 {
-        let total = samples.max(SATURATION_CONCURRENCY * 8) as u64;
+    /// Saturation: the best throughput of a closed loop with no refused request.
+    ///
+    /// Concurrency doubles from 1 to 32. The search stops at the first level that
+    /// has a client error or raises throughput by less than 5%, and returns the
+    /// best error-free level. A refusal at concurrency 1 fails the run.
+    async fn saturation(&self, samples: usize) -> Saturation {
+        let mut best: Option<Saturation> = None;
+        for concurrency in SATURATION_LEVELS {
+            let total = samples.max(concurrency * 8) as u64;
+            let Ok(ops_per_sec) = self.closed_level(concurrency, total).await else {
+                break;
+            };
+            let gained = best
+                .as_ref()
+                .is_none_or(|best| ops_per_sec >= best.ops_per_sec * SATURATION_GAIN);
+            if !gained {
+                break;
+            }
+            best = Some(Saturation {
+                ops_per_sec,
+                concurrency,
+            });
+        }
+        best.unwrap_or_else(|| {
+            panic!(
+                "OD-7 {} was refused with one request in flight",
+                self.family
+            )
+        })
+    }
+
+    /// Throughput of `total` requests over `concurrency` closed-loop workers.
+    async fn closed_level(&self, concurrency: usize, total: u64) -> Result<f64, ClientError> {
         let next = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let started = Instant::now();
-        let workers = (0..SATURATION_CONCURRENCY)
+        let workers = (0..concurrency)
             .map(|_| {
                 let workload = self.clone();
                 let next = next.clone();
@@ -550,17 +581,20 @@ impl Workload {
                     loop {
                         let sequence = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if sequence >= total {
-                            break;
+                            return Ok(());
                         }
-                        workload.operation(sequence).await;
+                        workload.operation(sequence).await?;
                     }
                 })
             })
             .collect::<Vec<_>>();
+        let mut outcome = Ok(());
         for worker in workers {
-            worker.await.unwrap();
+            if let Err(error) = worker.await.unwrap() {
+                outcome = Err(error);
+            }
         }
-        total as f64 / started.elapsed().as_secs_f64()
+        outcome.map(|()| total as f64 / started.elapsed().as_secs_f64())
     }
 
     /// Open loop at `rate` operations per second; latency counts from the scheduled time.
@@ -580,7 +614,9 @@ impl Workload {
             let workload = self.clone();
             tasks.push(tokio::spawn(async move {
                 let _permit = permit;
-                workload.operation(sequence).await;
+                if let Err(error) = workload.operation(sequence).await {
+                    panic!("OD-7 {} paced request failed: {error}", workload.family);
+                }
                 scheduled.elapsed().as_nanos() as u64
             }));
         }
@@ -603,7 +639,11 @@ impl Workload {
             while !flag.load(std::sync::atomic::Ordering::Relaxed) {
                 ticker.tick().await;
                 let workload = workload.clone();
-                tasks.spawn(async move { workload.operation(sequence).await });
+                tasks.spawn(async move {
+                    if let Err(error) = workload.operation(sequence).await {
+                        panic!("OD-7 background write failed: {error}");
+                    }
+                });
                 sequence += 1;
             }
             while let Some(result) = tasks.join_next().await {
@@ -612,6 +652,13 @@ impl Workload {
         });
         Background { stop, handle }
     }
+}
+
+/// Saturation found by the closed-loop search.
+#[derive(Clone, Copy)]
+struct Saturation {
+    ops_per_sec: f64,
+    concurrency: usize,
 }
 
 struct Background {

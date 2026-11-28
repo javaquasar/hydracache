@@ -128,7 +128,8 @@ Report format (`report_version` 1):
       "cells": [
         {"family": "write", "endpoint": "owner", "load_point": "util_50",
          "payload_bytes": 128, "samples": 10000, "member_p99_us": 4100.0,
-         "saturation_ops_per_sec": 2100.0, "offered_ops_per_sec": 1050.0}
+         "saturation_ops_per_sec": 2100.0, "saturation_concurrency": 8,
+         "offered_ops_per_sec": 1050.0}
       ]
     }
   ]
@@ -176,10 +177,15 @@ The scenario:
   `GET /cluster/management/capabilities` requests over the cluster transport, round robin
   over the members. With emulation, it fails if the idle p50 is below 90% of the emulated
   RTT;
-- for each family, endpoint and payload, measures saturation with 32 closed-loop workers, then
-  the `inflight_1` cell with one request in flight, then `util_50` and `util_80` paced at that
-  share of saturation. Paced latency counts from the scheduled send time. A cell fails when
-  more than 1024 requests are in flight;
+- for each family, endpoint and payload, finds saturation: a closed loop at concurrency 1, 2,
+  4, 8, 16 and 32 that stops at the first level with a refused request or less than 5% more
+  throughput. Saturation is the best refusal-free throughput, recorded with its concurrency.
+  A refusal at concurrency 1 fails the run. A request that fails during the search leaves its
+  key out of the pool, because its outcome is unknown;
+- then measures the `inflight_1` cell with one request in flight, and `util_50` and `util_80`
+  paced at that share of saturation. Paced latency counts from the scheduled send time. A
+  cell fails when more than 1024 requests are in flight, and any refused request in a
+  measured cell fails the run;
 - measures RTT again while owner writes of 128 bytes run at `util_50`.
 
 Request mix per family:

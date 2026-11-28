@@ -614,6 +614,8 @@ pub struct ReportCell {
     #[serde(default)]
     pub saturation_ops_per_sec: Option<f64>,
     #[serde(default)]
+    pub saturation_concurrency: Option<u64>,
+    #[serde(default)]
     pub offered_ops_per_sec: Option<f64>,
 }
 
