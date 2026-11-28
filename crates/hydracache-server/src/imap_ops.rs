@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
@@ -178,12 +178,21 @@ pub(crate) struct IMapOps {
     ingress: Semaphore,
     owners: Semaphore,
     draining: watch::Sender<bool>,
+    evacuation_observers: AtomicUsize,
     pub ownership_evacuated: AtomicBool,
     pub membership_left: AtomicBool,
     sample: RwLock<Option<Sample>>,
     compatible: RwLock<BTreeMap<ClusterNodeId, ClusterGeneration>>,
     replica_acks: RwLock<BTreeMap<PartitionId, PartitionValuePrefix>>,
     pub counters: IMapCounters,
+}
+
+pub(crate) struct EvacuationObservation<'a>(&'a AtomicUsize);
+
+impl Drop for EvacuationObservation<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl IMapOps {
@@ -193,6 +202,7 @@ impl IMapOps {
             ingress: Semaphore::new(config.max_inflight),
             owners: Semaphore::new(config.max_inflight),
             draining: watch::channel(false).0,
+            evacuation_observers: AtomicUsize::new(0),
             ownership_evacuated: AtomicBool::new(false),
             membership_left: AtomicBool::new(false),
             sample: RwLock::new(None),
@@ -224,6 +234,15 @@ impl IMapOps {
 
     pub fn is_draining(&self) -> bool {
         self.owners.is_closed()
+    }
+
+    pub fn observe_evacuation(&self) -> EvacuationObservation<'_> {
+        self.evacuation_observers.fetch_add(1, Ordering::Relaxed);
+        EvacuationObservation(&self.evacuation_observers)
+    }
+
+    pub fn observes_evacuation(&self) -> bool {
+        self.evacuation_observers.load(Ordering::Relaxed) != 0
     }
 
     pub fn proves_member(&self, member: &PartitionMember) -> bool {

@@ -1033,49 +1033,69 @@ impl<S: RaftLogStore> ValueBackend<S> {
         let Some(transport) = self.value_transport.as_deref() else {
             return false;
         };
-        let deadline = Instant::now() + timeout;
+        let _observation = ops.observe_evacuation();
+        let started = Instant::now();
+        let deadline = started + timeout;
         let local = &self.replica.local;
         let drained = std::collections::BTreeSet::from([local.node.clone()]);
         timeout_at(deadline, async {
+            let mut report_after = Instant::now();
             loop {
-                if ops.inflight() == 0 {
-                    if let Some((snapshot, reachable)) =
-                        self.authenticated_replica_view(deadline).await
-                    {
-                        if reachable.len().saturating_sub(1) >= ops.config.minimum_ready_members {
-                            let health = RebalanceHealth {
-                                failed: snapshot
-                                    .members
-                                    .iter()
-                                    .filter(|member| !reachable.contains(&member.node_id))
-                                    .map(|member| member.node_id.clone())
-                                    .collect(),
-                                suspect: Default::default(),
-                            };
-                            let (owned, clear) =
-                                self.replica.departure_progress(&snapshot, &reachable);
-                            // A remote owner can still certify a write after our backup permit
-                            // was released. Wait for that certificate or its epoch fence before
-                            // trusting a view that had no certified value for the partition.
-                            if clear && ops.backup_acks_settled(&snapshot) {
-                                return true;
-                            }
-                            if !owned.is_empty() {
-                                let _ = self
-                                    .replica
-                                    .plan_primary_drain(
-                                        &self.raft,
-                                        &self.raft_transport,
-                                        transport,
-                                        RebalanceRequest {
-                                            partitions: &owned,
-                                            drained: &drained,
-                                            health: &health,
-                                        },
-                                    )
-                                    .await;
-                            }
-                        }
+                let inflight = ops.inflight();
+                let view = if inflight == 0 {
+                    self.authenticated_replica_view(deadline).await
+                } else {
+                    None
+                };
+                if Instant::now() >= report_after {
+                    let wave = view
+                        .as_ref()
+                        .and_then(|(snapshot, _)| snapshot.primary_rebalance.as_ref());
+                    eprintln!(
+                        "HYDRACACHE_IMAP_EVACUATION elapsed_ms={} inflight={inflight} epoch={:?} reachable={:?} wave={:?} completed={:?} tasks={:?} head_partition={:?}",
+                        started.elapsed().as_millis(),
+                        view.as_ref().map(|(snapshot, _)| snapshot.epoch.value()),
+                        view.as_ref().map(|(_, reachable)| reachable.len()),
+                        wave.map(|wave| wave.id.value()),
+                        wave.map(|wave| wave.completed),
+                        wave.map(|wave| wave.tasks.len()),
+                        wave.and_then(|wave| wave.head()).map(|task| task.partition.value()),
+                    );
+                    report_after = Instant::now() + Duration::from_secs(5);
+                }
+                if let Some((snapshot, reachable)) = view.filter(|(_, reachable)| {
+                    reachable.len().saturating_sub(1) >= ops.config.minimum_ready_members
+                }) {
+                    let (owned, clear) = self.replica.departure_progress(&snapshot, &reachable);
+                    // A remote owner can still certify a write after our backup permit
+                    // was released. Wait for that certificate or its epoch fence before
+                    // trusting a view that had no certified value for the partition.
+                    if clear && ops.backup_acks_settled(&snapshot) {
+                        return true;
+                    }
+                    if !owned.is_empty() {
+                        let health = RebalanceHealth {
+                            failed: snapshot
+                                .members
+                                .iter()
+                                .filter(|member| !reachable.contains(&member.node_id))
+                                .map(|member| member.node_id.clone())
+                                .collect(),
+                            suspect: Default::default(),
+                        };
+                        let _ = self
+                            .replica
+                            .plan_primary_drain(
+                                &self.raft,
+                                &self.raft_transport,
+                                transport,
+                                RebalanceRequest {
+                                    partitions: &owned,
+                                    drained: &drained,
+                                    health: &health,
+                                },
+                            )
+                            .await;
                     }
                 }
                 sleep(Duration::from_millis(100)).await;

@@ -413,6 +413,24 @@ pub(super) async fn exercise_live_drain(
         if let Some(proof) = &interrupted_copy {
             assert!(proof.resumed_at_ms < completed_at_ms);
             assert!(!copy_fault_hit(&cluster.spec, 3, 0), "resumed transfer tried to replay its first chunk");
+            let log = std::fs::read_to_string(cluster.spec.root.join("member-0.log")).unwrap();
+            let held_epoch = proof.held_placement[0].epoch;
+            assert!(
+                log.contains(&format!(
+                    "HYDRACACHE_IMAP_SNAPSHOT stage=resume partition={partition} epoch={held_epoch} next_chunk=1 "
+                )),
+                "source did not report the staged chunk cursor: {log}"
+            );
+            assert!(
+                log.contains(&format!(
+                    "HYDRACACHE_IMAP_SNAPSHOT stage=activated partition={partition} epoch={held_epoch} "
+                )),
+                "source did not report snapshot activation: {log}"
+            );
+            assert!(
+                log.contains("HYDRACACHE_IMAP_PRIMARY_WAVE error="),
+                "faulted transfer did not report its error: {log}"
+            );
             cluster.spec.set_outbound_fault(0, 2, 4, None);
         }
         wait_management_json(&http, admins[1], ADMIN_CLUSTER_OVERVIEW_PATH, |body| {

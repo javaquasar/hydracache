@@ -3087,6 +3087,7 @@ impl MemberReadHost {
                 .spawn(async move {
                     let mut ticks = tokio::time::interval(Duration::from_millis(250));
                     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    let mut report_after = Instant::now();
                     while !*shutdown.borrow() {
                         tokio::select! {
                             _ = shutdown.changed() => return,
@@ -3094,7 +3095,16 @@ impl MemberReadHost {
                         }
                         tokio::select! {
                             _ = shutdown.changed() => return,
-                            _ = values.drive_primary_wave(&raft, &sink, transport.as_ref()) => {}
+                            result = values.drive_primary_wave(&raft, &sink, transport.as_ref()) => {
+                                if let Err(error) = result {
+                                    if Instant::now() >= report_after && values.operations.as_ref()
+                                        .is_some_and(|ops| ops.observes_evacuation())
+                                    {
+                                        eprintln!("HYDRACACHE_IMAP_PRIMARY_WAVE error={error}");
+                                        report_after = Instant::now() + Duration::from_secs(1);
+                                    }
+                                }
+                            }
                         }
                     }
                 });

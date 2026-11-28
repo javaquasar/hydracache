@@ -1358,6 +1358,11 @@ async fn w10h_failed_drain_keeps_membership_when_a_spare_is_down() {
         failed.json::<serde_json::Value>().await.unwrap()["drain"]["timed_out"],
         true
     );
+    let log_path = cluster.spec.root.join("member-0.log");
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(log.contains("HYDRACACHE_IMAP_DRAIN stage=ownership complete=false"));
+    assert!(log.contains("HYDRACACHE_IMAP_EVACUATION elapsed_ms="));
+    assert!(!log.contains("HYDRACACHE_IMAP_DRAIN stage=raft_leave"));
     wait_imap_readiness(&http, departing, "draining").await;
     assert!(cluster.daemons[0].0.try_wait().unwrap().is_none());
     let metrics = imap_metrics(&http, departing).await;
@@ -1403,6 +1408,19 @@ async fn w10h_failed_drain_keeps_membership_when_a_spare_is_down() {
         );
     }
     wait_success(&mut cluster.daemons[0].0, Duration::from_secs(8));
+    let log = std::fs::read_to_string(log_path).unwrap();
+    for stage in [
+        "ownership",
+        "hc2_resources",
+        "raft_leave",
+        "readiness",
+        "services",
+    ] {
+        assert!(
+            log.contains(&format!("HYDRACACHE_IMAP_DRAIN stage={stage} complete=true")),
+            "missing drain evidence for {stage}: {log}"
+        );
+    }
     wait_w10i_get(&restored, affected, Some(&value)).await;
     wait_w10i_get(&restored, retained, Some(&value)).await;
     println!("W10h incomplete drain readiness=draining replica_floor_enforced=true membership_retained=true retry_after_spare_rejoin=true");

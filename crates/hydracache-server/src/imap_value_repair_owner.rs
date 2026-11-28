@@ -128,7 +128,8 @@ impl ValueReplica {
         let lane = self
             .lane(partition)
             .ok_or_else(|| repair_error("unknown partition"))?;
-        let deadline = Instant::now() + REPAIR_WAIT;
+        let started = Instant::now();
+        let deadline = started + REPAIR_WAIT;
         let writer = acquire_writer(lane, deadline).await?;
         let proof = request_read_index(raft, raft_transport, deadline)
             .await
@@ -201,10 +202,27 @@ impl ValueReplica {
             journal: &self.journal,
             manifest: &manifest,
         };
+        let progress = |stage: &str, next_chunk: u32| {
+            if self
+                .operations
+                .as_ref()
+                .is_some_and(|ops| ops.observes_evacuation())
+            {
+                eprintln!(
+                    "HYDRACACHE_IMAP_SNAPSHOT stage={stage} partition={} epoch={} next_chunk={next_chunk} chunks={} bytes={} attempt_ms={}",
+                    partition.value(),
+                    manifest.plan.old_epoch.value(),
+                    manifest.chunks(),
+                    manifest.image_len,
+                    started.elapsed().as_millis(),
+                );
+            }
+        };
         timeout_at(deadline, async {
             let resumed_from = send_step(transport, &manifest, RepairStep::Status)
                 .await?
                 .next;
+            progress("resume", resumed_from);
             for (index, bytes) in image
                 .chunks(CHUNK_BYTES)
                 .enumerate()
@@ -224,12 +242,17 @@ impl ValueReplica {
                 if ack.next != index + 1 || ack.installed {
                     return Err(repair_error("recipient acknowledged a different chunk"));
                 }
+                if index == resumed_from || ack.next == manifest.chunks() {
+                    progress("chunk_staged", ack.next);
+                }
             }
             let installed = send_step(transport, &manifest, RepairStep::Install).await?;
             if !installed.installed {
                 return Err(repair_error("recipient did not confirm a durable image"));
             }
+            progress("installed", manifest.chunks());
             let plan = transfer.finish(installed.applied, deadline).await?;
+            progress("activated", manifest.chunks());
             if let Some(operations) = &self.operations {
                 operations.counters.repairs.fetch_add(1, Ordering::Relaxed);
             }

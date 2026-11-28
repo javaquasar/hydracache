@@ -338,32 +338,49 @@ impl IMapDrainWork {
         let started = Instant::now();
         let remaining = || self.timeout.saturating_sub(started.elapsed());
         let leave_only = || (false, remaining());
+        let mut stage_started = started;
+        let mut record = |stage: &str, complete: bool| {
+            let now = Instant::now();
+            eprintln!(
+                "HYDRACACHE_IMAP_DRAIN stage={stage} complete={complete} stage_ms={} elapsed_ms={} remaining_ms={}",
+                (now - stage_started).as_millis(),
+                (now - started).as_millis(),
+                self.timeout.saturating_sub(now - started).as_millis()
+            );
+            stage_started = now;
+        };
         let ops = self
             .service
             .operations()
             .expect("distributed IMap controls");
         if !ops.ownership_evacuated.load(Ordering::Acquire) {
-            if !self.grid.wait_for_value_drain(remaining()) {
+            let evacuated = self.grid.wait_for_value_drain(remaining());
+            record("ownership", evacuated);
+            if !evacuated {
                 return leave_only();
             }
             ops.ownership_evacuated.store(true, Ordering::Release);
         }
         while !self.service.accounting().live_resources_zero() {
             if remaining().is_zero() {
+                record("hc2_resources", false);
                 return leave_only();
             }
             std::thread::sleep(remaining().min(std::time::Duration::from_millis(10)));
         }
+        record("hc2_resources", true);
         if !ops.membership_left.load(Ordering::Acquire) {
-            if remaining().is_zero()
-                || block_on_cluster_leave_bounded(&self.cache, Some(remaining())).is_err()
-            {
+            let left = !remaining().is_zero()
+                && block_on_cluster_leave_bounded(&self.cache, Some(remaining())).is_ok();
+            record("raft_leave", left);
+            if !left {
                 return leave_only();
             }
             ops.membership_left.store(true, Ordering::Release);
         }
         self.cluster.begin_drain();
         let completed = self.cluster.wait_for_drain_ready(remaining());
+        record("readiness", completed);
         (completed, remaining())
     }
 }
@@ -920,7 +937,15 @@ impl ServerRuntime {
         (complete, remaining): (bool, std::time::Duration),
     ) -> DrainOutcome {
         self.imap_drain_running = false;
+        let services_started = Instant::now();
         let mut outcome = GracefulShutdown::new(remaining).drain(&mut self.services);
+        eprintln!(
+            "HYDRACACHE_IMAP_DRAIN stage=services complete={} stage_ms={} budget_ms={} remaining_services={}",
+            !outcome.timed_out,
+            services_started.elapsed().as_millis(),
+            remaining.as_millis(),
+            outcome.remaining
+        );
         outcome.timed_out |= !complete;
         self.last_drain = Some(outcome);
         let state = if outcome.timed_out {
