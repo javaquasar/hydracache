@@ -549,6 +549,7 @@ async fn od7_member_latency_run() {
         &pki,
         MemberOptions {
             artifact_root: Some(env.run_dir.join("cluster")),
+            minimum_owned_partitions: 8,
             ..Default::default()
         },
     )
@@ -2072,6 +2073,9 @@ struct MemberClusterSpec {
 #[derive(Default)]
 struct MemberOptions {
     minimum_survivor_partitions: usize,
+    /// When non-zero, also accept a roster in which every member is the primary
+    /// of at least this many partitions, even if not all six pairs occur.
+    minimum_owned_partitions: usize,
     event_fault: bool,
     interrupt_copy: bool,
     drain_timeout_ms: Option<u64>,
@@ -2281,10 +2285,22 @@ impl MemberCluster {
                 }
                 let original_pair = (members[0].node_id.clone(), vec![members[1].node_id.clone()]);
                 let survivor_pair = (members[1].node_id.clone(), vec![members[2].node_id.clone()]);
-                (pairs.len() == 6
+                let all_pairs = pairs.len() == 6
                     && (!options.interrupt_copy || pairs[&original_pair] >= 2)
-                    && pairs[&survivor_pair] >= options.minimum_survivor_partitions)
-                    .then_some((addresses, reservations, names))
+                    && pairs[&survivor_pair] >= options.minimum_survivor_partitions;
+                // OD-7 needs only that every member owns enough partitions.
+                let owned = |member: &ClusterMember| {
+                    pairs
+                        .iter()
+                        .filter(|((primary, _), _)| *primary == member.node_id)
+                        .map(|(_, count)| *count)
+                        .sum::<usize>()
+                };
+                let each_owns = options.minimum_owned_partitions > 0
+                    && members
+                        .iter()
+                        .all(|member| owned(member) >= options.minimum_owned_partitions);
+                (all_pairs || each_owns).then_some((addresses, reservations, names))
             })
             .expect("fixture could not allocate the required primary/backup partitions");
         let seeds = addresses[..3]
