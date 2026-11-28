@@ -2,7 +2,7 @@
 
 OD-7 sets how slow the distributed member path may be compared with the local path. The
 contract is [`latency-budget.json`](latency-budget.json). This page describes what the code
-in `crates/xtask` does with it.
+in `crates/xtask` and the `od7_member_latency_run` scenario do with it.
 
 ## Status
 
@@ -10,15 +10,24 @@ in `crates/xtask` does with it.
 | --- | --- |
 | Coefficients | Accepted by the release owner on 2026-11-28 |
 | Closure | `open` |
-| Single-host measurement | Not run |
-| Multi-host measurement | Not run |
+| Single-host measurement | Not run on AX42 |
+| Multi-host measurement | Not run; no multi-host launcher exists |
 | Contract validation and canaries | Implemented in `imap-contract-check` |
 | Report evaluation | Implemented: `imap-latency-budget-evaluate` |
 | fsync probe | Implemented: `imap-fsync-probe` |
-| RTT probe over the cluster transport | Not implemented |
-| Three-member load runner that writes the report | Not implemented |
+| RTT probe over the cluster transport | Implemented in the scenario |
+| Three-member single-host runner | Implemented: `imap-od7-run` |
+| Single-host RTT emulation | Implemented: `scripts/imap/od7-netem.sh`, not yet exercised on Linux |
+| `raft_wait_p99_us` attribution | Not implemented; the write group-commit remedy cannot be admitted until it is |
 
-The runner and the RTT probe are needed before the skeleton checkpoint can run.
+## Open modelling question for the multi-host stage
+
+The budget counts round trips between members. On separate hosts the client also crosses the
+network once to reach a member, and the formula has no term for that hop. The single-host stage
+is not affected: netem delays only the cluster ports, so the client hop stays on loopback. The
+release owner must decide before the multi-host stage whether to add a client RTT term or to
+subtract a measured client RTT from each cell. Until then the multi-host stage would fail
+conservatively.
 
 ## Budget
 
@@ -86,6 +95,8 @@ The command rejects the report, and evaluates nothing, when:
   and 1000 us, or a `multi_host` report does not have exactly one run without emulation;
 - a run lacks RTT p99 from 10,000 samples under `idle` and `under_load`, fsync p99 from
   10,000 samples of 4096 bytes, or a local p99;
+- `local_baseline_source` is empty;
+- a run lacks an under-load RTT p99 from 10,000 samples;
 - a cell is missing, repeated or unknown, or has fewer than 10,000 samples.
 
 Otherwise it writes a verdict with the budget, measured p99 and result for every cell. The
@@ -104,25 +115,91 @@ Report format (`report_version` 1):
   "report_version": 1,
   "host_layout": "single_host",
   "source_commit": "<commit>",
-  "storage": {"journal": "persistent", "tmpfs": false},
+  "local_baseline_source": "<D1 receipt>",
+  "storage": {"journal": "persistent", "tmpfs": false, "fs_type": "ext4"},
   "runs": [
     {
       "emulated_rtt_us": 200,
-      "rtt": {"p99_us": 210.0, "samples": 10000, "conditions": ["idle", "under_load"]},
+      "rtt": {"p99_us": 210.0, "p50_us": 204.0, "samples": 10000,
+              "under_load_p99_us": 260.0, "under_load_samples": 10000,
+              "conditions": ["idle", "under_load"]},
       "fsync": {"p99_us": 900.0, "samples": 10000, "payload_bytes": 4096},
       "local_p99_us": 2.6,
       "cells": [
         {"family": "write", "endpoint": "owner", "load_point": "util_50",
          "payload_bytes": 128, "samples": 10000, "member_p99_us": 4100.0,
-         "raft_wait_p99_us": 1300.0}
+         "saturation_ops_per_sec": 2100.0, "offered_ops_per_sec": 1050.0}
       ]
     }
   ]
 }
 ```
 
+The budget uses the idle RTT p99. The under-load RTT is recorded but is not a budget input,
+because it includes queueing inside the members.
+
 `raft_wait_p99_us` is optional. It is the time between the backup journal flush and the Raft
-certificate commit.
+certificate commit. The runner does not record it yet, so a write miss cannot admit the
+group-commit remedy.
+
+## Running the measurement
+
+```powershell
+cargo xtask imap-od7-run --release 0.75 --output <new-dir> --local-p99-us <us> --local-baseline <D1 receipt> --emulated-rtt-us 200,500,1000 --netem-hook scripts/imap/od7-netem.sh
+```
+
+The command:
+
+1. requires a clean commit and creates the output directory, which must not exist;
+2. on Linux, reads `/proc/self/mountinfo` and refuses a directory on `tmpfs` or `ramfs`; on
+   other systems it records `journal: unverified`, which the evaluator rejects;
+3. for each emulated RTT, runs `cargo test --release` of the `od7_member_latency_run`
+   scenario in `hc2_daemon_process` with the run directory in `HYDRACACHE_OD7_RUN_DIR`;
+4. after each scenario run, runs the fsync probe in that run directory, the same volume as the
+   member journals;
+5. writes `report.json`, evaluates it and writes `verdict.json`, or `evaluation-error.txt`
+   when the report is not admitted. It exits with an error on a miss or a rejected report.
+
+Without `--emulated-rtt-us` it does one unemulated run. That report is never admitted for a
+single-host verdict; use it only as a smoke check. `--samples` lowers the sample count for the
+same purpose.
+
+The scenario:
+
+- starts three member daemons with the distributed HC/2 profile, RF=2, TLS and durable storage
+  under the run directory;
+- builds key pools from rendezvous placement: for each member, one key in each partition it
+  owns (at most 128) and eight bulk groups of two keys in each of eight owned partitions;
+- applies the netem hook to the three cluster ports when an emulated RTT is set, and clears it
+  when the run ends, including on failure;
+- measures RTT with 32 warm-up requests per member, then `--samples` authenticated
+  `GET /cluster/management/capabilities` requests over the cluster transport, round robin
+  over the members. With emulation, it fails if the idle p50 is below 90% of the emulated
+  RTT;
+- for each family, endpoint and payload, measures saturation with 32 closed-loop workers, then
+  the `inflight_1` cell with one request in flight, then `util_50` and `util_80` paced at that
+  share of saturation. Paced latency counts from the scheduled send time. A cell fails when
+  more than 1024 requests are in flight;
+- measures RTT again while owner writes of 128 bytes run at `util_50`.
+
+Request mix per family:
+
+| Family | Requests |
+| --- | --- |
+| `read` | `get` of a preloaded key |
+| `write` | `delete` of a present key or `put` of an absent key, so every write changes state |
+| `conditional` | `compare_and_set` to a new value; every fourth request is `remove_if_value`, followed by an unmeasured restoring `put` that adds load beyond the labelled rate |
+| `bulk_group` | `batch` of 16 puts over 8 owned partitions |
+
+A request goes to the owner's endpoint for `owner` cells and to the next member's endpoint for
+`non_owner` cells. Owners rotate per request. Each in-flight mutation holds its own key, so no
+measured request races another. Any client error, unapplied mutation or missing preloaded value
+fails the run; nothing is retried.
+
+`od7-netem.sh apply <delay_us> <ports>` installs a `prio` root qdisc on `lo` with a `netem`
+band and `u32` filters on the source and destination port of each cluster port. Each direction
+is delayed by half the emulated RTT. It refuses to replace a root qdisc it did not create, and
+`clear` removes only its own. It needs `CAP_NET_ADMIN` and uses `sudo -n` when not root.
 
 ## Measuring fsync
 

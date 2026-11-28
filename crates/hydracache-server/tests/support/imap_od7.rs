@@ -1,0 +1,637 @@
+//! OD-7 member-mode latency measurement against three real member daemons.
+//!
+//! The scenario in `hc2_daemon_process.rs` builds the cluster and the key pools,
+//! then calls [`measure`]. Every cell issues real HC/2 requests and records each
+//! request's latency. A client error during measurement fails the run: retries
+//! would hide latency. Paced load points measure from the scheduled send time,
+//! so a backlog shows up as latency instead of being omitted.
+
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use hydracache_client_hc2::{BatchOperation, Hc2Client};
+use serde::Serialize;
+use tokio::sync::Mutex;
+use tokio::time::Instant;
+
+pub const FAMILIES: [&str; 4] = ["read", "write", "conditional", "bulk_group"];
+pub const ENDPOINTS: [&str; 2] = ["owner", "non_owner"];
+pub const PAYLOADS: [usize; 2] = [128, 4096];
+const SATURATION_CONCURRENCY: usize = 32;
+const MAX_IN_FLIGHT: usize = 1024;
+const CAPABILITIES_PATH: &str = "/cluster/management/capabilities";
+
+/// Environment of one OD-7 run, read from `HYDRACACHE_OD7_*` variables.
+pub struct Od7Env {
+    pub run_dir: PathBuf,
+    pub emulated_rtt_us: Option<u64>,
+    pub netem_hook: Option<PathBuf>,
+    pub samples: usize,
+    pub seed: u64,
+}
+
+impl Od7Env {
+    pub fn from_env() -> Option<Self> {
+        let run_dir = PathBuf::from(std::env::var_os("HYDRACACHE_OD7_RUN_DIR")?);
+        let emulated_rtt_us = std::env::var("HYDRACACHE_OD7_EMULATED_RTT_US")
+            .ok()
+            .map(|value| value.parse().expect("HYDRACACHE_OD7_EMULATED_RTT_US"));
+        let netem_hook = std::env::var_os("HYDRACACHE_OD7_NETEM_HOOK").map(PathBuf::from);
+        assert!(
+            emulated_rtt_us.is_none() || netem_hook.is_some(),
+            "an emulated RTT needs HYDRACACHE_OD7_NETEM_HOOK"
+        );
+        let samples = std::env::var("HYDRACACHE_OD7_SAMPLES")
+            .map(|value| value.parse().expect("HYDRACACHE_OD7_SAMPLES"))
+            .unwrap_or(10_000);
+        assert!(samples > 0, "HYDRACACHE_OD7_SAMPLES must be positive");
+        let seed = std::env::var("HYDRACACHE_OD7_SEED")
+            .map(|value| value.parse().expect("HYDRACACHE_OD7_SEED"))
+            .unwrap_or(75_007);
+        Some(Self {
+            run_dir,
+            emulated_rtt_us,
+            netem_hook,
+            samples,
+            seed,
+        })
+    }
+}
+
+/// Keys whose partitions are owned by one member.
+pub struct OwnedKeys {
+    /// Keys spread over this member's partitions, for point operations.
+    pub point: Vec<Bytes>,
+    /// Bulk groups: each is 16 keys, two in each of 8 distinct owned partitions.
+    pub bulk: Vec<Vec<Bytes>>,
+}
+
+/// Cluster inputs for [`measure`]. Index `i` of every vector is member `i`.
+pub struct Od7Cluster<'a> {
+    pub clients: &'a [Hc2Client],
+    pub cluster_addresses: &'a [SocketAddr],
+    pub ca_pem: &'a [u8],
+    pub node_key_id: &'a str,
+    pub node_token: &'a str,
+    pub keys: &'a [OwnedKeys],
+}
+
+#[derive(Debug, Serialize)]
+pub struct RunRecord {
+    pub run_version: u32,
+    pub emulated_rtt_us: Option<u64>,
+    pub rtt: RttRecord,
+    pub cells: Vec<CellRecord>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RttRecord {
+    pub p99_us: f64,
+    pub p50_us: f64,
+    pub samples: u64,
+    pub under_load_p99_us: f64,
+    pub under_load_samples: u64,
+    pub conditions: Vec<&'static str>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CellRecord {
+    pub family: &'static str,
+    pub endpoint: &'static str,
+    pub load_point: &'static str,
+    pub payload_bytes: u64,
+    pub samples: u64,
+    pub member_p99_us: f64,
+    pub saturation_ops_per_sec: f64,
+    pub offered_ops_per_sec: Option<f64>,
+}
+
+/// Measure RTT and every cell, then write `run.json` into the run directory.
+pub async fn measure(env: &Od7Env, cluster: Od7Cluster<'_>) -> RunRecord {
+    let http = cluster_http(cluster.ca_pem);
+    let probe = RttProbe {
+        http: &http,
+        addresses: cluster.cluster_addresses,
+        key_id: cluster.node_key_id,
+        token: cluster.node_token,
+    };
+    probe.warm_up().await;
+    let idle = probe.sample(env.samples).await;
+    if let Some(emulated) = env.emulated_rtt_us {
+        let p50 = nearest_rank_us(&idle, 50);
+        assert!(
+            p50 >= emulated as f64 * 0.9,
+            "emulated RTT {emulated} us was not applied: idle RTT p50 is {p50:.1} us"
+        );
+    }
+
+    let mut cells = Vec::new();
+    let mut write_owner_small_saturation = None;
+    for family in FAMILIES {
+        for endpoint in ENDPOINTS {
+            for payload in PAYLOADS {
+                let workload = Workload::new(family, endpoint, payload, &cluster, env.seed).await;
+                let saturation = workload.saturation(env.samples).await;
+                if family == "write" && endpoint == "owner" && payload == PAYLOADS[0] {
+                    write_owner_small_saturation = Some(saturation);
+                }
+                let inflight = workload.closed_loop(env.samples).await;
+                cells.push(cell(
+                    family,
+                    endpoint,
+                    payload,
+                    "inflight_1",
+                    &inflight,
+                    saturation,
+                    None,
+                ));
+                for (load_point, percent) in [("util_50", 50.0), ("util_80", 80.0)] {
+                    let rate = saturation * percent / 100.0;
+                    let paced = workload.paced(env.samples, rate).await;
+                    cells.push(cell(
+                        family,
+                        endpoint,
+                        payload,
+                        load_point,
+                        &paced,
+                        saturation,
+                        Some(rate),
+                    ));
+                }
+                println!(
+                    "OD-7 measured {family}/{endpoint}/{payload}B saturation={saturation:.0} ops/s"
+                );
+            }
+        }
+    }
+
+    // RTT under load: the probe runs while owner writes are paced at util_50.
+    let saturation = write_owner_small_saturation.expect("write owner cell was measured");
+    let workload = Workload::new("write", "owner", PAYLOADS[0], &cluster, env.seed).await;
+    let background = workload.paced_until_stopped(saturation * 0.5);
+    let under_load = probe.sample(env.samples).await;
+    background.stop().await;
+
+    let record = RunRecord {
+        run_version: 1,
+        emulated_rtt_us: env.emulated_rtt_us,
+        rtt: RttRecord {
+            p99_us: nearest_rank_us(&idle, 99),
+            p50_us: nearest_rank_us(&idle, 50),
+            samples: idle.len() as u64,
+            under_load_p99_us: nearest_rank_us(&under_load, 99),
+            under_load_samples: under_load.len() as u64,
+            conditions: vec!["idle", "under_load"],
+        },
+        cells,
+    };
+    std::fs::write(
+        env.run_dir.join("run.json"),
+        serde_json::to_vec_pretty(&record).unwrap(),
+    )
+    .unwrap();
+    record
+}
+
+/// Emulated RTT on the cluster ports, cleared when dropped, including on panic.
+pub struct Netem {
+    hook: PathBuf,
+}
+
+impl Netem {
+    /// Apply the hook when the run has an emulated RTT; otherwise do nothing.
+    pub fn apply(env: &Od7Env, ports: &[u16]) -> Option<Self> {
+        let (Some(hook), Some(rtt)) = (&env.netem_hook, env.emulated_rtt_us) else {
+            return None;
+        };
+        let ports = ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        // Both directions are delayed, so each direction gets half the RTT.
+        let delay = (rtt / 2).max(1).to_string();
+        let status = std::process::Command::new(hook)
+            .args(["apply", &delay, &ports])
+            .status()
+            .expect("netem hook could not start");
+        assert!(
+            status.success(),
+            "netem hook {} failed: {status}",
+            hook.display()
+        );
+        Some(Self { hook: hook.clone() })
+    }
+}
+
+impl Drop for Netem {
+    fn drop(&mut self) {
+        let status = std::process::Command::new(&self.hook).arg("clear").status();
+        if !matches!(status, Ok(status) if status.success()) {
+            eprintln!(
+                "OD-7 netem hook {} did not clear: {status:?}",
+                self.hook.display()
+            );
+        }
+    }
+}
+
+fn cell(
+    family: &'static str,
+    endpoint: &'static str,
+    payload: usize,
+    load_point: &'static str,
+    latencies: &[u64],
+    saturation: f64,
+    offered: Option<f64>,
+) -> CellRecord {
+    CellRecord {
+        family,
+        endpoint,
+        load_point,
+        payload_bytes: payload as u64,
+        samples: latencies.len() as u64,
+        member_p99_us: nearest_rank_us(latencies, 99),
+        saturation_ops_per_sec: saturation,
+        offered_ops_per_sec: offered,
+    }
+}
+
+/// Nearest-rank percentile in microseconds of nanosecond samples.
+pub fn nearest_rank_us(latencies_ns: &[u64], percent: usize) -> f64 {
+    let mut sorted = latencies_ns.to_vec();
+    sorted.sort_unstable();
+    let rank = (percent * sorted.len()).div_ceil(100).max(1);
+    sorted[rank - 1] as f64 / 1_000.0
+}
+
+fn cluster_http(ca_pem: &[u8]) -> reqwest::Client {
+    reqwest::Client::builder()
+        .add_root_certificate(reqwest::Certificate::from_pem(ca_pem).unwrap())
+        .pool_max_idle_per_host(1)
+        .build()
+        .unwrap()
+}
+
+struct RttProbe<'a> {
+    http: &'a reqwest::Client,
+    addresses: &'a [SocketAddr],
+    key_id: &'a str,
+    token: &'a str,
+}
+
+impl RttProbe<'_> {
+    async fn once(&self, index: usize) -> u64 {
+        let address = self.addresses[index % self.addresses.len()];
+        let started = Instant::now();
+        let response = self
+            .http
+            .get(format!("https://{address}{CAPABILITIES_PATH}"))
+            .header("x-hydracache-node-key-id", self.key_id)
+            .header("x-hydracache-node-token", self.token)
+            .send()
+            .await
+            .expect("cluster RTT probe request");
+        assert!(
+            response.status().is_success(),
+            "cluster RTT probe was refused by {address}: {}",
+            response.status()
+        );
+        response.bytes().await.expect("cluster RTT probe body");
+        started.elapsed().as_nanos() as u64
+    }
+
+    async fn warm_up(&self) {
+        for index in 0..self.addresses.len() * 32 {
+            self.once(index).await;
+        }
+    }
+
+    async fn sample(&self, samples: usize) -> Vec<u64> {
+        let mut latencies = Vec::with_capacity(samples);
+        for index in 0..samples {
+            latencies.push(self.once(index).await);
+        }
+        latencies
+    }
+}
+
+/// State and request mix for one family/endpoint/payload combination.
+#[derive(Clone)]
+struct Workload {
+    family: &'static str,
+    targets: Arc<Vec<Target>>,
+    payload: Bytes,
+    pool: Arc<Mutex<VecDeque<PoolEntry>>>,
+}
+
+/// A key held by at most one in-flight mutation, with its current value.
+struct PoolEntry {
+    owner: usize,
+    key: Bytes,
+    value: Option<Bytes>,
+}
+
+/// One owning member with the client that the endpoint selects for it.
+struct Target {
+    client: Hc2Client,
+    point: Vec<Bytes>,
+    bulk: Vec<Vec<Bytes>>,
+}
+
+impl Workload {
+    async fn new(
+        family: &'static str,
+        endpoint: &'static str,
+        payload: usize,
+        cluster: &Od7Cluster<'_>,
+        seed: u64,
+    ) -> Self {
+        let members = cluster.clients.len();
+        let targets = (0..members)
+            .map(|owner| Target {
+                client: cluster.clients[if endpoint == "owner" {
+                    owner
+                } else {
+                    (owner + 1) % members
+                }]
+                .clone(),
+                point: cluster.keys[owner].point.clone(),
+                bulk: cluster.keys[owner].bulk.clone(),
+            })
+            .collect::<Vec<_>>();
+        let mut value = vec![0_u8; payload];
+        value[..8].copy_from_slice(&seed.to_be_bytes());
+        let payload = Bytes::from(value);
+        // Every point key starts present with a known value, so each measured
+        // mutation changes state and none is a no-op. The pool interleaves owners.
+        let mut pool = VecDeque::new();
+        if family != "bulk_group" {
+            let per_owner = targets
+                .iter()
+                .map(|target| target.point.len())
+                .min()
+                .unwrap();
+            for index in 0..per_owner {
+                for (owner, target) in targets.iter().enumerate() {
+                    let key = target.point[index].clone();
+                    let applied = target
+                        .client
+                        .put(key.clone(), payload.clone(), None, None)
+                        .await
+                        .expect("OD-7 preload put");
+                    assert!(applied.applied, "OD-7 preload put was not applied");
+                    pool.push_back(PoolEntry {
+                        owner,
+                        key,
+                        value: Some(payload.clone()),
+                    });
+                }
+            }
+        }
+        Self {
+            family,
+            targets: Arc::new(targets),
+            payload,
+            pool: Arc::new(Mutex::new(pool)),
+        }
+    }
+
+    async fn take(&self) -> PoolEntry {
+        self.pool
+            .lock()
+            .await
+            .pop_front()
+            .expect("OD-7 key pool is exhausted; the load point has too many requests in flight")
+    }
+
+    async fn give_back(&self, entry: PoolEntry) {
+        self.pool.lock().await.push_back(entry);
+    }
+
+    /// Run operation `sequence` and return its latency in nanoseconds.
+    async fn operation(&self, sequence: u64) -> u64 {
+        let target = &self.targets[(sequence % self.targets.len() as u64) as usize];
+        let round = sequence / self.targets.len() as u64;
+        match self.family {
+            "read" => {
+                let key = pick(&target.point, round);
+                let started = Instant::now();
+                let value = target.client.get(key, None).await.expect("OD-7 get");
+                let elapsed = started.elapsed();
+                assert!(value.is_some(), "OD-7 read found no preloaded value");
+                elapsed.as_nanos() as u64
+            }
+            "write" => {
+                // A present key is deleted and an absent key is put, so put and
+                // delete alternate per key and every write changes state.
+                let mut entry = self.take().await;
+                let client = &self.targets[entry.owner].client;
+                let started = Instant::now();
+                let result = if entry.value.is_some() {
+                    client.delete(entry.key.clone(), None).await
+                } else {
+                    client
+                        .put(entry.key.clone(), self.payload.clone(), None, None)
+                        .await
+                }
+                .expect("OD-7 write");
+                let elapsed = started.elapsed();
+                assert!(result.applied, "OD-7 write was not applied");
+                entry.value = match entry.value {
+                    Some(_) => None,
+                    None => Some(self.payload.clone()),
+                };
+                self.give_back(entry).await;
+                elapsed.as_nanos() as u64
+            }
+            "conditional" => self.conditional_operation(sequence).await,
+            "bulk_group" => {
+                let group = pick(&target.bulk, round);
+                let operations = group
+                    .into_iter()
+                    .map(|key| BatchOperation::Put {
+                        key,
+                        value: self.payload.clone(),
+                        ttl: None,
+                    })
+                    .collect();
+                let started = Instant::now();
+                let items = target
+                    .client
+                    .batch(operations, None)
+                    .await
+                    .expect("OD-7 batch");
+                let elapsed = started.elapsed();
+                assert!(
+                    items
+                        .iter()
+                        .all(|item| item.mutation.is_some_and(|m| m.applied)),
+                    "OD-7 batch item was not applied"
+                );
+                elapsed.as_nanos() as u64
+            }
+            other => panic!("unknown OD-7 family {other}"),
+        }
+    }
+
+    /// Compare-and-set, with every fourth operation a remove-if-value.
+    ///
+    /// Each in-flight operation takes a distinct key, so no measured request
+    /// loses a race. After a removal an unmeasured put restores the key; that
+    /// put adds load beyond the labelled rate, never less.
+    async fn conditional_operation(&self, sequence: u64) -> u64 {
+        let PoolEntry { owner, key, value } = self.take().await;
+        let current = value.expect("OD-7 conditional keys always hold a value");
+        let client = &self.targets[owner].client;
+        let mut next = current.to_vec();
+        next[8..16].copy_from_slice(&sequence.to_be_bytes());
+        let next = Bytes::from(next);
+        let started = Instant::now();
+        let elapsed;
+        if sequence % 4 == 3 {
+            let removed = client
+                .remove_if_value(key.clone(), current, None)
+                .await
+                .expect("OD-7 remove_if_value");
+            elapsed = started.elapsed();
+            assert!(
+                removed.applied,
+                "OD-7 remove_if_value lost its expected value"
+            );
+            let restored = client
+                .put(key.clone(), next.clone(), None, None)
+                .await
+                .expect("OD-7 restoring put");
+            assert!(restored.applied, "OD-7 restoring put was not applied");
+        } else {
+            let swapped = client
+                .compare_and_set(key.clone(), current, next.clone(), None, None)
+                .await
+                .expect("OD-7 compare_and_set");
+            elapsed = started.elapsed();
+            assert!(
+                swapped.applied,
+                "OD-7 compare_and_set lost its expected value"
+            );
+        }
+        self.give_back(PoolEntry {
+            owner,
+            key,
+            value: Some(next),
+        })
+        .await;
+        elapsed.as_nanos() as u64
+    }
+
+    /// Closed loop with one request in flight.
+    async fn closed_loop(&self, samples: usize) -> Vec<u64> {
+        let mut latencies = Vec::with_capacity(samples);
+        for sequence in 0..samples as u64 {
+            latencies.push(self.operation(sequence).await);
+        }
+        latencies
+    }
+
+    /// Highest completed rate with a fixed number of closed-loop workers.
+    async fn saturation(&self, samples: usize) -> f64 {
+        let total = samples.max(SATURATION_CONCURRENCY * 8) as u64;
+        let next = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let started = Instant::now();
+        let workers = (0..SATURATION_CONCURRENCY)
+            .map(|_| {
+                let workload = self.clone();
+                let next = next.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let sequence = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if sequence >= total {
+                            break;
+                        }
+                        workload.operation(sequence).await;
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        for worker in workers {
+            worker.await.unwrap();
+        }
+        total as f64 / started.elapsed().as_secs_f64()
+    }
+
+    /// Open loop at `rate` operations per second; latency counts from the scheduled time.
+    async fn paced(&self, samples: usize, rate: f64) -> Vec<u64> {
+        assert!(rate > 0.0, "OD-7 paced rate must be positive");
+        let interval = Duration::from_secs_f64(1.0 / rate);
+        let in_flight = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
+        let started = Instant::now();
+        let mut tasks = Vec::with_capacity(samples);
+        for sequence in 0..samples as u64 {
+            let scheduled = started + interval * sequence as u32;
+            tokio::time::sleep_until(scheduled).await;
+            let permit = in_flight
+                .clone()
+                .try_acquire_owned()
+                .expect("OD-7 load point is not sustainable: in-flight requests exceeded 1024");
+            let workload = self.clone();
+            tasks.push(tokio::spawn(async move {
+                let _permit = permit;
+                workload.operation(sequence).await;
+                scheduled.elapsed().as_nanos() as u64
+            }));
+        }
+        let mut latencies = Vec::with_capacity(samples);
+        for task in tasks {
+            latencies.push(task.await.unwrap());
+        }
+        latencies
+    }
+
+    fn paced_until_stopped(&self, rate: f64) -> Background {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let workload = self.clone();
+        let flag = stop.clone();
+        let handle = tokio::spawn(async move {
+            let interval = Duration::from_secs_f64(1.0 / rate);
+            let mut ticker = tokio::time::interval(interval);
+            let mut sequence = 0;
+            let mut tasks = tokio::task::JoinSet::new();
+            while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                ticker.tick().await;
+                let workload = workload.clone();
+                tasks.spawn(async move { workload.operation(sequence).await });
+                sequence += 1;
+            }
+            while let Some(result) = tasks.join_next().await {
+                result.unwrap();
+            }
+        });
+        Background { stop, handle }
+    }
+}
+
+struct Background {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Background {
+    async fn stop(self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.handle.await.unwrap();
+    }
+}
+
+/// The item for `round`, cycling through `items`.
+fn pick<T: Clone>(items: &[T], round: u64) -> T {
+    items[(round % items.len() as u64) as usize].clone()
+}
+
+/// Read the fixture's cluster token file.
+pub fn node_token(root: &Path) -> String {
+    std::fs::read_to_string(root.join("cluster-token")).unwrap()
+}

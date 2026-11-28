@@ -554,6 +554,7 @@ pub struct Report {
     pub report_version: u32,
     pub host_layout: String,
     pub source_commit: String,
+    pub local_baseline_source: String,
     pub storage: ReportStorage,
     pub runs: Vec<ReportRun>,
 }
@@ -563,6 +564,8 @@ pub struct Report {
 pub struct ReportStorage {
     pub journal: String,
     pub tmpfs: bool,
+    #[serde(default)]
+    pub fs_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -578,8 +581,14 @@ pub struct ReportRun {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReportRtt {
+    /// Idle RTT p99; this is the budget input.
     pub p99_us: f64,
+    #[serde(default)]
+    pub p50_us: Option<f64>,
     pub samples: u64,
+    /// RTT p99 while owner writes run at util_50; reported, not a budget input.
+    pub under_load_p99_us: f64,
+    pub under_load_samples: u64,
     pub conditions: Vec<String>,
 }
 
@@ -602,6 +611,10 @@ pub struct ReportCell {
     pub member_p99_us: f64,
     #[serde(default)]
     pub raft_wait_p99_us: Option<f64>,
+    #[serde(default)]
+    pub saturation_ops_per_sec: Option<f64>,
+    #[serde(default)]
+    pub offered_ops_per_sec: Option<f64>,
 }
 
 /// Verdict for one report.
@@ -723,6 +736,11 @@ fn validate_report(budget: &LatencyBudget, report: &Report, problems: &mut Vec<S
         problems.push(format!("OD-7 report_version must be {REPORT_VERSION}"));
     }
     require_text("OD-7 report source_commit", &report.source_commit, problems);
+    require_text(
+        "OD-7 report local_baseline_source",
+        &report.local_baseline_source,
+        problems,
+    );
     if report.storage.journal != "persistent" || report.storage.tmpfs {
         problems.push("OD-7 report must use a persistent journal and no tmpfs".into());
     }
@@ -777,6 +795,14 @@ fn validate_run(budget: &LatencyBudget, run: &ReportRun, label: &str, problems: 
         .iter()
         .map(String::as_str)
         .collect::<BTreeSet<_>>();
+    if !positive(run.rtt.under_load_p99_us)
+        || run.rtt.under_load_samples < budget.rtt_method.min_samples
+    {
+        problems.push(format!(
+            "OD-7 {label} needs a positive under-load RTT p99 from at least {} samples",
+            budget.rtt_method.min_samples
+        ));
+    }
     if RTT_CONDITIONS
         .iter()
         .any(|condition| !conditions.contains(condition))

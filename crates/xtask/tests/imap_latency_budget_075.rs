@@ -51,7 +51,13 @@ fn run(emulated_rtt_us: Option<u64>, member_p99_us: f64) -> Value {
     }
     json!({
         "emulated_rtt_us": emulated_rtt_us,
-        "rtt": {"p99_us": 100.0, "samples": 10_000, "conditions": ["idle", "under_load"]},
+        "rtt": {
+            "p99_us": 100.0,
+            "samples": 10_000,
+            "under_load_p99_us": 150.0,
+            "under_load_samples": 10_000,
+            "conditions": ["idle", "under_load"],
+        },
         "fsync": {"p99_us": 200.0, "samples": 10_000, "payload_bytes": 4096},
         "local_p99_us": 3.0,
         "cells": cells,
@@ -68,6 +74,7 @@ fn report(member_p99_us: f64) -> Value {
         "report_version": 1,
         "host_layout": "single_host",
         "source_commit": "0123456789abcdef",
+        "local_baseline_source": "d1/receipt.json",
         "storage": {"journal": "persistent", "tmpfs": false},
         "runs": [
             run(Some(200), member_p99_us),
@@ -212,6 +219,24 @@ fn incomplete_or_dishonest_reports_are_rejected() {
         .unwrap_err()
         .contains("one run per emulated RTT"));
 
+    let mut no_load_rtt = report(400.0);
+    no_load_rtt["runs"][1]["rtt"]["under_load_samples"] = json!(5);
+    assert!(evaluate_repo(no_load_rtt)
+        .unwrap_err()
+        .contains("under-load RTT p99"));
+
+    let mut no_baseline = report(400.0);
+    no_baseline["local_baseline_source"] = json!(" ");
+    assert!(evaluate_repo(no_baseline)
+        .unwrap_err()
+        .contains("local_baseline_source must not be empty"));
+
+    let mut unverified = report(400.0);
+    unverified["storage"]["journal"] = json!("unverified");
+    assert!(evaluate_repo(unverified)
+        .unwrap_err()
+        .contains("persistent journal"));
+
     let mut few_samples = report(400.0);
     cell_mut(&mut few_samples, 0, "read", "owner", "inflight_1", 128)["samples"] = json!(10);
     assert!(evaluate_repo(few_samples)
@@ -232,6 +257,7 @@ fn a_multi_host_report_needs_one_unemulated_run() {
         "report_version": 1,
         "host_layout": "multi_host",
         "source_commit": "0123456789abcdef",
+        "local_baseline_source": "d1/receipt.json",
         "storage": {"journal": "persistent", "tmpfs": false},
         "runs": [run(None, 400.0)],
     });

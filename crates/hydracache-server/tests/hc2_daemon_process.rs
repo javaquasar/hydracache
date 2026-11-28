@@ -39,6 +39,8 @@ mod imap_hc2_campaign;
 mod imap_chrony_process;
 #[path = "support/imap_od3.rs"]
 mod imap_od3;
+#[path = "support/imap_od7.rs"]
+mod imap_od7;
 #[path = "support/imap_sdk_cohort.rs"]
 mod imap_sdk_cohort;
 
@@ -527,6 +529,118 @@ async fn distributed_hc2_routes_public_requests_and_recovers_after_owner_kill() 
         )
         .unwrap();
     println!("W10i public HC/2 killed_pid={killed} rejoined_pid={rejoined} checks={counts:?} retained_cas_and_tombstone=true");
+}
+
+/// OD-7 member-mode latency run. `cargo xtask imap-od7-run` starts it with
+/// `HYDRACACHE_OD7_RUN_DIR`; the scenario writes `run.json` there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn od7_member_latency_run() {
+    if std::env::var("HYDRACACHE_RUN_DAEMON_PROCESS_E2E").as_deref() != Ok("1") {
+        return;
+    }
+    let Some(env) = imap_od7::Od7Env::from_env() else {
+        return;
+    };
+    let _guard = async_daemon_process_guard().await;
+    std::fs::create_dir_all(&env.run_dir).unwrap();
+    let pki = pki();
+    let cluster = MemberCluster::start_fixture(
+        "od7",
+        &pki,
+        MemberOptions {
+            artifact_root: Some(env.run_dir.join("cluster")),
+            ..Default::default()
+        },
+    )
+    .await;
+    let keys = od7_owned_keys(&cluster, env.seed);
+    let ports = cluster.spec.addresses[..3]
+        .iter()
+        .map(SocketAddr::port)
+        .collect::<Vec<_>>();
+    let netem = imap_od7::Netem::apply(&env, &ports);
+    let token = imap_od7::node_token(&cluster.spec.root);
+    let record = imap_od7::measure(
+        &env,
+        imap_od7::Od7Cluster {
+            clients: &cluster.clients,
+            cluster_addresses: &cluster.spec.addresses[..3],
+            ca_pem: pki.ca.as_bytes(),
+            node_key_id: "w10i-fixture",
+            node_token: &token,
+            keys: &keys,
+        },
+    )
+    .await;
+    drop(netem);
+    println!(
+        "OD-7 run emulated_rtt_us={:?} rtt_p99_us={:.1} cells={}",
+        record.emulated_rtt_us,
+        record.rtt.p99_us,
+        record.cells.len()
+    );
+}
+
+/// Point keys spread over each member's owned partitions, plus bulk groups of
+/// two keys in each of eight distinct owned partitions.
+fn od7_owned_keys(cluster: &MemberCluster, seed: u64) -> Vec<imap_od7::OwnedKeys> {
+    const POINT_KEYS: usize = 128;
+    const BULK_GROUPS: usize = 8;
+    let scope = fixture_imap_scope();
+    let members = placement_members(&cluster.spec.names);
+    // owner -> partition -> keys, in candidate order.
+    let mut owned = vec![std::collections::BTreeMap::<u32, Vec<Bytes>>::new(); 3];
+    for n in 0..400_000_u32 {
+        let key = format!("od7-{seed}-{n}").into_bytes();
+        let (partition, _) = scope.locate(key.clone()).unwrap();
+        let primary = RendezvousClusterOwnership
+            .replicas_for_key(&format!("partition-{}", partition.value()), &members, 2)
+            .unwrap()
+            .primary;
+        let owner = members
+            .iter()
+            .position(|member| member.node_id == primary)
+            .unwrap();
+        let keys = owned[owner].entry(partition.value()).or_default();
+        if keys.len() < 3 {
+            keys.push(Bytes::from(key));
+        }
+        let complete = owned.iter().all(|partitions| {
+            partitions.len() >= BULK_GROUPS && partitions.values().all(|keys| keys.len() == 3)
+        });
+        if complete && n > 100_000 {
+            break;
+        }
+    }
+    owned
+        .into_iter()
+        .map(|partitions| {
+            let partitions = partitions
+                .into_values()
+                .filter(|keys| keys.len() == 3)
+                .collect::<Vec<_>>();
+            assert!(
+                partitions.len() >= BULK_GROUPS,
+                "OD-7 member owns fewer than {BULK_GROUPS} usable partitions"
+            );
+            let point = (0..POINT_KEYS)
+                .map(|index| partitions[index % partitions.len()][0].clone())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            let bulk = (0..BULK_GROUPS)
+                .map(|group| {
+                    (0..BULK_GROUPS)
+                        .flat_map(|slot| {
+                            let keys = &partitions[(group * BULK_GROUPS + slot) % partitions.len()];
+                            [keys[1].clone(), keys[2].clone()]
+                        })
+                        .collect()
+                })
+                .collect();
+            imap_od7::OwnedKeys { point, bulk }
+        })
+        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
