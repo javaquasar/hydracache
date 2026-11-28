@@ -2495,10 +2495,58 @@ each SDK at shutdown. The supervisor saved 42 files on the persistent disk under
 All file hashes verified. The `evidence.sha256` manifest has SHA-256
 `8d8e9a366840635efb7e67518014ae632788498055aeca905245af76628d1944`.
 
-A full 24-hour result remains open. The next drain investigation needs time by stage and
-the primary rebalance wave's head and progress after snapshot release. The six-hour and
-24-hour diagnostics used tmpfs for working databases. Their evidence covers process
-failures and leaves disk durability open.
+A full 24-hour result remains open. The six-hour and 24-hour diagnostics used tmpfs
+for working databases. Their evidence covers process failures and leaves disk durability
+open.
+
+The drain now records elapsed and remaining time for ownership evacuation, HC/2 resources,
+Raft leave, readiness and service shutdown. During evacuation it samples the current
+rebalance wave and records the snapshot resume cursor, staging, installation, activation
+and background errors. The 60-second packaged check at `7c0f305da` on AX42 recorded an
+interrupted snapshot resuming at chunk 1, followed by activation. Of the 6.696 seconds
+spent in drain, ownership evacuation took 6.638 seconds. The missing-spare regression
+records the failed ownership stage and proves that the member remains in the roster.
+
+The failed 24-hour archive contains nine foreground partitions with last certified
+versions between 29,282 and 36,718 before drain. Its separate control journal contains
+66,848 acknowledged mutations. The standalone W10i reproducer uses
+`HYDRACACHE_W10I_PREFILL_PREFIX` to set a target certified version for nine foreground
+partitions and twice that version for the repeated control key. Set
+`HYDRACACHE_W10I_PREFILL_DIR` to a fresh working directory for its process artifacts.
+After prefill, the existing packaged Rust and Java clients run the fault schedule for
+90 seconds and drain still has 30 seconds. The fixture refuses prefill when invoked as
+an xtask campaign, keeping synthetic history out of elapsed qualification reports.
+
+The first high-history attempt at `78ce95223` stopped in prefill when a local HC/2
+invocation expired. Several partitions had reached roughly 4,100 versions and the drain
+had yet to start. The preserved attempt is under
+`development/w10i-prefill-78ce95223dd6ed8fd52234d511da39557e7d2fb4/prefill-33400-20261128T101545Z`,
+with verified manifest SHA-256
+`0eda4632ea3aa384582e36e9f6eeb3aca79f1af645f30d3b4bb222d1a8919c4b`.
+The revised prefill sends smaller batches and uses confirmed mutations from partial
+replies to advance the certified version. A partition stalls after 60 seconds
+without an advancing confirmation. The cap applies to the standalone prefill. The
+fixture now provisions enough survivor placements for the workload after reserving
+cohort, control and subscription keys.
+
+On AX42 the `fd3f57163` small prefill and fault schedule passed. All nine foreground
+partitions reached version 128. The control partition reached 258, the drain
+took 5.407 seconds, and the two SDK journals reconciled 1,006 keys. The
+partial-receipt unit test, the missing-spare process test and Clippy passed. The
+high-history attempt on the same SHA stalled after 57 minutes at certified version
+8,944 on partition 21. Other lanes exceeded 8,192. This attempt ended during prefill.
+Its verified archive is under
+`development/w10i-prefill-fd3f571635f164eee9756b1128732816cb665a00/prefill-33400-20261128T105741Z`,
+with manifest SHA-256
+`a6758c40aa3e0645cf1a5cf40aa2927707a73b3fa626c923a52e0337697a673a`.
+
+The ordinary 60-second xtask run at `fd3f57163` used the original SDK pacing and
+built its history during the campaign. It reconciled 606 keys, both subscriptions
+reached watermark 4, and drain completed in 7.020 seconds. The verified
+`official-smoke/evidence.sha256` for this candidate has SHA-256
+`46cdccec4512ff115f9c57203e2a228c9f1afa3470a9f9d277e1cc184f9f0601`.
+The elapsed diagnostics use the same candidate to capture the drain-stage evidence
+under sustained SDK traffic.
 
 #### Under-load failover and rebalance qualification
 

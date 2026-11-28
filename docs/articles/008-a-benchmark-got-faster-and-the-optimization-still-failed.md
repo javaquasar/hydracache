@@ -1340,6 +1340,13 @@ and final reconciliation. It published no report, and the archive of the failed 
 its checksum check. The exact drain stage still needs evidence. The working databases
 were on tmpfs, so disk durability remains open.
 
+The next diagnostic logged each stage of drain and the snapshot cursor. On the
+60-second check, the source resumed at chunk 1 and activated the image. Ownership
+evacuation took 6.638 of the 6.696 seconds spent in drain. To investigate the long
+failure, a standalone fixture now writes enough data to approach the certified versions
+seen at the 12-hour mark before starting the same Rust and Java fault schedule.
+The elapsed qualification commands continue to build their history during the campaign.
+
 [Packaged W10i duration profiles](../plans/V0_75_EXTENDED_IMAP_SURFACE_PLAN.md#packaged-sdk-diagnostic-profiles-for-6-and-24-hours)
 
 ## The practical rule
