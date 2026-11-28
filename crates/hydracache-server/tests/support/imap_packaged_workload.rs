@@ -1,6 +1,6 @@
 use super::*;
 use hydracache::PartitionId;
-use hydracache_client_hc2::{BatchItemState, BatchOperation};
+use hydracache_client_hc2::{BatchItemOutcome, BatchItemState, BatchOperation, ClientError};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
@@ -10,8 +10,8 @@ use hydracache_cluster_testkit::w10i_packaged_ledger as ledger;
 
 const SDKS: [&str; 2] = ["rust", "java"];
 const AUDIT_CHUNK: usize = 256;
-const PREFILL_BATCH_ROUNDS: usize = 4;
 const PREFILL_PARALLELISM: usize = 8;
+const PREFILL_PROGRESS_TIMEOUT: Duration = Duration::from_secs(60);
 // Both packaged clients used nine traffic partitions before the AX42 timeout.
 const PREFILL_TRAFFIC_PARTITIONS: usize = 9;
 
@@ -275,54 +275,64 @@ async fn prefill_partition(
     };
     let mut certified = 0;
     let mut next_progress = 4_096;
+    let mut progress_at = tokio::time::Instant::now();
+    let mut incomplete = 0;
+    let request = RequestOptions::with_timeout(Duration::from_secs(2)).unwrap();
     while certified < target {
-        let mut batch = Vec::with_capacity(PREFILL_BATCH_ROUNDS * 4);
-        for _ in 0..PREFILL_BATCH_ROUNDS {
-            let retained = control_key.clone().unwrap_or_else(&mut key);
-            let seed = Bytes::from_static(b"seed");
-            batch.extend([
-                BatchOperation::Put {
-                    key: retained.clone(),
-                    value: seed.clone(),
-                    ttl: None,
-                },
-                BatchOperation::CompareAndSet {
-                    key: retained.clone(),
-                    expected: seed.clone(),
-                    replacement: Bytes::from_static(b"updated"),
-                    ttl: None,
-                },
-            ]);
-            let removed = if control_key.is_some() {
-                retained
-            } else {
-                let removed = key();
-                batch.push(BatchOperation::Put {
-                    key: removed.clone(),
-                    value: seed,
-                    ttl: None,
-                });
-                removed
-            };
-            batch.push(BatchOperation::Delete { key: removed });
-        }
-        let outcomes = retry_w10i(|| async {
-            let outcomes = client.batch_outcomes(batch.clone(), None).await?;
-            for outcome in &outcomes {
-                outcome.result.as_ref().map_err(Clone::clone)?;
+        let retained = control_key.clone().unwrap_or_else(&mut key);
+        let seed = Bytes::from_static(b"seed");
+        let mut batch = vec![
+            BatchOperation::Put {
+                key: retained.clone(),
+                value: seed.clone(),
+                ttl: None,
+            },
+            BatchOperation::CompareAndSet {
+                key: retained.clone(),
+                expected: seed.clone(),
+                replacement: Bytes::from_static(b"updated"),
+                ttl: None,
+            },
+        ];
+        let removed = if control_key.is_some() {
+            retained
+        } else {
+            let removed = key();
+            batch.push(BatchOperation::Put {
+                key: removed.clone(),
+                value: seed,
+                ttl: None,
+            });
+            removed
+        };
+        batch.push(BatchOperation::Delete { key: removed });
+        let size = batch.len();
+        let previous = certified;
+        match client.batch_outcomes(batch, Some(request.clone())).await {
+            Ok(outcomes) => {
+                assert_eq!(outcomes.len(), size);
+                for outcome in outcomes {
+                    match prefill_version(outcome, partition).unwrap() {
+                        Some(version) => {
+                            assert!(version > certified, "prefill receipts are out of order");
+                            certified = version;
+                        }
+                        None => incomplete += 1,
+                    }
+                }
             }
-            Ok(outcomes)
-        })
-        .await;
-        assert_eq!(outcomes.len(), batch.len());
-        for outcome in outcomes {
-            assert!(outcome.result.unwrap().mutation.unwrap().applied);
-            let receipt = outcome.receipt.unwrap();
-            assert_eq!(receipt.state, BatchItemState::Confirmed);
-            assert_eq!(receipt.partition_id, partition.value());
-            let version = receipt.applied.unwrap().version;
-            assert!(version > certified, "prefill receipts are out of order");
-            certified = version;
+            Err(error) if prefill_transient(&error) => incomplete += size,
+            Err(error) => panic!("prefill failed in partition {}: {error}", partition.value()),
+        }
+        if certified > previous {
+            progress_at = tokio::time::Instant::now();
+        } else {
+            assert!(
+                progress_at.elapsed() < PREFILL_PROGRESS_TIMEOUT,
+                "prefill stopped making progress: partition={} version={certified} target={target} incomplete_items={incomplete}",
+                partition.value()
+            );
+            tokio::time::sleep(Duration::from_millis(70)).await;
         }
         if certified >= next_progress && certified < target {
             println!(
@@ -332,9 +342,86 @@ async fn prefill_partition(
             next_progress = certified + 4_096;
         }
     }
+    if let Some(key) = control_key {
+        retry_w10i(|| client.delete(key.clone(), None)).await;
+        wait_w10i_get(client, key, None).await;
+    }
     println!(
-        "W10i prefill certified partition={} version={certified} target={target}",
+        "W10i prefill certified partition={} version={certified} target={target} incomplete_items={incomplete}",
         partition.value()
+    );
+}
+
+fn prefill_transient(error: &ClientError) -> bool {
+    matches!(
+        error.code(),
+        ErrorCode::Unavailable | ErrorCode::DeadlineExceeded
+    )
+}
+
+fn prefill_version(
+    outcome: BatchItemOutcome,
+    partition: PartitionId,
+) -> Result<Option<u64>, ClientError> {
+    match outcome.result {
+        Ok(result) => {
+            let receipt = outcome.receipt.expect("prefill requires an owner receipt");
+            assert_eq!(receipt.state, BatchItemState::Confirmed);
+            assert_eq!(receipt.partition_id, partition.value());
+            let version = receipt
+                .applied
+                .expect("prefill requires a certified version");
+            Ok(result
+                .mutation
+                .expect("prefill requires a mutation")
+                .applied
+                .then_some(version.version))
+        }
+        Err(error) if prefill_transient(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[test]
+fn prefill_counts_only_confirmed_mutations_through_partial_failures() {
+    use hydracache_client_hc2::{
+        AppliedVersion, BatchItemReceipt, BatchItemResult, MutationResult, RetryAdvice,
+    };
+
+    let partition = PartitionId::new(27);
+    let receipt = BatchItemReceipt {
+        partition_id: partition.value(),
+        state: BatchItemState::Confirmed,
+        applied: Some(AppliedVersion {
+            epoch: 3,
+            version: 45,
+        }),
+    };
+    let outcome = |applied| BatchItemOutcome {
+        item_id: 1,
+        topology_epoch: 3,
+        result: Ok(BatchItemResult {
+            item_id: 1,
+            value: None,
+            mutation: Some(MutationResult { applied }),
+        }),
+        receipt: Some(receipt),
+    };
+    assert_eq!(prefill_version(outcome(true), partition).unwrap(), Some(45));
+    assert_eq!(prefill_version(outcome(false), partition).unwrap(), None);
+    let failed = |code| BatchItemOutcome {
+        result: Err(ClientError::new(code, RetryAdvice::Never, "fixture")),
+        receipt: None,
+        ..outcome(false)
+    };
+    for code in [ErrorCode::DeadlineExceeded, ErrorCode::Unavailable] {
+        assert_eq!(prefill_version(failed(code), partition).unwrap(), None);
+    }
+    assert_eq!(
+        prefill_version(failed(ErrorCode::InvalidRequest), partition)
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidRequest
     );
 }
 
