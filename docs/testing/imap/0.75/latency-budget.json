@@ -1,0 +1,92 @@
+{
+  "release": "0.75",
+  "contract_version": 1,
+  "status": "provisional",
+  "decision": "OD-7",
+  "disposition": "proposed",
+  "accepted_by": "",
+  "accepted_on": "",
+  "formula": "member_p99 <= k * local_p99 + n * rtt_p99 + f * fsync_p99 + c_us",
+  "terms": ["local_p99", "rtt_p99", "fsync_p99", "c_us"],
+  "topology": {
+    "members": 3,
+    "replication_factor": 2,
+    "write_quorum": 2,
+    "routing": "server_side_proxy"
+  },
+  "storage_profile": {
+    "journal": "persistent",
+    "tmpfs_admitted": false,
+    "flush": "per_certified_mutation"
+  },
+  "local_baseline": {
+    "source": "D1 static-dispatch LocalClientDataBackend on the same host under the 0.74 paired method",
+    "statistic": "p99",
+    "same_host": true
+  },
+  "rtt_method": {
+    "transport": "authenticated cluster transport request/response between the measured members",
+    "payload_bytes": 64,
+    "min_samples": 10000,
+    "conditions": ["idle", "under_load"],
+    "statistic": "p99",
+    "single_host_scope": "diagnostic_only"
+  },
+  "fsync_method": {
+    "probe": "write and flush of one journal-sized record on the member's journal volume",
+    "payload_bytes": 4096,
+    "min_samples": 10000,
+    "statistic": "p99"
+  },
+  "families": [
+    {
+      "id": "read",
+      "operations": ["get"],
+      "endpoints": ["owner", "non_owner"],
+      "k": 4.0,
+      "n": 3,
+      "f": 0,
+      "c_us": 500,
+      "hop_basis": "one forwarded hop from a non-owner endpoint plus a Raft ReadIndex of one or two round trips; no flush on the read path"
+    },
+    {
+      "id": "write",
+      "operations": ["put", "delete"],
+      "endpoints": ["owner", "non_owner"],
+      "k": 6.0,
+      "n": 4,
+      "f": 3,
+      "c_us": 1000,
+      "hop_basis": "forwarded hop, synchronous backup apply, Raft certificate proposal and quorum commit; owner journal, backup journal and Raft log flushes"
+    },
+    {
+      "id": "conditional",
+      "operations": ["compare_and_set", "remove_if_value"],
+      "endpoints": ["owner", "non_owner"],
+      "k": 6.0,
+      "n": 4,
+      "f": 3,
+      "c_us": 1000,
+      "hop_basis": "the write path; the decision is evaluated under the owner lane and adds no network hop"
+    },
+    {
+      "id": "bulk_group",
+      "operations": ["batch"],
+      "endpoints": ["owner", "non_owner"],
+      "k": 8.0,
+      "n": 4,
+      "f": 3,
+      "c_us": 2000,
+      "hop_basis": "partition groups run the write path in parallel; the receipt waits for the slowest group, so the constant covers fan-out and merge"
+    }
+  ],
+  "evaluation": {
+    "gates": ["skeleton_checkpoint", "w11_internal_cells"],
+    "on_miss": "investigate the family; fix it or record an accepted OD-7 revision before the operation set is widened"
+  },
+  "measurement": {
+    "state": "not_run",
+    "receipt": "",
+    "receipt_sha256": ""
+  }
+}

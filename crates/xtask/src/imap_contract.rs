@@ -741,6 +741,7 @@ pub fn check_contract_dir(dir: &Path) -> Result<Vec<String>, Box<dyn Error>> {
     validate_rpo_rto(&rpo_rto, &mut problems);
     validate_security(&security, &mut problems);
     validate_canonical_key(&canonical_key, &mut problems);
+    crate::imap_latency_budget_075::validate_dir(dir, &mut problems)?;
     validate_test_registry(
         &test_registry,
         &operations,

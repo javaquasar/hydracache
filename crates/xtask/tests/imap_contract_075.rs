@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
 
-const FILES: [&str; 11] = [
+const FILES: [&str; 12] = [
     "status.json",
     "operation-contract.json",
     "resource-bounds.json",
@@ -16,6 +16,7 @@ const FILES: [&str; 11] = [
     "security-contract.json",
     "canonical-key-vectors.json",
     "test-registry.json",
+    "latency-budget.json",
 ];
 
 fn root() -> PathBuf {
@@ -980,4 +981,99 @@ fn bounded_evolution_status_requires_every_new_slice_without_admitting_productio
             "{feature}"
         );
     }
+}
+
+fn latency_budget_problems(mutate: impl FnOnce(&mut Value)) -> Vec<String> {
+    let temp = fixture();
+    edit(&temp.path().join("latency-budget.json"), mutate);
+    problems(&temp)
+}
+
+fn assert_latency_problem(mutate: impl FnOnce(&mut Value), expected: &str) {
+    let problems = latency_budget_problems(mutate);
+    assert!(
+        problems.iter().any(|problem| problem.contains(expected)),
+        "expected {expected:?} in {problems:#?}"
+    );
+}
+
+#[test]
+fn canary_latency_budget_family_cannot_disappear() {
+    assert_latency_problem(
+        |value| {
+            value["families"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|family| family["id"] != "bulk_group");
+        },
+        "latency budget missing required family bulk_group",
+    );
+}
+
+#[test]
+fn canary_latency_budget_rejects_tmpfs_and_missing_fsync_term() {
+    assert_latency_problem(
+        |value| value["storage_profile"]["tmpfs_admitted"] = Value::Bool(true),
+        "cannot admit tmpfs",
+    );
+    assert_latency_problem(
+        |value| {
+            value["terms"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|term| term != "fsync_p99");
+        },
+        "fsync and the constant are part of the budget",
+    );
+    assert_latency_problem(
+        |value| value["families"][1]["f"] = Value::from(0),
+        "latency budget family write mutates and must budget its flushes",
+    );
+}
+
+#[test]
+fn canary_latency_budget_requires_network_hops_and_single_host_scope() {
+    assert_latency_problem(
+        |value| value["families"][0]["n"] = Value::from(0),
+        "latency budget family read needs at least one round trip",
+    );
+    assert_latency_problem(
+        |value| value["rtt_method"]["single_host_scope"] = Value::from("qualifying"),
+        "single-host RTT as diagnostic_only",
+    );
+    assert_latency_problem(
+        |value| {
+            value["families"][0]["endpoints"] = Value::Array(vec![Value::from("owner")]);
+        },
+        "latency budget family read is missing endpoint non_owner",
+    );
+}
+
+#[test]
+fn canary_latency_budget_is_preregistered_before_measurement() {
+    assert_latency_problem(
+        |value| {
+            value["measurement"]["state"] = Value::from("passed");
+            value["measurement"]["receipt"] = Value::from("development/od7/receipt.json");
+            value["measurement"]["receipt_sha256"] = Value::from("a".repeat(64));
+        },
+        "latency budget measurement requires an accepted budget",
+    );
+    assert_latency_problem(
+        |value| value["disposition"] = Value::from("accepted"),
+        "latency budget accepted_by must not be empty",
+    );
+}
+
+#[test]
+fn accepted_latency_budget_with_receipt_is_admitted() {
+    let problems = latency_budget_problems(|value| {
+        value["disposition"] = Value::from("accepted");
+        value["accepted_by"] = Value::from("release owner");
+        value["accepted_on"] = Value::from("2026-11-28");
+        value["measurement"]["state"] = Value::from("passed");
+        value["measurement"]["receipt"] = Value::from("development/od7/receipt.json");
+        value["measurement"]["receipt_sha256"] = Value::from("a".repeat(64));
+    });
+    assert!(problems.is_empty(), "{problems:#?}");
 }
