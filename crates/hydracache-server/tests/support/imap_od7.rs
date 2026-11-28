@@ -377,14 +377,17 @@ impl Workload {
         // mutation changes state and none is a no-op. The pool interleaves owners.
         let mut pool = VecDeque::new();
         if family != "bulk_group" {
-            let per_owner = targets
+            // Members can own different numbers of partitions; preload every key.
+            let most = targets
                 .iter()
                 .map(|target| target.point.len())
-                .min()
+                .max()
                 .unwrap();
-            for index in 0..per_owner {
+            for index in 0..most {
                 for (owner, target) in targets.iter().enumerate() {
-                    let key = target.point[index].clone();
+                    let Some(key) = target.point.get(index).cloned() else {
+                        continue;
+                    };
                     let applied = target
                         .client
                         .put(key.clone(), payload.clone(), None, None)
