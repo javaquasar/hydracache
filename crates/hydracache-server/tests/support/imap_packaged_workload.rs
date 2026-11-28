@@ -1,13 +1,17 @@
 use super::*;
+use hydracache::PartitionId;
 use hydracache_client_hc2::{BatchItemState, BatchOperation};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
+use std::sync::Arc;
 
 use hydracache_cluster_testkit::w10i_packaged_ledger as ledger;
 
 const SDKS: [&str; 2] = ["rust", "java"];
 const AUDIT_CHUNK: usize = 256;
+const PREFILL_BATCH_ROUNDS: usize = 4;
+const PREFILL_PARALLELISM: usize = 8;
 
 pub(super) struct PackageCommands<'a> {
     pub root: &'a Path,
@@ -143,9 +147,9 @@ impl WatchPair {
 pub(super) fn prepare_plans(
     root: &Path,
     cluster: &MemberCluster,
-    reserved: &[hydracache::PartitionId],
+    reserved: &[PartitionId],
     duration: Duration,
-) -> usize {
+) -> WorkloadPlan {
     let rounds = ledger::planned_rounds(duration.as_secs()).expect("valid packaged duration");
     let scope = fixture_imap_scope();
     let members = placement_members(&cluster.spec.names);
@@ -154,7 +158,7 @@ pub(super) fn prepare_plans(
             let place = RendezvousClusterOwnership
                 .replicas_for_key(&format!("partition-{id}"), &members, 2)
                 .unwrap();
-            !reserved.contains(&hydracache::PartitionId::new(id))
+            !reserved.contains(&PartitionId::new(id))
                 && place.primary == members[1].node_id
                 && place.backups == [members[2].node_id.clone()]
         })
@@ -180,7 +184,123 @@ pub(super) fn prepare_plans(
         }
         plan.flush().unwrap();
     }
-    rounds
+    WorkloadPlan {
+        rounds,
+        partitions: (0..D2_PARTITION_COUNT.get())
+            .filter(|&id| eligible[id as usize])
+            .map(PartitionId::new)
+            .collect(),
+    }
+}
+
+pub(super) struct WorkloadPlan {
+    pub rounds: usize,
+    partitions: Vec<PartitionId>,
+}
+
+impl WorkloadPlan {
+    pub(super) async fn prefill(
+        &self,
+        client: &Hc2Client,
+        control: PartitionId,
+        target_version: u64,
+    ) {
+        let started = tokio::time::Instant::now();
+        let slots = Arc::new(tokio::sync::Semaphore::new(PREFILL_PARALLELISM));
+        let mut workers = tokio::task::JoinSet::new();
+        println!(
+            "W10i prefill started traffic_partitions={} traffic_version={target_version} control_partition={} control_version={}",
+            self.partitions.len(),
+            control.value(),
+            target_version * 2,
+        );
+        for (partition, target) in self
+            .partitions
+            .iter()
+            .map(|&partition| (partition, target_version))
+            .chain([(control, target_version * 2)])
+        {
+            let slots = slots.clone();
+            let client = client.clone();
+            workers.spawn(async move {
+                let _slot = slots.acquire_owned().await.unwrap();
+                prefill_partition(&client, partition, target).await;
+            });
+        }
+        while let Some(result) = workers.join_next().await {
+            result.unwrap();
+        }
+        println!(
+            "W10i prefill completed elapsed_ms={}",
+            started.elapsed().as_millis()
+        );
+    }
+}
+
+async fn prefill_partition(client: &Hc2Client, partition: PartitionId, target: u64) {
+    let scope = fixture_imap_scope();
+    let mut candidates = 0..;
+    let mut key = || loop {
+        let key = format!(
+            "w10i-prefill/{}/{}",
+            partition.value(),
+            candidates.next().unwrap()
+        );
+        let (located, _) = scope.locate(key.as_bytes().to_vec()).unwrap();
+        if located == partition {
+            break Bytes::from(key);
+        }
+    };
+    let mut certified = 0;
+    while certified < target {
+        let mut batch = Vec::with_capacity(PREFILL_BATCH_ROUNDS * 4);
+        for _ in 0..PREFILL_BATCH_ROUNDS {
+            let retained = key();
+            let removed = key();
+            let seed = Bytes::from_static(b"seed");
+            batch.extend([
+                BatchOperation::Put {
+                    key: retained.clone(),
+                    value: seed.clone(),
+                    ttl: None,
+                },
+                BatchOperation::CompareAndSet {
+                    key: retained,
+                    expected: seed.clone(),
+                    replacement: Bytes::from_static(b"updated"),
+                    ttl: None,
+                },
+                BatchOperation::Put {
+                    key: removed.clone(),
+                    value: seed,
+                    ttl: None,
+                },
+                BatchOperation::Delete { key: removed },
+            ]);
+        }
+        let outcomes = retry_w10i(|| async {
+            let outcomes = client.batch_outcomes(batch.clone(), None).await?;
+            for outcome in &outcomes {
+                outcome.result.as_ref().map_err(Clone::clone)?;
+            }
+            Ok(outcomes)
+        })
+        .await;
+        assert_eq!(outcomes.len(), batch.len());
+        for outcome in outcomes {
+            assert!(outcome.result.unwrap().mutation.unwrap().applied);
+            let receipt = outcome.receipt.unwrap();
+            assert_eq!(receipt.state, BatchItemState::Confirmed);
+            assert_eq!(receipt.partition_id, partition.value());
+            let version = receipt.applied.unwrap().version;
+            assert!(version > certified, "prefill receipts are out of order");
+            certified = version;
+        }
+    }
+    println!(
+        "W10i prefill certified partition={} version={certified} target={target}",
+        partition.value()
+    );
 }
 
 pub(super) struct PackagedWorkload<'a> {

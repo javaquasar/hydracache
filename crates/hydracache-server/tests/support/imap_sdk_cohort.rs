@@ -11,6 +11,8 @@ mod packaged_workload;
 use packaged_workload::{PackageCommands, PackagedWorkload, WatchCut};
 
 const PROFILE: &str = "HYDRACACHE_RUN_W10I_SDK_COHORT";
+const PREFILL_PREFIX: &str = "HYDRACACHE_W10I_PREFILL_PREFIX";
+const PREFILL_DIR: &str = "HYDRACACHE_W10I_PREFILL_DIR";
 const MAP_NAME: &[u8] = b"w10i-sdk-cohort";
 
 #[derive(PartialEq, Eq)]
@@ -64,8 +66,33 @@ async fn run_cohort(scenario: Scenario) {
         Profile::from_env()
     });
     let output = campaign.as_ref().and_then(Profile::evidence_directory);
+    let prefill = std::env::var_os(PREFILL_PREFIX).map(|value| {
+        assert!(
+            interrupt_copy && campaign.is_none(),
+            "prefill is only supported by the standalone interrupted-copy reproducer"
+        );
+        let version = value.into_string().unwrap().parse::<u64>().unwrap();
+        assert!((1..=40_000).contains(&version), "invalid prefill version");
+        version
+    });
+    let mut artifact_root = output.map(|path| path.join("sdk-run"));
+    if let Some(path) = std::env::var_os(PREFILL_DIR) {
+        assert!(
+            prefill.is_some(),
+            "a prefill directory requires a prefill version"
+        );
+        let path = PathBuf::from(path);
+        std::fs::create_dir(&path).unwrap();
+        artifact_root = Some(path);
+    }
     let duration = campaign.as_ref().map_or_else(
-        || Duration::from_secs(if interrupt_copy { 60 } else { 30 }),
+        || {
+            Duration::from_secs(match (interrupt_copy, prefill) {
+                (true, Some(_)) => 90,
+                (true, None) => 60,
+                (false, _) => 30,
+            })
+        },
         |campaign| campaign.duration,
     );
     let mut cluster = MemberCluster::start_fixture(
@@ -73,7 +100,7 @@ async fn run_cohort(scenario: Scenario) {
         &credentials,
         MemberOptions {
             interrupt_copy,
-            artifact_root: output.map(|path| path.join("sdk-run")),
+            artifact_root,
             ..Default::default()
         },
     )
@@ -152,6 +179,13 @@ async fn run_cohort(scenario: Scenario) {
     } else {
         None
     };
+    if let Some(version) = prefill {
+        planned
+            .as_ref()
+            .unwrap()
+            .prefill(&cluster.clients[2], control_partition, version)
+            .await;
+    }
     let started = tokio::time::Instant::now();
     let ledger = root.join("control-ledger.jsonl");
     let load = matches!(scenario, Scenario::Correct | Scenario::InterruptedCopy).then(|| {
@@ -168,12 +202,14 @@ async fn run_cohort(scenario: Scenario) {
         ))
     });
     let mut package_load = match planned {
-        Some(limit) => Some(PackagedWorkload::start(&commands, &cluster, limit, started).await),
+        Some(plan) => {
+            Some(PackagedWorkload::start(&commands, &cluster, plan.rounds, started).await)
+        }
         None => None,
     };
     // Long and controller-driven short runs warm up with SDK traffic before
     // creating the bounded Java cohort and the subscription for the first fault.
-    if campaign.is_some() {
+    if campaign.is_some() || prefill.is_some() {
         tokio::time::sleep_until(started + duration / 3).await;
     }
     let log_path = root.join("java-probe.log");
