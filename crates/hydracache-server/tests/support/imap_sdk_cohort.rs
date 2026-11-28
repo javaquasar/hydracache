@@ -14,6 +14,8 @@ const PROFILE: &str = "HYDRACACHE_RUN_W10I_SDK_COHORT";
 const PREFILL_PREFIX: &str = "HYDRACACHE_W10I_PREFILL_PREFIX";
 const PREFILL_DIR: &str = "HYDRACACHE_W10I_PREFILL_DIR";
 const MAP_NAME: &[u8] = b"w10i-sdk-cohort";
+const COHORT_PHASES: usize = 3;
+const COHORT_KEYS_PER_PHASE: usize = 4;
 
 #[derive(PartialEq, Eq)]
 enum Scenario {
@@ -101,6 +103,13 @@ async fn run_cohort(scenario: Scenario) {
         MemberOptions {
             interrupt_copy,
             artifact_root,
+            minimum_survivor_partitions: prefill.map_or(0, |_| {
+                // Cohort keys, the control key and the subscription key reserve
+                // partitions before the foreground plan selects its nine.
+                packaged_workload::PREFILL_TRAFFIC_PARTITIONS
+                    + COHORT_PHASES * COHORT_KEYS_PER_PHASE
+                    + 2
+            }),
             ..Default::default()
         },
     )
@@ -133,7 +142,7 @@ async fn run_cohort(scenario: Scenario) {
         )
     };
     let hot = pick("faulted", 0, 1);
-    let keys: [[Bytes; 4]; 3] = std::array::from_fn(|phase| {
+    let keys: [[Bytes; COHORT_KEYS_PER_PHASE]; COHORT_PHASES] = std::array::from_fn(|phase| {
         std::array::from_fn(|index| pick(&format!("phase-{phase}-{index}"), 1, 2))
     });
     let logical = |key: &[u8]| {

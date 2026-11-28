@@ -1957,6 +1957,7 @@ struct MemberClusterSpec {
 
 #[derive(Default)]
 struct MemberOptions {
+    minimum_survivor_partitions: usize,
     event_fault: bool,
     interrupt_copy: bool,
     drain_timeout_ms: Option<u64>,
@@ -2165,10 +2166,13 @@ impl MemberCluster {
                         .or_insert(0) += 1;
                 }
                 let original_pair = (members[0].node_id.clone(), vec![members[1].node_id.clone()]);
-                (pairs.len() == 6 && (!options.interrupt_copy || pairs[&original_pair] >= 2))
+                let survivor_pair = (members[1].node_id.clone(), vec![members[2].node_id.clone()]);
+                (pairs.len() == 6
+                    && (!options.interrupt_copy || pairs[&original_pair] >= 2)
+                    && pairs[&survivor_pair] >= options.minimum_survivor_partitions)
                     .then_some((addresses, reservations, names))
             })
-            .expect("fixture needs all six primary/backup pairs");
+            .expect("fixture could not allocate the required primary/backup partitions");
         let seeds = addresses[..3]
             .iter()
             .map(ToString::to_string)

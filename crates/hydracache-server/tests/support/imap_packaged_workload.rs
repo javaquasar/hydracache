@@ -13,7 +13,7 @@ const AUDIT_CHUNK: usize = 256;
 const PREFILL_PARALLELISM: usize = 8;
 const PREFILL_PROGRESS_TIMEOUT: Duration = Duration::from_secs(60);
 // Both packaged clients used nine traffic partitions before the AX42 timeout.
-const PREFILL_TRAFFIC_PARTITIONS: usize = 9;
+pub(super) const PREFILL_TRAFFIC_PARTITIONS: usize = 9;
 
 pub(super) struct PackageCommands<'a> {
     pub root: &'a Path,
