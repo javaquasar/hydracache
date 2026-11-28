@@ -2028,8 +2028,9 @@ the former owner's public endpoint confirmed that the deleted key was absent. Th
 through HC/2 during recovery.
 
 The controller refused the production six-hour request and rejected the smoke report as a
-24-hour confirmation parent. The 6h and 24h profiles have no completed runs. Logs and the
-verified report are under `development/w10i-dcd487da1d7e9eb7e7da78d35c0823960d8244c9` in
+24-hour confirmation parent. The later [packaged SDK diagnostics](#packaged-sdk-diagnostic-profiles-for-6-and-24-hours)
+cover the elapsed profiles. Logs and the verified report from this smoke run are under
+`development/w10i-dcd487da1d7e9eb7e7da78d35c0823960d8244c9` in
 the AX42 [qualification workspace](../testing/imap/0.75/remote-linux-qualification.md).
 The verified `diagnostic.sha256` manifest has SHA-256
 `05b7b38267d4a7a68d83ccd2b3315090b63b2fd6dd08f5480d94bd282eb27b58`.
@@ -2474,10 +2475,30 @@ The verified `evidence.sha256` manifest has SHA-256
 and `evidence/report.json` has SHA-256
 `b5ac5479978db14b0bd83f68cb02bbdc296d750e8f2da84c62954fda9a600d38`.
 
-The 24-hour command verified the archived six-hour parent and reached output creation.
-The preflight used an existing output directory to stop before creating a campaign.
-The 24-hour elapsed run is pending. The six-hour run exercised process failures with
-tmpfs, and disk durability remains outside this evidence.
+The 24-hour confirmation on AX42 used the same source and the verified six-hour parent
+with report SHA-256 `b5ac5479978db14b0bd83f68cb02bbdc296d750e8f2da84c62954fda9a600d38`.
+It passed the scheduled owner kill after eight hours. Partition 222 moved from epoch 3 to
+6, the old owner rejoined in epoch 7, and both subscribers advanced from watermark 1 to 2.
+
+At the twelve-hour drain, both SDKs read retained keys while chunk 1 of the partition 241
+snapshot was blocked. The fixture collected all three placement proofs in epoch 8 and
+released the fault at elapsed 43,206.697 seconds. Admin drain returned HTTP 504 with
+`timed_out=true` at the 30-second limit. The last confirmed SDK receipts after release
+still carried epoch 8. The controller stopped before the placement audit, post-drain
+subscription checks and final journal reconciliation. The saved endpoint response and
+ledgers leave the exact drain stage and cause of the timeout open.
+
+The controller exited with code 1 and withheld `report.json`. The unfinished journals
+recorded 44,463 Rust submissions and 44,598 Java submissions, with one pending result for
+each SDK at shutdown. The supervisor saved 42 files on the persistent disk under
+`development/w10i-held-copy-ee2dd174b751e379bf81234a4bf25421dfd9858f/diagnostic-24h-20261127T213645Z`.
+All file hashes verified. The `evidence.sha256` manifest has SHA-256
+`8d8e9a366840635efb7e67518014ae632788498055aeca905245af76628d1944`.
+
+A full 24-hour result remains open. The next drain investigation needs time by stage and
+the primary rebalance wave's head and progress after snapshot release. The six-hour and
+24-hour diagnostics used tmpfs for working databases. Their evidence covers process
+failures and leaves disk durability open.
 
 #### Under-load failover and rebalance qualification
 

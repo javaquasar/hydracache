@@ -1329,9 +1329,16 @@ The six-hour retry ran both SDKs against the same three-member cluster. The clie
 recovered from the owner kill, read during the blocked copy, and resumed their subscriptions
 through watermark 4 after the drain. The drain took 8.0 seconds. After the traffic window,
 the controller reconciled 46,706 batch rounds and read back 93,412 keys against the two
-sealed journals. The archive passed the parent check for the pending 24-hour run. The
-working databases were on tmpfs, so the evidence covers process failures and leaves disk
-durability open.
+sealed journals. The 24-hour run used that archive with the same source, binaries and
+SDKs.
+
+At eight hours the cluster promoted a new owner and both clients resumed their
+subscriptions. At the twelve-hour drain the test collected all three placement proofs
+and released the blocked snapshot chunk. Both SDKs continued receiving epoch 8 receipts
+until the drain timed out at 30 seconds. The controller stopped before the placement audit
+and final reconciliation. It published no report, and the archive of the failed run passed
+its checksum check. The exact drain stage still needs evidence. The working databases
+were on tmpfs, so disk durability remains open.
 
 [Packaged W10i duration profiles](../plans/V0_75_EXTENDED_IMAP_SURFACE_PLAN.md#packaged-sdk-diagnostic-profiles-for-6-and-24-hours)
 
