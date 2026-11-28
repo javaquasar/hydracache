@@ -51,6 +51,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some("fast-suite-check") => xtask::fast_suite::run(args.collect())?,
         Some("gated-test-check") => xtask::gated_tests::run(args.collect())?,
         Some("imap-contract-check") => xtask::imap_contract::run(args.collect())?,
+        Some("imap-latency-budget-evaluate") => {
+            xtask::imap_latency_budget_075::run_evaluate(args.collect())?
+        }
+        Some("imap-fsync-probe") => xtask::imap_fsync_probe_075::run(args.collect())?,
         Some("imap-api-differential") => xtask::imap_api_differential::run(args.collect())?,
         Some("imap-extended-differential") => {
             xtask::imap_extended_differential_075::run(args.collect())?
@@ -203,6 +207,8 @@ fn print_usage() {
          cargo xtask fast-suite-check --release 0.64  # validate fast-suite budgets and receipts\n  \
          cargo xtask gated-test-check  # validate every ignored/cfg/env-gated test registration\n  \
          cargo xtask imap-contract-check --release 0.75  # validate the provisional Extended IMap W0 contracts\n  \
+         cargo xtask imap-latency-budget-evaluate --release 0.75 --report <file> [--output <file>]  # evaluate an OD-7 latency report against the accepted budget\n  \
+         cargo xtask imap-fsync-probe --dir <journal-dir> [--samples N] [--payload-bytes B] [--output <file>]  # measure append+sync_data p99 on a journal volume\n  \
          cargo xtask imap-api-differential --release 0.75 [--seed <u64>] [--steps <n>]  # compare real Rust and Java local IMap execution traces\n  \
          cargo xtask imap-extended-differential --release 0.75 [--seed <i64>] [--script <path>]  # compare actual Rust/Java v2 peers against independent model\n  \
          cargo xtask imap-extended-concurrent --release 0.75 [--seed <i64>] [--rounds <n>]  # independently check real Rust/Java worker histories\n  \

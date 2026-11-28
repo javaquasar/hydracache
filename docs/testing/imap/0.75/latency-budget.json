@@ -3,9 +3,10 @@
   "contract_version": 1,
   "status": "provisional",
   "decision": "OD-7",
-  "disposition": "proposed",
-  "accepted_by": "",
-  "accepted_on": "",
+  "disposition": "accepted",
+  "accepted_by": "release owner",
+  "accepted_on": "2026-11-28",
+  "closure": "open",
   "formula": "member_p99 <= k * local_p99 + n * rtt_p99 + f * fsync_p99 + c_us",
   "terms": ["local_p99", "rtt_p99", "fsync_p99", "c_us"],
   "topology": {
@@ -19,6 +20,19 @@
     "tmpfs_admitted": false,
     "flush": "per_certified_mutation"
   },
+  "workload": {
+    "payload_bytes": [128, 4096],
+    "key_distribution": "uniform_partitions",
+    "partitions": 271,
+    "seed": 75007,
+    "load_points": [
+      {"id": "inflight_1", "kind": "concurrency", "value": 1},
+      {"id": "util_50", "kind": "saturation_percent", "value": 50},
+      {"id": "util_80", "kind": "saturation_percent", "value": 80}
+    ],
+    "saturation_source": "measured on the same stand in the same run",
+    "bulk_shape": {"items": 16, "max_partitions": 8}
+  },
   "local_baseline": {
     "source": "D1 static-dispatch LocalClientDataBackend on the same host under the 0.74 paired method",
     "statistic": "p99",
@@ -30,10 +44,10 @@
     "min_samples": 10000,
     "conditions": ["idle", "under_load"],
     "statistic": "p99",
-    "single_host_scope": "diagnostic_only"
+    "single_host_emulation": {"tool": "tc_netem", "rtt_us": [200, 500, 1000]}
   },
   "fsync_method": {
-    "probe": "write and flush of one journal-sized record on the member's journal volume",
+    "probe": "cargo xtask imap-fsync-probe: sequential write plus File::sync_data of one record in a probe file inside the journal directory",
     "payload_bytes": 4096,
     "min_samples": 10000,
     "statistic": "p99"
@@ -42,51 +56,69 @@
     {
       "id": "read",
       "operations": ["get"],
-      "endpoints": ["owner", "non_owner"],
-      "k": 4.0,
-      "n": 3,
+      "k": 1.0,
+      "n_owner": 2,
+      "n_non_owner": 3,
       "f": 0,
-      "c_us": 500,
-      "hop_basis": "one forwarded hop from a non-owner endpoint plus a Raft ReadIndex of one or two round trips; no flush on the read path"
+      "c_us": 300,
+      "reference_ceiling_us": 2000,
+      "hop_basis": "Raft ReadIndex of up to two round trips when the owner is not the leader, plus one forwarded hop from a non-owner endpoint; no flush on the read path",
+      "c_basis": "TLS and protobuf framing on two participants plus tokio scheduling"
     },
     {
       "id": "write",
       "operations": ["put", "delete"],
-      "endpoints": ["owner", "non_owner"],
-      "k": 6.0,
-      "n": 4,
-      "f": 3,
-      "c_us": 1000,
-      "hop_basis": "forwarded hop, synchronous backup apply, Raft certificate proposal and quorum commit; owner journal, backup journal and Raft log flushes"
+      "k": 1.0,
+      "n_owner": 3,
+      "n_non_owner": 4,
+      "f": 4,
+      "c_us": 500,
+      "reference_ceiling_us": 10000,
+      "hop_basis": "synchronous backup apply, Raft certificate proposal and quorum commit, plus one forwarded hop from a non-owner endpoint; sequential flushes of the owner journal, backup journal, leader Raft log and follower Raft log",
+      "c_basis": "TLS and protobuf or JSON framing on up to four participants plus tokio scheduling"
     },
     {
       "id": "conditional",
       "operations": ["compare_and_set", "remove_if_value"],
-      "endpoints": ["owner", "non_owner"],
-      "k": 6.0,
-      "n": 4,
-      "f": 3,
-      "c_us": 1000,
-      "hop_basis": "the write path; the decision is evaluated under the owner lane and adds no network hop"
+      "k": 1.0,
+      "n_owner": 3,
+      "n_non_owner": 4,
+      "f": 4,
+      "c_us": 500,
+      "reference_ceiling_us": 10000,
+      "hop_basis": "the write path; the decision runs under the owner lane and adds no network hop",
+      "c_basis": "the write constant; the decision itself is local CPU work"
     },
     {
       "id": "bulk_group",
       "operations": ["batch"],
-      "endpoints": ["owner", "non_owner"],
-      "k": 8.0,
-      "n": 4,
-      "f": 3,
-      "c_us": 2000,
-      "hop_basis": "partition groups run the write path in parallel; the receipt waits for the slowest group, so the constant covers fan-out and merge"
+      "k": 1.0,
+      "n_owner": 3,
+      "n_non_owner": 4,
+      "f": 4,
+      "c_us": 1000,
+      "reference_ceiling_us": 15000,
+      "hop_basis": "partition groups run the write path in parallel and the receipt waits for the slowest group",
+      "c_basis": "the write constant plus fan-out and receipt merge for up to eight partition groups"
+    }
+  ],
+  "remedies": [
+    {
+      "family": "write",
+      "load_points": ["util_50", "util_80"],
+      "attribution": "time between the backup journal flush and the Raft certificate commit",
+      "admitted_fix": "group commit of partition certificates with unchanged single-key semantics",
+      "forbidden": "relaxing any coefficient"
     }
   ],
   "evaluation": {
     "gates": ["skeleton_checkpoint", "w11_internal_cells"],
-    "on_miss": "investigate the family; fix it or record an accepted OD-7 revision before the operation set is widened"
+    "every_cell": true,
+    "on_miss": "investigate the family; fix it or record an accepted OD-7 revision before the operation set is widened",
+    "ceiling_policy": "claim_withheld"
   },
-  "measurement": {
-    "state": "not_run",
-    "receipt": "",
-    "receipt_sha256": ""
+  "measurements": {
+    "single_host": {"state": "not_run", "receipt": "", "receipt_sha256": ""},
+    "multi_host": {"state": "not_run", "receipt": "", "receipt_sha256": ""}
   }
 }

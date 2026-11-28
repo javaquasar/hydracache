@@ -1026,54 +1026,123 @@ fn canary_latency_budget_rejects_tmpfs_and_missing_fsync_term() {
         "fsync and the constant are part of the budget",
     );
     assert_latency_problem(
-        |value| value["families"][1]["f"] = Value::from(0),
-        "latency budget family write mutates and must budget its flushes",
+        |value| value["families"][1]["f"] = Value::from(3),
+        "latency budget family write must budget the four sequential flushes",
+    );
+    assert_latency_problem(
+        |value| value["families"][0]["f"] = Value::from(1),
+        "latency budget read family must not budget a flush",
     );
 }
 
 #[test]
-fn canary_latency_budget_requires_network_hops_and_single_host_scope() {
+fn canary_latency_budget_freezes_k_and_the_forwarded_hop() {
     assert_latency_problem(
-        |value| value["families"][0]["n"] = Value::from(0),
+        |value| value["families"][1]["k"] = Value::from(6.0),
+        "latency budget family write must use k = 1",
+    );
+    assert_latency_problem(
+        |value| value["families"][0]["n_owner"] = Value::from(0),
         "latency budget family read needs at least one round trip",
     );
     assert_latency_problem(
-        |value| value["rtt_method"]["single_host_scope"] = Value::from("qualifying"),
-        "single-host RTT as diagnostic_only",
+        |value| value["families"][1]["n_non_owner"] = Value::from(3),
+        "latency budget family write must budget exactly one forwarded hop",
     );
+}
+
+#[test]
+fn canary_latency_budget_freezes_the_workload_and_emulation() {
     assert_latency_problem(
         |value| {
-            value["families"][0]["endpoints"] = Value::Array(vec![Value::from("owner")]);
+            value["workload"]["load_points"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|point| point["id"] != "util_80");
         },
-        "latency budget family read is missing endpoint non_owner",
+        "load points must be exactly inflight_1, util_50 and util_80",
     );
+    assert_latency_problem(
+        |value| value["workload"]["payload_bytes"] = Value::from(vec![128]),
+        "latency budget payloads must be exactly [128, 4096] bytes",
+    );
+    assert_latency_problem(
+        |value| value["workload"]["bulk_shape"]["items"] = Value::from(64),
+        "bulk shape must be 16 items over at most 8 partitions",
+    );
+    assert_latency_problem(
+        |value| value["rtt_method"]["single_host_emulation"]["rtt_us"] = Value::from(vec![0]),
+        "single-host emulation must be tc_netem",
+    );
+}
+
+#[test]
+fn canary_latency_budget_keeps_the_preregistered_remedy() {
+    assert_latency_problem(
+        |value| value["remedies"] = Value::Array(Vec::new()),
+        "must preregister the write group-commit remedy",
+    );
+    assert_latency_problem(
+        |value| value["remedies"][0]["forbidden"] = Value::from(""),
+        "remedy must forbid relaxing any coefficient",
+    );
+    assert_latency_problem(
+        |value| value["evaluation"]["ceiling_policy"] = Value::from("release_gate"),
+        "reference ceilings withhold claims",
+    );
+}
+
+fn passed_measurement() -> Value {
+    serde_json::json!({
+        "state": "passed",
+        "receipt": "development/od7/receipt.json",
+        "receipt_sha256": "a".repeat(64),
+    })
 }
 
 #[test]
 fn canary_latency_budget_is_preregistered_before_measurement() {
     assert_latency_problem(
         |value| {
-            value["measurement"]["state"] = Value::from("passed");
-            value["measurement"]["receipt"] = Value::from("development/od7/receipt.json");
-            value["measurement"]["receipt_sha256"] = Value::from("a".repeat(64));
+            value["disposition"] = Value::from("proposed");
+            value["accepted_by"] = Value::from("");
+            value["accepted_on"] = Value::from("");
+            value["measurements"]["single_host"] = passed_measurement();
         },
         "latency budget measurement requires an accepted budget",
     );
     assert_latency_problem(
-        |value| value["disposition"] = Value::from("accepted"),
+        |value| value["accepted_by"] = Value::from(""),
         "latency budget accepted_by must not be empty",
     );
 }
 
 #[test]
-fn accepted_latency_budget_with_receipt_is_admitted() {
-    let problems = latency_budget_problems(|value| {
-        value["disposition"] = Value::from("accepted");
-        value["accepted_by"] = Value::from("release owner");
-        value["accepted_on"] = Value::from("2026-11-28");
-        value["measurement"]["state"] = Value::from("passed");
-        value["measurement"]["receipt"] = Value::from("development/od7/receipt.json");
-        value["measurement"]["receipt_sha256"] = Value::from("a".repeat(64));
+fn canary_latency_budget_closure_follows_measurements() {
+    assert_latency_problem(
+        |value| value["closure"] = Value::from("accepted_single_host"),
+        "closure accepted_single_host requires a passed single_host measurement",
+    );
+    assert_latency_problem(
+        |value| {
+            value["closure"] = Value::from("accepted_multi_host");
+            value["measurements"]["single_host"] = passed_measurement();
+        },
+        "closure accepted_multi_host requires passed single_host and multi_host measurements",
+    );
+}
+
+#[test]
+fn staged_latency_budget_closures_are_admitted() {
+    let single = latency_budget_problems(|value| {
+        value["closure"] = Value::from("accepted_single_host");
+        value["measurements"]["single_host"] = passed_measurement();
     });
-    assert!(problems.is_empty(), "{problems:#?}");
+    assert!(single.is_empty(), "{single:#?}");
+    let multi = latency_budget_problems(|value| {
+        value["closure"] = Value::from("accepted_multi_host");
+        value["measurements"]["single_host"] = passed_measurement();
+        value["measurements"]["multi_host"] = passed_measurement();
+    });
+    assert!(multi.is_empty(), "{multi:#?}");
 }
