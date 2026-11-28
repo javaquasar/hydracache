@@ -87,8 +87,22 @@ pub struct Od7Cluster<'a> {
 pub struct RunRecord {
     pub run_version: u32,
     pub emulated_rtt_us: Option<u64>,
-    pub rtt: RttRecord,
+    pub rtt: Option<RttRecord>,
     pub cells: Vec<CellRecord>,
+    /// The first refused request; the run stops there.
+    pub failure: Option<FailureRecord>,
+}
+
+/// Where a run stopped because the service refused a measured request.
+#[derive(Debug, Serialize)]
+pub struct FailureRecord {
+    pub family: &'static str,
+    pub endpoint: &'static str,
+    pub payload_bytes: u64,
+    pub phase: String,
+    pub saturation_ops_per_sec: Option<f64>,
+    pub saturation_concurrency: Option<usize>,
+    pub error: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -139,11 +153,30 @@ pub async fn measure(env: &Od7Env, cluster: Od7Cluster<'_>) -> RunRecord {
         for endpoint in ENDPOINTS {
             for payload in PAYLOADS {
                 let workload = Workload::new(family, endpoint, payload, &cluster, env.seed).await;
-                let saturation = workload.saturation(env.samples).await;
+                let failure = |phase: &str, saturation: Option<Saturation>, error: ClientError| {
+                    FailureRecord {
+                        family,
+                        endpoint,
+                        payload_bytes: payload as u64,
+                        phase: phase.to_owned(),
+                        saturation_ops_per_sec: saturation.map(|s| s.ops_per_sec),
+                        saturation_concurrency: saturation.map(|s| s.concurrency),
+                        error: error.to_string(),
+                    }
+                };
+                let saturation = match workload.saturation(env.samples).await {
+                    Ok(saturation) => saturation,
+                    Err(error) => stop_run(env, &cells, failure("saturation", None, error)),
+                };
                 if family == "write" && endpoint == "owner" && payload == PAYLOADS[0] {
                     write_owner_small_saturation = Some(saturation);
                 }
-                let inflight = workload.closed_loop(env.samples).await;
+                let inflight = match workload.closed_loop(env.samples).await {
+                    Ok(latencies) => latencies,
+                    Err(error) => {
+                        stop_run(env, &cells, failure("inflight_1", Some(saturation), error))
+                    }
+                };
                 cells.push(cell(
                     family,
                     endpoint,
@@ -155,7 +188,12 @@ pub async fn measure(env: &Od7Env, cluster: Od7Cluster<'_>) -> RunRecord {
                 ));
                 for (load_point, percent) in [("util_50", 50.0), ("util_80", 80.0)] {
                     let rate = saturation.ops_per_sec * percent / 100.0;
-                    let paced = workload.paced(env.samples, rate).await;
+                    let paced = match workload.paced(env.samples, rate).await {
+                        Ok(latencies) => latencies,
+                        Err(error) => {
+                            stop_run(env, &cells, failure(load_point, Some(saturation), error))
+                        }
+                    };
                     cells.push(cell(
                         family,
                         endpoint,
@@ -184,14 +222,15 @@ pub async fn measure(env: &Od7Env, cluster: Od7Cluster<'_>) -> RunRecord {
     let record = RunRecord {
         run_version: 1,
         emulated_rtt_us: env.emulated_rtt_us,
-        rtt: RttRecord {
+        failure: None,
+        rtt: Some(RttRecord {
             p99_us: nearest_rank_us(&idle, 99),
             p50_us: nearest_rank_us(&idle, 50),
             samples: idle.len() as u64,
             under_load_p99_us: nearest_rank_us(&under_load, 99),
             under_load_samples: under_load.len() as u64,
             conditions: vec!["idle", "under_load"],
-        },
+        }),
         cells,
     };
     std::fs::write(
@@ -200,6 +239,27 @@ pub async fn measure(env: &Od7Env, cluster: Od7Cluster<'_>) -> RunRecord {
     )
     .unwrap();
     record
+}
+
+/// Write the cells measured so far and the failure to `run.json`, then fail.
+fn stop_run(env: &Od7Env, cells: &[CellRecord], failure: FailureRecord) -> ! {
+    let message = format!(
+        "OD-7 {}/{}/{}B {} was refused: {}",
+        failure.family, failure.endpoint, failure.payload_bytes, failure.phase, failure.error
+    );
+    let record = serde_json::json!({
+        "run_version": 1,
+        "emulated_rtt_us": env.emulated_rtt_us,
+        "rtt": null,
+        "cells": cells,
+        "failure": failure,
+    });
+    std::fs::write(
+        env.run_dir.join("run.json"),
+        serde_json::to_vec_pretty(&record).unwrap(),
+    )
+    .unwrap();
+    panic!("{message}");
 }
 
 /// Emulated RTT on the cluster ports, cleared when dropped, including on panic.
@@ -529,16 +589,12 @@ impl Workload {
     }
 
     /// Closed loop with one request in flight.
-    async fn closed_loop(&self, samples: usize) -> Vec<u64> {
+    async fn closed_loop(&self, samples: usize) -> Result<Vec<u64>, ClientError> {
         let mut latencies = Vec::with_capacity(samples);
         for sequence in 0..samples as u64 {
-            latencies.push(
-                self.operation(sequence)
-                    .await
-                    .unwrap_or_else(|error| panic!("OD-7 {} request failed: {error}", self.family)),
-            );
+            latencies.push(self.operation(sequence).await?);
         }
-        latencies
+        Ok(latencies)
     }
 
     /// Saturation: the best throughput of a closed loop with no refused request.
@@ -546,12 +602,14 @@ impl Workload {
     /// Concurrency doubles from 1 to 32. The search stops at the first level that
     /// has a client error or raises throughput by less than 5%, and returns the
     /// best error-free level. A refusal at concurrency 1 fails the run.
-    async fn saturation(&self, samples: usize) -> Saturation {
+    async fn saturation(&self, samples: usize) -> Result<Saturation, ClientError> {
         let mut best: Option<Saturation> = None;
         for concurrency in SATURATION_LEVELS {
             let total = samples.max(concurrency * 8) as u64;
-            let Ok(ops_per_sec) = self.closed_level(concurrency, total).await else {
-                break;
+            let ops_per_sec = match self.closed_level(concurrency, total).await {
+                Ok(ops_per_sec) => ops_per_sec,
+                Err(error) if best.is_none() => return Err(error),
+                Err(_) => break,
             };
             let gained = best
                 .as_ref()
@@ -564,12 +622,7 @@ impl Workload {
                 concurrency,
             });
         }
-        best.unwrap_or_else(|| {
-            panic!(
-                "OD-7 {} was refused with one request in flight",
-                self.family
-            )
-        })
+        Ok(best.expect("the first level either succeeds or returns its error"))
     }
 
     /// Throughput of `total` requests over `concurrency` closed-loop workers.
@@ -601,7 +654,7 @@ impl Workload {
     }
 
     /// Open loop at `rate` operations per second; latency counts from the scheduled time.
-    async fn paced(&self, samples: usize, rate: f64) -> Vec<u64> {
+    async fn paced(&self, samples: usize, rate: f64) -> Result<Vec<u64>, ClientError> {
         assert!(rate > 0.0, "OD-7 paced rate must be positive");
         let interval = Duration::from_secs_f64(1.0 / rate);
         let in_flight = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
@@ -617,17 +670,22 @@ impl Workload {
             let workload = self.clone();
             tasks.push(tokio::spawn(async move {
                 let _permit = permit;
-                if let Err(error) = workload.operation(sequence).await {
-                    panic!("OD-7 {} paced request failed: {error}", workload.family);
-                }
-                scheduled.elapsed().as_nanos() as u64
+                workload.operation(sequence).await?;
+                Ok::<u64, ClientError>(scheduled.elapsed().as_nanos() as u64)
             }));
         }
         let mut latencies = Vec::with_capacity(samples);
+        let mut refused = None;
         for task in tasks {
-            latencies.push(task.await.unwrap());
+            match task.await.unwrap() {
+                Ok(latency) => latencies.push(latency),
+                Err(error) => refused = refused.or(Some(error)),
+            }
         }
-        latencies
+        match refused {
+            Some(error) => Err(error),
+            None => Ok(latencies),
+        }
     }
 
     fn paced_until_stopped(&self, rate: f64) -> Background {

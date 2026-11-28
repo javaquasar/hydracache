@@ -575,9 +575,9 @@ async fn od7_member_latency_run() {
     .await;
     drop(netem);
     println!(
-        "OD-7 run emulated_rtt_us={:?} rtt_p99_us={:.1} cells={}",
+        "OD-7 run emulated_rtt_us={:?} rtt_p99_us={:?} cells={}",
         record.emulated_rtt_us,
-        record.rtt.p99_us,
+        record.rtt.as_ref().map(|rtt| rtt.p99_us),
         record.cells.len()
     );
 }

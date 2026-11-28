@@ -168,6 +168,29 @@ pub fn run(args: Vec<String>) -> RunResult<()> {
             .stderr(Stdio::from(log))
             .status()?;
         if !status.success() {
+            // A refused request leaves the measured cells and the failure in run.json.
+            let refused = fs::read(directory.join("run.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .filter(|record| !record["failure"].is_null());
+            if let Some(record) = refused {
+                let failure = json!({
+                    "run": label,
+                    "source_commit": source,
+                    "failure": record["failure"],
+                    "measured_cells": record["cells"],
+                });
+                fs::write(
+                    output.join("failure.json"),
+                    serde_json::to_vec_pretty(&failure)?,
+                )?;
+                return Err(format!(
+                    "OD-7 {label} stopped on a refused request: {}; see {}",
+                    record["failure"],
+                    output.join("failure.json").display()
+                )
+                .into());
+            }
             return Err(format!(
                 "OD-7 {label} run failed; see {}",
                 directory.join("cargo.log").display()
@@ -234,6 +257,9 @@ pub fn report_run(
 ) -> RunResult<Value> {
     if record["run_version"] != 1 {
         return Err("unsupported OD-7 run.json version".into());
+    }
+    if !record["failure"].is_null() {
+        return Err("an OD-7 run that stopped on a refused request cannot enter a report".into());
     }
     Ok(json!({
         "emulated_rtt_us": record["emulated_rtt_us"],
@@ -391,5 +417,7 @@ mod tests {
         assert_eq!(run["local_p99_us"], 2.5);
         assert_eq!(run["cells"][0]["family"], "read");
         assert!(report_run(&json!({"run_version": 2}), &fsync, 2.5).is_err());
+        let refused = json!({"run_version": 1, "failure": {"phase": "util_50"}});
+        assert!(report_run(&refused, &fsync, 2.5).is_err());
     }
 }

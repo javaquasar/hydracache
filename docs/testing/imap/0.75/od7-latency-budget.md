@@ -184,8 +184,12 @@ The scenario:
   key out of the pool, because its outcome is unknown;
 - then measures the `inflight_1` cell with one request in flight, and `util_50` and `util_80`
   paced at that share of saturation. Paced latency counts from the scheduled send time. A
-  cell fails when more than 1024 requests are in flight, and any refused request in a
-  measured cell fails the run;
+  cell fails when more than 1024 requests are in flight;
+- stops the run at the first refused request in a measured cell, or at a refusal with one
+  request in flight during the saturation search. It then writes the cells measured so far
+  and the failure (family, endpoint, payload, phase, saturation and error) to `run.json`, and
+  `imap-od7-run` copies them to `failure.json` in the output directory. Such a run never
+  enters a report;
 - measures RTT again while owner writes of 128 bytes run at `util_50`.
 
 Request mix per family:
