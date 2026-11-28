@@ -12,6 +12,8 @@ const SDKS: [&str; 2] = ["rust", "java"];
 const AUDIT_CHUNK: usize = 256;
 const PREFILL_BATCH_ROUNDS: usize = 4;
 const PREFILL_PARALLELISM: usize = 8;
+// Both packaged clients used nine traffic partitions before the AX42 timeout.
+const PREFILL_TRAFFIC_PARTITIONS: usize = 9;
 
 pub(super) struct PackageCommands<'a> {
     pub root: &'a Path,
@@ -149,11 +151,12 @@ pub(super) fn prepare_plans(
     cluster: &MemberCluster,
     reserved: &[PartitionId],
     duration: Duration,
+    prefill: bool,
 ) -> WorkloadPlan {
     let rounds = ledger::planned_rounds(duration.as_secs()).expect("valid packaged duration");
     let scope = fixture_imap_scope();
     let members = placement_members(&cluster.spec.names);
-    let eligible: Vec<_> = (0..D2_PARTITION_COUNT.get())
+    let mut eligible: Vec<_> = (0..D2_PARTITION_COUNT.get())
         .map(|id| {
             let place = RendezvousClusterOwnership
                 .replicas_for_key(&format!("partition-{id}"), &members, 2)
@@ -163,6 +166,20 @@ pub(super) fn prepare_plans(
                 && place.backups == [members[2].node_id.clone()]
         })
         .collect();
+    if prefill {
+        for entry in eligible
+            .iter_mut()
+            .filter(|entry| **entry)
+            .skip(PREFILL_TRAFFIC_PARTITIONS)
+        {
+            *entry = false;
+        }
+        assert_eq!(
+            eligible.iter().filter(|&&entry| entry).count(),
+            PREFILL_TRAFFIC_PARTITIONS,
+            "prefill needs nine eligible traffic partitions"
+        );
+    }
     assert!(
         eligible.iter().any(|&eligible| eligible),
         "no partition for packaged load"
@@ -202,7 +219,7 @@ impl WorkloadPlan {
     pub(super) async fn prefill(
         &self,
         client: &Hc2Client,
-        control: PartitionId,
+        control: (PartitionId, Bytes),
         target_version: u64,
     ) {
         let started = tokio::time::Instant::now();
@@ -211,20 +228,20 @@ impl WorkloadPlan {
         println!(
             "W10i prefill started traffic_partitions={} traffic_version={target_version} control_partition={} control_version={}",
             self.partitions.len(),
-            control.value(),
+            control.0.value(),
             target_version * 2,
         );
-        for (partition, target) in self
+        for (partition, target, control_key) in self
             .partitions
             .iter()
-            .map(|&partition| (partition, target_version))
-            .chain([(control, target_version * 2)])
+            .map(|&partition| (partition, target_version, None))
+            .chain([(control.0, target_version * 2, Some(control.1))])
         {
             let slots = slots.clone();
             let client = client.clone();
             workers.spawn(async move {
                 let _slot = slots.acquire_owned().await.unwrap();
-                prefill_partition(&client, partition, target).await;
+                prefill_partition(&client, partition, target, control_key).await;
             });
         }
         while let Some(result) = workers.join_next().await {
@@ -237,7 +254,12 @@ impl WorkloadPlan {
     }
 }
 
-async fn prefill_partition(client: &Hc2Client, partition: PartitionId, target: u64) {
+async fn prefill_partition(
+    client: &Hc2Client,
+    partition: PartitionId,
+    target: u64,
+    control_key: Option<Bytes>,
+) {
     let scope = fixture_imap_scope();
     let mut candidates = 0..;
     let mut key = || loop {
@@ -252,11 +274,11 @@ async fn prefill_partition(client: &Hc2Client, partition: PartitionId, target: u
         }
     };
     let mut certified = 0;
+    let mut next_progress = 4_096;
     while certified < target {
         let mut batch = Vec::with_capacity(PREFILL_BATCH_ROUNDS * 4);
         for _ in 0..PREFILL_BATCH_ROUNDS {
-            let retained = key();
-            let removed = key();
+            let retained = control_key.clone().unwrap_or_else(&mut key);
             let seed = Bytes::from_static(b"seed");
             batch.extend([
                 BatchOperation::Put {
@@ -265,18 +287,24 @@ async fn prefill_partition(client: &Hc2Client, partition: PartitionId, target: u
                     ttl: None,
                 },
                 BatchOperation::CompareAndSet {
-                    key: retained,
+                    key: retained.clone(),
                     expected: seed.clone(),
                     replacement: Bytes::from_static(b"updated"),
                     ttl: None,
                 },
-                BatchOperation::Put {
+            ]);
+            let removed = if control_key.is_some() {
+                retained
+            } else {
+                let removed = key();
+                batch.push(BatchOperation::Put {
                     key: removed.clone(),
                     value: seed,
                     ttl: None,
-                },
-                BatchOperation::Delete { key: removed },
-            ]);
+                });
+                removed
+            };
+            batch.push(BatchOperation::Delete { key: removed });
         }
         let outcomes = retry_w10i(|| async {
             let outcomes = client.batch_outcomes(batch.clone(), None).await?;
@@ -295,6 +323,13 @@ async fn prefill_partition(client: &Hc2Client, partition: PartitionId, target: u
             let version = receipt.applied.unwrap().version;
             assert!(version > certified, "prefill receipts are out of order");
             certified = version;
+        }
+        if certified >= next_progress && certified < target {
+            println!(
+                "W10i prefill progress partition={} version={certified} target={target}",
+                partition.value()
+            );
+            next_progress = certified + 4_096;
         }
     }
     println!(

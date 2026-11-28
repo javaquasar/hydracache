@@ -174,7 +174,11 @@ async fn run_cohort(scenario: Scenario) {
                 .map(|key| scope.locate(key.to_vec()).unwrap().0),
         );
         Some(packaged_workload::prepare_plans(
-            root, &cluster, &reserved, duration,
+            root,
+            &cluster,
+            &reserved,
+            duration,
+            prefill.is_some(),
         ))
     } else {
         None
@@ -183,7 +187,11 @@ async fn run_cohort(scenario: Scenario) {
         planned
             .as_ref()
             .unwrap()
-            .prefill(&cluster.clients[2], control_partition, version)
+            .prefill(
+                &cluster.clients[2],
+                (control_partition, control.clone()),
+                version,
+            )
             .await;
     }
     let started = tokio::time::Instant::now();
