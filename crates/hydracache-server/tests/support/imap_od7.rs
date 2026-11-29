@@ -129,7 +129,7 @@ pub struct CellRecord {
 }
 
 /// Check the exact transport and RTT hook before a qualification workload.
-pub async fn rtt_preflight(env: &Od7Env, cluster: &Od7Cluster<'_>) {
+pub async fn rtt_preflight(env: &Od7Env, cluster: &Od7Cluster<'_>) -> Vec<u64> {
     let http = cluster_http(cluster.ca_pem);
     let probe = RttProbe {
         http: &http,
@@ -153,6 +153,32 @@ pub async fn rtt_preflight(env: &Od7Env, cluster: &Od7Cluster<'_>) {
     ).unwrap();
     println!("{result}");
     assert_eq!(result["passes_runner_floor"], true);
+    latencies
+}
+
+/// Measure the first family/endpoint/payload group using the normal runner's
+/// load generator. A failed required cell can block a full campaign early.
+pub async fn first_read_preflight(env: &Od7Env, cluster: &Od7Cluster<'_>) {
+    let idle = rtt_preflight(env, cluster).await;
+    let mut cells = Vec::new();
+    measure_group(
+        env,
+        cluster,
+        &idle,
+        &mut cells,
+        (FAMILIES[0], ENDPOINTS[0], PAYLOADS[0]),
+    )
+    .await;
+    let read = serde_json::json!({
+        "emulated_rtt_us": env.emulated_rtt_us,
+        "idle_rtt_p99_us": nearest_rank_us(&idle, 99),
+        "cells": cells,
+    });
+    std::fs::write(
+        env.run_dir.join("first-read-preflight.json"),
+        serde_json::to_vec_pretty(&read).unwrap(),
+    ).unwrap();
+    println!("{read}");
 }
 
 /// Measure RTT and every cell, then write `run.json` into the run directory.
@@ -179,68 +205,12 @@ pub async fn measure(env: &Od7Env, cluster: Od7Cluster<'_>) -> RunRecord {
     for family in FAMILIES {
         for endpoint in ENDPOINTS {
             for payload in PAYLOADS {
-                let workload = Workload::new(family, endpoint, payload, &cluster, env.seed).await;
-                let failure = |phase: &str, saturation: Option<Saturation>, error: ClientError| {
-                    FailureRecord {
-                        family,
-                        endpoint,
-                        payload_bytes: payload as u64,
-                        phase: phase.to_owned(),
-                        saturation_ops_per_sec: saturation.map(|s| s.ops_per_sec),
-                        saturation_concurrency: saturation.map(|s| s.concurrency),
-                        error: error.to_string(),
-                    }
-                };
-                let saturation = match workload.saturation(env.samples).await {
-                    Ok(saturation) => saturation,
-                    Err(error) => stop_run(env, &idle, &cells, failure("saturation", None, error)),
-                };
+                let saturation =
+                    measure_group(env, &cluster, &idle, &mut cells, (family, endpoint, payload))
+                        .await;
                 if family == "write" && endpoint == "owner" && payload == PAYLOADS[0] {
                     write_owner_small_saturation = Some(saturation);
                 }
-                let inflight = match workload.closed_loop(env.samples).await {
-                    Ok(latencies) => latencies,
-                    Err(error) => stop_run(
-                        env,
-                        &idle,
-                        &cells,
-                        failure("inflight_1", Some(saturation), error),
-                    ),
-                };
-                cells.push(cell(
-                    family,
-                    endpoint,
-                    payload,
-                    "inflight_1",
-                    &inflight,
-                    saturation,
-                    None,
-                ));
-                for (load_point, percent) in [("util_50", 50.0), ("util_80", 80.0)] {
-                    let rate = saturation.ops_per_sec * percent / 100.0;
-                    let paced = match workload.paced(env.samples, rate).await {
-                        Ok(latencies) => latencies,
-                        Err(error) => stop_run(
-                            env,
-                            &idle,
-                            &cells,
-                            failure(load_point, Some(saturation), error),
-                        ),
-                    };
-                    cells.push(cell(
-                        family,
-                        endpoint,
-                        payload,
-                        load_point,
-                        &paced,
-                        saturation,
-                        Some(rate),
-                    ));
-                }
-                println!(
-                    "OD-7 measured {family}/{endpoint}/{payload}B saturation={:.0} ops/s at concurrency {}",
-                    saturation.ops_per_sec, saturation.concurrency
-                );
             }
         }
     }
@@ -272,6 +242,75 @@ pub async fn measure(env: &Od7Env, cluster: Od7Cluster<'_>) -> RunRecord {
     )
     .unwrap();
     record
+}
+
+async fn measure_group(
+    env: &Od7Env,
+    cluster: &Od7Cluster<'_>,
+    idle: &[u64],
+    cells: &mut Vec<CellRecord>,
+    (family, endpoint, payload): (&'static str, &'static str, usize),
+) -> Saturation {
+    let workload = Workload::new(family, endpoint, payload, cluster, env.seed).await;
+    let failure = |phase: &str, saturation: Option<Saturation>, error: ClientError| {
+        FailureRecord {
+            family,
+            endpoint,
+            payload_bytes: payload as u64,
+            phase: phase.to_owned(),
+            saturation_ops_per_sec: saturation.map(|s| s.ops_per_sec),
+            saturation_concurrency: saturation.map(|s| s.concurrency),
+            error: error.to_string(),
+        }
+    };
+    let saturation = match workload.saturation(env.samples).await {
+        Ok(saturation) => saturation,
+        Err(error) => stop_run(env, idle, cells, failure("saturation", None, error)),
+    };
+    let inflight = match workload.closed_loop(env.samples).await {
+        Ok(latencies) => latencies,
+        Err(error) => stop_run(
+            env,
+            idle,
+            cells,
+            failure("inflight_1", Some(saturation), error),
+        ),
+    };
+    cells.push(cell(
+        family,
+        endpoint,
+        payload,
+        "inflight_1",
+        &inflight,
+        saturation,
+        None,
+    ));
+    for (load_point, percent) in [("util_50", 50.0), ("util_80", 80.0)] {
+        let rate = saturation.ops_per_sec * percent / 100.0;
+        let paced = match workload.paced(env.samples, rate).await {
+            Ok(latencies) => latencies,
+            Err(error) => stop_run(
+                env,
+                idle,
+                cells,
+                failure(load_point, Some(saturation), error),
+            ),
+        };
+        cells.push(cell(
+            family,
+            endpoint,
+            payload,
+            load_point,
+            &paced,
+            saturation,
+            Some(rate),
+        ));
+    }
+    println!(
+        "OD-7 measured {family}/{endpoint}/{payload}B saturation={:.0} ops/s at concurrency {}",
+        saturation.ops_per_sec, saturation.concurrency
+    );
+    saturation
 }
 
 /// Write the cells measured so far and the failure to `run.json`, then fail.

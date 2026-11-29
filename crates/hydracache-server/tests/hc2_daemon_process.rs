@@ -537,15 +537,26 @@ async fn distributed_hc2_routes_public_requests_and_recovers_after_owner_kill() 
 /// `HYDRACACHE_OD7_RUN_DIR`; the scenario writes `run.json` there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn od7_member_latency_run() {
-    od7_member_measure(false).await;
+    od7_member_measure(Od7Measurement::Full).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn od7_member_rtt_preflight() {
-    od7_member_measure(true).await;
+    od7_member_measure(Od7Measurement::Rtt).await;
 }
 
-async fn od7_member_measure(rtt_only: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn od7_member_read_preflight() {
+    od7_member_measure(Od7Measurement::FirstRead).await;
+}
+
+enum Od7Measurement {
+    Full,
+    Rtt,
+    FirstRead,
+}
+
+async fn od7_member_measure(measurement: Od7Measurement) {
     if std::env::var("HYDRACACHE_RUN_DAEMON_PROCESS_E2E").as_deref() != Ok("1") {
         return;
     }
@@ -580,11 +591,17 @@ async fn od7_member_measure(rtt_only: bool) {
         node_token: &token,
         keys: &keys,
     };
-    if rtt_only {
-        imap_od7::rtt_preflight(&env, &inputs).await;
-        return;
-    }
-    let record = imap_od7::measure(&env, inputs).await;
+    let record = match measurement {
+        Od7Measurement::Full => imap_od7::measure(&env, inputs).await,
+        Od7Measurement::Rtt => {
+            imap_od7::rtt_preflight(&env, &inputs).await;
+            return;
+        }
+        Od7Measurement::FirstRead => {
+            imap_od7::first_read_preflight(&env, &inputs).await;
+            return;
+        }
+    };
     drop(netem);
     println!(
         "OD-7 run emulated_rtt_us={:?} rtt_p99_us={:?} cells={}",
