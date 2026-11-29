@@ -1345,6 +1345,64 @@ where
 
     /// Step one inbound raft message and return outbound peer messages.
     pub fn step(&self, message: RaftWireMessage) -> CacheResult<Vec<RaftWireMessage>> {
+        self.step_inbound(message, |_, _| Ok(()), |state, ()| state.drain_ready())
+    }
+
+    /// Step an inbound network message with independent delivery of any ReadIndex replies.
+    ///
+    /// A synchronous reservation is acquired before Raft can release pending contexts.
+    /// Dispatch must transfer ownership synchronously using that reservation. It must not
+    /// call back into this runtime. All ordinary outbound traffic is returned to the caller.
+    #[doc(hidden)]
+    pub fn step_with_read_reply_delivery<P>(
+        &self,
+        message: RaftWireMessage,
+        reserve: impl FnOnce() -> CacheResult<P>,
+        dispatch: impl FnOnce(P, Vec<RaftWireMessage>),
+    ) -> CacheResult<Vec<RaftWireMessage>> {
+        self.step_inbound(
+            message,
+            |state, message| {
+                // A heartbeat acknowledgement or an applied configuration change can
+                // retire several pending contexts during this step. A new ReadIndex
+                // may also produce an immediate reply. Account for preexisting Ready
+                // work before any further state change.
+                (state.raw_node.raft.read_only.pending_read_count() != 0
+                    || state.raw_node.has_ready()
+                    || message.get_msg_type() == MessageType::MsgReadIndex)
+                    .then(reserve)
+                    .transpose()
+            },
+            |state, permit| {
+                state.drain_ready_with(|messages| {
+                    let mut direct = Vec::new();
+                    let mut replies = Vec::new();
+                    for message in messages {
+                        let wire = RaftWireMessage::encode(&message)?;
+                        if message.get_msg_type() == MessageType::MsgReadIndexResp {
+                            replies.push(wire);
+                        } else {
+                            direct.push(wire);
+                        }
+                    }
+                    if !replies.is_empty() {
+                        let permit = permit.ok_or_else(|| {
+                            CacheError::Backend("Raft ReadIndex replies were not reserved".into())
+                        })?;
+                        dispatch(permit, replies);
+                    }
+                    Ok(direct)
+                })
+            },
+        )
+    }
+
+    fn step_inbound<P>(
+        &self,
+        message: RaftWireMessage,
+        reserve: impl FnOnce(&RaftRuntimeState<S>, &RaftMessage) -> CacheResult<P>,
+        drain: impl FnOnce(&mut RaftRuntimeState<S>, P) -> CacheResult<Vec<RaftWireMessage>>,
+    ) -> CacheResult<Vec<RaftWireMessage>> {
         let message = message.decode()?;
         if message.to != self.raft_node_id {
             return Err(CacheError::Decode(format!(
@@ -1365,13 +1423,14 @@ where
         let flush_before = od7_read_trace::flush_totals();
         #[cfg(feature = "od7-read-trace")]
         let step_started = read_message.and_then(|_| od7_read_trace::start());
+        let reservation = reserve(&state, &message)?;
         let accepted = state.step_with_read_index_validation(message)?;
         #[cfg(feature = "od7-read-trace")]
         let step_ns = od7_read_trace::elapsed_ns(step_started);
         #[cfg(feature = "od7-read-trace")]
         let ready_started = read_message.and_then(|_| od7_read_trace::start());
         let result = if accepted {
-            state.drain_ready()
+            drain(&mut state, reservation)
         } else {
             Ok(Vec::new())
         };
@@ -2510,7 +2569,14 @@ where
     }
 
     fn drain_ready(&mut self) -> CacheResult<Vec<RaftWireMessage>> {
-        let result = self.apply_ready();
+        self.drain_ready_with(|messages| messages.iter().map(RaftWireMessage::encode).collect())
+    }
+
+    fn drain_ready_with<T>(
+        &mut self,
+        finish: impl FnOnce(Vec<RaftMessage>) -> CacheResult<T>,
+    ) -> CacheResult<T> {
+        let result = self.apply_ready().and_then(finish);
         if result.is_err() {
             self.partition_view_fenced = true;
         }
@@ -2518,7 +2584,7 @@ where
         result
     }
 
-    fn apply_ready(&mut self) -> CacheResult<Vec<RaftWireMessage>> {
+    fn apply_ready(&mut self) -> CacheResult<Vec<RaftMessage>> {
         let mut outbound = Vec::new();
         while self.raw_node.has_ready() {
             let store = self.raw_node.raft.raft_log.store.clone();
@@ -2578,10 +2644,7 @@ where
                 .map_err(to_cache_error)?;
             self.raw_node.advance_apply();
         }
-        outbound
-            .into_iter()
-            .map(|message| RaftWireMessage::encode(&message))
-            .collect()
+        Ok(outbound)
     }
 
     fn apply_committed_entries(&mut self, entries: Vec<Entry>) -> CacheResult<()> {
