@@ -11,6 +11,9 @@ keywords.workspace = true
 categories.workspace = true
 description = "Preview transport-neutral Rust SDK for the generated HydraCache HC/2 client plane."
 
+[features]
+od7-stream-trace = []
+
 [dependencies]
 async-trait.workspace = true
 bytes.workspace = true

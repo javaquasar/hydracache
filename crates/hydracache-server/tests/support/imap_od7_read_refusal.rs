@@ -278,3 +278,133 @@ fn compares_member_roles_only_with_agreed_raft_authority() {
     assert_eq!(OwnerScope::Leader.owners(2, 3), [2]);
     assert_eq!(OwnerScope::Follower.owners(2, 3), [0]);
 }
+
+// The fixed 1500 GET/s reference comes from the prior follower C4 trial.
+const PACED_RATES: [u32; 2] = [750, 1200];
+const PACED_CAP: usize = 8;
+
+#[derive(Serialize)]
+struct PacedSample {
+    interval_ns: u64,
+    generation: u64,
+    scheduled_ns: u64,
+    woke_ns: u64,
+    admitted_ns: u64,
+    finished_ns: u64,
+    outcome: Outcome,
+}
+
+#[derive(Serialize)]
+struct PacedCell {
+    repeat: usize,
+    nominal_rate: u32,
+    streams: usize,
+    owner: usize,
+    leader: Leader,
+    samples: Vec<PacedSample>,
+}
+
+fn paced_slot(sequence: usize, streams: usize) -> usize {
+    sequence % streams
+}
+
+pub(super) async fn run_paced(dir: &Path) {
+    let _guard = async_daemon_process_guard().await;
+    std::fs::create_dir(dir).expect("paced run requires a fresh directory");
+    let samples = std::env::var("HYDRACACHE_OD7_STREAM_SAMPLES")
+        .map(|n| n.parse::<usize>().unwrap())
+        .unwrap_or(2000);
+    assert!(samples >= PACED_CAP);
+    let cluster = MemberCluster::start_fixture(
+        "od7-hc2-paced",
+        &pki(),
+        MemberOptions {
+            artifact_root: Some(dir.join("cluster")),
+            minimum_owned_partitions: 8,
+            ..Default::default()
+        },
+    ).await;
+    let pool = od7_owned_keys(&cluster, SEED);
+    let http = reqwest::Client::new();
+    let leader = agreed_leader(&leaders(&http, &cluster).await).unwrap().clone();
+    let leader_slot = cluster.spec.names.iter().position(|name| *name == leader.node_id).unwrap();
+    let owner = (leader_slot + 1) % pool.len();
+    let keys = Arc::new(pool[owner].point.clone());
+    let value = Bytes::from_static(&[0x5a; 128]);
+    for key in keys.iter() {
+        assert!(cluster.clients[owner].put(key.clone(), value.clone(), None, None)
+            .await.unwrap().applied);
+    }
+    let mut cells = Vec::new();
+    let mut generation = 1_u64 << 32;
+    for (repeat, order) in [[1, 4], [4, 1]].into_iter().enumerate() {
+        for nominal_rate in PACED_RATES {
+            let interval = Duration::from_secs_f64(1.0 / f64::from(nominal_rate));
+            for streams in order {
+                let mut clients = Vec::new();
+                for _ in 0..streams {
+                    generation += 1;
+                    clients.push((generation, connect_w10i_generation(
+                        &cluster.adapters[owner], "w10i", generation,
+                    ).await));
+                }
+                assert_eq!(agreed_leader(&leaders(&http, &cluster).await), Some(&leader));
+                let admitted = Arc::new(tokio::sync::Semaphore::new(PACED_CAP));
+                let origin = Instant::now() + Duration::from_millis(10);
+                let mut workers = JoinSet::new();
+                for sequence in 0..samples {
+                    let scheduled = origin + interval * u32::try_from(sequence).unwrap();
+                    tokio::time::sleep_until(scheduled).await;
+                    let woke = Instant::now();
+                    let permit = Arc::clone(&admitted).acquire_owned().await.unwrap();
+                    let admitted_at = Instant::now();
+                    let (stream_generation, client) = clients[paced_slot(sequence, streams)].clone();
+                    let key = keys[sequence % keys.len()].clone();
+                    let value = value.clone();
+                    workers.spawn(async move {
+                        let _permit = permit;
+                        let outcome = match client.get(key, None).await {
+                            Ok(Some(found)) if found.value == value => Outcome::Confirmed,
+                            Ok(Some(_)) => Outcome::WrongValue,
+                            Ok(None) => Outcome::Missing,
+                            Err(error) => Outcome::Refused {
+                                code: format!("{:?}", error.code()),
+                                detail: error.safe_detail(),
+                            },
+                        };
+                        PacedSample {
+                            interval_ns: interval.as_nanos() as u64,
+                            generation: stream_generation,
+                            scheduled_ns: (scheduled - origin).as_nanos() as u64,
+                            woke_ns: (woke - origin).as_nanos() as u64,
+                            admitted_ns: (admitted_at - origin).as_nanos() as u64,
+                            finished_ns: origin.elapsed().as_nanos() as u64,
+                            outcome,
+                        }
+                    });
+                }
+                let mut rows = Vec::with_capacity(samples);
+                while let Some(result) = workers.join_next().await {
+                    rows.push(result.unwrap());
+                }
+                assert_eq!(rows.len(), samples);
+                rows.sort_unstable_by_key(|sample| sample.scheduled_ns);
+                assert_eq!(agreed_leader(&leaders(&http, &cluster).await), Some(&leader));
+                println!("OD-7 paced repeat={repeat} rate={nominal_rate} streams={streams} samples={samples}");
+                cells.push(PacedCell {repeat, nominal_rate, streams, owner, leader: leader.clone(), samples: rows});
+            }
+        }
+    }
+    let output = std::fs::File::create_new(dir.join("paced.json")).unwrap();
+    let mut writer = BufWriter::new(output);
+    serde_json::to_writer(&mut writer, &cells).unwrap();
+    writer.flush().unwrap();
+    assert!(cells.iter().flat_map(|cell| &cell.samples)
+        .all(|sample| matches!(sample.outcome, Outcome::Confirmed | Outcome::Refused { .. })));
+}
+
+#[test]
+fn paced_schedule_balances_the_same_slots_across_streams() {
+    assert_eq!((0..8).map(|n| paced_slot(n, 1)).collect::<Vec<_>>(), vec![0; 8]);
+    assert_eq!((0..8).map(|n| paced_slot(n, 4)).collect::<Vec<_>>(), [0, 1, 2, 3, 0, 1, 2, 3]);
+}

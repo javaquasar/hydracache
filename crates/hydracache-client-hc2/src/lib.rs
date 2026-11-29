@@ -6,6 +6,8 @@
 mod atomic_update;
 mod client;
 mod grpc;
+#[cfg(feature = "od7-stream-trace")]
+mod od7_stream_trace;
 mod reconnect;
 mod types;
 

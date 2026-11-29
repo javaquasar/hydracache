@@ -47,6 +47,20 @@ use crate::value_plane_subscription::{
 #[path = "hc2_bulk.rs"]
 mod bulk;
 
+#[cfg(feature = "od7-read-trace")]
+tokio::task_local! {
+    static OD7_INVOCATION: (u64, u64);
+}
+
+#[cfg(feature = "od7-read-trace")]
+pub(crate) fn od7_invocation_stage(stage: &'static str, fields: std::fmt::Arguments<'_>) {
+    let _ = OD7_INVOCATION.try_with(|&(generation, correlation)| {
+        hydracache_cluster_raft::od7_read_trace::record(
+            stage, None, format_args!("{generation}\t{correlation}\t{fields}"),
+        );
+    });
+}
+
 /// Opaque, eagerly validated TLS policy for the production HC/2 listener.
 #[derive(Clone)]
 pub struct Hc2ListenerTls(ServerTlsConfig);
@@ -593,14 +607,24 @@ async fn serve_connection(
                     .is_none()
                     .then(|| mutation_event(&invocation))
                     .flatten();
-                let mut response = dispatch_invocation_until_closed(
+                let dispatch = dispatch_invocation_until_closed(
                     service,
                     peer_id,
                     envelope.correlation_id,
                     invocation,
                     outbound,
-                )
-                .await?;
+                );
+                #[cfg(feature = "od7-read-trace")]
+                let dispatch = OD7_INVOCATION.scope(
+                    (identity.connection_generation, envelope.correlation_id),
+                    async {
+                        od7_invocation_stage("hc2_dispatch", format_args!(""));
+                        let response = dispatch.await;
+                        od7_invocation_stage("hc2_dispatch_done", format_args!(""));
+                        response
+                    },
+                );
+                let mut response = dispatch.await?;
                 if let Some(meta) = &mut response.meta {
                     meta.topology_epoch = service.topology_epoch();
                 }
@@ -617,6 +641,11 @@ async fn serve_connection(
                         server_envelope::Message::Invocation(response),
                     )))
                     .await?;
+                #[cfg(feature = "od7-read-trace")]
+                hydracache_cluster_raft::od7_read_trace::record(
+                    "hc2_reply_enqueued", None,
+                    format_args!("{}\t{}", identity.connection_generation, envelope.correlation_id),
+                );
                 if let Some((key, value, removed)) = event.filter(|_| mutation_applied) {
                     emit_matching_events(
                         service,

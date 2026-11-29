@@ -815,6 +815,8 @@ impl Hc2Client {
             .insert(correlation, PendingInvocation { reply, permit });
         runtime.metrics.submitted.fetch_add(1, Ordering::Relaxed);
         let mut guard = PendingGuard::invocation(runtime, correlation);
+        #[cfg(feature = "od7-stream-trace")]
+        crate::od7_stream_trace::record(runtime.config.connection_generation, correlation, "invoke_submit");
         runtime
             .send(ClientEnvelope {
                 generation: runtime.config.protocol_generation,
@@ -828,6 +830,8 @@ impl Hc2Client {
             .map_err(|_| timeout_error("local invocation deadline exceeded"))?
             .map_err(|_| connection_error("invocation owner disappeared"))??;
         guard.disarm();
+        #[cfg(feature = "od7-stream-trace")]
+        crate::od7_stream_trace::record(runtime.config.connection_generation, correlation, "invoke_done");
         response_success(&response)?;
         Ok(response)
     }

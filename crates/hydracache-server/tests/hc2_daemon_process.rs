@@ -537,6 +537,15 @@ async fn distributed_hc2_routes_public_requests_and_recovers_after_owner_kill() 
 /// `HYDRACACHE_OD7_RUN_DIR`; the scenario writes `run.json` there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn od7_member_latency_run() {
+    od7_member_measure(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn od7_member_rtt_preflight() {
+    od7_member_measure(true).await;
+}
+
+async fn od7_member_measure(rtt_only: bool) {
     if std::env::var("HYDRACACHE_RUN_DAEMON_PROCESS_E2E").as_deref() != Ok("1") {
         return;
     }
@@ -563,18 +572,19 @@ async fn od7_member_latency_run() {
         .collect::<Vec<_>>();
     let netem = imap_od7::Netem::apply(&env, &ports);
     let token = imap_od7::node_token(&cluster.spec.root);
-    let record = imap_od7::measure(
-        &env,
-        imap_od7::Od7Cluster {
-            clients: &cluster.clients,
-            cluster_addresses: &cluster.spec.addresses[..3],
-            ca_pem: pki.ca.as_bytes(),
-            node_key_id: "w10i-fixture",
-            node_token: &token,
-            keys: &keys,
-        },
-    )
-    .await;
+    let inputs = imap_od7::Od7Cluster {
+        clients: &cluster.clients,
+        cluster_addresses: &cluster.spec.addresses[..3],
+        ca_pem: pki.ca.as_bytes(),
+        node_key_id: "w10i-fixture",
+        node_token: &token,
+        keys: &keys,
+    };
+    if rtt_only {
+        imap_od7::rtt_preflight(&env, &inputs).await;
+        return;
+    }
+    let record = imap_od7::measure(&env, inputs).await;
     drop(netem);
     println!(
         "OD-7 run emulated_rtt_us={:?} rtt_p99_us={:?} cells={}",
@@ -596,6 +606,16 @@ async fn od7_owner_read_refusal() {
 
 /// Point keys spread over each member's owned partitions, plus bulk groups of
 /// two keys in each of eight distinct owned partitions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn od7_hc2_stream_paced() {
+    if std::env::var("HYDRACACHE_RUN_DAEMON_PROCESS_E2E").as_deref() != Ok("1") {
+        return;
+    }
+    if let Some(dir) = std::env::var_os("HYDRACACHE_OD7_STREAM_DIR") {
+        imap_od7_read_refusal::run_paced(Path::new(&dir)).await;
+    }
+}
+
 fn od7_owned_keys(cluster: &MemberCluster, seed: u64) -> Vec<imap_od7::OwnedKeys> {
     const POINT_KEYS: usize = 128;
     const BULK_GROUPS: usize = 8;
@@ -2464,9 +2484,18 @@ fn placement_members(names: &[String]) -> Vec<ClusterMember> {
 }
 
 async fn connect_w10i(adapter: &GrpcMtlsAdapter, tenant: &str) -> Hc2Client {
+    connect_w10i_generation(adapter, tenant, 1).await
+}
+
+async fn connect_w10i_generation(
+    adapter: &GrpcMtlsAdapter,
+    tenant: &str,
+    generation: u64,
+) -> Hc2Client {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(18);
     loop {
         let mut config = ClientConfig::new("w10i-sdk", tenant);
+        config.connection_generation = generation;
         config.capabilities = vec![
             Capability::Data,
             Capability::Batch,

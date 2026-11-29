@@ -128,6 +128,33 @@ pub struct CellRecord {
     pub offered_ops_per_sec: Option<f64>,
 }
 
+/// Check the exact transport and RTT hook before a qualification workload.
+pub async fn rtt_preflight(env: &Od7Env, cluster: &Od7Cluster<'_>) {
+    let http = cluster_http(cluster.ca_pem);
+    let probe = RttProbe {
+        http: &http,
+        addresses: cluster.cluster_addresses,
+        key_id: cluster.node_key_id,
+        token: cluster.node_token,
+    };
+    probe.warm_up().await;
+    let latencies = probe.sample(env.samples).await;
+    let p50 = nearest_rank_us(&latencies, 50);
+    let result = serde_json::json!({
+        "emulated_rtt_us": env.emulated_rtt_us,
+        "samples": env.samples,
+        "p50_us": p50,
+        "p99_us": nearest_rank_us(&latencies, 99),
+        "passes_runner_floor": env.emulated_rtt_us.is_none_or(|rtt| p50 >= rtt as f64 * 0.9),
+    });
+    std::fs::write(
+        env.run_dir.join("rtt-preflight.json"),
+        serde_json::to_vec_pretty(&result).unwrap(),
+    ).unwrap();
+    println!("{result}");
+    assert_eq!(result["passes_runner_floor"], true);
+}
+
 /// Measure RTT and every cell, then write `run.json` into the run directory.
 pub async fn measure(env: &Od7Env, cluster: Od7Cluster<'_>) -> RunRecord {
     let http = cluster_http(cluster.ca_pem);

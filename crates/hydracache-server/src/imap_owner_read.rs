@@ -215,6 +215,8 @@ impl<S: RaftLogStore, V: OwnerReadValues> RaftOwnerReadBackend<S, V> {
         let context = proof.trace_context();
         #[cfg(feature = "od7-read-trace")]
         let quorum_ns = trace::elapsed_ns(quorum_started);
+        #[cfg(feature = "od7-read-trace")]
+        crate::hc2::od7_invocation_stage("hc2_read_quorum", format_args!("{quorum_ns}"));
 
         check_deadline(deadline)?;
         // Lock order is value lane, then Raft apply lock. No await or Raft

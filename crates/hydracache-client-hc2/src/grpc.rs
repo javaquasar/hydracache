@@ -129,6 +129,14 @@ impl TransportAdapter for GrpcMtlsAdapter {
                 }
             }
         });
+        #[cfg(feature = "od7-stream-trace")]
+        let request_stream = request_stream.inspect(|envelope: &crate::wire::ClientEnvelope| {
+            if matches!(envelope.message, Some(crate::wire::client_envelope::Message::Invocation(_))) {
+                crate::od7_stream_trace::record(
+                    envelope.connection_generation, envelope.correlation_id, "grpc_send_poll",
+                );
+            }
+        });
         let mut response = client
             .open(request_stream)
             .await
@@ -139,6 +147,12 @@ impl TransportAdapter for GrpcMtlsAdapter {
             loop {
                 match response.message().await {
                     Ok(Some(envelope)) => {
+                        #[cfg(feature = "od7-stream-trace")]
+                        if matches!(envelope.message, Some(crate::wire::server_envelope::Message::Invocation(_))) {
+                            crate::od7_stream_trace::record(
+                                envelope.connection_generation, envelope.correlation_id, "grpc_decoded_response",
+                            );
+                        }
                         if inbound_tx.send(Ok(envelope)).await.is_err() {
                             break;
                         }
