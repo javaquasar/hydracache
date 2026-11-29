@@ -609,6 +609,8 @@ async fn spawn_cluster_transport(
     )
     .routes()
     .merge(ManagementSnapshotRpcService::new(snapshot_provider, auth).routes());
+    // Keep small, latency-sensitive Raft responses from waiting on TCP coalescing.
+    let acceptor = axum_server::accept::NoDelayAcceptor::new();
     if config.tls.enabled {
         install_default_rustls_provider();
         let cert_path = config
@@ -630,9 +632,11 @@ async fn spawn_cluster_transport(
                     key_path.display()
                 ))
             })?;
-        let server = axum_server::from_tcp_rustls(listener, rustls_config).map_err(|error| {
-            CacheError::Backend(format!("failed to start TLS cluster transport: {error}"))
-        })?;
+        let server = axum_server::from_tcp_rustls(listener, rustls_config)
+            .map_err(|error| {
+                CacheError::Backend(format!("failed to start TLS cluster transport: {error}"))
+            })?
+            .map(|tls| tls.acceptor(acceptor));
         tokio::spawn(async move {
             let handle = axum_server::Handle::new();
             let shutdown_handle = handle.clone();
@@ -646,9 +650,11 @@ async fn spawn_cluster_transport(
                 .await;
         });
     } else {
-        let server = axum_server::from_tcp(listener).map_err(|error| {
-            CacheError::Backend(format!("failed to start cluster transport: {error}"))
-        })?;
+        let server = axum_server::from_tcp(listener)
+            .map_err(|error| {
+                CacheError::Backend(format!("failed to start cluster transport: {error}"))
+            })?
+            .acceptor(acceptor);
         tokio::spawn(async move {
             let handle = axum_server::Handle::new();
             let shutdown_handle = handle.clone();
