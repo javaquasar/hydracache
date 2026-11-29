@@ -3,6 +3,7 @@
 use super::*;
 use crate::imap_value_decision::WriteOp;
 use crate::imap_value_plane::MAX_VALUE_BYTES;
+use futures_util::{stream, StreamExt};
 use hydracache_client_protocol::ClientResponse;
 use hydracache_cluster_transport_axum::{
     ClusterOpaqueMessage, MAX_CLUSTER_MESSAGE_HTTP_BODY_BYTES,
@@ -11,6 +12,7 @@ use std::collections::BTreeMap;
 
 pub(super) const MAX_OWNER_BATCHES: usize = 8;
 const MAX_ITEMS: usize = 256;
+const MAX_CONCURRENT_PUT_PARTITIONS: usize = 8;
 const MAX_RESULT_VALUE_BYTES: usize = 4 * 1024 * 1024;
 const BATCH_SCHEMA: u16 = 1;
 const BATCH_BUDGET: Duration = Duration::from_secs(10);
@@ -251,6 +253,13 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
             previous = Some(item.index);
         }
         let deadline = batch_deadline(call.expires_at_ms).ok_or_else(deadline_error)?;
+        if let Some(partitions) = put_partitions(&call.items) {
+            let outcomes = execute_partition_puts(partitions, deadline, |position| {
+                self.execute_owner_item(call, &call.items[position], deadline, false)
+            })
+            .await;
+            return Ok(outcomes);
+        }
         let read_only = call
             .items
             .iter()
@@ -272,30 +281,8 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
             let mut result = if let Some(cached) = cached {
                 cached
             } else {
-                let execute =
-                    || self.execute_proven(&call.tenant, &item.envelope, deadline, call.epoch);
-                let mut result = execute().await;
-                if read.is_some()
-                    && Instant::now() < deadline
-                    && result.as_ref().is_err_and(|error| error.retryable)
-                {
-                    result = execute().await;
-                }
-                match result {
-                    Ok((outcome, applied)) => BatchExecution {
-                        outcome: Ok(outcome),
-                        applied,
-                        state: BatchState::Confirmed,
-                    },
-                    Err(error)
-                        if read.is_none()
-                            && error.code == ClientErrorCode::BackendUnavailable
-                            && !error.retryable =>
-                    {
-                        BatchExecution::unknown()
-                    }
-                    Err(error) => BatchExecution::not_applied(error),
-                }
+                self.execute_owner_item(call, item, deadline, read.is_some())
+                    .await
             };
             if let Ok(ClientResponse::Value { value }) = &result.outcome {
                 let bytes = value.as_ref().map_or(0, Vec::len);
@@ -313,6 +300,33 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
             outcomes.push(result);
         }
         Ok(outcomes)
+    }
+
+    async fn execute_owner_item(
+        &self,
+        call: &OwnerBatchCall,
+        item: &OwnerBatchItem,
+        deadline: Instant,
+        read: bool,
+    ) -> BatchExecution {
+        let execute = || self.execute_proven(&call.tenant, &item.envelope, deadline, call.epoch);
+        let mut result = execute().await;
+        if read && Instant::now() < deadline && result.as_ref().is_err_and(|error| error.retryable) {
+            result = execute().await;
+        }
+        match result {
+            Ok((outcome, applied)) => BatchExecution {
+                outcome: Ok(outcome),
+                applied,
+                state: BatchState::Confirmed,
+            },
+            Err(error)
+                if !read && error.code == ClientErrorCode::BackendUnavailable && !error.retryable =>
+            {
+                BatchExecution::unknown()
+            }
+            Err(error) => BatchExecution::not_applied(error),
+        }
     }
 
     fn batch_partition(
@@ -346,6 +360,53 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
     }
 }
 
+fn put_partitions(items: &[OwnerBatchItem]) -> Option<Vec<Vec<usize>>> {
+    let (first, rest) = items.split_first()?;
+    if rest.iter().all(|item| item.partition == first.partition)
+        || items
+            .iter()
+            .any(|item| !matches!(item.envelope.request, ClientRequest::Put { .. }))
+    {
+        return None;
+    }
+    // Keep the original request position for receipt assembly. Each partition
+    // runs its items in the same order as they appeared in the owner request.
+    let mut partitions = BTreeMap::<_, Vec<_>>::new();
+    for (position, item) in items.iter().enumerate() {
+        partitions.entry(item.partition).or_default().push(position);
+    }
+    Some(partitions.into_values().collect())
+}
+
+async fn execute_partition_puts<Run, Fut>(
+    partitions: Vec<Vec<usize>>,
+    deadline: Instant,
+    run: Run,
+) -> Vec<BatchExecution>
+where
+    Run: Fn(usize) -> Fut + Copy,
+    Fut: std::future::Future<Output = BatchExecution>,
+{
+    let completed = stream::iter(partitions.into_iter().map(|positions| async move {
+        let mut results = Vec::with_capacity(positions.len());
+        for position in positions {
+            let outcome = if Instant::now() >= deadline {
+                BatchExecution::not_applied(deadline_error())
+            } else {
+                run(position).await
+            };
+            results.push((position, outcome));
+        }
+        results
+    }))
+    .buffer_unordered(MAX_CONCURRENT_PUT_PARTITIONS)
+    .collect::<Vec<_>>()
+    .await;
+    let mut results = completed.into_iter().flatten().collect::<Vec<_>>();
+    results.sort_unstable_by_key(|(position, _)| *position);
+    results.into_iter().map(|(_, outcome)| outcome).collect()
+}
+
 fn batch_deadline(expires_at_ms: u64) -> Option<Instant> {
     let remaining = expires_at_ms.checked_sub(unix_time_ms())?;
     (remaining > 0).then(|| Instant::now() + Duration::from_millis(remaining).min(BATCH_BUDGET))
@@ -357,4 +418,120 @@ fn batch_too_large() -> ClientErrorEnvelope {
         false,
         "owner batch exceeds its byte or item bound",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hydracache_client_protocol::{Namespace, StructuredKey};
+    use std::cell::Cell;
+    use tokio::sync::{Notify, Semaphore};
+
+    fn item(index: usize, partition: u32, put: bool) -> OwnerBatchItem {
+        let ns = Namespace::new("bulk").unwrap();
+        let key = StructuredKey::new(vec![index.to_string()]).unwrap();
+        let request = if put {
+            ClientRequest::Put {
+                ns,
+                key,
+                value: vec![1],
+                ttl_ms: None,
+                dimensions: Vec::new(),
+            }
+        } else {
+            ClientRequest::Get { ns, key }
+        };
+        OwnerBatchItem {
+            index,
+            partition: PartitionId::new(partition),
+            envelope: ClientRequestEnvelope::new(index.to_string(), request),
+        }
+    }
+
+    fn confirmed(position: usize) -> BatchExecution {
+        BatchExecution {
+            outcome: Ok(ClientResponse::Value {
+                value: Some(vec![position.try_into().unwrap()]),
+            }),
+            applied: None,
+            state: BatchState::Confirmed,
+        }
+    }
+
+    #[test]
+    fn partitioned_puts_keep_request_positions_and_skip_other_groups() {
+        let items = [item(0, 2, true), item(1, 1, true), item(2, 2, true)];
+        assert_eq!(put_partitions(&items), Some(vec![vec![1], vec![0, 2]]));
+        assert_eq!(put_partitions(&[item(0, 2, true), item(1, 2, true)]), None);
+        assert_eq!(put_partitions(&[item(0, 2, true), item(1, 1, false)]), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn owner_puts_overlap_other_partitions_and_keep_receipt_order() {
+        let gate = Notify::new();
+        let starts = Cell::new(Vec::new());
+        let mut run = std::pin::pin!(execute_partition_puts(
+            vec![vec![0, 2], vec![1]],
+            Instant::now() + Duration::from_secs(1),
+            |position| {
+                let gate = &gate;
+                let starts = &starts;
+                async move {
+                    let mut positions = starts.take();
+                    positions.push(position);
+                    starts.set(positions);
+                    match position {
+                        0 => gate.notified().await,
+                        1 => return BatchExecution::unknown(),
+                        _ => {}
+                    }
+                    confirmed(position)
+                }
+            },
+        ));
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        assert_eq!(starts.take(), [0, 1]);
+        gate.notify_one();
+        let outcomes = run.await;
+        assert_eq!(starts.take(), [2]);
+        assert_eq!(outcomes[0].outcome, confirmed(0).outcome);
+        assert!(matches!(outcomes[1].state, BatchState::Unknown));
+        assert_eq!(outcomes[2].outcome, confirmed(2).outcome);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn owner_puts_bound_parallel_partitions_and_skip_work_after_deadline() {
+        let gate = Semaphore::new(0);
+        let starts = Cell::new(0);
+        let partitions = (0..=MAX_CONCURRENT_PUT_PARTITIONS)
+            .map(|position| vec![position])
+            .collect();
+        let mut run = std::pin::pin!(execute_partition_puts(
+            partitions,
+            Instant::now() + Duration::from_secs(1),
+            |position| {
+                let gate = &gate;
+                let starts = &starts;
+                async move {
+                    starts.set(starts.get() + 1);
+                    gate.acquire().await.unwrap().forget();
+                    confirmed(position)
+                }
+            },
+        ));
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        assert_eq!(starts.get(), MAX_CONCURRENT_PUT_PARTITIONS);
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        gate.add_permits(MAX_CONCURRENT_PUT_PARTITIONS);
+        let outcomes = run.await;
+        assert_eq!(starts.get(), MAX_CONCURRENT_PUT_PARTITIONS);
+        assert!(outcomes[..MAX_CONCURRENT_PUT_PARTITIONS]
+            .iter()
+            .all(|item| matches!(item.state, BatchState::Confirmed)));
+        assert!(matches!(
+            outcomes[MAX_CONCURRENT_PUT_PARTITIONS].state,
+            BatchState::NotApplied
+        ));
+    }
 }

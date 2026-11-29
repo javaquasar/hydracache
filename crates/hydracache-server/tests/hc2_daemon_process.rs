@@ -705,6 +705,127 @@ async fn od7_bulk_lost_replica_ack_replays_one_certified_version() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn owner_bulk_put_partitions_keep_order_and_recover_an_ambiguous_item() {
+    use hydracache_client_hc2::{BatchItemState, BatchOperation, ErrorCode, RetryAdvice};
+
+    if std::env::var("HYDRACACHE_RUN_DAEMON_PROCESS_E2E").as_deref() != Ok("1") {
+        return;
+    }
+    let _guard = async_daemon_process_guard().await;
+    let cluster = MemberCluster::start_fixture(
+        "owner-bulk-partitions",
+        &pki(),
+        MemberOptions {
+            minimum_owned_partitions: 8,
+            event_fault: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let owner = 2;
+    let client = &cluster.clients[owner];
+    let affected = cluster.key_for(owner, Some(1), "owner-bulk/affected/");
+    let scope = fixture_imap_scope();
+    let partition = |key: &Bytes| scope.locate(key.to_vec()).unwrap().0;
+    let keys = od7_owned_keys(&cluster, 75_007);
+    let group = &keys[owner].bulk[0];
+    let good = group
+        .iter()
+        .find(|key| partition(key) != partition(&affected))
+        .unwrap();
+    let same_partition = group
+        .iter()
+        .find(|key| *key != good && partition(key) == partition(good))
+        .unwrap();
+
+    // The fault matches the target backup and version. Use an affected
+    // version beyond the two fresh mutations on the healthy partition.
+    for marker in 0_u8..7 {
+        assert!(client
+            .put(affected.clone(), Bytes::from(vec![marker]), None, None)
+            .await
+            .unwrap()
+            .applied);
+    }
+    let get = |key: &Bytes| BatchOperation::Get { key: key.clone() };
+    let before = client
+        .batch_outcomes(vec![get(&affected)], None)
+        .await
+        .unwrap();
+    let prior = before[0].receipt.unwrap().applied.unwrap();
+    let lost_version = prior.version + 1;
+    let options = RequestOptions {
+        timeout: Duration::from_secs(8),
+        idempotency_key: Bytes::from(format!("w10e:{}:owner-partition-bulk", prior.epoch)),
+    };
+    let put = |key: &Bytes| BatchOperation::Put {
+        key: key.clone(),
+        value: Bytes::from_static(b"after"),
+        ttl: None,
+    };
+    let batch = vec![put(good), put(&affected), put(same_partition)];
+    cluster.spec.set_outbound_fault(
+        owner,
+        1,
+        2,
+        Some(serde_json::json!({"kind": "value_apply_ack_drop", "version": lost_version})),
+    );
+    let first = client
+        .batch_outcomes(batch.clone(), Some(options.clone()))
+        .await
+        .unwrap();
+    let receipts = first
+        .iter()
+        .map(|item| item.receipt.unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        receipts
+            .iter()
+            .map(|item| item.partition_id)
+            .collect::<Vec<_>>(),
+        [
+            partition(good).value(),
+            partition(&affected).value(),
+            partition(good).value()
+        ]
+    );
+    assert_eq!(receipts[0].state, BatchItemState::Confirmed);
+    assert_eq!(receipts[1].state, BatchItemState::OutcomeUnknown);
+    assert_eq!(receipts[2].state, BatchItemState::Confirmed);
+    assert_eq!(receipts[1].applied, None);
+    let error = first[1].result.as_ref().unwrap_err();
+    assert_eq!(error.code(), ErrorCode::Unavailable);
+    assert_eq!(error.retry_advice(), RetryAdvice::ReconnectIdempotent);
+    assert_eq!(
+        receipts[2].applied.unwrap().version,
+        receipts[0].applied.unwrap().version + 1
+    );
+    let value = client.get(affected.clone(), None).await.unwrap().unwrap();
+    assert_eq!(value.value.as_ref(), &[6]);
+
+    cluster.spec.set_outbound_fault(owner, 1, 3, None);
+    let retry = client
+        .batch_outcomes(batch.clone(), Some(options.clone()))
+        .await
+        .unwrap();
+    let replay = client.batch_outcomes(batch, Some(options)).await.unwrap();
+    assert_eq!(retry[0].receipt, Some(receipts[0]));
+    assert_eq!(retry[2].receipt, Some(receipts[2]));
+    let recovered = retry[1].receipt.unwrap();
+    assert_eq!(recovered.state, BatchItemState::Confirmed);
+    assert_eq!(recovered.applied.unwrap().version, lost_version);
+    assert_eq!(replay.len(), retry.len());
+    assert!(replay
+        .iter()
+        .zip(&retry)
+        .all(|(left, right)| left.receipt == right.receipt));
+    assert_eq!(
+        client.get(affected, None).await.unwrap().unwrap().value,
+        b"after"[..]
+    );
+}
+
 fn od7_owned_keys(cluster: &MemberCluster, seed: u64) -> Vec<imap_od7::OwnedKeys> {
     const POINT_KEYS: usize = 128;
     const BULK_GROUPS: usize = 8;
