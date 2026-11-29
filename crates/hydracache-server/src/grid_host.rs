@@ -1632,6 +1632,7 @@ struct TestRaftOutboundFaultRule {
 enum TestRaftOutboundFaultAction {
     Drop,
     ValueDrop,
+    ValueApplyAckDrop { version: u64 },
     ValueChunkDrop { index: u32 },
     ValueChunkDelay { index: u32, millis: u64 },
     ValueDeltaDelay { version: u64, millis: u64 },
@@ -1717,6 +1718,9 @@ impl TestRaftOutboundFaultController {
         let Some(rule) = document.rules.iter().find(|rule| rule.to == to.as_str()) else {
             return Ok(());
         };
+        if matches!(rule.action, TestRaftOutboundFaultAction::ValueApplyAckDrop { .. }) {
+            return Ok(());
+        }
         if rule.action == TestRaftOutboundFaultAction::ValueDrop && !is_value {
             return Ok(());
         }
@@ -1739,19 +1743,9 @@ impl TestRaftOutboundFaultController {
         {
             return Ok(());
         }
-        let hit = (document.generation, rule.to.clone());
-        if self
-            .logged_hits
-            .lock()
-            .expect("test raft outbound fault hit set poisoned")
-            .insert(hit)
-        {
-            eprintln!(
-                "HYDRACACHE_TEST_RAFT_OUTBOUND_FAULT_HIT generation={} from={} to={} action={:?}",
-                document.generation, rule.from, rule.to, rule.action
-            );
-        }
+        self.record_hit(document.generation, rule);
         match rule.action {
+            TestRaftOutboundFaultAction::ValueApplyAckDrop { .. } => Ok(()),
             TestRaftOutboundFaultAction::Drop
             | TestRaftOutboundFaultAction::ValueDrop
             | TestRaftOutboundFaultAction::ValueChunkDrop { .. } => {
@@ -1778,6 +1772,33 @@ impl TestRaftOutboundFaultController {
                 }
                 Ok(())
             }
+        }
+    }
+
+    fn after_value_apply_ack(&self, to: &ClusterNodeId, version: u64) -> CacheResult<()> {
+        let document = self.load_document()?;
+        if let Some(rule) = document.rules.iter().find(|rule| {
+            rule.to == to.as_str()
+                && rule.action == TestRaftOutboundFaultAction::ValueApplyAckDrop { version }
+        }) {
+            self.record_hit(document.generation, rule);
+            return Err(CacheError::Backend("test fault discarded a backup apply acknowledgement".into()));
+        }
+        Ok(())
+    }
+
+    fn record_hit(&self, generation: u64, rule: &TestRaftOutboundFaultRule) {
+        let hit = (generation, rule.to.clone());
+        if self
+            .logged_hits
+            .lock()
+            .expect("test raft outbound fault hit set poisoned")
+            .insert(hit)
+        {
+            eprintln!(
+                "HYDRACACHE_TEST_RAFT_OUTBOUND_FAULT_HIT generation={} from={} to={} action={:?}",
+                generation, rule.from, rule.to, rule.action
+            );
         }
     }
 }
@@ -2129,8 +2150,13 @@ impl HttpRaftMessageSink {
 #[async_trait::async_trait]
 impl ReplicaTransport for HttpRaftMessageSink {
     async fn apply(&self, request: ReplicaApply) -> CacheResult<ReplicaApplyAck> {
-        self.send_value_message(&request.target.node, request.epoch(), &request, None)
-            .await
+        let ack: ReplicaApplyAck = self
+            .send_value_message(&request.target.node, request.epoch(), &request, None)
+            .await?;
+        if let Some(faults) = &self.test_outbound_faults {
+            faults.after_value_apply_ack(&request.target.node, ack.applied_version())?;
+        }
+        Ok(ack)
     }
 
     async fn probe(&self, request: ReplicaPrefix) -> CacheResult<ReplicaPrefix> {
@@ -4178,6 +4204,27 @@ mod tests {
             to: to.to_owned(),
             action,
         }
+    }
+
+    #[tokio::test]
+    async fn value_apply_ack_fault_is_scoped_to_the_result_and_version() {
+        let storage = FaultTestDir::new("value-apply-ack");
+        let path = storage.control_file();
+        let destination = ClusterNodeId::from("node-b");
+        write_outbound_fault_document(
+            &path,
+            1,
+            vec![outbound_fault_rule(
+                destination.as_str(),
+                TestRaftOutboundFaultAction::ValueApplyAckDrop { version: 7 },
+            )],
+        );
+        let faults = TestRaftOutboundFaultController::new(path, &ClusterNodeId::from("node-a")).unwrap();
+        assert!(faults.apply(&destination, false).await.is_ok());
+        assert!(faults.apply_for_route(&destination, false, true, None).await.is_ok());
+        assert!(faults.after_value_apply_ack(&destination, 6).is_ok());
+        assert!(faults.after_value_apply_ack(&ClusterNodeId::from("node-c"), 7).is_ok());
+        assert!(faults.after_value_apply_ack(&destination, 7).is_err());
     }
 
     #[test]

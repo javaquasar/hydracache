@@ -616,6 +616,78 @@ async fn od7_hc2_stream_paced() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn od7_bulk_lost_replica_ack_replays_one_certified_version() {
+    use hydracache_client_hc2::{BatchItemState, BatchOperation, ErrorCode, RetryAdvice};
+
+    if std::env::var("HYDRACACHE_RUN_DAEMON_PROCESS_E2E").as_deref() != Ok("1") {
+        return;
+    }
+    let _guard = async_daemon_process_guard().await;
+    let cluster = MemberCluster::start_fixture(
+        "od7-bulk-ack",
+        &pki(),
+        MemberOptions {
+            event_fault: true,
+            artifact_root: std::env::var_os("HYDRACACHE_OD7_BULK_DIR").map(PathBuf::from),
+            ..Default::default()
+        },
+    ).await;
+    let client = connect_w10i_generation(&cluster.adapters[2], "w10i", 75007).await;
+    let key = cluster.key_for(2, Some(1), "od7-bulk-ack/target/");
+    let control = cluster.key_for(0, None, "od7-bulk-ack/control/");
+    assert!(client.put(key.clone(), Bytes::from_static(b"prior"), None, None).await.unwrap().applied);
+    assert!(cluster.clients[0].put(control.clone(), Bytes::from_static(b"control"), None, None)
+        .await.unwrap().applied);
+    let get = |key: &Bytes| BatchOperation::Get { key: key.clone() };
+    let visible = client.batch_outcomes(vec![get(&key)], None).await.unwrap();
+    let before = visible[0].receipt.unwrap().applied.unwrap();
+    let lost_version = before.version + 1;
+    let options = RequestOptions {
+        timeout: Duration::from_secs(8),
+        idempotency_key: Bytes::from(format!("w10e:{}:od7-lost-backup-ack", before.epoch)),
+    };
+    let batch = vec![
+        BatchOperation::Put {
+            key: key.clone(),
+            value: Bytes::from_static(b"after"),
+            ttl: None,
+        },
+        get(&control),
+    ];
+    cluster.spec.set_outbound_fault(2, 1, 2, Some(serde_json::json!({
+        "kind": "value_apply_ack_drop",
+        "version": lost_version,
+    })));
+    let lost = client.batch_outcomes(batch.clone(), Some(options.clone())).await.unwrap();
+    let error = lost[0].result.as_ref().unwrap_err();
+    assert_eq!(error.code(), ErrorCode::Unavailable);
+    assert_eq!(error.retry_advice(), RetryAdvice::ReconnectIdempotent);
+    assert_eq!(lost[0].receipt.unwrap().state, BatchItemState::OutcomeUnknown);
+    assert_eq!(lost[0].receipt.unwrap().applied, None);
+    assert_eq!(lost[1].result.as_ref().unwrap().value.as_ref().unwrap().value, b"control"[..]);
+    let during = client.batch_outcomes(vec![get(&key)], None).await.unwrap();
+    assert_eq!(during[0].receipt.unwrap().applied, Some(before));
+    assert_eq!(during[0].result.as_ref().unwrap().value.as_ref().unwrap().value, b"prior"[..]);
+
+    cluster.spec.set_outbound_fault(2, 1, 3, None);
+    let recovered = client.batch_outcomes(batch.clone(), Some(options.clone())).await.unwrap();
+    assert!(recovered[0].result.as_ref().unwrap().mutation.as_ref().unwrap().applied);
+    let receipt = recovered[0].receipt.unwrap();
+    assert_eq!(receipt.state, BatchItemState::Confirmed);
+    assert_eq!(receipt.applied.unwrap().version, lost_version);
+    let replay = client.batch_outcomes(batch, Some(options)).await.unwrap();
+    assert_eq!(replay[0].receipt, Some(receipt));
+    let final_read = client.batch_outcomes(vec![get(&key)], None).await.unwrap();
+    assert_eq!(final_read[0].receipt.unwrap().applied, receipt.applied);
+    assert_eq!(final_read[0].result.as_ref().unwrap().value.as_ref().unwrap().value, b"after"[..]);
+    println!(
+        "OD-7 bulk fault epoch={} partition={} prior={} recovered={} replay={}",
+        before.epoch, receipt.partition_id, before.version, lost_version,
+        replay[0].receipt.unwrap().applied.unwrap().version,
+    );
+}
+
 fn od7_owned_keys(cluster: &MemberCluster, seed: u64) -> Vec<imap_od7::OwnedKeys> {
     const POINT_KEYS: usize = 128;
     const BULK_GROUPS: usize = 8;

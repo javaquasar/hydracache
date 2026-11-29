@@ -94,6 +94,12 @@ pub(crate) struct ReplicaApplyAck {
     prefix: PartitionValuePrefix,
 }
 
+impl ReplicaApplyAck {
+    pub(crate) fn applied_version(&self) -> u64 {
+        self.prefix.version
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ReplicaPrefix {
     pub target: PartitionMember,
@@ -1298,7 +1304,13 @@ impl<S: RaftLogStore> ValueBackend<S> {
         };
         let prefix = mutation.certificate();
         let wire_version = mutation.wire_version();
-        timeout_at(deadline, async {
+        #[cfg(feature = "od7-read-trace")]
+        let stage = |name| crate::hc2::od7_invocation_stage(
+            name, format_args!("{}\t{}", prefix.partition.value(), prefix.version),
+        );
+        #[cfg(feature = "od7-read-trace")]
+        stage("value_local_flushed");
+        let result = timeout_at(deadline, async {
             for target in &mutation.backups {
                 let transport = self.value_transport.as_ref().ok_or_else(ambiguous)?;
                 let observation = self
@@ -1306,6 +1318,8 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     .operations
                     .as_ref()
                     .map(|ops| ops.replica_ack());
+                #[cfg(feature = "od7-read-trace")]
+                stage("value_backup_apply");
                 let ack = transport
                     .apply(ReplicaApply {
                         version: wire_version,
@@ -1322,10 +1336,14 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 if let Some(observation) = observation {
                     observation.confirmed(confirmed);
                 }
+                #[cfg(feature = "od7-read-trace")]
+                stage(if confirmed { "value_backup_confirmed" } else { "value_backup_ambiguous" });
                 if !confirmed {
                     return Err(ambiguous());
                 }
             }
+            #[cfg(feature = "od7-read-trace")]
+            stage("value_prefix_proposal");
             self.raft
                 .propose_value_prefix(prefix)
                 .map_err(|_| ambiguous())?;
@@ -1337,13 +1355,19 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     return Err(ambiguous());
                 }
                 if snapshot.value_prefixes.get(&prefix.partition) == Some(&prefix) {
+                    #[cfg(feature = "od7-read-trace")]
+                    stage("value_prefix_certified");
                     return Ok(outcome);
                 }
                 sleep(Duration::from_millis(5)).await;
             }
         })
-        .await
-        .map_err(|_| ambiguous())?
+        .await;
+        #[cfg(feature = "od7-read-trace")]
+        if result.is_err() {
+            stage("value_write_deadline");
+        }
+        result.map_err(|_| ambiguous())?
     }
 
     async fn ready_to_write(
