@@ -1231,10 +1231,14 @@ impl SledRaftLogStore {
     }
 
     fn sync(&self) -> RaftStoreResult<()> {
-        self.db
-            .flush()
-            .map(|_| ())
-            .map_err(|error| RaftStoreError::new(format!("failed to flush sled raft log: {error}")))
+        #[cfg(feature = "od7-read-trace")]
+        let started = crate::od7_read_trace::start();
+        let result = self.db.flush().map(|_| ()).map_err(|error| {
+            RaftStoreError::new(format!("failed to flush sled raft log: {error}"))
+        });
+        #[cfg(feature = "od7-read-trace")]
+        crate::od7_read_trace::record_flush(started);
+        result
     }
 
     fn apply_snapshot_batch(

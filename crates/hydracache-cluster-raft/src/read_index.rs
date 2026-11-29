@@ -16,6 +16,8 @@ use super::{
 const MAX_PENDING_READS: usize = 256;
 const FORWARDED_READ_RETENTION: Duration = Duration::from_secs(1);
 type ReadContext = [u8; 16];
+#[cfg(feature = "od7-read-trace")]
+use super::od7_read_trace as trace;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Authority {
@@ -29,6 +31,10 @@ struct PendingRead {
     authority: Authority,
     index: Option<NonZeroU64>,
     completed: oneshot::Sender<NonZeroU64>,
+    #[cfg(feature = "od7-read-trace")]
+    issued_at: Option<std::time::Instant>,
+    #[cfg(feature = "od7-read-trace")]
+    read_state_at: Option<std::time::Instant>,
 }
 
 #[derive(Default)]
@@ -62,6 +68,8 @@ pub struct RaftReadIndexProof<'a, S: RaftLogStore> {
     runtime: &'a RaftMetadataRuntime<S>,
     authority: Authority,
     index: NonZeroU64,
+    #[cfg(feature = "od7-read-trace")]
+    context: ReadContext,
 }
 
 impl<S: RaftLogStore> RaftMetadataRuntime<S> {
@@ -73,7 +81,11 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
         let mut context = ReadContext::default();
         getrandom::fill(&mut context)
             .map_err(|error| RaftReadIndexError::Runtime(CacheError::Backend(error.to_string())))?;
+        #[cfg(feature = "od7-read-trace")]
+        let lock_started = trace::start();
         let mut state = self.raft.lock().expect("raft metadata state poisoned");
+        #[cfg(feature = "od7-read-trace")]
+        let lock_ns = trace::elapsed_ns(lock_started);
         let authority = state
             .read_authority()
             .ok_or(RaftReadIndexError::Unavailable)?;
@@ -97,10 +109,36 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
                 authority,
                 index: None,
                 completed: sender,
+                #[cfg(feature = "od7-read-trace")]
+                issued_at: trace::start(),
+                #[cfg(feature = "od7-read-trace")]
+                read_state_at: None,
             },
         );
+        #[cfg(feature = "od7-read-trace")]
+        let is_leader = state.raw_node.raft.state == StateRole::Leader;
         state.raw_node.read_index(context.to_vec());
+        #[cfg(feature = "od7-read-trace")]
+        let ready_started = trace::start();
+        #[cfg(feature = "od7-read-trace")]
+        let (flush_before, flush_ns_before) = trace::flush_totals();
         let outbound = state.drain_ready().map_err(RaftReadIndexError::Runtime)?;
+        #[cfg(feature = "od7-read-trace")]
+        {
+            let ready_ns = trace::elapsed_ns(ready_started);
+            let (flushes, flush_ns) = trace::flush_totals();
+            drop(state);
+            trace::record(
+                "begin",
+                Some(context),
+                format_args!(
+                    "{is_leader}\t{lock_ns}\t{ready_ns}\t{}\t{}\t{}",
+                    flushes - flush_before,
+                    flush_ns - flush_ns_before,
+                    outbound.len()
+                ),
+            );
+        }
         Ok((
             RaftReadIndexRequest {
                 runtime: self,
@@ -114,6 +152,12 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
 }
 
 impl<'a, S: RaftLogStore> RaftReadIndexRequest<'a, S> {
+    #[cfg(feature = "od7-read-trace")]
+    #[doc(hidden)]
+    pub fn trace_context(&self) -> ReadContext {
+        self.context
+    }
+
     /// Wait for the safe quorum result and its local applied metadata prefix.
     pub async fn complete(mut self) -> Result<RaftReadIndexProof<'a, S>, RaftReadIndexError> {
         let index = (&mut self.completed)
@@ -123,6 +167,8 @@ impl<'a, S: RaftLogStore> RaftReadIndexRequest<'a, S> {
             runtime: self.runtime,
             authority: self.authority,
             index,
+            #[cfg(feature = "od7-read-trace")]
+            context: self.context,
         })
     }
 }
@@ -139,6 +185,12 @@ impl<S: RaftLogStore> Drop for RaftReadIndexRequest<'_, S> {
 }
 
 impl<S: RaftLogStore> RaftReadIndexProof<'_, S> {
+    #[cfg(feature = "od7-read-trace")]
+    #[doc(hidden)]
+    pub fn trace_context(&self) -> ReadContext {
+        self.context
+    }
+
     /// Check the authority again and consume the proof under the Raft apply lock.
     /// The caller holds the value lane and supplies a short synchronous callback
     /// that does not reenter this runtime.
@@ -146,19 +198,37 @@ impl<S: RaftLogStore> RaftReadIndexProof<'_, S> {
         self,
         action: impl FnOnce(RaftPartitionSnapshot, NonZeroU64) -> T,
     ) -> Result<T, RaftReadIndexError> {
+        #[cfg(feature = "od7-read-trace")]
+        let lock_started = trace::start();
         let state = self
             .runtime
             .raft
             .lock()
             .expect("raft metadata state poisoned");
+        #[cfg(feature = "od7-read-trace")]
+        let lock_ns = trace::elapsed_ns(lock_started);
         if state.read_authority() != Some(self.authority) || state.applied_index < self.index.get()
         {
             return Err(RaftReadIndexError::Unavailable);
         }
+        #[cfg(feature = "od7-read-trace")]
+        let snapshot_started = trace::start();
         let snapshot = state
             .partition_snapshot()
             .ok_or(RaftReadIndexError::Unavailable)?;
-        Ok(action(snapshot, self.index))
+        #[cfg(feature = "od7-read-trace")]
+        let snapshot_ns = trace::elapsed_ns(snapshot_started);
+        let result = action(snapshot, self.index);
+        #[cfg(feature = "od7-read-trace")]
+        {
+            drop(state);
+            trace::record(
+                "apply_lock",
+                Some(self.context),
+                format_args!("{lock_ns}\t{snapshot_ns}"),
+            );
+        }
+        Ok(result)
     }
 }
 
@@ -286,6 +356,15 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
                 NonZeroU64::new(state.index),
             ) {
                 if let Some(pending) = self.reads.pending.get_mut(context) {
+                    #[cfg(feature = "od7-read-trace")]
+                    if pending.index.is_none() {
+                        pending.read_state_at = trace::start();
+                        trace::record(
+                            "read_state",
+                            Some(*context),
+                            format_args!("{}\t{index}", trace::elapsed_ns(pending.issued_at)),
+                        );
+                    }
                     pending.index.get_or_insert(index);
                 }
             }
@@ -315,6 +394,12 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
         for (context, index) in finished {
             if let Some(index) = index {
                 if let Some(pending) = self.reads.pending.remove(&context) {
+                    #[cfg(feature = "od7-read-trace")]
+                    trace::record(
+                        "applied",
+                        Some(context),
+                        format_args!("{}\t{index}", trace::elapsed_ns(pending.read_state_at)),
+                    );
                     let _ = pending.completed.send(index);
                 }
             } else {
@@ -324,7 +409,11 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
     }
 
     fn cancel_read_index(&mut self, context: &ReadContext) {
-        self.reads.pending.remove(context);
+        let _removed = self.reads.pending.remove(context);
+        #[cfg(feature = "od7-read-trace")]
+        if _removed.is_some() {
+            trace::record("cancel", Some(*context), format_args!(""));
+        }
         let reads = &mut self.raw_node.raft.read_only;
         if reads
             .pending_read_index

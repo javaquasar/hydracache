@@ -2123,6 +2123,16 @@ impl RaftMessageSink for HttpRaftMessageSink {
             reservation.finish(delivered);
             return result;
         }
+        #[cfg(feature = "od7-read-trace")]
+        {
+            let observation = hydracache_cluster_raft::od7_read_trace::Outbound::begin(&message);
+            let result = self.send_http(message, false).await;
+            if let Some(observation) = observation {
+                observation.finish(result.is_ok());
+            }
+            result
+        }
+        #[cfg(not(feature = "od7-read-trace"))]
         self.send_http(message, false).await
     }
 }

@@ -11,6 +11,9 @@ keywords.workspace = true
 categories.workspace = true
 description = "Standalone production server daemon for HydraCache."
 
+[features]
+od7-read-trace = ["hydracache-cluster-raft/od7-read-trace"]
+
 [dependencies]
 async-trait.workspace = true
 axum.workspace = true

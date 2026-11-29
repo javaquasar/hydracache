@@ -406,6 +406,12 @@ impl ClientPlaneAlpha for Hc2ClientPlaneService {
             let guard = ConnectionGuard::new(Arc::clone(&service.accounting));
             if let Err(status) = serve_connection(&service, &peer_id, &mut inbound, &outbound).await
             {
+                #[cfg(feature = "od7-read-trace")]
+                hydracache_cluster_raft::od7_read_trace::record(
+                    "stream_error",
+                    None,
+                    format_args!("{:?}\t{:?}", status.code(), status.message()),
+                );
                 let _ = outbound.send(Err(status)).await;
             }
             drop(guard);

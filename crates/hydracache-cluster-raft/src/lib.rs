@@ -99,6 +99,9 @@ use hydracache::{
     RaftMetadataSnapshot,
 };
 mod log_store;
+#[cfg(feature = "od7-read-trace")]
+#[doc(hidden)]
+pub mod od7_read_trace;
 mod primary_rebalance;
 mod read_index;
 
@@ -1350,11 +1353,43 @@ where
             )));
         }
         validate_inbound_metadata_snapshot(self.cluster.name(), &message)?;
+        #[cfg(feature = "od7-read-trace")]
+        let read_message =
+            od7_read_trace::start().and_then(|_| od7_read_trace::Message::read(&message));
+        #[cfg(feature = "od7-read-trace")]
+        let lock_started = read_message.and_then(|_| od7_read_trace::start());
         let mut state = self.raft.lock().expect("raft metadata state poisoned");
-        if !state.step_with_read_index_validation(message)? {
-            return Ok(Vec::new());
+        #[cfg(feature = "od7-read-trace")]
+        let lock_ns = od7_read_trace::elapsed_ns(lock_started);
+        #[cfg(feature = "od7-read-trace")]
+        let flush_before = od7_read_trace::flush_totals();
+        #[cfg(feature = "od7-read-trace")]
+        let step_started = read_message.and_then(|_| od7_read_trace::start());
+        let accepted = state.step_with_read_index_validation(message)?;
+        #[cfg(feature = "od7-read-trace")]
+        let step_ns = od7_read_trace::elapsed_ns(step_started);
+        #[cfg(feature = "od7-read-trace")]
+        let ready_started = read_message.and_then(|_| od7_read_trace::start());
+        let result = if accepted {
+            state.drain_ready()
+        } else {
+            Ok(Vec::new())
+        };
+        #[cfg(feature = "od7-read-trace")]
+        if let Some(message) = read_message {
+            let ready_ns = od7_read_trace::elapsed_ns(ready_started);
+            let (flushes, flush_ns) = od7_read_trace::flush_totals();
+            drop(state);
+            message.record(
+                "step",
+                format_args!(
+                    "{accepted}\t{lock_ns}\t{step_ns}\t{ready_ns}\t{}\t{}",
+                    flushes - flush_before.0,
+                    flush_ns - flush_before.1
+                ),
+            );
         }
-        state.drain_ready()
+        result
     }
 
     /// Drain any pending raft ready state and return outbound peer messages.

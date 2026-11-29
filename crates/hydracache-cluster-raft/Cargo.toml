@@ -13,6 +13,7 @@ default = ["durable-log"]
 durable-log = []
 sled-log-store = ["dep:sled"]
 test-failpoints = ["dep:fail", "fail/failpoints"]
+od7-read-trace = []
 
 [dependencies]
 async-trait.workspace = true

@@ -69,6 +69,7 @@ struct Sample {
 struct Cell {
     payload_bytes: usize,
     concurrency: usize,
+    started_unix_ns: u64,
     elapsed_ns: u64,
     leaders_before: Vec<Option<Leader>>,
     leaders_after: Vec<Option<Leader>>,
@@ -134,6 +135,10 @@ pub(super) async fn run(dir: &Path) {
                 clients.push(connect_w10i(adapter, "w10i").await);
             }
             let clients = Arc::new(clients);
+            let started_unix_ns = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as u64;
             let started = Instant::now();
             let mut workers = JoinSet::new();
             for worker in 0..concurrency {
@@ -198,6 +203,7 @@ pub(super) async fn run(dir: &Path) {
             cells.push(Cell {
                 payload_bytes,
                 concurrency,
+                started_unix_ns,
                 elapsed_ns,
                 leaders_before: before,
                 leaders_after: after,
@@ -206,7 +212,7 @@ pub(super) async fn run(dir: &Path) {
         }
     }
     let run = Run {
-        format_version: 1,
+        format_version: 2,
         seed: SEED,
         members: cluster.spec.names.clone(),
         owner_scope: scope,
