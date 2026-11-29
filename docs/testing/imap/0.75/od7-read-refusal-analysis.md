@@ -709,3 +709,111 @@ The final report is in
 `46db32af2c65d888c9267c442d40e34ee4141f874ecff6dc0ee48c37750468bd`.
 The workspace was restored after the temporary transport and bulk trials.
 The production branch includes the bounded reply worker and TCP_NODELAY.
+
+## 11. Follower ReadIndex HTTP exchange trials
+
+The clean `e38ced8f6` controller ran three local WSL daemons with TLS,
+persistent ext4, an agreed Raft roster and 1,500 GETs per cell. At C1,
+the 128 B HC/2 p99 was 1.455 ms through the pinned leader and 1.935 ms
+through the pinned follower. The follower's standalone reverse ReadIndex
+message reached the peer step at 0.679 ms p99. All 24,000 GETs across
+the two pinned controls completed.
+
+The first prototype attached the actual `MsgReadIndexResp` to the original
+forwarding HTTP response. A bounded waiter was keyed by source Raft ID and
+the full ReadIndex context. Unmatched replies went to the existing daemon
+worker. The follower checked the HTTP acknowledgement route, peer and
+payload length and the reply envelope and exact context before stepping
+it through ordinary Raft validation. Unit tests covered sibling isolation,
+cancellation fallback and mismatched acknowledgements. Two paired follower
+trials used the same binary and 1,500 GETs per cell. A rotating-owner trial
+also completed without refusals.
+
+| Follower C1 measure | Control range | Inline range |
+| --- | ---: | ---: |
+| 128 B client p99 | 1.953–2.056 ms | 2.033–2.046 ms |
+| 128 B client p50 | 0.880–0.885 ms | 1.168–1.172 ms |
+| 128 B throughput | 1012–1017 GET/s | 819–821 GET/s |
+| 4096 B client p99 | 1.676–1.854 ms | 1.984–2.794 ms |
+
+The first complete 128 B trace showed the reverse segment fall from
+0.728 to 0.380 ms p99. On the same cell, the median from heartbeat send
+to peer step rose from 78 to 492 µs. The client saw a longer quorum wait
+and lower throughput. The first implementation retired its heartbeat
+fanout as soon as the inline response was available. The paired result
+does not support promoting that lifecycle. The next variants keep
+context-bearing heartbeat work alive in the bounded transport worker
+and measure ordinary and inline replies under that same ownership model.
+
+### Independent quorum traffic
+
+The second comparison ran two repeats of each variant on the same
+TLS follower workload, 1,500 samples per cell. All 96,000 calls completed.
+P99 figures below are ranges over the two repeats. The pinned follower
+and both payloads were evaluated in each cell.
+
+| Variant | 128 B C1 p99 | 128 B C1 GET/s | 4096 B C1 p99 | 4096 B C4 p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Existing HTTP path | 1.789–1.871 ms | 1066–1100 | 1.688–2.060 ms | 8.173–11.829 ms |
+| Independent heartbeat and acknowledgement | 1.237–1.313 ms | 1299–1344 | 1.537–1.788 ms | 3.881–4.256 ms |
+| Independent work plus inline reply | 1.237–1.500 ms | 1124–1414 | 1.301–1.543 ms | 7.038–11.124 ms |
+| Read the full bounded HTTP acknowledgement | 1.743–1.879 ms | 1095–1097 | 1.781–1.832 ms | 5.933–11.035 ms |
+
+With independent delivery in the first repeat, the 128 B C1 p99 from
+heartbeat acknowledgement send to the leader step fell from 0.661 to
+0.221 ms. The forwarded ReadIndex send-to-step p99 fell from 0.620 to
+0.204 ms. The 128 B C4 p99 remained variable across runs. Inline delivery
+with stable heartbeat ownership recovered the performance lost in the
+first prototype, with mixed incremental gains on top of independent
+delivery. Reading the full HTTP body also gave mixed results.
+
+The production change uses the existing bounded worker for heartbeat and
+heartbeat acknowledgement messages carrying the same exact context as the
+inbound ReadIndex message or heartbeat. It acquires a single batch permit
+before stepping Raft. The HTTP acknowledgement can then complete once the
+worker owns the output. The existing Raft wire messages, quorum rules and
+per-invocation proof checks apply. Other outbound traffic, including
+snapshots and ordinary heartbeats, follows the existing direct send path.
+
+The WSL evidence is in `~/od7-smoke/target/od7-inline-reply`. SHA-256 for
+`http-exchange-probe.patch` is
+`7bc2d05c49273b31558d5982c7d44bb6b521a111deff920713bfcfcecf94e1a7`, and for
+`independent-quorum-probe.patch` it is
+`23bc136895d35416e2efd819e140e52064d98561c7817919a8025103d4c9a56a`.
+
+### Clean production confirmation
+
+Commit `58ce92f54f7d3519ff42b679fc0ff7531a9a5973` passed the deterministic
+handoff regression. The test fails on the baseline because the leader
+waits for the send before acknowledging the forwarded request. The fixed
+test verifies admission before the state step, queues both heartbeat legs,
+delivers the original proof and keeps non-contextual heartbeat handling
+available with a full read queue. The earlier cancellation and late-reply
+regressions passed again. The 63 grid host tests, 10 Raft ReadIndex tests,
+four server barrier tests, all-target Cargo check and all-feature Clippy
+passed. Separate-process W10c, owner isolation and W10e passed on the
+clean commit. Isolation and stale-owner checks kept zero backing lookups.
+
+Four real-daemon probes completed 48,000 GETs with zero refusals. Each
+probe used 1,500 calls per cell.
+
+| Owner selection | 128 B C1 p99 | 128 B C4 p99 | 4096 B C1 p99 |
+| --- | ---: | ---: | ---: |
+| Pinned leader with tracing | 1.058 ms | 2.787 ms | 1.038 ms |
+| Pinned follower with tracing | 1.274 ms | 3.652 ms | 1.435 ms |
+| Rotating with tracing | 1.249 ms | 3.031 ms | 1.422 ms |
+| Rotating without tracing | 1.085 ms | 3.591 ms | 1.344 ms |
+
+For the clean production follower's 128 B C1 cell, ReadIndex quorum
+wait was 0.917 ms p99. The forwarded request and returned reply
+send-to-step p99s were 0.199 and 0.279 ms. The untraced rotating workload
+still reached 40.775 ms p99 at C8 for 128 B in this run. The improvement
+is established for the local follower workload. OD-7 qualification
+remains open and requires its admitted RTT profiles and sample counts.
+
+The retained artifacts are in `~/od7-smoke/target/od7-inline-reply`.
+SHA-256 for `production-follower/reads.json` is
+`d4173f99651f3d6bcec2d18e00e4af5b495d4f09eb56555031c9b4f0b38ccd24`.
+For `production-untraced/reads.json` it is
+`a06d469f5539b179b7e76999adcdc783a6dc5a4b84a08a9b098955dc9c5c6218`.
+The temporary inline and full-body variants were removed from the clone.
