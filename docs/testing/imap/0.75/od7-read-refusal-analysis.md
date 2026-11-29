@@ -817,3 +817,134 @@ SHA-256 for `production-follower/reads.json` is
 For `production-untraced/reads.json` it is
 `a06d469f5539b179b7e76999adcdc783a6dc5a4b84a08a9b098955dc9c5c6218`.
 The temporary inline and full-body variants were removed from the clone.
+
+## 12. HC/2 stream comparison, bulk replay and OD-7 owner-read preflight
+
+### Shared in-flight limit across HC/2 streams
+
+The local WSL experiment pinned the same follower-owned 128 B key and ran
+one or four authenticated HC/2 streams at 750 and 1,200 GET/s. Both stream
+counts shared an in-flight limit of eight. Each cell issued 2,000 requests
+per repeat, with the stream order reversed for the second repeat. The fixed
+rates approximate 50% and 80% of the previous 1,500 GET/s reference. The OD-7
+load points below use fresh saturation measurements for each RTT.
+
+Commit `a063c6a269679e6b6e5095c6fa9b0945f81ac1bf` added opt-in SDK and daemon
+timestamps. Commit `0fa6f8f8d1c6e83907da623034874dc0057b1b3e` added the
+server-side tonic response poll marker. Both passes matched every traced call
+by connection generation and correlation ID. All 32,000 calls were confirmed
+without retry. Cross-process analysis found no negative intervals. The ranges
+below are the p99 values of the two repeats from the second pass. SDK latency
+starts at invocation and excludes load-generator wake and permit wait.
+
+| Offered GET/s | Streams | SDK invocation p99 | SDK request poll to daemon dispatch p99 | Daemon response poll to SDK decode p99 |
+| ---: | ---: | ---: | ---: | ---: |
+| 750 | 1 | 3.638–3.771 ms | 1.221–1.285 ms | 1.901–1.911 ms |
+| 750 | 4 | 1.902–2.181 ms | 0.287–0.288 ms | 0.279–0.315 ms |
+| 1,200 | 1 | 4.427–7.195 ms | 2.998–6.038 ms | 1.268–1.284 ms |
+| 1,200 | 4 | 4.780–5.051 ms | 0.260–0.616 ms | 3.960–3.963 ms |
+
+At 1,200 GET/s the overlap with the previous invocation on the same stream
+was 2.983–6.020 ms p99 for one stream. It accounted for nearly all of the
+dispatch gap. The server awaits each dispatch before reading the next
+invocation on that stream. The client submission queue stayed below 0.072 ms
+p99. Four streams reduced the dispatch gap but gave mixed SDK p99 results
+at the higher rate. With four streams at that rate, the daemon's response
+queue to tonic poll was 0.122–0.215 ms p99. In the slowest 1% of the SDK
+calls, the median time from that poll to SDK decode was 2.666–4.123 ms and
+the median ReadIndex quorum wait was 0.581–1.125 ms. This locates the remaining
+tail downstream of the server application queue. The separate contributions of HTTP/2, TLS, and task scheduling remain open.
+
+SHA-256 for `paced-split/paced.json` is
+`a46cdffde63366deb12e285d22ef5d9c5863222630d465461229422dc7af8e6d`.
+SHA-256 for `client-split.tsv` is
+`38f7277596fb42cc46a3eba96284c6b4ca0ed3e42ff5dc53cd91bf11f6b220d7`.
+
+### Bulk apply, acknowledgement and prefix publication
+
+The separate-process regression in `0fa6f8f8d1c6e83907da623034874dc0057b1b3e`
+drops the owner's acknowledgement after the backup has returned a typed
+apply success for the specified partition and version. For partition 108 in
+epoch 3 the owner flushed version 2 locally and the backup applied it. The
+owner recorded an ambiguous backup outcome and stopped before proposing a Raft prefix. The
+bulk receipt returned `OutcomeUnknown` with `ReconnectIdempotent` for the
+mutation. The sibling read succeeded and a subsequent certified GET still
+returned the value at version 1.
+
+After the fault was cleared, the same-ID retry kept version 2, confirmed the
+backup and certified the prefix once. A third invocation with the same ID
+returned the same receipt. The final GET returned the new value. The trace
+allows repeated physical flushes of version 2 and shows one logical version
+and one certification. This proves the ambiguous-acknowledgement mechanism
+can produce the observed receipt and is recoverable. The exact cause of the
+historical partition 59 failure remains unobserved.
+
+The 64 grid tests, ten HC/2 tests, the new real-daemon regression and the
+W10g bulk/listener regression passed. All-target Cargo check and strict
+all-feature Clippy passed for the changed packages.
+
+### Same-host RTT qualification
+
+The network hook ran in a fresh WSL user and network namespace with loopback
+enabled. It delayed the member transport ports while the HC/2 ports retained
+their original configuration. The journals were on ext4. The separate
+10,000-sample hook preflights observed idle RTT p50/p99 of 330/594,
+699/1,156 and 1,606/2,309 us for configured RTT 200, 500 and 1,000 us.
+A namespace test also verified that the host loopback qdisc was unchanged.
+
+On `480847683f6efb2afd345a79266ab9935bbbb1c7`, the first 200 us owner-read
+run reached the existing 1,024 in-flight limit. The harness panicked before
+saving its completed cells. The 500 and 1,000 us runs finished and already
+showed owner-read misses. The 128 B one-in-flight p99 values were 5.928 and
+4.595 ms against calculated limits of 3.068 and 4.340 ms. Both paced cells
+missed at each RTT.
+
+Commit `91a84adfb8b575009fe1d6dae285eed13a2442ac` records the failed load point and
+any service refusal. On overload the harness drains issued work and records
+issued and completed request counts. The same shared measurement path now saves completed cells
+to `run.json` and causes the runner to reject the failed profile. Paused-time
+tests cover reaching the cap, completing every scheduled sample and preserving
+service errors both with and without overload.
+
+The repeated slice uses the same measurement group as the full runner.
+For each configured RTT it measures 10,000 idle transport samples, searches
+for saturation anew and requests 10,000 owner GETs at each of the three
+load points. The formula for these read cells uses the measured idle RTT
+p99 and gives a zero fsync contribution. The D1 `client-surface` tool measures
+the local static-dispatch path on the same WSL host with one million warm-up
+and sixteen million measured 128 B GETs at concurrency 1. Its receipt is
+marked `local-quick`. The input is a diagnostic same-host floor and the
+paired D1 admission is a separate requirement. An ignored copy of the
+tool retained the profiler source and used the workspace's cached
+non-serialization histogram dependency for the offline build.
+
+The repeated `od7_member_read_preflight` used the default release build,
+seed 75007 and the checked-in netem hook. All nine cells completed 10,000
+requests each without a refusal. The local diagnostic p99 was 1 us. The
+table compares each cell to `local_p99 + 2 × idle_rtt_p99 + 300 us`.
+
+| Configured RTT | Measured idle RTT p99 | Saturation | Read limit | One in flight | util_50 | util_80 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 200 us | 0.667 ms | 2,128 GET/s | 1.635 ms | 1.722 ms | 4.892 ms | 35.783 ms |
+| 500 us | 1.168 ms | 1,498 GET/s | 2.637 ms | 2.854 ms | 6.477 ms | 4.688 ms |
+| 1,000 us | 2.260 ms | 1,083 GET/s | 4.822 ms | 4.243 ms | 7.827 ms | 5.690 ms |
+
+Eight cells exceeded the calculated limit. The one-in-flight cell at 1,000
+us met the formula and exceeded the separate 2 ms reference ceiling. The
+paced p99 includes delay from the scheduled send time. The different tails
+across repeats warrant a stage-correlated capture in a paced RTT run before
+assigning the residual delay to HTTP/2, TLS, or scheduler behavior.
+
+The required owner-read group blocks the attempted qualification. The work
+stopped at this prerequisite and OD-7 remains open. A complete single-host
+report requires the remaining operations, endpoint and payload combinations,
+RTT under write load, the journal fsync probe and the paired same-host D1
+baseline.
+
+The retained evidence is in
+`~/od7-smoke/target/od7-stream-bulk-qualification`. In `final-read-slice`,
+`read-preflight-evaluation.json` includes the rates, sample counts, exact
+formula deltas and SHA-256 of each input. Its SHA-256 is
+`f94d53cf566a63ca64451af9350af2b13dc33dae6974c1a58b2d139c8bc4a664`.
+The SHA-256 of the local D1 diagnostic receipt `local-read-floor.json` is
+`db5c0842927b1cdfb743622d7209452037c360d7eb35832573c98e049a40c701`.
