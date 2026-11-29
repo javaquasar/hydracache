@@ -71,8 +71,8 @@ const FORWARDED_APPLY_TIMEOUT_MARKER: &str = "was forwarded but not applied loca
 const ELECTION_IN_PROGRESS_MARKER: &str = "no raft leader; retry metadata proposal after election";
 const RAFT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 const RAFT_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
-const RAFT_READ_REPLY_QUEUE_BATCHES: usize = 64;
-const RAFT_READ_REPLY_CONCURRENT_BATCHES: usize = 16;
+const RAFT_READ_TRANSPORT_QUEUE_BATCHES: usize = 64;
+const RAFT_READ_TRANSPORT_CONCURRENT_BATCHES: usize = 16;
 const SNAPSHOT_AUTHORITY_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const TEST_RAFT_SNAPSHOT_HANDLER_DELAY_MS_ENV: &str =
     "HYDRACACHE_TEST_RAFT_SNAPSHOT_HANDLER_DELAY_MS";
@@ -91,7 +91,7 @@ type NetworkedRaftRuntime = RaftMetadataRuntime<SledRaftLogStore>;
 type SharedRaftPeers = Arc<RwLock<BTreeMap<u64, RaftPeer>>>;
 type SharedRaftVoterSet = Arc<RwLock<BTreeSet<u64>>>;
 type OwnerService = Arc<OnceLock<Arc<RoutedValueBackend<SledRaftLogStore>>>>;
-type ReadReplySender = mpsc::Sender<Vec<RaftWireMessage>>;
+type ReadTransportSender = mpsc::Sender<Vec<RaftWireMessage>>;
 
 pub(crate) struct MemberServices {
     pub cache: HydraCache,
@@ -267,7 +267,7 @@ async fn networked_member_stack(config: &ServerConfig) -> CacheResult<NetworkedM
     let draining = Arc::new(AtomicBool::new(false));
     let drain_remove_proposed = Arc::new(AtomicBool::new(false));
     let (shutdown, _) = watch::channel(false);
-    let (read_replies, read_reply_worker) = spawn_read_reply_worker(
+    let (read_transport, read_transport_worker) = spawn_read_transport_worker(
         message_sink.clone(),
         drive_diagnostics.clone(),
         shutdown.subscribe(),
@@ -300,7 +300,7 @@ async fn networked_member_stack(config: &ServerConfig) -> CacheResult<NetworkedM
         ClusterTransportHandles {
             raft: raft.clone(),
             message_sink: message_sink.clone(),
-            read_replies,
+            read_transport,
             raft_peers: raft_peers.clone(),
             drive_diagnostics: drive_diagnostics.clone(),
             value_replica: value_replica.clone(),
@@ -365,7 +365,7 @@ async fn networked_member_stack(config: &ServerConfig) -> CacheResult<NetworkedM
         raft_compaction_enabled: config.raft_compaction_enabled,
         management_transport,
         shutdown,
-        read_reply_worker,
+        read_transport_worker,
     })
 }
 
@@ -493,7 +493,7 @@ fn start_inprocess_member_cache(
 struct ClusterTransportHandles {
     raft: Arc<NetworkedRaftRuntime>,
     message_sink: Arc<dyn RaftMessageSink>,
-    read_replies: ReadReplySender,
+    read_transport: ReadTransportSender,
     raft_peers: SharedRaftPeers,
     drive_diagnostics: Arc<GridDriveDiagnostics>,
     value_replica: Arc<OnceLock<Arc<ValueReplica>>>,
@@ -597,7 +597,7 @@ async fn spawn_cluster_transport(
             raft_node_id: raft_node_id(&node_id),
             raft: handles.raft,
             message_sink: handles.message_sink,
-            read_replies: handles.read_replies,
+            read_transport: handles.read_transport,
             raft_peers: handles.raft_peers,
             drive_diagnostics: handles.drive_diagnostics,
             value_replica: handles.value_replica,
@@ -1172,12 +1172,12 @@ pub(crate) async fn send_raft_messages_with_diagnostics(
     Ok(())
 }
 
-struct ReadReplyWorker {
+struct ReadTransportWorker {
     task: tokio::task::JoinHandle<()>,
     drained: std::sync::mpsc::Receiver<()>,
 }
 
-impl ReadReplyWorker {
+impl ReadTransportWorker {
     fn finish(&self, timeout: Duration, diagnostics: &GridDriveDiagnostics) {
         use std::sync::mpsc::RecvTimeoutError;
         // The grid runtime may be shutting down. Bound the wait with a
@@ -1192,12 +1192,12 @@ impl ReadReplyWorker {
     }
 }
 
-fn spawn_read_reply_worker(
+fn spawn_read_transport_worker(
     message_sink: Arc<dyn RaftMessageSink>,
     diagnostics: Arc<GridDriveDiagnostics>,
     mut shutdown: watch::Receiver<bool>,
-) -> (ReadReplySender, ReadReplyWorker) {
-    let (sender, mut queued) = mpsc::channel(RAFT_READ_REPLY_QUEUE_BATCHES);
+) -> (ReadTransportSender, ReadTransportWorker) {
+    let (sender, mut queued) = mpsc::channel(RAFT_READ_TRANSPORT_QUEUE_BATCHES);
     let (completed, drained) = std::sync::mpsc::sync_channel(1);
     let task = tokio::spawn(async move {
         let mut sends = tokio::task::JoinSet::new();
@@ -1214,7 +1214,7 @@ fn spawn_read_reply_worker(
                         diagnostics.record_send_failure(format!("Raft ReadIndex delivery task failed: {error}"));
                     }
                 }
-                batch = queued.recv(), if sends.len() < RAFT_READ_REPLY_CONCURRENT_BATCHES => {
+                batch = queued.recv(), if sends.len() < RAFT_READ_TRANSPORT_CONCURRENT_BATCHES => {
                     let Some(batch) = batch else { break };
                     let sink = message_sink.clone();
                     let diagnostics = diagnostics.clone();
@@ -1233,7 +1233,7 @@ fn spawn_read_reply_worker(
         }
         let _ = completed.send(());
     });
-    (sender, ReadReplyWorker { task, drained })
+    (sender, ReadTransportWorker { task, drained })
 }
 
 fn raft_batch_contains_valid_snapshot(messages: &[RaftWireMessage]) -> bool {
@@ -2677,7 +2677,7 @@ struct NetworkedMemberStack {
     raft_compaction_enabled: bool,
     management_transport: Arc<dyn ManagementPeerTransport>,
     shutdown: watch::Sender<bool>,
-    read_reply_worker: ReadReplyWorker,
+    read_transport_worker: ReadTransportWorker,
 }
 
 struct NetworkedGridHandle {
@@ -2698,7 +2698,7 @@ struct NetworkedGridHandle {
     raft_compaction_enabled: bool,
     management_transport: Arc<dyn ManagementPeerTransport>,
     shutdown: watch::Sender<bool>,
-    read_reply_worker: Mutex<ReadReplyWorker>,
+    read_transport_worker: Mutex<ReadTransportWorker>,
     _runtime: Option<DedicatedGridRuntime>,
 }
 
@@ -3266,7 +3266,7 @@ impl NetworkedGridHandle {
             raft_compaction_enabled: stack.raft_compaction_enabled,
             management_transport: stack.management_transport,
             shutdown: stack.shutdown,
-            read_reply_worker: Mutex::new(stack.read_reply_worker),
+            read_transport_worker: Mutex::new(stack.read_transport_worker),
             _runtime: runtime,
         }
     }
@@ -3346,7 +3346,7 @@ impl Drop for DedicatedGridRuntime {
 impl Drop for NetworkedGridHandle {
     fn drop(&mut self) {
         let _ = self.shutdown.send(true);
-        self.read_reply_worker
+        self.read_transport_worker
             .get_mut()
             .expect("read reply worker lock not used until shutdown")
             .finish(GRID_RUNTIME_SHUTDOWN_TIMEOUT, &self.drive_diagnostics);
@@ -3929,7 +3929,7 @@ struct RaftClusterMessageHandler {
     raft_node_id: u64,
     raft: Arc<NetworkedRaftRuntime>,
     message_sink: Arc<dyn RaftMessageSink>,
-    read_replies: ReadReplySender,
+    read_transport: ReadTransportSender,
     raft_peers: SharedRaftPeers,
     drive_diagnostics: Arc<GridDriveDiagnostics>,
     test_snapshot_handler_delay: Option<Duration>,
@@ -4056,11 +4056,11 @@ impl ClusterMessageHandler for RaftClusterMessageHandler {
                 tokio::time::sleep(delay).await;
             }
         }
-        let outbound = self.raft.step_with_read_reply_delivery(
+        let outbound = self.raft.step_with_read_transport_delivery(
             wire_message,
             || {
-                self.read_replies.try_reserve().map_err(|error| {
-                    let reason = format!("Raft ReadIndex reply queue cannot admit a batch: {error}");
+                self.read_transport.try_reserve().map_err(|error| {
+                    let reason = format!("Raft ReadIndex transport queue cannot admit a batch: {error}");
                     self.drive_diagnostics.record_send_failure(reason.clone());
                     CacheError::Backend(reason)
                 })
@@ -5374,9 +5374,9 @@ mod tests {
         });
         let mut handler = fixture.leader_handler(sink.clone());
         let (shutdown, stop) = watch::channel(false);
-        let (read_replies, worker) =
-            spawn_read_reply_worker(sink.clone(), handler.drive_diagnostics.clone(), stop);
-        handler.read_replies = read_replies;
+        let (read_transport, worker) =
+            spawn_read_transport_worker(sink.clone(), handler.drive_diagnostics.clone(), stop);
+        handler.read_transport = read_transport;
         let parent = tokio::spawn({
             let handler = handler.clone();
             async move { handler.handle(ClusterRoute::RaftAppend, ack).await }
@@ -5421,7 +5421,7 @@ mod tests {
         let ack = fixture.acknowledge_latest_read(messages);
         let mut handler = fixture.leader_handler(Arc::new(InMemoryRaftMessageSink::default()));
         let (queue, mut queued) = mpsc::channel(1);
-        handler.read_replies = queue.clone();
+        handler.read_transport = queue.clone();
         let occupied = queue.try_reserve().unwrap();
         let error = handler
             .handle(ClusterRoute::RaftAppend, ack.clone())
@@ -5466,7 +5466,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_reply_worker_closes_admission_and_drains_an_existing_reservation() {
+    async fn read_transport_worker_closes_admission_and_drains_an_existing_reservation() {
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let sink = Arc::new(BlockingRaftMessageSink {
@@ -5475,7 +5475,7 @@ mod tests {
         });
         let (shutdown, stop) = watch::channel(false);
         let (queue, worker) =
-            spawn_read_reply_worker(sink, Arc::new(GridDriveDiagnostics::default()), stop);
+            spawn_read_transport_worker(sink, Arc::new(GridDriveDiagnostics::default()), stop);
         let reservation = queue.try_reserve().unwrap();
         shutdown.send(true).unwrap();
         queue.closed().await;
@@ -5509,7 +5509,7 @@ mod tests {
         let diagnostics = Arc::new(GridDriveDiagnostics::default());
         let (shutdown, stop) = watch::channel(false);
         let sink = Arc::new(InMemoryRaftMessageSink::default());
-        let (queue, mut worker) = spawn_read_reply_worker(
+        let (queue, mut worker) = spawn_read_transport_worker(
             sink.clone(),
             diagnostics.clone(),
             stop,
@@ -5524,7 +5524,7 @@ mod tests {
             .contains("shutdown drain timed out"));
 
         let (_, mut worker) =
-            spawn_read_reply_worker(sink, diagnostics.clone(), shutdown.subscribe());
+            spawn_read_transport_worker(sink, diagnostics.clone(), shutdown.subscribe());
         worker.task.abort();
         assert!((&mut worker.task).await.unwrap_err().is_cancelled());
         worker.finish(Duration::ZERO, &diagnostics);
@@ -5533,6 +5533,114 @@ mod tests {
             .last_error
             .unwrap()
             .contains("worker stopped before draining"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn read_control_http_ack_finishes_after_handoff_before_peer_delivery() {
+        use raft::eraftpb::MessageType;
+
+        let fixture = CoalescedReadFixture::new();
+        let owner = &fixture.nodes[&2];
+        let (pending, outbound) = owner.begin_read_index().unwrap();
+        let [forwarded]: [RaftWireMessage; 1] = outbound.try_into().unwrap();
+        let request =
+            ClusterOpaqueMessage::new("follower-2", "local", forwarded.term, &forwarded.payload);
+        let mut leader = fixture.leader_handler(Arc::new(FailingRaftMessageSink));
+        let (leader_queue, mut queued_at_leader) = mpsc::channel(1);
+        leader.read_transport = leader_queue.clone();
+
+        let full = leader_queue.try_reserve().unwrap();
+        let refused = leader
+            .handle(ClusterRoute::RaftAppend, request.clone())
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("cannot admit a batch"));
+        drop(full);
+
+        let accepted = leader.handle(ClusterRoute::RaftAppend, request).await;
+        assert!(
+            accepted.is_ok(),
+            "forwarded read must ack without waiting for heartbeat delivery"
+        );
+        let heartbeats = queued_at_leader.try_recv().unwrap();
+        assert_eq!(heartbeats.len(), 2);
+        assert!(heartbeats.iter().all(|message| {
+            message.decode().unwrap().get_msg_type() == MessageType::MsgHeartbeat
+        }));
+        let heartbeat = heartbeats
+            .into_iter()
+            .find(|message| message.to == 2)
+            .unwrap();
+        let mut ordinary_heartbeat = heartbeat.decode().unwrap();
+        ordinary_heartbeat.context.clear();
+        let ordinary_heartbeat = RaftWireMessage::encode(&ordinary_heartbeat).unwrap();
+
+        let mut follower = test_raft_handler(BTreeMap::from([(
+            1,
+            RaftPeer {
+                node_id: ClusterNodeId::from("leader"),
+                endpoint: String::new(),
+            },
+        )]));
+        follower.raft_node_id = 2;
+        follower.raft = Arc::clone(owner);
+        follower.message_sink = Arc::new(FailingRaftMessageSink);
+        let (follower_queue, mut queued_at_follower) = mpsc::channel(1);
+        follower.read_transport = follower_queue.clone();
+
+        let accepted = follower
+            .handle(
+                ClusterRoute::RaftAppend,
+                ClusterOpaqueMessage::new("leader", "local", heartbeat.term, heartbeat.payload),
+            )
+            .await
+            .unwrap();
+        assert!(accepted.application.is_none());
+        let [heartbeat_ack]: [RaftWireMessage; 1] =
+            queued_at_follower.try_recv().unwrap().try_into().unwrap();
+        assert_eq!(
+            heartbeat_ack.decode().unwrap().get_msg_type(),
+            MessageType::MsgHeartbeatResponse,
+        );
+        leader
+            .handle(
+                ClusterRoute::RaftAppend,
+                ClusterOpaqueMessage::new(
+                    "follower-2",
+                    "local",
+                    heartbeat_ack.term,
+                    heartbeat_ack.payload,
+                ),
+            )
+            .await
+            .unwrap();
+        let [reply]: [RaftWireMessage; 1] = queued_at_leader.try_recv().unwrap().try_into().unwrap();
+        assert!(owner.step(reply).unwrap().is_empty());
+        tokio::time::timeout(Duration::from_millis(100), pending.complete())
+            .await
+            .unwrap()
+            .unwrap()
+            .with_snapshot(|snapshot, index| assert!(snapshot.applied_index >= index.get()))
+            .unwrap();
+
+        let sink = Arc::new(InMemoryRaftMessageSink::default());
+        follower.message_sink = sink.clone();
+        let full = follower_queue.try_reserve().unwrap();
+        follower
+            .handle(
+                ClusterRoute::RaftAppend,
+                ClusterOpaqueMessage::new(
+                    "leader",
+                    "local",
+                    ordinary_heartbeat.term,
+                    ordinary_heartbeat.payload,
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sink.messages().len(), 1);
+        assert!(queued_at_follower.try_recv().is_err());
+        drop(full);
     }
 
     fn test_snapshot_wire_message(to: u64) -> RaftWireMessage {
@@ -5553,7 +5661,7 @@ mod tests {
             node_id,
             raft: test_raft_runtime(),
             message_sink: Arc::new(InMemoryRaftMessageSink::default()),
-            read_replies: mpsc::channel(1).0,
+            read_transport: mpsc::channel(1).0,
             raft_peers: Arc::new(RwLock::new(peers)),
             drive_diagnostics: Arc::new(GridDriveDiagnostics::default()),
             test_snapshot_handler_delay: None,

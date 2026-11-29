@@ -561,6 +561,21 @@ impl RaftWireMessage {
     }
 }
 
+fn outbound_read_control(message: &RaftMessage) -> Option<(MessageType, [u8; 16])> {
+    let (outbound, context) = match message.get_msg_type() {
+        MessageType::MsgReadIndex => (
+            MessageType::MsgHeartbeat,
+            message.entries.first()?.data.as_slice(),
+        ),
+        MessageType::MsgHeartbeat => (
+            MessageType::MsgHeartbeatResponse,
+            message.context.as_slice(),
+        ),
+        _ => return None,
+    };
+    Some((outbound, context.try_into().ok()?))
+}
+
 fn validate_wire_header(field: &str, envelope: u64, protobuf: u64) -> CacheResult<()> {
     if envelope == protobuf {
         return Ok(());
@@ -1348,13 +1363,12 @@ where
         self.step_inbound(message, |_, _| Ok(()), |state, ()| state.drain_ready())
     }
 
-    /// Step an inbound network message with independent delivery of any ReadIndex replies.
+    /// Step an inbound message and hand off its ReadIndex traffic to the transport.
     ///
-    /// A synchronous reservation is acquired before Raft can release pending contexts.
-    /// Dispatch must transfer ownership synchronously using that reservation. It must not
-    /// call back into this runtime. All ordinary outbound traffic is returned to the caller.
+    /// Reserve capacity before stepping Raft. Dispatch must take ownership synchronously
+    /// without calling back into this runtime. Ordinary traffic is returned to the caller.
     #[doc(hidden)]
-    pub fn step_with_read_reply_delivery<P>(
+    pub fn step_with_read_transport_delivery<P>(
         &self,
         message: RaftWireMessage,
         reserve: impl FnOnce() -> CacheResult<P>,
@@ -1363,33 +1377,40 @@ where
         self.step_inbound(
             message,
             |state, message| {
-                // A heartbeat acknowledgement or an applied configuration change can
-                // retire several pending contexts during this step. A new ReadIndex
-                // may also produce an immediate reply. Account for preexisting Ready
-                // work before any further state change.
-                (state.raw_node.raft.read_only.pending_read_count() != 0
+                let quorum = outbound_read_control(message);
+                // An acknowledgement or configuration change may release multiple
+                // replies. A new round can also emit a contextual heartbeat or a
+                // reply. Reserve once for the entire Ready batch.
+                let permit = (quorum.is_some()
+                    || state.raw_node.raft.read_only.pending_read_count() != 0
                     || state.raw_node.has_ready()
                     || message.get_msg_type() == MessageType::MsgReadIndex)
                     .then(reserve)
-                    .transpose()
+                    .transpose()?;
+                Ok((permit, quorum))
             },
-            |state, permit| {
+            |state, (permit, quorum)| {
                 state.drain_ready_with(|messages| {
                     let mut direct = Vec::new();
-                    let mut replies = Vec::new();
+                    let mut read_traffic = Vec::new();
                     for message in messages {
                         let wire = RaftWireMessage::encode(&message)?;
-                        if message.get_msg_type() == MessageType::MsgReadIndexResp {
-                            replies.push(wire);
+                        let kind = message.get_msg_type();
+                        if kind == MessageType::MsgReadIndexResp
+                            || quorum.is_some_and(|(expected, context)| {
+                                kind == expected && message.context.as_slice() == context.as_slice()
+                            })
+                        {
+                            read_traffic.push(wire);
                         } else {
                             direct.push(wire);
                         }
                     }
-                    if !replies.is_empty() {
+                    if !read_traffic.is_empty() {
                         let permit = permit.ok_or_else(|| {
-                            CacheError::Backend("Raft ReadIndex replies were not reserved".into())
+                            CacheError::Backend("Raft ReadIndex transport was not reserved".into())
                         })?;
-                        dispatch(permit, replies);
+                        dispatch(permit, read_traffic);
                     }
                     Ok(direct)
                 })
