@@ -89,11 +89,11 @@ pub struct RunRecord {
     pub emulated_rtt_us: Option<u64>,
     pub rtt: Option<RttRecord>,
     pub cells: Vec<CellRecord>,
-    /// The first refused request; the run stops there.
+    /// The first failed load point; the run stops there.
     pub failure: Option<FailureRecord>,
 }
 
-/// Where a run stopped because the service refused a measured request.
+/// Where a run stopped after a failed request or an unsustainable load point.
 #[derive(Debug, Serialize)]
 pub struct FailureRecord {
     pub family: &'static str,
@@ -252,7 +252,7 @@ async fn measure_group(
     (family, endpoint, payload): (&'static str, &'static str, usize),
 ) -> Saturation {
     let workload = Workload::new(family, endpoint, payload, cluster, env.seed).await;
-    let failure = |phase: &str, saturation: Option<Saturation>, error: ClientError| {
+    let failure = |phase: &str, saturation: Option<Saturation>, error: String| {
         FailureRecord {
             family,
             endpoint,
@@ -260,12 +260,17 @@ async fn measure_group(
             phase: phase.to_owned(),
             saturation_ops_per_sec: saturation.map(|s| s.ops_per_sec),
             saturation_concurrency: saturation.map(|s| s.concurrency),
-            error: error.to_string(),
+            error,
         }
     };
     let saturation = match workload.saturation(env.samples).await {
         Ok(saturation) => saturation,
-        Err(error) => stop_run(env, idle, cells, failure("saturation", None, error)),
+        Err(error) => stop_run(
+            env,
+            idle,
+            cells,
+            failure("saturation", None, error.to_string()),
+        ),
     };
     let inflight = match workload.closed_loop(env.samples).await {
         Ok(latencies) => latencies,
@@ -273,7 +278,7 @@ async fn measure_group(
             env,
             idle,
             cells,
-            failure("inflight_1", Some(saturation), error),
+            failure("inflight_1", Some(saturation), error.to_string()),
         ),
     };
     cells.push(cell(
@@ -316,7 +321,7 @@ async fn measure_group(
 /// Write the cells measured so far and the failure to `run.json`, then fail.
 fn stop_run(env: &Od7Env, idle: &[u64], cells: &[CellRecord], failure: FailureRecord) -> ! {
     let message = format!(
-        "OD-7 {}/{}/{}B {} was refused: {}",
+        "OD-7 {}/{}/{}B {} stopped: {}",
         failure.family, failure.endpoint, failure.payload_bytes, failure.phase, failure.error
     );
     let record = serde_json::json!({
@@ -731,38 +736,12 @@ impl Workload {
     }
 
     /// Open loop at `rate` operations per second; latency counts from the scheduled time.
-    async fn paced(&self, samples: usize, rate: f64) -> Result<Vec<u64>, ClientError> {
-        assert!(rate > 0.0, "OD-7 paced rate must be positive");
-        let interval = Duration::from_secs_f64(1.0 / rate);
-        let in_flight = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
-        let started = Instant::now();
-        let mut tasks = Vec::with_capacity(samples);
-        for sequence in 0..samples as u64 {
-            let scheduled = started + interval * sequence as u32;
-            tokio::time::sleep_until(scheduled).await;
-            let permit = in_flight
-                .clone()
-                .try_acquire_owned()
-                .expect("OD-7 load point is not sustainable: in-flight requests exceeded 1024");
+    async fn paced(&self, samples: usize, rate: f64) -> Result<Vec<u64>, String> {
+        paced_requests(samples, rate, MAX_IN_FLIGHT, |sequence| {
             let workload = self.clone();
-            tasks.push(tokio::spawn(async move {
-                let _permit = permit;
-                workload.operation(sequence).await?;
-                Ok::<u64, ClientError>(scheduled.elapsed().as_nanos() as u64)
-            }));
-        }
-        let mut latencies = Vec::with_capacity(samples);
-        let mut refused = None;
-        for task in tasks {
-            match task.await.unwrap() {
-                Ok(latency) => latencies.push(latency),
-                Err(error) => refused = refused.or(Some(error)),
-            }
-        }
-        match refused {
-            Some(error) => Err(error),
-            None => Ok(latencies),
-        }
+            async move { workload.operation(sequence).await }
+        })
+        .await
     }
 
     fn paced_until_stopped(&self, rate: f64) -> Background {
@@ -792,6 +771,59 @@ impl Workload {
     }
 }
 
+async fn paced_requests<F, Fut>(
+    samples: usize,
+    rate: f64,
+    in_flight_limit: usize,
+    operation: F,
+) -> Result<Vec<u64>, String>
+where
+    F: Fn(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<u64, ClientError>> + Send + 'static,
+{
+    assert!(rate > 0.0, "OD-7 paced rate must be positive");
+    let interval = Duration::from_secs_f64(1.0 / rate);
+    let in_flight = Arc::new(tokio::sync::Semaphore::new(in_flight_limit));
+    let started = Instant::now();
+    let mut tasks = Vec::with_capacity(samples);
+    let mut limit_hit = None;
+    for sequence in 0..samples as u64 {
+        let scheduled = started + interval * sequence as u32;
+        tokio::time::sleep_until(scheduled).await;
+        let Ok(permit) = in_flight.clone().try_acquire_owned() else {
+            limit_hit = Some(sequence);
+            break;
+        };
+        let operation = operation(sequence);
+        tasks.push(tokio::spawn(async move {
+            let _permit = permit;
+            operation.await?;
+            Ok::<u64, ClientError>(scheduled.elapsed().as_nanos() as u64)
+        }));
+    }
+
+    let mut latencies = Vec::with_capacity(samples);
+    let mut refused = None;
+    for task in tasks {
+        match task.await.unwrap() {
+            Ok(latency) => latencies.push(latency),
+            Err(error) => refused = refused.or(Some(error)),
+        }
+    }
+    if let Some(sequence) = limit_hit {
+        let mut error = format!(
+            "load generator reached its in-flight limit {in_flight_limit} after issuing \
+             {sequence}/{samples} requests ({} completed successfully)",
+            latencies.len()
+        );
+        if let Some(refusal) = refused {
+            error.push_str(&format!("; first request error: {refusal}"));
+        }
+        return Err(error);
+    }
+    refused.map_or(Ok(latencies), |error| Err(error.to_string()))
+}
+
 /// Saturation found by the closed-loop search.
 #[derive(Clone, Copy)]
 struct Saturation {
@@ -819,4 +851,63 @@ fn pick<T: Clone>(items: &[T], round: u64) -> T {
 /// Read the fixture's cluster token file.
 pub fn node_token(root: &Path) -> String {
     std::fs::read_to_string(root.join("cluster-token")).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn paced_limit_records_overload_and_drains_issued_requests() {
+        let calls = std::cell::Cell::new(0);
+        let error = paced_requests(3, 10.0, 1, |sequence| {
+            calls.set(calls.get() + 1);
+            assert_eq!(sequence, 0);
+            async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Ok(0)
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            error,
+            "load generator reached its in-flight limit 1 after issuing 1/3 requests (1 completed successfully)"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paced_success_reports_every_scheduled_sample() {
+        let latencies = paced_requests(3, 10.0, 1, |_| async { Ok(0) })
+            .await
+            .unwrap();
+        assert_eq!(latencies.len(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paced_preserves_service_refusal_with_or_without_overload() {
+        use hydracache_client_hc2::{ErrorCode, RetryAdvice};
+
+        let operation = |_| async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Err(ClientError::new(
+                ErrorCode::DeadlineExceeded,
+                RetryAdvice::SameConnection,
+                "owner read deadline expired",
+            ))
+        };
+        let refusal = "HC/2 DeadlineExceeded: owner read deadline expired";
+        assert_eq!(
+            paced_requests(1, 10.0, 1, operation).await.unwrap_err(),
+            refusal
+        );
+        assert_eq!(
+            paced_requests(2, 10.0, 1, operation).await.unwrap_err(),
+            format!(
+                "load generator reached its in-flight limit 1 after issuing 1/2 requests \
+                 (0 completed successfully); first request error: {refusal}"
+            )
+        );
+    }
 }
