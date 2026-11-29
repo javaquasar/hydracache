@@ -41,6 +41,8 @@ mod imap_chrony_process;
 mod imap_od3;
 #[path = "support/imap_od7.rs"]
 mod imap_od7;
+#[path = "support/imap_od7_read_refusal.rs"]
+mod imap_od7_read_refusal;
 #[path = "support/imap_sdk_cohort.rs"]
 mod imap_sdk_cohort;
 
@@ -580,6 +582,16 @@ async fn od7_member_latency_run() {
         record.rtt.as_ref().map(|rtt| rtt.p99_us),
         record.cells.len()
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn od7_owner_read_refusal() {
+    if std::env::var("HYDRACACHE_RUN_DAEMON_PROCESS_E2E").as_deref() != Ok("1") {
+        return;
+    }
+    if let Some(dir) = std::env::var_os("HYDRACACHE_OD7_REFUSAL_DIR") {
+        imap_od7_read_refusal::run(Path::new(&dir)).await;
+    }
 }
 
 /// Point keys spread over each member's owned partitions, plus bulk groups of
