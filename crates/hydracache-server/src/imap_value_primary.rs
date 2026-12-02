@@ -151,8 +151,9 @@ impl ValueReplica {
             .with_snapshot(|snapshot, _| {
                 snapshot
                     .primary_rebalance
+                    .as_ref()
                     .filter(|wave| wave.id == id && wave.scope == self.repair_scope())
-                    .map(|wave| (wave, snapshot.epoch))
+                    .map(|wave| (wave.clone(), snapshot.epoch))
                     .ok_or_else(|| repair_error("primary wave is unknown to this scope"))
             })
             .map_err(|_| repair_error("primary wave proof was fenced"))??;

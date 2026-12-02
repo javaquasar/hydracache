@@ -878,6 +878,7 @@ where
     outbound_messages: Vec<RaftWireMessage>,
     applied_index: u64,
     partition_view_fenced: bool,
+    cached_partition_snapshot: Option<Arc<RaftPartitionSnapshot>>,
     value_prefixes: BTreeMap<hydracache::PartitionId, hydracache::PartitionValuePrefix>,
     value_promotions: BTreeMap<hydracache::PartitionId, hydracache::PartitionPromotion>,
     reads: read_index::ReadIndexes,
@@ -1162,6 +1163,7 @@ where
             outbound_messages: Vec::new(),
             applied_index: 0,
             partition_view_fenced: false,
+            cached_partition_snapshot: None,
             value_prefixes: BTreeMap::new(),
             value_promotions: BTreeMap::new(),
             value_repairs: BTreeMap::new(),
@@ -1679,6 +1681,7 @@ where
     ) -> CacheResult<()> {
         {
             let mut state = self.raft.lock().expect("raft metadata state poisoned");
+            state.cached_partition_snapshot = None;
             state.commands.clear();
             state.value_prefixes.clear();
             state.value_promotions.clear();
@@ -1760,6 +1763,7 @@ where
     ) -> CacheResult<()> {
         materialize_committed_command(&self.cluster, &envelope.command)?;
         let mut state = self.raft.lock().expect("raft metadata state poisoned");
+        state.cached_partition_snapshot = None;
         if state
             .applied_command_ids
             .insert(envelope.command_id.clone())
@@ -2393,6 +2397,7 @@ where
             )));
         }
 
+        self.cached_partition_snapshot = None;
         self.commands = staged.commands;
         self.applied_command_ids = staged.applied_command_ids;
         self.value_prefixes = staged.value_prefixes;
@@ -2599,10 +2604,15 @@ where
     ) -> CacheResult<T> {
         let result = self.apply_ready().and_then(finish);
         if result.is_err() {
-            self.partition_view_fenced = true;
+            self.fence_partition_view();
         }
         self.finish_read_indexes();
         result
+    }
+
+    fn fence_partition_view(&mut self) {
+        self.partition_view_fenced = true;
+        self.cached_partition_snapshot = None;
     }
 
     fn apply_ready(&mut self) -> CacheResult<Vec<RaftMessage>> {
@@ -2669,6 +2679,9 @@ where
     }
 
     fn apply_committed_entries(&mut self, entries: Vec<Entry>) -> CacheResult<()> {
+        if !entries.is_empty() {
+            self.cached_partition_snapshot = None;
+        }
         for entry in entries {
             self.applied_index = self.applied_index.max(entry.index);
             if entry.data.is_empty() {
@@ -3096,6 +3109,117 @@ mod tests {
 
     use super::*;
 
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config {
+            cases: 64,
+            rng_seed: proptest::test_runner::RngSeed::Fixed(0x7502),
+            ..proptest::test_runner::Config::default()
+        })]
+
+        #[test]
+        fn read_index_snapshot_cache_tracks_committed_transitions(
+            operations in proptest::collection::vec(0_u8..9, 1..36)
+        ) {
+            let runtime = RaftMetadataRuntime::single_node("orders", 1).unwrap();
+            let mut state = runtime.raft.lock().unwrap();
+            for (step, operation) in operations.into_iter().enumerate() {
+                let _ = state.cached_partition_snapshot();
+                let index = state.applied_index;
+                let mut entry = Entry { index, term: state.raw_node.raft.term, ..Entry::default() };
+                match operation {
+                    0 => {
+                        entry.index += 1;
+                        state.apply_committed_entries(vec![entry]).unwrap();
+                    }
+                    1 => {
+                        let prefix = hydracache::PartitionValuePrefix {
+                            partition: hydracache::PartitionId::new(step as u32),
+                            epoch: state.cluster.epoch(),
+                            version: 1,
+                            previous: [0; 32],
+                            digest: [step as u8; 32],
+                        };
+                        entry.data = encode_envelope(&RaftMetadataCommandEnvelope {
+                            command_id: format!("prefix-{step}"),
+                            command: RaftMetadataCommand::CommitValuePrefix(prefix),
+                        });
+                        // Keep the applied index and epoch constant to exercise invalidation.
+                        state.apply_committed_entries(vec![entry]).unwrap();
+                        proptest::prop_assert_eq!(state.value_prefixes.get(&prefix.partition), Some(&prefix));
+                    }
+                    2 => {
+                        let mut change = ConfChange { node_id: step as u64 + 2, ..ConfChange::default() };
+                        change.set_change_type(ConfChangeType::AddLearnerNode);
+                        entry.data = change.write_to_bytes().unwrap();
+                        entry.set_entry_type(EntryType::EntryConfChange);
+                        state.apply_committed_entries(vec![entry]).unwrap();
+                    }
+                    3 => state.fence_partition_view(),
+                    4 => {
+                        // Restore an unfenced view in the model. A failed runtime
+                        // stays fenced in production until recovery.
+                        state.partition_view_fenced = false;
+                    }
+                    5 => state.raw_node.raft.term += 1,
+                    6 => state.raw_node.raft.raft_log.committed += 1,
+                    7 => {
+                        let export = metadata_export_from_commands("orders", 1, index, Vec::new());
+                        let staged = stage_metadata_snapshot(export).unwrap();
+                        state.publish_staged_metadata_snapshot(staged, true).unwrap();
+                    }
+                    _ => {
+                        let node_id = ClusterNodeId::new(format!("cache-member-{step}"));
+                        entry.data = encode_envelope(&RaftMetadataCommandEnvelope {
+                            command_id: format!("member-{step}"),
+                            command: RaftMetadataCommand::MemberUpsert {
+                                node_id: node_id.clone(),
+                                generation: ClusterGeneration::new(1),
+                                epoch: ClusterEpoch::new(state.cluster.epoch().value() + 1),
+                            },
+                        });
+                        state.apply_committed_entries(vec![entry]).unwrap();
+                        proptest::prop_assert!(state.cluster.members().iter().any(|member| member.node_id == node_id));
+                    }
+                }
+
+                let fresh = state.partition_snapshot();
+                let shared = state.cached_partition_snapshot();
+                proptest::prop_assert_eq!(shared.as_deref(), fresh.as_ref());
+                if let Some(shared) = shared {
+                    let again = state.cached_partition_snapshot().unwrap();
+                    proptest::prop_assert!(Arc::ptr_eq(&shared, &again));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn read_index_keeps_apply_lock_during_cached_snapshot_action() {
+        let runtime = RaftMetadataRuntime::single_node("orders", 1).unwrap();
+        let mut previous = None;
+        for _ in 0..2 {
+            let (pending, outbound) = runtime.begin_read_index().unwrap();
+            assert!(outbound.is_empty());
+            let view = pending
+                .complete()
+                .await
+                .unwrap()
+                .with_snapshot(|snapshot, index| {
+                    assert!(matches!(
+                        runtime.raft.try_lock(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    ));
+                    assert!(snapshot.applied_index >= index.get());
+                    snapshot
+                })
+                .unwrap();
+            if let Some(previous) = previous {
+                assert!(Arc::ptr_eq(&previous, &view));
+            }
+            previous = Some(view);
+        }
+    }
+
     fn metadata_export_from_commands(
         cluster_name: &str,
         source_raft_node_id: u64,
@@ -3419,6 +3543,7 @@ mod tests {
             .unwrap();
         {
             let mut state = runtime.raft.lock().expect("raft metadata state poisoned");
+            assert!(state.cached_partition_snapshot().is_some());
             state.raw_node.propose(Vec::new(), vec![0xff]).unwrap();
         }
         let error = runtime.drain_ready().unwrap_err();

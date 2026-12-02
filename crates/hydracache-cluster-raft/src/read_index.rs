@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
 use hydracache::{CacheError, ClusterEpoch};
 use raft::{ReadOnlyOption, ReadState};
@@ -196,11 +197,11 @@ impl<S: RaftLogStore> RaftReadIndexProof<'_, S> {
     /// that does not reenter this runtime.
     pub fn with_snapshot<T>(
         self,
-        action: impl FnOnce(RaftPartitionSnapshot, NonZeroU64) -> T,
+        action: impl FnOnce(Arc<RaftPartitionSnapshot>, NonZeroU64) -> T,
     ) -> Result<T, RaftReadIndexError> {
         #[cfg(feature = "od7-read-trace")]
         let lock_started = trace::start();
-        let state = self
+        let mut state = self
             .runtime
             .raft
             .lock()
@@ -214,7 +215,7 @@ impl<S: RaftLogStore> RaftReadIndexProof<'_, S> {
         #[cfg(feature = "od7-read-trace")]
         let snapshot_started = trace::start();
         let snapshot = state
-            .partition_snapshot()
+            .cached_partition_snapshot()
             .ok_or(RaftReadIndexError::Unavailable)?;
         #[cfg(feature = "od7-read-trace")]
         let snapshot_ns = trace::elapsed_ns(snapshot_started);
@@ -233,6 +234,30 @@ impl<S: RaftLogStore> RaftReadIndexProof<'_, S> {
 }
 
 impl<S: RaftLogStore> RaftRuntimeState<S> {
+    pub(super) fn cached_partition_snapshot(&mut self) -> Option<Arc<RaftPartitionSnapshot>> {
+        if self.partition_view_fenced {
+            return None;
+        }
+
+        // Term and commit can advance in Raft before there is an applied entry.
+        // Applying entries and installing snapshots invalidate the materialized data.
+        let raft = &self.raw_node.raft;
+        let epoch = self.cluster.epoch();
+        let commit_index = raft.hard_state().commit;
+        if let Some(snapshot) = self.cached_partition_snapshot.as_ref().filter(|snapshot| {
+            snapshot.term == raft.term
+                && snapshot.commit_index == commit_index
+                && snapshot.applied_index == self.applied_index
+                && snapshot.epoch == epoch
+        }) {
+            return Some(Arc::clone(snapshot));
+        }
+
+        let snapshot = self.partition_snapshot().map(Arc::new)?;
+        self.cached_partition_snapshot = Some(Arc::clone(&snapshot));
+        Some(snapshot)
+    }
+
     pub(super) fn partition_snapshot(&self) -> Option<RaftPartitionSnapshot> {
         (!self.partition_view_fenced).then(|| RaftPartitionSnapshot {
             term: self.raw_node.raft.term,

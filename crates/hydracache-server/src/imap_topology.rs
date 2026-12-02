@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 
 use hydracache::{
     ClusterEpoch, ClusterNodeId, ClusterReplicationStrategy, PartitionId,
@@ -15,7 +16,7 @@ use crate::GridControlPlaneHandle;
 /// An immutable view for calculating placements of explicit partition IDs.
 #[derive(Debug)]
 pub struct PartitionTopology {
-    snapshot: RaftPartitionSnapshot,
+    snapshot: Arc<RaftPartitionSnapshot>,
     partition_count: NonZeroU32,
     replication_factor: usize,
 }
@@ -71,10 +72,11 @@ impl PartitionTopology {
 
     /// Validate a committed roster before doing any placement calculation.
     pub fn from_snapshot(
-        snapshot: RaftPartitionSnapshot,
+        snapshot: impl Into<Arc<RaftPartitionSnapshot>>,
         partition_count: NonZeroU32,
         replication: ReplicationConfig,
     ) -> Result<Self, PartitionTopologyError> {
+        let snapshot = snapshot.into();
         if snapshot.applied_index != snapshot.commit_index {
             return Err(PartitionTopologyError::Unapplied {
                 applied: snapshot.applied_index,
