@@ -4,6 +4,10 @@ use std::io::{BufWriter, Write};
 use std::sync::Arc;
 use tokio::{task::JoinSet, time::Instant};
 
+#[path = "od7_observation_window.rs"]
+mod observation_window;
+use observation_window::ObservationWindow;
+
 const LEVELS: [usize; 4] = [1, 2, 4, 8];
 const SEED: u64 = 75_007;
 
@@ -67,6 +71,8 @@ struct Sample {
 
 #[derive(Serialize)]
 struct Cell {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observation_window: Option<ObservationWindow>,
     payload_bytes: usize,
     concurrency: usize,
     started_unix_ns: u64,
@@ -93,6 +99,13 @@ pub(super) async fn run(dir: &Path) {
         .map(|samples| samples.parse::<usize>().unwrap())
         .unwrap_or(400);
     assert!(samples >= LEVELS[LEVELS.len() - 1]);
+    let window_guard = std::env::var_os("HYDRACACHE_OD7_WINDOW_GUARD").map(|guard| {
+        guard
+            .to_str()
+            .expect("UTF-8 window guard")
+            .parse::<usize>()
+            .expect("integer window guard")
+    });
     let scope = OwnerScope::from_env();
     let cluster = MemberCluster::start_fixture(
         "od7-read-refusal",
@@ -201,6 +214,13 @@ pub(super) async fn run(dir: &Path) {
                 "OD-7 refusal probe bytes={payload_bytes} concurrency={concurrency} requests={samples} refusals={refused}"
             );
             cells.push(Cell {
+                observation_window: window_guard.map(|guard| {
+                    ObservationWindow::measure(
+                        guard,
+                        concurrency,
+                        rows.iter().map(|s| (s.sequence, s.started_ns, s.finished_ns)),
+                    )
+                }),
                 payload_bytes,
                 concurrency,
                 started_unix_ns,
