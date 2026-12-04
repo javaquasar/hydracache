@@ -166,6 +166,8 @@ impl Mutation {
     }
 
     pub fn certificate(&self) -> PartitionValuePrefix {
+        #[cfg(test)]
+        tests::CERTIFICATE_CALLS.set(tests::CERTIFICATE_CALLS.get() + 1);
         PartitionValuePrefix {
             partition: self.record.partition,
             version: self.record.version,
@@ -199,13 +201,17 @@ pub(crate) struct PartitionJournal {
 }
 
 impl PartitionJournal {
-    pub fn retained_count(&self, prefix: Option<PartitionValuePrefix>) -> usize {
-        self.outcomes.len()
-            + usize::from(
-                self.matching_pending(prefix)
-                    .is_some_and(|record| record.identity.is_some()),
-            )
+    pub fn coverage_and_retained_count(
+        &self,
+        prefix: Option<PartitionValuePrefix>,
+    ) -> (bool, usize) {
+        let pending = self.matching_pending(prefix);
+        let covered = self.visible == prefix || pending.is_some();
+        let retained =
+            self.outcomes.len() + usize::from(pending.is_some_and(|m| m.identity.is_some()));
+        (covered, retained)
     }
+
     fn matching_pending(&self, required: Option<PartitionValuePrefix>) -> Option<&Mutation> {
         self.pending
             .as_ref()
@@ -652,6 +658,62 @@ pub(crate) fn next_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static CERTIFICATE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn readiness_checks_a_pending_certificate_once() {
+        let mut pending = Mutation {
+            owner: PartitionMember {
+                node: "owner".into(),
+                generation: hydracache::ClusterGeneration::new(1),
+            },
+            backups: Vec::new(),
+            previous: [0; 32],
+            key: "key".into(),
+            identity: None,
+            record: next_record(
+                PartitionId::new(4),
+                ClusterEpoch::new(3),
+                None,
+                Some(vec![1]),
+            )
+            .unwrap(),
+            expires_not_before_ms: None,
+            decision: None,
+            outcome_only: false,
+        };
+        for identity in [None, Some("request".to_owned())] {
+            pending.identity = identity;
+            let matching = pending.certificate();
+            let mut other = matching;
+            other.digest[0] ^= 1;
+            for visible in [None, Some(matching), Some(other)] {
+                for has_pending in [false, true] {
+                    let journal = PartitionJournal {
+                        visible,
+                        pending: has_pending.then(|| pending.clone()),
+                        outcomes: BTreeMap::from([(
+                            "prior".to_owned(),
+                            StoredDecision::Legacy([0; 32]),
+                        )]),
+                    };
+                    for prefix in [None, Some(matching), Some(other)] {
+                        let matches = has_pending && prefix == Some(matching);
+                        let expected = (
+                            visible == prefix || matches,
+                            1 + usize::from(matches && pending.identity.is_some()),
+                        );
+                        CERTIFICATE_CALLS.set(0);
+                        assert_eq!(journal.coverage_and_retained_count(prefix), expected);
+                        assert!(CERTIFICATE_CALLS.get() <= usize::from(has_pending));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn event_history_requires_certification_and_keeps_bounded_decision_slots() {

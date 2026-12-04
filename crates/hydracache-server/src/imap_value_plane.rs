@@ -324,8 +324,9 @@ impl ValueReplica {
             if prefix.is_some() && (local_primary || local_backup) {
                 match self.journal.load(partition) {
                     Ok(journal) => {
-                        behind = !journal.covers(prefix);
-                        observation.retained_decisions += journal.retained_count(prefix);
+                        let (covered, retained) = journal.coverage_and_retained_count(prefix);
+                        behind = !covered;
+                        observation.retained_decisions += retained;
                     }
                     Err(_) => store_error = true,
                 }
