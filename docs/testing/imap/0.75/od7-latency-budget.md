@@ -83,8 +83,13 @@ The check fails when:
 
 ## Evaluating a report
 
+The standalone command replays budget arithmetic on an archived report.
+New measurement admission goes through `imap-od7-run`, which verifies the raw
+fixture evidence before constructing a report. A passing historical calculation
+does not attest the origin or completeness of the archived evidence.
+
 ```powershell
-cargo xtask imap-latency-budget-evaluate --release 0.75 --report <report.json> --output <verdict.json>
+cargo xtask imap-latency-budget-evaluate --release 0.75 --historical --report <report.json> --output <verdict.json>
 ```
 
 The command rejects the report, and evaluates nothing, when:
