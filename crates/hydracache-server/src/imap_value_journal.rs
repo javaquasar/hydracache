@@ -279,7 +279,10 @@ impl PartitionJournal {
     }
 }
 
-pub(crate) struct ValueJournal(sled::Db);
+#[cfg(test)]
+type FlushHook = std::sync::Mutex<Option<Box<dyn FnOnce() -> CacheResult<()> + Send>>>;
+
+pub(crate) struct ValueJournal(sled::Db, #[cfg(test)] FlushHook);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ApplyResult {
@@ -289,13 +292,55 @@ pub(crate) enum ApplyResult {
     Busy,
 }
 
+pub(crate) enum InstallResult<'a> {
+    Pending(PendingFlush<'a>),
+    Replay,
+    Conflict,
+    Busy,
+}
+
+/// A batch was installed under the local partition lane. A caller must keep
+/// that lane until this synchronous durability barrier has returned.
+pub(crate) struct PendingFlush<'a> {
+    journal: &'a ValueJournal,
+}
+
+impl PendingFlush<'_> {
+    pub(crate) fn flush(self) -> CacheResult<()> {
+        #[cfg(test)]
+        {
+            let hook = self.journal.1.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook()?;
+            }
+        }
+        self.journal.0.flush().map(|_| ()).map_err(storage_error)
+    }
+}
+
 impl ValueJournal {
+    fn new(db: sled::Db) -> Self {
+        Self(
+            db,
+            #[cfg(test)]
+            Default::default(),
+        )
+    }
+
     #[cfg(test)]
     pub fn temporary() -> Self {
-        Self(sled::Config::new().temporary(true).open().unwrap())
+        Self::new(sled::Config::new().temporary(true).open().unwrap())
     }
     pub fn open(path: &Path) -> CacheResult<Self> {
-        sled::open(path).map(Self).map_err(storage_error)
+        sled::open(path).map(Self::new).map_err(storage_error)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn before_next_flush(
+        &self,
+        hook: impl FnOnce() -> CacheResult<()> + Send + 'static,
+    ) {
+        assert!(self.1.lock().unwrap().replace(Box::new(hook)).is_none());
     }
 
     pub(crate) fn has_value_state(&self) -> CacheResult<bool> {
@@ -333,8 +378,7 @@ impl ValueJournal {
             .map(Option::unwrap_or_default)
     }
 
-    /// Called under the local partition lane. Persist the previous certified
-    /// record and replacement pending record in the same batch.
+    /// Apply and flush under the local partition lane before acknowledging.
     pub fn apply(
         &self,
         required: Option<PartitionValuePrefix>,
@@ -349,13 +393,49 @@ impl ValueJournal {
         required: Option<PartitionValuePrefix>,
         mutation: Mutation,
         owner_request: bool,
-        mut batch: sled::Batch,
+        batch: sled::Batch,
     ) -> CacheResult<ApplyResult> {
+        #[cfg(feature = "od7-read-trace")]
+        let backup_prefix = (!owner_request && crate::imap_od7_lane_probe::root().is_some())
+            .then(|| mutation.certificate());
+        match self.install_with_batch(required, mutation, owner_request, batch)? {
+            InstallResult::Pending(pending) => {
+                #[cfg(feature = "od7-read-trace")]
+                if let Some(prefix) = backup_prefix {
+                    crate::imap_od7_lane_probe::prefix("h2_backup_flush_start", prefix, false);
+                }
+                pending.flush()?;
+                Ok(ApplyResult::Flushed)
+            }
+            InstallResult::Replay => Ok(ApplyResult::Replay),
+            InstallResult::Conflict => Ok(ApplyResult::Conflict),
+            InstallResult::Busy => Ok(ApplyResult::Busy),
+        }
+    }
+
+    /// Materialize the previous certified image and install the new pending
+    /// record atomically. The returned barrier must succeed before replication.
+    pub(crate) fn install(
+        &self,
+        required: Option<PartitionValuePrefix>,
+        mutation: Mutation,
+        owner_request: bool,
+    ) -> CacheResult<InstallResult<'_>> {
+        self.install_with_batch(required, mutation, owner_request, sled::Batch::default())
+    }
+
+    fn install_with_batch(
+        &self,
+        required: Option<PartitionValuePrefix>,
+        mutation: Mutation,
+        owner_request: bool,
+        mut batch: sled::Batch,
+    ) -> CacheResult<InstallResult<'_>> {
         let partition = mutation.record.partition;
         let mut meta = self.load(partition)?;
         if meta.visible != required {
             let Some(previous) = meta.materialize_pending(required) else {
-                return Ok(ApplyResult::Busy);
+                return Ok(InstallResult::Busy);
             };
             let version = previous.record.version;
             // Only a pending record matching the required Raft certificate can
@@ -403,32 +483,32 @@ impl ValueJournal {
                     if owner_request
                         && matches!(stored, StoredDecision::Legacy(digest) if *digest == mutation.outcome_digest())
                     {
-                        ApplyResult::Replay
+                        InstallResult::Replay
                     } else {
-                        ApplyResult::Conflict
+                        InstallResult::Conflict
                     },
                 );
             }
             if meta.outcomes.len() >= RETAINED_IDENTITIES {
-                return Ok(ApplyResult::Busy);
+                return Ok(InstallResult::Busy);
             }
         }
         if let Some(pending) = &meta.pending {
             if pending.record.epoch == mutation.record.epoch && pending != &mutation {
                 return Ok(
                     if mutation.identity.is_some() && pending.identity == mutation.identity {
-                        ApplyResult::Conflict
+                        InstallResult::Conflict
                     } else {
-                        ApplyResult::Busy
+                        InstallResult::Busy
                     },
                 );
             }
             if pending.record.epoch > mutation.record.epoch {
-                return Ok(ApplyResult::Busy);
+                return Ok(InstallResult::Busy);
             }
         }
         if owner_request && !self.capture_delta(&mut batch, required, &mutation)? {
-            return Ok(ApplyResult::Busy);
+            return Ok(InstallResult::Busy);
         }
         meta.pending = Some(mutation);
         batch.insert(
@@ -436,8 +516,11 @@ impl ValueJournal {
             serde_json::to_vec(&meta).map_err(storage_error)?,
         );
         self.0.apply_batch(batch).map_err(storage_error)?;
-        self.0.flush().map_err(storage_error)?;
-        Ok(ApplyResult::Flushed)
+        Ok(InstallResult::Pending(PendingFlush { journal: self }))
+    }
+
+    pub(crate) fn has_pending(&self, mutation: &Mutation) -> CacheResult<bool> {
+        Ok(self.load(mutation.record.partition)?.pending.as_ref() == Some(mutation))
     }
 
     /// A missing event slot cannot prove continuity. An existing empty slot is
@@ -524,6 +607,43 @@ impl ValueJournal {
         let stored: JournalRecord = serde_json::from_slice(&bytes).map_err(storage_error)?;
         stored.into_entry(partition, required).map(Some)
     }
+}
+
+/// Read value effects from a closed fixture journal copied to a scratch volume.
+#[cfg(feature = "od7-read-trace")]
+pub fn od7_read_closed_journal(
+    scratch_path: &Path,
+    scope: &crate::imap_replicated_read::ReplicaReadScope,
+    required: PartitionValuePrefix,
+    identities: &[String],
+) -> CacheResult<serde_json::Value> {
+    use serde_json::json;
+
+    let journal = ValueJournal::open(scratch_path)?;
+    let partition = required.partition;
+    let meta = journal.load(partition)?;
+    let (image_sha256, rows, retained) = journal.audit_image(required, |key| {
+        scope.admits_storage_key(key, partition)
+    })?;
+    let mut effects = Vec::new();
+    for identity in identities {
+        let Some((decision, prefix)) = meta.retained_proven(Some(required), identity) else {
+            continue;
+        };
+        let prefix = prefix.ok_or_else(|| storage_error("retained decision has no certificate"))?;
+        let event = journal.certified_event(partition, prefix.version, required, true)?
+            .flatten().ok_or_else(|| storage_error("certified PUT effect is absent"))?;
+        let key = scope.decode_storage_key(&event.key, partition)
+            .ok_or_else(|| storage_error("certified effect has an invalid key"))?;
+        let value = event.value.ok_or_else(|| storage_error("certified PUT value is absent"))?;
+        let digest = |bytes: &[u8]| Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        effects.push(json!({"wire_id": identity, "prefix": prefix, "request_sha256": decision.request,
+            "key": digest(&key), "value": digest(&value)}));
+    }
+    if effects.len() != retained {
+        return Err(storage_error("unexplained retained decision in the fixture journal"));
+    }
+    Ok(json!({"prefix": required, "image_sha256": image_sha256, "rows": rows, "effects": effects}))
 }
 
 impl JournalRecord {
@@ -864,6 +984,91 @@ mod tests {
         assert!(journal
             .read_entry(partition, &first.key, &meta, Some(certificate))
             .is_err());
+    }
+
+    #[test]
+    fn installed_owner_batch_survives_crash_only_as_pending_until_certified() {
+        const CHILD_PATH: &str = "HYDRACACHE_TEST_PENDING_CRASH_PATH";
+        const CHILD_FLUSH: &str = "HYDRACACHE_TEST_PENDING_CRASH_FLUSH";
+        let partition = PartitionId::new(4);
+        let epoch = ClusterEpoch::new(3);
+        let first = Mutation {
+            owner: PartitionMember {
+                node: "owner".into(),
+                generation: hydracache::ClusterGeneration::new(1),
+            },
+            backups: Vec::new(),
+            previous: [0; 32],
+            key: "key".into(),
+            identity: None,
+            record: next_record(partition, epoch, None, Some(b"old".to_vec())).unwrap(),
+            expires_not_before_ms: None,
+            decision: None,
+            outcome_only: false,
+        };
+        let prior = first.certificate();
+        let second = Mutation {
+            previous: prior.digest,
+            record: next_record(partition, epoch, Some(prior), Some(b"new".to_vec())).unwrap(),
+            ..first.clone()
+        };
+        if let Some(path) = std::env::var_os(CHILD_PATH) {
+            let journal = ValueJournal::open(Path::new(&path)).unwrap();
+            let InstallResult::Pending(pending) =
+                journal.install(Some(prior), second, true).unwrap()
+            else {
+                panic!("the child must install a pending mutation");
+            };
+            if std::env::var_os(CHILD_FLUSH).is_some_and(|flag| flag == "1") {
+                pending.flush().unwrap();
+            }
+            // Exit without dropping sled to cover recovery without graceful shutdown.
+            std::process::exit(86);
+        }
+
+        for flush in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let journal = ValueJournal::open(directory.path()).unwrap();
+            journal.bind_scope("tenant", "orders", 1).unwrap();
+            assert_eq!(
+                journal.apply(None, first.clone(), true).unwrap(),
+                ApplyResult::Flushed
+            );
+            drop(journal);
+
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "imap_value_journal::tests::installed_owner_batch_survives_crash_only_as_pending_until_certified"])
+                .env(CHILD_PATH, directory.path())
+                .env(CHILD_FLUSH, if flush { "1" } else { "0" })
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(86));
+
+            let journal = ValueJournal::open(directory.path()).unwrap();
+            let meta = journal.load(partition).unwrap();
+            let entry = journal
+                .read_entry(partition, &first.key, &meta, Some(prior))
+                .unwrap();
+            assert_eq!(
+                entry.as_ref().and_then(StoredEntry::value),
+                Some(b"old".as_slice())
+            );
+            if flush {
+                assert!(journal.has_pending(&second).unwrap());
+            }
+            assert_eq!(
+                journal.apply(Some(prior), second.clone(), true).unwrap(),
+                ApplyResult::Flushed
+            );
+            let meta = journal.load(partition).unwrap();
+            let entry = journal
+                .read_entry(partition, &second.key, &meta, Some(second.certificate()))
+                .unwrap();
+            assert_eq!(
+                entry.as_ref().and_then(StoredEntry::value),
+                Some(b"new".as_slice())
+            );
+        }
     }
 
     #[test]

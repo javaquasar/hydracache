@@ -21,6 +21,8 @@ mod imap_ops;
 pub use imap_ops::{IMapPartitionCounts, IMapReadiness, IMapReadinessReason};
 #[doc(hidden)]
 pub mod imap_owner_read;
+#[cfg(feature = "od7-read-trace")]
+mod imap_od7_lane_probe;
 #[doc(hidden)]
 pub mod imap_read_barrier;
 #[doc(hidden)]
@@ -29,8 +31,14 @@ pub mod imap_replicated_read;
 pub mod imap_topology;
 mod imap_value_decision;
 mod imap_value_journal;
+#[cfg(feature = "od7-read-trace")]
+#[doc(hidden)]
+pub use imap_value_journal::od7_read_closed_journal;
 mod imap_value_repair;
 mod value_plane_subscription;
+#[cfg(feature = "od7-read-trace")]
+#[doc(hidden)]
+pub use imap_value_plane::od7_lane_extension::od7_audit_closed_repaired_journal;
 pub use imap_value_plane::audit::IMapReplicaDigest;
 #[doc(hidden)]
 pub use imap_value_plane::ReplicaRebalanceReport;

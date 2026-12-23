@@ -53,6 +53,11 @@ tokio::task_local! {
 }
 
 #[cfg(feature = "od7-read-trace")]
+pub(crate) fn od7_invocation_identity() -> Option<(u64, u64)> {
+    OD7_INVOCATION.try_with(|identity| *identity).ok()
+}
+
+#[cfg(feature = "od7-read-trace")]
 pub(crate) fn od7_invocation_stage(stage: &'static str, fields: std::fmt::Arguments<'_>) {
     let _ = OD7_INVOCATION.try_with(|&(generation, correlation)| {
         hydracache_cluster_raft::od7_read_trace::record(
@@ -566,6 +571,15 @@ async fn serve_connection(
         protocol_generation: first.generation,
         connection_generation: first.connection_generation,
     };
+    #[cfg(feature = "od7-read-trace")]
+    if crate::imap_od7_lane_probe::root().is_some() {
+        hydracache_cluster_raft::od7_read_trace::record(
+            "h2_stream_handshake",
+            None,
+            format_args!("{}\t{}\t{}", identity.connection_generation, first.correlation_id,
+                identity.protocol_generation),
+        );
+    }
     outbound
         .send(Ok(server_envelope(
             identity,
@@ -939,7 +953,11 @@ async fn dispatch_invocation_until_closed(
 ) -> Result<InvocationResponse, Status> {
     tokio::select! {
         biased;
-        _ = outbound.sender.closed() => Err(Status::cancelled("HC/2 response stream closed")),
+        _ = outbound.sender.closed() => {
+            #[cfg(feature = "od7-read-trace")]
+            od7_invocation_stage("h2_dispatch_cancelled", format_args!(""));
+            Err(Status::cancelled("HC/2 response stream closed"))
+        }
         response = dispatch_invocation_async(service, peer_id, correlation_id, invocation) => Ok(response),
     }
 }

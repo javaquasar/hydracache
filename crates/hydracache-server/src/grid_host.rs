@@ -181,6 +181,11 @@ async fn networked_member_stack(config: &ServerConfig) -> CacheResult<NetworkedM
     let identity = resolve_member_identity(config, storage_dir)?;
     let node_id = identity.node_id;
     let raft_node_id = identity.raft_node_id;
+    #[cfg(all(feature = "od7-read-trace", target_os = "linux"))]
+    hydracache_cluster_raft::od7_read_trace::h6::install_clock(|| {
+        let time = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+        (time.tv_sec as u64) * 1_000_000_000 + (time.tv_nsec as u64)
+    }, raft_node_id);
     let topology = raft_topology(config, node_id.clone(), raft_node_id)?;
     let raft_log_dir = storage_dir.join(RAFT_LOG_DIR);
     fs::create_dir_all(&raft_log_dir).map_err(|error| {
@@ -780,12 +785,18 @@ struct GridDriveHandles {
     drain_remove_proposed: Arc<AtomicBool>,
 }
 
+#[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
+#[path = "od7_ax42_grid_thread.rs"]
+mod ax42_grid_thread;
+
 fn spawn_grid_drive(
     handles: GridDriveHandles,
     discovery: Arc<ChitchatDiscovery>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
+        #[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
+        let mut ax42_thread_witness = ax42_grid_thread::pending();
         let mut interval = tokio::time::interval(GRID_DRIVE_INTERVAL);
         loop {
             tokio::select! {
@@ -802,6 +813,10 @@ fn spawn_grid_drive(
                     ).await {
                         handles.diagnostics.record_drive_error(_error.to_string());
                         continue;
+                    }
+                    #[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
+                    if let Some(output) = ax42_thread_witness.take() {
+                        ax42_grid_thread::record(&output);
                     }
                 }
             }
@@ -2020,6 +2035,8 @@ impl HttpRaftMessageSink {
     }
 
     async fn send_http(&self, message: RaftWireMessage, is_snapshot: bool) -> CacheResult<()> {
+        #[cfg(feature = "od7-read-trace")]
+        let observed = hydracache_cluster_raft::od7_read_trace::h6::TransportMessage::from_wire(&message);
         let peer = self
             .peers
             .read()
@@ -2051,6 +2068,10 @@ impl HttpRaftMessageSink {
             )));
         }
         let headers = self.authenticated_headers()?;
+        #[cfg(feature = "od7-read-trace")]
+        if let Some(message) = &observed {
+            message.mark("http_send_submit");
+        }
         let response = self
             .client
             .post(format!(
@@ -2061,8 +2082,12 @@ impl HttpRaftMessageSink {
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body)
             .send()
-            .await
-            .map_err(|error| {
+            .await;
+        #[cfg(feature = "od7-read-trace")]
+        if let Some(message) = &observed {
+            message.mark_result("http_send_return", response.as_ref().is_ok_and(|response| response.status().is_success()));
+        }
+        let response = response.map_err(|error| {
                 CacheError::Backend(format!(
                     "failed to send raft message to {} at {}: {error}",
                     peer.node_id, peer.endpoint
@@ -2809,6 +2834,21 @@ impl MemberReadHost {
             .set(routed.clone())
             .map_err(|_| transport_unavailable())?;
         self.start_automatic_primary_failover()?;
+        #[cfg(feature = "od7-read-trace")]
+        if crate::imap_od7_lane_probe::root().is_some() {
+            self.start_od7_authority_control();
+        }
+        #[cfg(feature = "od7-read-trace")]
+        if crate::imap_value_plane::od7_lane_extension::enabled() {
+            self.0._runtime.as_ref().expect("member diagnostics runtime").spawn(
+                crate::imap_value_plane::od7_lane_extension::run(
+                    Self(self.0.clone()),
+                    backend.clone(),
+                    self.0.node_id.to_string(),
+                    self.0.shutdown.subscribe(),
+                ),
+            );
+        }
         self.start_value_health_sampler(backend, operations);
         Ok(crate::Hc2ClientPlaneService::distributed(
             Arc::new(dispatcher),
@@ -2819,12 +2859,52 @@ impl MemberReadHost {
         ))
     }
 
+    #[cfg(feature = "od7-read-trace")]
+    fn start_od7_authority_control(&self) {
+        use crate::imap_od7_lane_probe::{self as probe, AuthorityAction};
+        let host = Self(self.0.clone());
+        let mut shutdown = self.0.shutdown.subscribe();
+        self.0._runtime.as_ref().expect("member diagnostics runtime").spawn(async move {
+            probe::publish("voters.json", &host.0.raft.voter_ids().expect("admitted voters"));
+            probe::publish("member.json", &serde_json::json!({"node_id": host.0.node_id,
+                "raft_node": host.0.raft_node_id, "generation": host.0.generation}));
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+                }
+                let Some(action) = probe::authority_action() else { continue };
+                let result = match action {
+                    AuthorityAction::Transfer { target } => {
+                        let target = raft_node_id(&ClusterNodeId::from(target));
+                        match host.0.raft.transfer_leadership(target) {
+                            Ok(messages) => send_raft_messages_with_diagnostics(&host.0._message_sink, messages, None).await
+                                .map(|()| serde_json::Value::Null),
+                            Err(error) => Err(error),
+                        }
+                    }
+                    AuthorityAction::Promote { partition, backup } => {
+                        let snapshot = host.partition_snapshot().expect("current applied membership");
+                        let member = snapshot.members.iter().find(|member| member.node_id.as_str() == backup)
+                            .expect("test backup belongs to the roster");
+                        host.promote_partition(hydracache::PartitionId::new(partition), vec![crate::imap_topology::PartitionMember {
+                            node: member.node_id.clone(), generation: member.generation,
+                        }]).await.map(|promotion| serde_json::to_value(promotion).unwrap())
+                    }
+                };
+                probe::publish("authority-result.json", &result.map_err(|error| error.to_string()));
+            }
+        });
+    }
+
     fn start_value_health_sampler(
         &self,
         backend: Arc<ValueBackend<SledRaftLogStore>>,
         operations: Arc<crate::imap_ops::IMapOps>,
     ) {
         use crate::imap_ops::{HealthObservation, IMapReadinessReason as Reason};
+        #[cfg(feature = "od7-read-trace")]
+        use hydracache_cluster_raft::od7_read_trace::h6;
         let mut shutdown = self.0.shutdown.subscribe();
         self.0
             ._runtime
@@ -2838,29 +2918,40 @@ impl MemberReadHost {
                         _ = shutdown.changed() => return,
                         _ = ticks.tick() => {}
                     }
-                    let Some(snapshot) = backend.raft.partition_snapshot() else {
-                        operations.publish(HealthObservation::unavailable(
-                            Reason::TopologyUnavailable,
-                            0,
-                        ));
-                        continue;
+                    #[cfg(feature = "od7-read-trace")]
+                    let probe = h6::health_start();
+                    let observation = match backend.raft.partition_snapshot() {
+                        None => HealthObservation::unavailable(Reason::TopologyUnavailable, 0),
+                        Some(snapshot) if snapshot.applied_index != snapshot.commit_index => {
+                            backend.replica.operational_observation(snapshot, &BTreeSet::new())
+                        }
+                        Some(snapshot) => {
+                            let epoch = snapshot.epoch.value();
+                            backend.observe_operational_health().await.unwrap_or_else(||
+                                HealthObservation::unavailable(Reason::TopologyUnavailable, epoch)
+                            )
+                        }
                     };
-                    let epoch = snapshot.epoch.value();
-                    if snapshot.applied_index != snapshot.commit_index {
-                        operations.publish(
-                            backend
-                                .replica
-                                .operational_observation(snapshot, &BTreeSet::new()),
-                        );
+                    #[cfg(feature = "od7-read-trace")]
+                    if let Some(probe) = probe {
+                        let health: &'static str = match observation.reason {
+                            Reason::Ready => "ready",
+                            Reason::Draining => "draining",
+                            Reason::TopologyUnavailable => "topology_unavailable",
+                            Reason::EpochStale => "epoch_stale",
+                            Reason::PartitionCatchingUp => "partition_catching_up",
+                            Reason::RequiredBackupUnavailable => "required_backup_unavailable",
+                            Reason::StoreRecoveryIncomplete => "store_recovery_incomplete",
+                            Reason::TransferIncomplete => "transfer_incomplete",
+                            Reason::ClockUncertaintyExceeded => "clock_uncertainty_exceeded",
+                            Reason::WireGenerationIncompatible => "wire_generation_incompatible",
+                        };
+                        let epoch = observation.epoch;
+                        let publish = probe.finish();
+                        let observed_at = operations.publish(observation);
+                        publish(observed_at, epoch, health);
                         continue;
                     }
-                    let Some(observation) = backend.observe_operational_health().await else {
-                        operations.publish(HealthObservation::unavailable(
-                            Reason::TopologyUnavailable,
-                            epoch,
-                        ));
-                        continue;
-                    };
                     operations.publish(observation);
                 }
             });
@@ -4039,9 +4130,16 @@ impl ClusterMessageHandler for RaftClusterMessageHandler {
                     ReplicaMessage::Prefix(request) => serde_json::to_value(
                         replica.prove_replica(&snapshot, &message.from, message.term, request)?,
                     ),
-                    ReplicaMessage::Repair(request) => serde_json::to_value(
-                        replica.receive_repair(&self.raft, &message.from, message.term, request)?,
-                    ),
+                    ReplicaMessage::Repair(request) => {
+                        #[cfg(feature = "od7-read-trace")]
+                        let observation = crate::imap_value_plane::od7_lane_extension::install_observation(
+                            &snapshot, &message.from, &request,
+                        );
+                        let outcome = replica.receive_repair(&self.raft, &message.from, message.term, request);
+                        #[cfg(feature = "od7-read-trace")]
+                        crate::imap_value_plane::od7_lane_extension::report_install(observation, &outcome);
+                        serde_json::to_value(outcome?)
+                    }
                     ReplicaMessage::Ready(request) => serde_json::to_value(
                         replica.check_candidate(&snapshot, &message.from, message.term, request)?,
                     ),
@@ -4061,6 +4159,14 @@ impl ClusterMessageHandler for RaftClusterMessageHandler {
             payload: payload.to_vec(),
         };
         let authority_observation = wire_message.authority_observation()?;
+        #[cfg(feature = "od7-read-trace")]
+        if let Some(message) = hydracache_cluster_raft::od7_read_trace::h6::TransportMessage::from_wire(&wire_message) {
+            message.mark("http_envelope_received");
+        }
+        #[cfg(feature = "od7-read-trace")]
+        if matches!(authority_observation, Some(RaftAuthorityObservation::LeaderCommit { .. })) {
+            crate::imap_od7_lane_probe::before_commit_delivery(&wire_message).await?;
+        }
         if matches!(
             authority_observation,
             Some(RaftAuthorityObservation::LeaderCommit {

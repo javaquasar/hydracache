@@ -62,8 +62,7 @@ pub trait OwnerReadLane {
 
 /// Local value executor required by the owner backend. Routing admits the
 /// authenticated tenant and resolves the current namespace incarnation and
-/// partition. Lane acquisition must return immediately and must not read the
-/// key or materialize a value.
+/// partition. Acquisition must not read the key or materialize a value.
 pub trait OwnerReadValues: Send + Sync + 'static {
     type Lane<'a>: OwnerReadLane
     where
@@ -77,6 +76,17 @@ pub trait OwnerReadValues: Send + Sync + 'static {
     ) -> Option<OwnerReadRoute>;
 
     fn try_lock_lane(&self, invocation: &ReadInvocation<'_>) -> Option<Self::Lane<'_>>;
+
+    /// Only executors with cancellation-safe exclusion opt into waiting.
+    /// A staged executor may have a non-Send guard: acquire it on the last
+    /// poll, then use it synchronously without crossing another await.
+    fn acquire_lane<'a>(
+        &'a self,
+        invocation: &ReadInvocation<'_>,
+        _deadline: Instant,
+    ) -> impl std::future::Future<Output = Option<Self::Lane<'a>>> + Send {
+        async move { self.try_lock_lane(invocation) }
+    }
 }
 
 /// Staged GET-only backend using the normal HC/1 and HC/2 dispatcher. Assembly
@@ -175,6 +185,8 @@ impl<S: RaftLogStore, V: OwnerReadValues> RaftOwnerReadBackend<S, V> {
             }
         };
         let deadline = deadline.min(Instant::now() + MAX_READ_WAIT);
+        #[cfg(feature = "od7-read-trace")]
+        crate::imap_od7_lane_probe::deadline("h2_get_effective_deadline", deadline);
         check_deadline(deadline)?;
 
         let route = self.values.route(tenant, ns, key).ok_or_else(unavailable)?;
@@ -214,19 +226,46 @@ impl<S: RaftLogStore, V: OwnerReadValues> RaftOwnerReadBackend<S, V> {
         #[cfg(feature = "od7-read-trace")]
         let context = proof.trace_context();
         #[cfg(feature = "od7-read-trace")]
+        trace::h6::event("owner_proof_received", context, format_args!(
+            "{}\t{}\t{}", invocation.partition.value(), epoch.value(), invocation_id,
+        ));
+        #[cfg(feature = "od7-read-trace")]
+        if crate::imap_od7_lane_probe::active() || trace::ax42_marked() {
+            crate::hc2::od7_invocation_stage(
+                "h2_get_read_index_context",
+                format_args!("{:032x}", u128::from_be_bytes(context)),
+            );
+        }
+        #[cfg(feature = "od7-read-trace")]
         let quorum_ns = trace::elapsed_ns(quorum_started);
         #[cfg(feature = "od7-read-trace")]
         crate::hc2::od7_invocation_stage("hc2_read_quorum", format_args!("{quorum_ns}"));
+        #[cfg(feature = "od7-read-trace")]
+        crate::imap_od7_lane_probe::deadline("h2_read_proof_remaining", deadline);
+        #[cfg(feature = "od7-read-trace")]
+        crate::imap_od7_lane_probe::barrier("h2_read_proof")
+            .await
+            .map_err(|_| unavailable())?;
 
+        #[cfg(feature = "od7-read-trace")]
+        crate::imap_od7_lane_probe::deadline("h2_read_remaining", deadline);
         check_deadline(deadline)?;
         // Lock order is value lane, then Raft apply lock. No await or Raft
         // reentry is allowed while reading the value under both guards.
         #[cfg(feature = "od7-read-trace")]
         let lane_started = trace::start();
-        let mut lane = self
-            .values
-            .try_lock_lane(&invocation)
-            .ok_or_else(unavailable)?;
+        // GetTtl shares the proof path but keeps its nonblocking policy.
+        let lane = if ttl {
+            self.values.try_lock_lane(&invocation)
+        } else {
+            self.values.acquire_lane(&invocation, deadline).await
+        };
+        #[cfg(feature = "od7-read-trace")]
+        crate::imap_od7_lane_probe::deadline("h2_read_lane_remaining", deadline);
+        // A ready guard may win the same poll as the timeout. The original
+        // deadline still wins, even before inspecting the request's proof.
+        check_deadline(deadline)?;
+        let mut lane = lane.ok_or_else(unavailable)?;
         #[cfg(feature = "od7-read-trace")]
         let lane_ns = trace::elapsed_ns(lane_started);
         #[cfg(feature = "od7-read-trace")]
@@ -238,7 +277,17 @@ impl<S: RaftLogStore, V: OwnerReadValues> RaftOwnerReadBackend<S, V> {
                 check_deadline(deadline)?;
                 #[cfg(feature = "od7-read-trace")]
                 let prefix_started = trace::start();
-                let progress = lane.prove_prefix(&snapshot)?;
+                #[cfg(feature = "od7-read-trace")]
+                trace::h6::event("value_prefix_start", context, format_args!("{index}"));
+                let progress = lane.prove_prefix(&snapshot);
+                #[cfg(feature = "od7-read-trace")]
+                match &progress {
+                    Ok(progress) => trace::h6::event("value_prefix_finish", context, format_args!(
+                        "ok\t{}\t{}\t{}", progress.epoch.value(), progress.applied_prefix, progress.required_prefix,
+                    )),
+                    Err(_) => trace::h6::event("value_prefix_finish", context, format_args!("unavailable")),
+                }
+                let progress = progress?;
                 #[cfg(feature = "od7-read-trace")]
                 {
                     prefix_ns = trace::elapsed_ns(prefix_started);
@@ -277,7 +326,11 @@ impl<S: RaftLogStore, V: OwnerReadValues> RaftOwnerReadBackend<S, V> {
                     || {
                         check_deadline(deadline)?;
                         #[cfg(feature = "od7-read-trace")]
+                        crate::imap_od7_lane_probe::deadline("h2_read_lookup", deadline);
+                        #[cfg(feature = "od7-read-trace")]
                         let lookup_started = trace::start();
+                        #[cfg(feature = "od7-read-trace")]
+                        trace::h6::event("lookup_start", context, format_args!("{ttl}"));
                         let result = if ttl {
                             lane.lookup_ttl(key)
                         } else {
@@ -285,6 +338,7 @@ impl<S: RaftLogStore, V: OwnerReadValues> RaftOwnerReadBackend<S, V> {
                         };
                         #[cfg(feature = "od7-read-trace")]
                         {
+                            trace::h6::event("lookup_finish", context, format_args!("{}", result.is_ok()));
                             lookup_ns = trace::elapsed_ns(lookup_started);
                         }
                         result
@@ -293,7 +347,13 @@ impl<S: RaftLogStore, V: OwnerReadValues> RaftOwnerReadBackend<S, V> {
                 .map_err(|_| unavailable())??;
                 Ok((response, version))
             })
-            .map_err(|_| unavailable())?;
+            .map_err(|_| {
+                #[cfg(feature = "od7-read-trace")]
+                crate::imap_od7_lane_probe::deadline("h2_read_fenced", deadline);
+                unavailable()
+            })?;
+        #[cfg(feature = "od7-read-trace")]
+        trace::h6::event("owner_read_finish", context, format_args!("{}", result.is_ok()));
         #[cfg(feature = "od7-read-trace")]
         trace::record(
             "owner_read",
@@ -318,10 +378,20 @@ pub(crate) async fn request_read_index<'a, S: RaftLogStore>(
     #[cfg(feature = "od7-read-trace")]
     let mut context = None;
     let result = timeout_at(deadline, async {
+        #[cfg(feature = "od7-read-trace")]
+        let request_started = trace::h6::now();
         let (pending, outbound) = raft.begin_read_index().map_err(|_| unavailable())?;
         #[cfg(feature = "od7-read-trace")]
         {
-            context = Some(pending.trace_context());
+            let pending_context = pending.trace_context();
+            context = Some(pending_context);
+            if let Some(stamp) = request_started {
+                if let Some((generation, correlation)) = crate::hc2::od7_invocation_identity() {
+                    trace::h6::event_at(stamp, "owner_wait_invocation", pending_context, format_args!("{generation}\t{correlation}"));
+                } else {
+                    trace::h6::event_at(stamp, "owner_wait_invocation", pending_context, format_args!("-\t-"));
+                }
+            }
         }
         let sending = send_raft_messages_with_diagnostics(transport, outbound, None);
         let proof = pending.complete();
@@ -336,11 +406,17 @@ pub(crate) async fn request_read_index<'a, S: RaftLogStore>(
     .await;
     #[cfg(feature = "od7-read-trace")]
     {
+        if result.is_err() {
+            crate::imap_od7_lane_probe::deadline("h2_read_index_expired", deadline);
+        }
         let stage = match &result {
             Ok(Ok(_)) => "index_done",
             Ok(Err(_)) => "index_unavailable",
             Err(_) => "index_timeout",
         };
+        if let Some(context) = context {
+            trace::h6::event("owner_wait_return", context, format_args!("{stage}"));
+        }
         trace::record(
             stage,
             context,
@@ -368,6 +444,8 @@ pub(crate) fn unavailable() -> ClientErrorEnvelope {
 
 fn check_deadline(deadline: Instant) -> Result<(), ClientErrorEnvelope> {
     if Instant::now() >= deadline {
+        #[cfg(feature = "od7-read-trace")]
+        crate::imap_od7_lane_probe::deadline("h2_get_deadline_expired", deadline);
         return Err(deadline_exceeded());
     }
     Ok(())

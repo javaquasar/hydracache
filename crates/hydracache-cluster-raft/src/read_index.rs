@@ -4,14 +4,15 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use hydracache::{CacheError, ClusterEpoch};
+use hydracache::{CacheError, ClusterEpoch, PartitionValuePrefix};
 use raft::{ReadOnlyOption, ReadState};
 use tokio::sync::oneshot;
 use tokio::time::{Duration, Instant};
 
 use super::{
-    to_cache_error, MessageType, RaftLogStore, RaftMessage, RaftMetadataRuntime,
-    RaftPartitionSnapshot, RaftRuntimeState, RaftWireMessage, StateRole,
+    command_id_for, to_cache_error, MessageType, RaftLogStore, RaftMessage, RaftMetadataCommand,
+    RaftMetadataCommandEnvelope, RaftMetadataRuntime, RaftPartitionSnapshot, RaftRuntimeState,
+    RaftWireMessage, StateRole,
 };
 
 const MAX_PENDING_READS: usize = 256;
@@ -73,6 +74,10 @@ pub struct RaftReadIndexProof<'a, S: RaftLogStore> {
     context: ReadContext,
 }
 
+/// Local authority for an owner write across a durability wait. It retains
+/// the same term, leader, configuration, epoch and applied proof watermark.
+pub struct RaftValueWriteFence<'a, S: RaftLogStore>(RaftReadIndexProof<'a, S>);
+
 impl<S: RaftLogStore> RaftMetadataRuntime<S> {
     /// Issue a fresh safe ReadIndex and return messages to deliver through the
     /// normal Raft transport. The caller must bound the lifetime of the request.
@@ -118,6 +123,11 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
         );
         #[cfg(feature = "od7-read-trace")]
         let is_leader = state.raw_node.raft.state == StateRole::Leader;
+        #[cfg(feature = "od7-read-trace")]
+        trace::h6::event("raft_read_begin", context, format_args!(
+            "{}\t{}\t{}\t{}",
+            state.raw_node.raft.id, authority.leader, authority.term, authority.epoch.value(),
+        ));
         state.raw_node.read_index(context.to_vec());
         #[cfg(feature = "od7-read-trace")]
         let ready_started = trace::start();
@@ -161,9 +171,12 @@ impl<'a, S: RaftLogStore> RaftReadIndexRequest<'a, S> {
 
     /// Wait for the safe quorum result and its local applied metadata prefix.
     pub async fn complete(mut self) -> Result<RaftReadIndexProof<'a, S>, RaftReadIndexError> {
-        let index = (&mut self.completed)
-            .await
-            .map_err(|_| RaftReadIndexError::Unavailable)?;
+        #[cfg(feature = "od7-read-trace")]
+        trace::h6::event("proof_wait_start", self.context, format_args!(""));
+        let index = (&mut self.completed).await;
+        #[cfg(feature = "od7-read-trace")]
+        trace::h6::event("proof_wait_resumed", self.context, format_args!("{}", index.is_ok()));
+        let index = index.map_err(|_| RaftReadIndexError::Unavailable)?;
         Ok(RaftReadIndexProof {
             runtime: self.runtime,
             authority: self.authority,
@@ -185,7 +198,7 @@ impl<S: RaftLogStore> Drop for RaftReadIndexRequest<'_, S> {
     }
 }
 
-impl<S: RaftLogStore> RaftReadIndexProof<'_, S> {
+impl<'a, S: RaftLogStore> RaftReadIndexProof<'a, S> {
     #[cfg(feature = "od7-read-trace")]
     #[doc(hidden)]
     pub fn trace_context(&self) -> ReadContext {
@@ -199,6 +212,31 @@ impl<S: RaftLogStore> RaftReadIndexProof<'_, S> {
         self,
         action: impl FnOnce(Arc<RaftPartitionSnapshot>, NonZeroU64) -> T,
     ) -> Result<T, RaftReadIndexError> {
+        self.inspect_snapshot(action)
+    }
+
+    /// Validate and install an owner write under the apply lock, then hand the
+    /// caller a fence for checking authority after the local durability wait.
+    pub fn with_value_write_fence<T>(
+        self,
+        install: impl FnOnce(Arc<RaftPartitionSnapshot>, NonZeroU64) -> T,
+    ) -> Result<(T, RaftValueWriteFence<'a, S>), RaftReadIndexError> {
+        let result = self.inspect_snapshot(install)?;
+        Ok((result, RaftValueWriteFence(self)))
+    }
+
+    fn check_authority(&self, state: &RaftRuntimeState<S>) -> Result<(), RaftReadIndexError> {
+        if state.read_authority() != Some(self.authority) || state.applied_index < self.index.get()
+        {
+            return Err(RaftReadIndexError::Unavailable);
+        }
+        Ok(())
+    }
+
+    fn inspect_snapshot<T>(
+        &self,
+        action: impl FnOnce(Arc<RaftPartitionSnapshot>, NonZeroU64) -> T,
+    ) -> Result<T, RaftReadIndexError> {
         #[cfg(feature = "od7-read-trace")]
         let lock_started = trace::start();
         let mut state = self
@@ -208,10 +246,7 @@ impl<S: RaftLogStore> RaftReadIndexProof<'_, S> {
             .expect("raft metadata state poisoned");
         #[cfg(feature = "od7-read-trace")]
         let lock_ns = trace::elapsed_ns(lock_started);
-        if state.read_authority() != Some(self.authority) || state.applied_index < self.index.get()
-        {
-            return Err(RaftReadIndexError::Unavailable);
-        }
+        self.check_authority(&state)?;
         #[cfg(feature = "od7-read-trace")]
         let snapshot_started = trace::start();
         let snapshot = state
@@ -230,6 +265,57 @@ impl<S: RaftLogStore> RaftReadIndexProof<'_, S> {
             );
         }
         Ok(result)
+    }
+}
+
+impl<S: RaftLogStore> RaftValueWriteFence<'_, S> {
+    /// Revalidate the exact write against the current applied view before
+    /// issuing replica requests. The callback must not reenter Raft.
+    pub fn check(
+        &self,
+        ready: impl FnOnce(&RaftPartitionSnapshot) -> bool,
+    ) -> Result<(), RaftReadIndexError> {
+        if self.0.inspect_snapshot(|snapshot, _| ready(&snapshot))? {
+            Ok(())
+        } else {
+            Err(RaftReadIndexError::Unavailable)
+        }
+    }
+
+    /// Check the write again and propose its durable prefix in the same lock.
+    /// The caller already validated the local image and every backup ACK.
+    pub fn propose(
+        self,
+        prefix: PartitionValuePrefix,
+        prior: Option<PartitionValuePrefix>,
+        ready: impl FnOnce(&RaftPartitionSnapshot) -> bool,
+    ) -> Result<(), RaftReadIndexError> {
+        let mut state = self
+            .0
+            .runtime
+            .raft
+            .lock()
+            .expect("raft metadata state poisoned");
+        self.0.check_authority(&state)?;
+        let snapshot = state
+            .cached_partition_snapshot()
+            .ok_or(RaftReadIndexError::Unavailable)?;
+        if prefix.epoch != snapshot.epoch
+            || snapshot.value_prefixes.get(&prefix.partition).copied() != prior
+            || prior.map_or(0, |p| p.version).checked_add(1) != Some(prefix.version)
+            || prior.map_or([0; 32], |p| p.digest) != prefix.previous
+            || !ready(&snapshot)
+        {
+            return Err(RaftReadIndexError::Unavailable);
+        }
+        let command = RaftMetadataCommand::CommitValuePrefix(prefix);
+        state
+            .commit_command(RaftMetadataCommandEnvelope {
+                command_id: command_id_for(&command),
+                command,
+            })
+            .map(|_| ())
+            .map_err(RaftReadIndexError::Runtime)
     }
 }
 
@@ -299,7 +385,13 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
             kind,
             MessageType::MsgReadIndex | MessageType::MsgReadIndexResp
         ) {
+            #[cfg(feature = "od7-read-trace")]
+            let ack = trace::h6::AckStep::begin(&message, &self.raw_node.raft);
             self.raw_node.step(message).map_err(to_cache_error)?;
+            #[cfg(feature = "od7-read-trace")]
+            if let Some(ack) = ack {
+                ack.finished(&self.raw_node.raft);
+            }
             return Ok(true);
         }
         let [entry] = message.entries.as_slice() else {
@@ -337,6 +429,11 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
             _ => unreachable!("non-read message handled above"),
         };
         if accepted {
+            #[cfg(feature = "od7-read-trace")]
+            if let Some(stamp) = trace::h6::now() {
+                let observed = trace::Message::read(&message).expect("validated ReadIndex shape");
+                trace::h6::message_event(stamp, "raft_read_step", observed, authority.term);
+            }
             self.raw_node.step(message).map_err(to_cache_error)?;
             if kind == MessageType::MsgReadIndex
                 && self
@@ -425,7 +522,16 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
                         Some(context),
                         format_args!("{}\t{index}", trace::elapsed_ns(pending.read_state_at)),
                     );
-                    let _ = pending.completed.send(index);
+                    #[cfg(feature = "od7-read-trace")]
+                    let release = trace::h6::now();
+                    let delivered = pending.completed.send(index);
+                    #[cfg(feature = "od7-read-trace")]
+                    if let Some(stamp) = release {
+                        trace::h6::event_at(stamp, "proof_release", context, format_args!(
+                            "{}\t{index}\t{applied}\t{}", pending.authority.term, delivered.is_ok(),
+                        ));
+                    }
+                    let _ = delivered;
                 }
             } else {
                 self.cancel_read_index(&context);

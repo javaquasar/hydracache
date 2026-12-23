@@ -7,9 +7,13 @@ use hydracache_client_protocol::{
     LockConsistency,
 };
 use hydracache_client_transport_axum::{ClientIdentity, ClientSurfaceDispatcher};
-use hydracache_cluster_raft::InMemoryRaftMessageSink;
+use hydracache_cluster_raft::{InMemoryRaftMessageSink, RaftWireMessage};
+use raft::prelude::{Message as RaftMessage, MessageType};
 
 use super::*;
+
+#[path = "imap_lane_contention_tests.rs"]
+pub(super) mod contention;
 
 fn scope() -> ReplicaReadScope {
     ReplicaReadScope::new(
@@ -23,9 +27,14 @@ fn scope() -> ReplicaReadScope {
     )
 }
 
-fn replica(local: PartitionMember, replication: ReplicationConfig) -> Arc<ValueReplica> {
+fn replica(
+    local: PartitionMember,
+    replication: ReplicationConfig,
+    make_scope: fn() -> ReplicaReadScope,
+) -> Arc<ValueReplica> {
     Arc::new(
-        ValueReplica::with_journal(ValueJournal::temporary(), local, scope(), replication).unwrap(),
+        ValueReplica::with_journal(ValueJournal::temporary(), local, make_scope(), replication)
+            .unwrap(),
     )
 }
 
@@ -34,6 +43,7 @@ struct PeerTransport {
     replicas: Vec<Arc<ValueReplica>>,
     corrupt_ack: AtomicBool,
     hold: AtomicBool,
+    hold_ack: AtomicBool,
     entered: Semaphore,
     release: Semaphore,
     last: Mutex<Option<ReplicaApply>>,
@@ -61,6 +71,10 @@ impl ReplicaTransport for PeerTransport {
         )?;
         if self.corrupt_ack.load(Ordering::Acquire) {
             ack.replica.generation = hydracache::ClusterGeneration::new(99);
+        }
+        if self.hold_ack.load(Ordering::Acquire) {
+            self.entered.add_permits(1);
+            self.release.acquire().await.unwrap().forget();
         }
         Ok(ack)
     }
@@ -265,6 +279,10 @@ fn observation_rejects_unadmitted_error_and_unrepresentable_bounds() {
 
 impl Fixture {
     async fn new(backups: usize) -> Self {
+        Self::with_scope(backups, scope).await
+    }
+
+    async fn with_scope(backups: usize, make_scope: fn() -> ReplicaReadScope) -> Self {
         let raft = Arc::new(RaftMetadataRuntime::single_node("w10c", 1).unwrap());
         for node in ["a", "b", "c"] {
             raft.join_member(ClusterCandidate::member(node))
@@ -276,7 +294,7 @@ impl Fixture {
             sync_backups: backups,
             ..ReplicationConfig::local_first()
         };
-        let partition = scope().locate(b"key".to_vec()).unwrap().0;
+        let partition = make_scope().locate(b"key".to_vec()).unwrap().0;
         let placement = PartitionTopology::from_snapshot(
             raft.partition_snapshot().unwrap(),
             D2_PARTITION_COUNT,
@@ -290,7 +308,7 @@ impl Fixture {
             ValueReplica::with_journal(
                 ValueJournal::temporary(),
                 placement.primary.clone(),
-                scope(),
+                make_scope(),
                 replication,
             )
             .unwrap()
@@ -299,15 +317,27 @@ impl Fixture {
                 maximum_uncertainty_ms: 10,
             })),
         );
+        let replicas = placement
+            .backups
+            .into_iter()
+            .map(|member| replica(member, replication, make_scope))
+            .collect();
+        Self::assemble(raft, owner, replicas, partition, clock)
+    }
+
+    fn assemble(
+        raft: Arc<RaftMetadataRuntime>,
+        owner: Arc<ValueReplica>,
+        replicas: Vec<Arc<ValueReplica>>,
+        partition: PartitionId,
+        clock: Arc<ManualClock>,
+    ) -> Self {
         let transport = Arc::new(PeerTransport {
             raft: raft.clone(),
-            replicas: placement
-                .backups
-                .into_iter()
-                .map(|member| replica(member, replication))
-                .collect(),
+            replicas,
             corrupt_ack: AtomicBool::new(false),
             hold: AtomicBool::new(false),
+            hold_ack: AtomicBool::new(false),
             entered: Semaphore::new(0),
             release: Semaphore::new(0),
             last: Mutex::new(None),
@@ -317,9 +347,9 @@ impl Fixture {
             raft.clone(),
             raft_transport.clone(),
             owner.clone(),
-            placement.primary,
+            owner.local.clone(),
             D2_PARTITION_COUNT,
-            replication,
+            owner.replication,
         );
         let backend = Arc::new(ValueBackend {
             raft,
@@ -479,6 +509,165 @@ async fn bad_replica_ack_cannot_certify_a_flushed_record() {
         ClientResponse::Stored
     );
     assert_eq!(fixture.version(), 1);
+}
+
+fn advance_term(raft: &RaftMetadataRuntime) {
+    let before = raft.partition_snapshot().unwrap();
+    let mut heartbeat = RaftMessage {
+        from: 2,
+        to: 1,
+        term: before.term + 1,
+        commit: before.commit_index,
+        ..RaftMessage::default()
+    };
+    heartbeat.set_msg_type(MessageType::MsgHeartbeat);
+    raft.step(RaftWireMessage::encode(&heartbeat).unwrap())
+        .unwrap();
+    let after = raft.partition_snapshot().unwrap();
+    assert_eq!(after.term, before.term + 1);
+    assert_eq!(after.epoch, before.epoch);
+}
+
+#[tokio::test]
+async fn owner_flush_allows_raft_progress_but_rejects_a_changed_term_before_replication() {
+    let fixture = Fixture::new(1).await;
+    assert_eq!(
+        fixture.put(b"certified", "prior").await.unwrap(),
+        ClientResponse::Stored
+    );
+    let old_prefix = fixture
+        .transport
+        .raft
+        .partition_snapshot()
+        .unwrap()
+        .value_prefixes[&fixture.partition];
+    let raft = fixture.transport.raft.clone();
+    let partition = fixture.partition;
+    let (observed, progress) = std::sync::mpsc::channel();
+    fixture.owner.journal.before_next_flush(move || {
+        std::thread::spawn(move || {
+            advance_term(&raft);
+            assert_eq!(
+                raft.partition_snapshot()
+                    .unwrap()
+                    .value_prefixes
+                    .get(&partition),
+                Some(&old_prefix)
+            );
+            observed.send(()).unwrap();
+        });
+        progress
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Raft must progress while owner flush is paused");
+        Ok(())
+    });
+
+    assert_eq!(fixture.put(b"pending", "second").await, Err(ambiguous()));
+    assert_eq!(fixture.version(), 1);
+    assert_eq!(fixture.transport.replicas[0].replica_applies(), 1);
+    fixture.transport.raft.campaign().unwrap();
+    assert_eq!(
+        fixture.get().await.unwrap(),
+        ClientResponse::Value {
+            value: Some(b"certified".to_vec())
+        }
+    );
+    assert_eq!(
+        fixture.put(b"different", "second").await,
+        Err(identity_conflict())
+    );
+    assert_eq!(
+        fixture.put(b"pending", "second").await.unwrap(),
+        ClientResponse::Stored
+    );
+    assert_eq!(fixture.version(), 2);
+    assert_eq!(fixture.transport.replicas[0].replica_applies(), 2);
+}
+
+#[tokio::test]
+async fn owner_flush_rechecks_the_epoch_before_sending_to_backup() {
+    let fixture = Fixture::new(1).await;
+    let raft = fixture.transport.raft.clone();
+    let runtime = tokio::runtime::Handle::current();
+    let before = raft.partition_snapshot().unwrap().epoch;
+    let (observed, progress) = std::sync::mpsc::channel();
+    fixture.owner.journal.before_next_flush(move || {
+        std::thread::spawn(move || {
+            runtime
+                .block_on(raft.join_member(ClusterCandidate::member("new-member")))
+                .unwrap();
+            assert_ne!(raft.partition_snapshot().unwrap().epoch, before);
+            observed.send(()).unwrap();
+        });
+        progress
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the epoch transition must complete before flush");
+        Ok(())
+    });
+    assert_eq!(fixture.put(b"pending", "first").await, Err(ambiguous()));
+    assert_eq!(fixture.version(), 0);
+    assert_eq!(fixture.transport.replicas[0].replica_applies(), 0);
+}
+
+#[tokio::test]
+async fn exact_durable_backup_ack_cannot_certify_after_a_term_change() {
+    let fixture = Fixture::new(1).await;
+    let raft = fixture.transport.raft.clone();
+    fixture.transport.replicas[0]
+        .journal
+        .before_next_flush(move || {
+            advance_term(&raft);
+            Ok(())
+        });
+
+    assert_eq!(fixture.put(b"pending", "write").await, Err(ambiguous()));
+    assert_eq!(fixture.owner.owner_applies.load(Ordering::Relaxed), 1);
+    assert_eq!(fixture.transport.replicas[0].replica_applies(), 1);
+    assert_eq!(fixture.version(), 0);
+    fixture.transport.raft.campaign().unwrap();
+    assert_eq!(
+        fixture.get().await.unwrap(),
+        ClientResponse::Value { value: None }
+    );
+    assert_eq!(
+        fixture.put(b"pending", "write").await.unwrap(),
+        ClientResponse::Stored
+    );
+    assert_eq!(fixture.version(), 1);
+}
+
+#[tokio::test]
+async fn failed_owner_flush_keeps_certified_value_and_requires_durable_retry() {
+    let fixture = Fixture::new(1).await;
+    assert_eq!(
+        fixture.put(b"certified", "prior").await.unwrap(),
+        ClientResponse::Stored
+    );
+    fixture
+        .owner
+        .journal
+        .before_next_flush(|| Err(CacheError::Backend("injected journal flush error".into())));
+
+    assert_eq!(fixture.put(b"pending", "second").await, Err(ambiguous()));
+    assert_eq!(fixture.version(), 1);
+    assert_eq!(fixture.owner.owner_applies.load(Ordering::Relaxed), 1);
+    assert_eq!(fixture.transport.replicas[0].replica_applies(), 1);
+    assert_eq!(
+        fixture.get().await.unwrap(),
+        ClientResponse::Value {
+            value: Some(b"certified".to_vec())
+        }
+    );
+    assert_eq!(
+        fixture.put(b"different", "second").await,
+        Err(identity_conflict())
+    );
+    assert_eq!(
+        fixture.put(b"pending", "second").await.unwrap(),
+        ClientResponse::Stored
+    );
+    assert_eq!(fixture.version(), 2);
+    assert_eq!(fixture.transport.replicas[0].replica_applies(), 2);
 }
 
 #[tokio::test]

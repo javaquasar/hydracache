@@ -353,17 +353,19 @@ impl IMapOps {
             })
     }
 
-    pub fn publish(&self, observation: HealthObservation) {
+    pub fn publish(&self, observation: HealthObservation) -> Instant {
         let mut sample = self.sample.write().expect("IMap health lock");
         let sequence = sample.as_ref().map_or(1, |old| {
             old.sequence
                 .saturating_add(u64::from(old.observation != observation))
         });
+        let observed_at = Instant::now();
         *sample = Some(Sample {
-            observed_at: Instant::now(),
+            observed_at,
             sequence,
             observation,
         });
+        observed_at
     }
 
     pub fn evidence(&self, current: Option<(ClusterEpoch, bool)>) -> IMapEvidence {
