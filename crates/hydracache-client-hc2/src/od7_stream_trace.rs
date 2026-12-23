@@ -18,6 +18,7 @@ fn write_stage(
 }
 
 pub(crate) fn record(generation: u64, correlation: u64, stage: &'static str) {
+    crate::od7_pair::record(generation, correlation, stage);
     let writer = TRACE.get_or_init(|| {
         if std::env::var("HYDRACACHE_RUN_DAEMON_PROCESS_E2E").as_deref() != Ok("1") {
             return None;

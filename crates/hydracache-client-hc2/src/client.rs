@@ -184,6 +184,10 @@ impl Hc2Client {
             topology: RwLock::new(TopologySnapshot::default()),
             metrics: Metrics::new(),
         });
+        // Own shutdown while the connection future waits for the HC/2 handshake.
+        let handle = Arc::new(ClientHandle {
+            runtime: Arc::clone(&runtime),
+        });
         let reader_runtime = Arc::clone(&runtime);
         tokio::spawn(async move {
             let mut inbound = parts.inbound;
@@ -251,7 +255,7 @@ impl Hc2Client {
             ack.preferred_generation
         };
         Ok(Self {
-            handle: Arc::new(ClientHandle { runtime }),
+            handle,
             cluster_id,
             transport,
             negotiated_generation_deprecated: ack.negotiated_generation_deprecated,
@@ -1888,11 +1892,86 @@ const fn session_error(detail: &'static str) -> ClientError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapter::AdapterConnection;
 
     struct NoopControl;
 
     impl ConnectionControl for NoopControl {
         fn close(&self) {}
+    }
+
+    struct WaitingHandshakeControl {
+        inbound: Mutex<Option<mpsc::Sender<Result<ServerEnvelope, ClientError>>>>,
+        closed: tokio::sync::Notify,
+    }
+
+    impl ConnectionControl for WaitingHandshakeControl {
+        fn close(&self) {
+            self.inbound.lock().unwrap().take();
+            self.closed.notify_one();
+        }
+    }
+
+    struct WaitingHandshakeAdapter {
+        outbound_receiver: mpsc::UnboundedSender<mpsc::Receiver<ClientEnvelope>>,
+        control: Arc<WaitingHandshakeControl>,
+    }
+
+    #[async_trait::async_trait]
+    impl TransportAdapter for WaitingHandshakeAdapter {
+        fn kind(&self) -> TransportKind {
+            TransportKind::GrpcBidirectional
+        }
+
+        async fn connect(&self, _: &ClientConfig) -> Result<AdapterConnection, ClientError> {
+            let (outbound, outbound_receiver) = mpsc::channel(1);
+            self.outbound_receiver.send(outbound_receiver).unwrap();
+            let (inbound_sender, inbound) = mpsc::channel(1);
+            *self.control.inbound.lock().unwrap() = Some(inbound_sender);
+            Ok(AdapterConnection::new(
+                outbound,
+                inbound,
+                self.control.clone(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_hc2_handshake_closes_the_authenticated_adapter() {
+        let control = Arc::new(WaitingHandshakeControl {
+            inbound: Mutex::new(None),
+            closed: tokio::sync::Notify::new(),
+        });
+        let (outbound_receiver, mut receivers) = mpsc::unbounded_channel();
+        let adapter = WaitingHandshakeAdapter {
+            outbound_receiver,
+            control: Arc::clone(&control),
+        };
+        let mut config = ClientConfig::new("cancel-handshake-test", "tenant-a");
+        let timeout = Duration::from_secs(2);
+        config.connect_timeout = Duration::from_secs(30);
+        let connect = tokio::spawn(async move { Hc2Client::connect(&adapter, config).await });
+        let mut outbound = tokio::time::timeout(timeout, receivers.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let handshake = tokio::time::timeout(timeout, outbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            handshake.message,
+            Some(client_envelope::Message::Handshake(_))
+        ));
+        connect.abort();
+        assert!(connect.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(timeout, control.closed.notified())
+            .await
+            .unwrap();
+        assert!(tokio::time::timeout(timeout, outbound.recv())
+            .await
+            .unwrap()
+            .is_none());
     }
 
     fn runtime_for_retained_state() -> (Arc<Runtime>, mpsc::Receiver<ClientEnvelope>) {

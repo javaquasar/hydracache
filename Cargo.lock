@@ -2253,16 +2253,23 @@ dependencies = [
  "async-trait",
  "bytes",
  "futures-util",
+ "http",
  "hydracache-client-plane-spike",
+ "hyper-util",
  "prost 0.14.4",
  "protoc-bin-vendored",
+ "rcgen",
  "serde_json",
+ "socket2",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "tower",
+ "tracing",
 ]
 
 [[package]]

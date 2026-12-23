@@ -433,6 +433,98 @@ async fn rust_sdk_uses_the_real_production_daemon_and_drains_cleanly() {
     process.finish();
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn linux_quickack_is_scoped_to_the_adapter_and_survives_reconnect() {
+    use hydracache_client_hc2::GrpcQuickAckPolicy;
+
+    if std::env::var_os("HC2_RUST_INTEROP_SERVER").is_none()
+        || std::env::var_os("HC2_RUST_PRODUCTION_DAEMON").is_none()
+    {
+        eprintln!("SKIP: run the Rust SDK process gate with the production daemon");
+        return;
+    }
+    let process = ProductionDaemonProcess::start();
+    let adapter = process.adapter();
+    let control = process
+        .adapter()
+        .with_quickack_policy(GrpcQuickAckPolicy::Disabled);
+    let standard = process
+        .adapter()
+        .with_quickack_policy(GrpcQuickAckPolicy::Standard);
+    let config = |name, generation| {
+        let mut config = ClientConfig::new(name, "tenant-a");
+        config.connection_generation = generation;
+        config
+    };
+    let client = Hc2Client::connect(&adapter, config("ack-first", 11))
+        .await
+        .expect("first mTLS connection");
+    let other = Hc2Client::connect(&control, config("ack-control", 12))
+        .await
+        .expect("control mTLS connection");
+    let baseline = Hc2Client::connect(&standard, config("ack-standard", 14))
+        .await
+        .expect("standard tonic mTLS connection");
+    let key = Bytes::from_static(b"ack/key");
+    let bytes = Bytes::from_static(b"ack-value");
+    client
+        .put(key.clone(), bytes.clone(), None, None)
+        .await
+        .expect("mutation on the first connection");
+    assert_eq!(adapter.quickack_metrics().value.attempts, 0);
+    for reader in [&client, &other, &baseline, &client] {
+        let found = reader
+            .get(key.clone(), None)
+            .await
+            .expect("read over the selected connection")
+            .expect("stored key");
+        assert_eq!(found.value, bytes);
+    }
+    assert_eq!(adapter.quickack_metrics().value.successes, 2);
+    assert_eq!(control.quickack_metrics().value.attempts, 0);
+    assert_eq!(control.quickack_metrics().value.skipped, 1);
+    assert_eq!(control.quickack_metrics().window_update.attempts, 0);
+    baseline.close();
+    drop(baseline);
+
+    client.close();
+    drop(client);
+    let next = Hc2Client::connect(&adapter, config("ack-first", 13))
+        .await
+        .expect("independent new transport generation");
+    let found = next
+        .get(key.clone(), None)
+        .await
+        .expect("read on replacement")
+        .expect("stored key");
+    assert_eq!(found.value, bytes);
+    let baseline = Hc2Client::connect(&standard, config("ack-standard", 15))
+        .await
+        .expect("replacement standard tonic mTLS connection");
+    let found = baseline
+        .get(key, None)
+        .await
+        .expect("read on standard transport replacement")
+        .expect("stored key");
+    assert_eq!(found.value, bytes);
+    assert_eq!(standard.quickack_policy(), GrpcQuickAckPolicy::Standard);
+    assert_eq!(standard.quickack_metrics(), Default::default());
+    let counts = adapter.quickack_metrics();
+    assert_eq!(counts.value.attempts, 3);
+    assert_eq!(counts.value.successes, 3);
+    for trigger in [counts.value, counts.window_update] {
+        assert_eq!(trigger.failures, 0);
+        assert_eq!(trigger.unbound, 0);
+    }
+    eprintln!("HC2_QUICKACK_RECONNECT {counts:?}");
+    other.close();
+    next.close();
+    baseline.close();
+    drop((other, next, baseline));
+    process.finish();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn generation_five_client_rolls_from_retained_to_current_production_daemon() {
     if std::env::var_os("HC2_RUST_INTEROP_SERVER").is_none()

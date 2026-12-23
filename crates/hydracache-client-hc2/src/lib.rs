@@ -6,8 +6,12 @@
 mod atomic_update;
 mod client;
 mod grpc;
+mod grpc_quickack;
 #[cfg(feature = "od7-stream-trace")]
 mod od7_stream_trace;
+#[cfg(feature = "od7-stream-trace")]
+#[doc(hidden)]
+pub mod od7_pair;
 mod reconnect;
 mod types;
 
@@ -23,6 +27,9 @@ pub mod wire {
 
 pub use client::{FencedSession, Hc2Client, Subscription};
 pub use grpc::{GrpcMtlsAdapter, GrpcMtlsConfig};
+pub use grpc_quickack::{
+    GrpcQuickAckMetricsSnapshot, GrpcQuickAckPolicy, GrpcQuickAckTriggerSnapshot,
+};
 pub use reconnect::{
     InvocationRetryPolicy, ReconnectEndpoint, ReconnectPolicy, RecoveringFencedSession,
     RecoveringHc2Client, RecoveringSubscription, RecoveryMetricsSnapshot,

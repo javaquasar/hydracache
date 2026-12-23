@@ -25,6 +25,14 @@ tokio-stream.workspace = true
 tonic.workspace = true
 tonic-prost.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+http.workspace = true
+hyper-util = { version = "0.1.20", features = ["client-legacy", "http2", "tokio"] }
+socket2 = { version = "0.6.4", features = ["all"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"] }
+tower.workspace = true
+tracing = "0.1.44"
+
 [build-dependencies]
 protoc-bin-vendored = "3.2.0"
 tonic-prost-build.workspace = true
@@ -33,6 +41,9 @@ tonic-prost-build.workspace = true
 hydracache-client-plane-spike = { path = "../hydracache-client-plane-spike" }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rcgen.workspace = true
 
 [lints]
 workspace = true

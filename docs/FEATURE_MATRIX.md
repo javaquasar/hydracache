@@ -25,6 +25,7 @@ opt-in.
 | raft-rs metadata runtime | `hydracache-cluster-raft` | raft-rs and `hydracache` | SQLx, Diesel, SeaORM |
 | Cluster facade | `hydracache-cluster` | chitchat/raft cluster adapters | ORM crates, Axum transport |
 | HTTP peer-fetch transport | `hydracache-cluster-transport-axum` | Axum/Reqwest and `hydracache` | ORM crates |
+| HC/2 Rust SDK over gRPC and mutual TLS | [`hydracache-client-hc2`](../crates/hydracache-client-hc2/README.md#linux-acknowledgments) | Tonic, Tokio, authenticated HTTP/2. Linux enables QUICKACK after decoded Values and standalone WINDOW_UPDATE reads by default | No socket policy on other operating systems, no change to other SDKs or the daemon listener |
 | Redis external invalidation transport | `hydracache-transport-redis` | Redis async client and `hydracache` transport seam | SQLx, Diesel, SeaORM, NATS |
 | NATS external invalidation transport | `hydracache-transport-nats` | async NATS client and `hydracache` transport seam | SQLx, Diesel, SeaORM, Redis |
 | Kubernetes lifecycle operator | `hydracache-operator` (`publish = false`) | kube-rs, k8s-openapi, reqwest, server admin orchestration | crates.io library API, embedded cache fast path, ORM crates |
