@@ -3,8 +3,8 @@
 //! The scenario in `hc2_daemon_process.rs` builds the cluster and the key pools,
 //! then calls [`measure`]. Every cell issues real HC/2 requests and records each
 //! request's latency. A client error during measurement fails the run: retries
-//! would hide latency. Paced load points measure from the scheduled send time,
-//! so a backlog shows up as latency instead of being omitted.
+//! would hide latency. Closed and paced cells end the latency sample on the
+//! primary reply. The settlement clock also includes restoration and key return.
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -13,10 +13,63 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use hydracache_client_hc2::{BatchOperation, ClientError, Hc2Client};
+use hydracache_client_hc2::{BatchOperation, ClientError, Hc2Client, MutationResult};
 use serde::Serialize;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
+
+#[path = "imap_od7_owner_queue.rs"]
+pub(super) mod owner_queue_aa;
+
+#[path = "imap_od7_measurement.rs"]
+mod measurement;
+use measurement::{ns, run_phase, Attempt, Issue, Mode, Phase, Rpc};
+
+#[cfg(target_os = "linux")]
+#[path = "imap_od7_ack_receipt.rs"]
+mod ack_receipt;
+
+#[cfg(target_os = "linux")]
+#[path = "imap_od7_h4.rs"]
+pub(super) mod h4;
+
+#[cfg(target_os = "linux")]
+#[path = "imap_od7_fixed_owners.rs"]
+pub(super) mod fixed_owners;
+
+#[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
+#[path = "imap_od7_ax42.rs"]
+pub(super) mod h4_ax42;
+
+#[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
+#[path = "imap_od7_ax42_timer.rs"]
+mod ax42_timer;
+
+#[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
+#[path = "imap_od7_i5.rs"]
+pub(super) mod i5;
+
+#[cfg(all(target_os = "linux", feature = "od7-r9", not(feature = "od7-read-trace")))]
+#[path = "imap_od7_p1.rs"]
+pub(super) mod p1;
+
+#[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
+#[path = "imap_od7_idle_guard.rs"]
+mod idle_guard;
+
+#[path = "imap_od7_background.rs"]
+mod background;
+#[path = "imap_od7_evidence.rs"]
+mod evidence;
+#[path = "imap_od7_planned.rs"]
+mod planned;
+#[cfg(test)]
+#[path = "imap_od7_rtt.rs"]
+mod rtt_contract;
+#[path = "imap_od7_saturation.rs"]
+mod saturation_evidence;
+#[path = "imap_od7_schedule.rs"]
+mod schedule;
 
 pub const FAMILIES: [&str; 4] = ["read", "write", "conditional", "bulk_group"];
 pub const ENDPOINTS: [&str; 2] = ["owner", "non_owner"];
@@ -86,6 +139,7 @@ pub struct Od7Cluster<'a> {
 #[derive(Debug, Serialize)]
 pub struct RunRecord {
     pub run_version: u32,
+    pub fixture_profile: &'static str,
     pub emulated_rtt_us: Option<u64>,
     pub rtt: Option<RttRecord>,
     pub cells: Vec<CellRecord>,
@@ -107,6 +161,8 @@ pub struct FailureRecord {
 
 #[derive(Debug, Serialize)]
 pub struct RttRecord {
+    pub transport: &'static str,
+    pub member_rtt_qualified: bool,
     pub p99_us: f64,
     pub p50_us: f64,
     pub samples: u64,
@@ -128,7 +184,7 @@ pub struct CellRecord {
     pub offered_ops_per_sec: Option<f64>,
 }
 
-/// Check the exact transport and RTT hook before a qualification workload.
+/// Check the existing capabilities route and RTT hook for diagnostics.
 pub async fn rtt_preflight(env: &Od7Env, cluster: &Od7Cluster<'_>) -> Vec<u64> {
     let http = cluster_http(cluster.ca_pem);
     let probe = RttProbe {
@@ -141,6 +197,9 @@ pub async fn rtt_preflight(env: &Od7Env, cluster: &Od7Cluster<'_>) -> Vec<u64> {
     let latencies = probe.sample(env.samples).await;
     let p50 = nearest_rank_us(&latencies, 50);
     let result = serde_json::json!({
+        "transport": "fixture_to_member_capabilities",
+        "request_body_bytes": 0,
+        "member_rtt_qualified": false,
         "emulated_rtt_us": env.emulated_rtt_us,
         "samples": env.samples,
         "p50_us": p50,
@@ -150,7 +209,8 @@ pub async fn rtt_preflight(env: &Od7Env, cluster: &Od7Cluster<'_>) -> Vec<u64> {
     std::fs::write(
         env.run_dir.join("rtt-preflight.json"),
         serde_json::to_vec_pretty(&result).unwrap(),
-    ).unwrap();
+    )
+    .unwrap();
     println!("{result}");
     assert_eq!(result["passes_runner_floor"], true);
     latencies
@@ -158,18 +218,25 @@ pub async fn rtt_preflight(env: &Od7Env, cluster: &Od7Cluster<'_>) -> Vec<u64> {
 
 /// Measure the first family/endpoint/payload group using the normal runner's
 /// load generator. A failed required cell can block a full campaign early.
-pub async fn first_read_preflight(env: &Od7Env, cluster: &Od7Cluster<'_>) {
+pub async fn first_read_preflight(
+    env: &Od7Env,
+    cluster: &Od7Cluster<'_>,
+    members: &crate::MemberCluster,
+) {
+    evidence::write_identity(&env.run_dir);
     let idle = rtt_preflight(env, cluster).await;
     let mut cells = Vec::new();
     measure_group(
         env,
         cluster,
+        members,
         &idle,
         &mut cells,
         (FAMILIES[0], ENDPOINTS[0], PAYLOADS[0]),
     )
     .await;
     let read = serde_json::json!({
+        "fixture_profile": "fixture_v2",
         "emulated_rtt_us": env.emulated_rtt_us,
         "idle_rtt_p99_us": nearest_rank_us(&idle, 99),
         "cells": cells,
@@ -177,12 +244,18 @@ pub async fn first_read_preflight(env: &Od7Env, cluster: &Od7Cluster<'_>) {
     std::fs::write(
         env.run_dir.join("first-read-preflight.json"),
         serde_json::to_vec_pretty(&read).unwrap(),
-    ).unwrap();
+    )
+    .unwrap();
     println!("{read}");
 }
 
 /// Measure RTT and every cell, then write `run.json` into the run directory.
-pub async fn measure(env: &Od7Env, cluster: Od7Cluster<'_>) -> RunRecord {
+pub async fn measure(
+    env: &Od7Env,
+    cluster: Od7Cluster<'_>,
+    members: &crate::MemberCluster,
+) -> RunRecord {
+    evidence::write_identity(&env.run_dir);
     let http = cluster_http(cluster.ca_pem);
     let probe = RttProbe {
         http: &http,
@@ -191,7 +264,12 @@ pub async fn measure(env: &Od7Env, cluster: Od7Cluster<'_>) -> RunRecord {
         token: cluster.node_token,
     };
     probe.warm_up().await;
-    let idle = probe.sample(env.samples).await;
+    let idle_samples = probe.diagnostic_sample(env.samples).await.unwrap();
+    save_sidecar(env.run_dir.join("h34-idle.json"), &idle_samples);
+    let idle: Vec<_> = idle_samples
+        .into_iter()
+        .map(|sample| sample.elapsed_ns)
+        .collect();
     if let Some(emulated) = env.emulated_rtt_us {
         let p50 = nearest_rank_us(&idle, 50);
         assert!(
@@ -205,9 +283,15 @@ pub async fn measure(env: &Od7Env, cluster: Od7Cluster<'_>) -> RunRecord {
     for family in FAMILIES {
         for endpoint in ENDPOINTS {
             for payload in PAYLOADS {
-                let saturation =
-                    measure_group(env, &cluster, &idle, &mut cells, (family, endpoint, payload))
-                        .await;
+                let saturation = measure_group(
+                    env,
+                    &cluster,
+                    members,
+                    &idle,
+                    &mut cells,
+                    (family, endpoint, payload),
+                )
+                .await;
                 if family == "write" && endpoint == "owner" && payload == PAYLOADS[0] {
                     write_owner_small_saturation = Some(saturation);
                 }
@@ -217,16 +301,52 @@ pub async fn measure(env: &Od7Env, cluster: Od7Cluster<'_>) -> RunRecord {
 
     // RTT under load: the probe runs while owner writes are paced at util_50.
     let saturation = write_owner_small_saturation.expect("write owner cell was measured");
-    let workload = Workload::new("write", "owner", PAYLOADS[0], &cluster, env.seed).await;
-    let background = workload.paced_until_stopped(saturation.ops_per_sec * 0.5);
-    let under_load = probe.sample(env.samples).await;
-    background.stop().await;
+    // This diagnostic window uses the legacy endpoint RTT control. Member RTT
+    // qualification is separately blocked until the 64-byte RPC is agreed.
+    let rate = saturation.ops_per_sec * 0.5;
+    let window = background::Window {
+        warmup_ns: 2_000_000_000,
+        duration_ns: 30_000_000_000,
+        minimum_warmup: 4,
+        minimum_completed: 20,
+        rate_tolerance: 0.10,
+        max_growth: 4,
+    };
+    let under_load = observe_background(
+        members,
+        &probe,
+        &env.run_dir,
+        env.seed,
+        env.samples,
+        rate,
+        window,
+    )
+    .await
+    .unwrap_or_else(|error| {
+        stop_run(
+            env,
+            &idle,
+            &cells,
+            FailureRecord {
+                family: "write",
+                endpoint: "owner",
+                payload_bytes: PAYLOADS[0] as u64,
+                phase: "rtt_background".into(),
+                saturation_ops_per_sec: Some(saturation.ops_per_sec),
+                saturation_concurrency: Some(saturation.concurrency),
+                error,
+            },
+        )
+    });
 
     let record = RunRecord {
         run_version: 1,
+        fixture_profile: "fixture_v2",
         emulated_rtt_us: env.emulated_rtt_us,
         failure: None,
         rtt: Some(RttRecord {
+            transport: "fixture_to_member_capabilities",
+            member_rtt_qualified: false,
             p99_us: nearest_rank_us(&idle, 99),
             p50_us: nearest_rank_us(&idle, 50),
             samples: idle.len() as u64,
@@ -247,68 +367,109 @@ pub async fn measure(env: &Od7Env, cluster: Od7Cluster<'_>) -> RunRecord {
 async fn measure_group(
     env: &Od7Env,
     cluster: &Od7Cluster<'_>,
+    members: &crate::MemberCluster,
     idle: &[u64],
     cells: &mut Vec<CellRecord>,
     (family, endpoint, payload): (&'static str, &'static str, usize),
 ) -> Saturation {
-    let workload = Workload::new(family, endpoint, payload, cluster, env.seed).await;
-    let failure = |phase: &str, saturation: Option<Saturation>, error: String| {
-        FailureRecord {
-            family,
-            endpoint,
-            payload_bytes: payload as u64,
-            phase: phase.to_owned(),
-            saturation_ops_per_sec: saturation.map(|s| s.ops_per_sec),
-            saturation_concurrency: saturation.map(|s| s.concurrency),
-            error,
-        }
-    };
-    let saturation = match workload.saturation(env.samples).await {
-        Ok(saturation) => saturation,
-        Err(error) => stop_run(
-            env,
-            idle,
-            cells,
-            failure("saturation", None, error.to_string()),
-        ),
-    };
-    let inflight = match workload.closed_loop(env.samples).await {
-        Ok(latencies) => latencies,
-        Err(error) => stop_run(
-            env,
-            idle,
-            cells,
-            failure("inflight_1", Some(saturation), error.to_string()),
-        ),
-    };
-    cells.push(cell(
+    let failure = |phase: &str, saturation: Option<Saturation>, error: String| FailureRecord {
         family,
         endpoint,
-        payload,
-        "inflight_1",
-        &inflight,
-        saturation,
-        None,
-    ));
-    for (load_point, percent) in [("util_50", 50.0), ("util_80", 80.0)] {
-        let rate = saturation.ops_per_sec * percent / 100.0;
-        let paced = match workload.paced(env.samples, rate).await {
-            Ok(latencies) => latencies,
-            Err(error) => stop_run(
+        payload_bytes: payload as u64,
+        phase: phase.to_owned(),
+        saturation_ops_per_sec: saturation.map(|s| s.ops_per_sec),
+        saturation_concurrency: saturation.map(|s| s.concurrency),
+        error,
+    };
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let placement = schedule::observe(&http, &members.spec.addresses[6..9], &members.spec.names)
+        .await
+        .unwrap_or_else(|error| stop_run(env, idle, cells, failure("placement", None, error)));
+    let context = PlannedGroup {
+        env,
+        cluster,
+        members,
+        http,
+        placement,
+        cell: (family, endpoint, payload),
+    };
+    let mut best: Option<Saturation> = None;
+    let search_started = Instant::now();
+    for concurrency in SATURATION_LEVELS {
+        let label = format!("saturation-{concurrency}");
+        let started_ns = ns(search_started.elapsed());
+        let phase = context
+            .run(
+                &label,
+                env.samples.max(concurrency * 8),
+                Mode::Closed,
+                concurrency,
+            )
+            .await
+            .unwrap_or_else(|error| stop_run(env, idle, cells, failure(&label, best, error)));
+        let evidence = saturation_evidence::level(
+            concurrency,
+            started_ns,
+            ns(search_started.elapsed()),
+            &phase,
+            &mut best,
+        );
+        save_sidecar(
+            env.run_dir
+                .join(format!("h33-{family}-{endpoint}-{payload}-{label}.json")),
+            &evidence,
+        );
+        use saturation_evidence::Decision;
+        match evidence.decision {
+            Decision::Continue => {}
+            Decision::BelowGain | Decision::LastLevel | Decision::ReadRefused => break,
+            Decision::Invalid => stop_run(env, idle, cells, failure(&label, best, phase.error())),
+        }
+    }
+    let saturation = best.expect("the first level succeeds or stops the run");
+    for (load_point, mode, limit, rate) in [
+        ("inflight_1", Mode::Closed, 1, None),
+        (
+            "util_50",
+            Mode::Paced {
+                rate: saturation.ops_per_sec * 0.5,
+            },
+            MAX_IN_FLIGHT,
+            Some(saturation.ops_per_sec * 0.5),
+        ),
+        (
+            "util_80",
+            Mode::Paced {
+                rate: saturation.ops_per_sec * 0.8,
+            },
+            MAX_IN_FLIGHT,
+            Some(saturation.ops_per_sec * 0.8),
+        ),
+    ] {
+        let phase = context
+            .run(load_point, env.samples, mode, limit)
+            .await
+            .unwrap_or_else(|error| {
+                stop_run(
+                    env,
+                    idle,
+                    cells,
+                    failure(load_point, Some(saturation), error),
+                )
+            });
+        let Some(latencies) = phase.samples() else {
+            stop_run(
                 env,
                 idle,
                 cells,
-                failure(load_point, Some(saturation), error),
-            ),
+                failure(load_point, Some(saturation), phase.error()),
+            );
         };
         cells.push(cell(
-            family,
-            endpoint,
-            payload,
-            load_point,
-            &paced,
-            saturation,
-            Some(rate),
+            family, endpoint, payload, load_point, &latencies, saturation, rate,
         ));
     }
     println!(
@@ -316,6 +477,259 @@ async fn measure_group(
         saturation.ops_per_sec, saturation.concurrency
     );
     saturation
+}
+
+struct PlannedGroup<'a> {
+    env: &'a Od7Env,
+    cluster: &'a Od7Cluster<'a>,
+    members: &'a crate::MemberCluster,
+    http: reqwest::Client,
+    placement: schedule::Placement,
+    cell: (&'static str, &'static str, usize),
+}
+
+impl PlannedGroup<'_> {
+    async fn run(
+        &self,
+        phase: &str,
+        count: usize,
+        mode: Mode,
+        limit: usize,
+    ) -> Result<Phase, String> {
+        let plan =
+            schedule::CellPlan::build(&self.placement, self.cell, phase, self.env.seed, count)?;
+        let (family, route, payload) = self.cell;
+        let name = format!("h32-{family}-{route}-{payload}-{phase}");
+        let base = &self.env.run_dir;
+        save_sidecar(base.join(format!("{name}-plan.json")), &plan);
+        save_sidecar(
+            base.join(format!("{name}-plan-sha256.json")),
+            &plan.digest(),
+        );
+        let preload = planned::preload(&plan, self.cluster.clients)
+            .await
+            .map_err(|(partition, issue)| format!("preload partition {partition}: {issue:?}"))?;
+        let check = || {
+            schedule::observe(
+                &self.http,
+                &self.members.spec.addresses[6..9],
+                &self.members.spec.names,
+            )
+        };
+        let before = check().await?;
+        save_sidecar(
+            base.join(format!("{name}-admission.json")),
+            &serde_json::json!({
+                "plan_sha256": plan.digest(), "preload_operations": preload, "placement": before,
+            }),
+        );
+        if before != self.placement {
+            return Err("placement or authority changed before phase".into());
+        }
+        let result = planned::execute(&plan, self.cluster.clients, mode, limit).await;
+        evidence::save_bound_phase(base, &name, &plan, mode, limit, &result);
+        let after = check().await?;
+        save_sidecar(base.join(format!("{name}-placement-after.json")), &after);
+        if after != before {
+            return Err("placement or authority changed during phase".into());
+        }
+        Ok(result)
+    }
+}
+
+pub(super) async fn planned_bulk_smoke(members: &crate::MemberCluster, output: &Path) {
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let observe = || schedule::observe(&http, &members.spec.addresses[6..9], &members.spec.names);
+    let placement = observe().await.unwrap();
+    for route in ENDPOINTS {
+        let plan = schedule::CellPlan::build(
+            &placement,
+            ("bulk_group", route, 128),
+            "loopback",
+            75_007,
+            1,
+        )
+        .unwrap();
+        let result = planned::execute(&plan, &members.clients, Mode::Closed, 1).await;
+        save_sidecar(output.join(format!("bulk-{route}-plan.json")), &plan);
+        save_sidecar(output.join(format!("bulk-{route}-phase.json")), &result);
+        assert!(result.samples().is_some(), "{result:?}");
+        planned::verify_bulk_readback(&plan, &members.clients).await;
+    }
+    // Exercise two uses of a partition through the actual wire.
+    for family in ["read", "write", "conditional"] {
+        let plan =
+            schedule::CellPlan::build(&placement, (family, "owner", 128), "loopback", 75_007, 272)
+                .unwrap();
+        assert_eq!(
+            planned::preload(&plan, &members.clients).await.unwrap(),
+            271
+        );
+        let result = planned::execute(&plan, &members.clients, Mode::Closed, 1).await;
+        save_sidecar(output.join(format!("{family}-plan.json")), &plan);
+        save_sidecar(output.join(format!("{family}-phase.json")), &result);
+        assert!(result.samples().is_some(), "{}", result.error());
+    }
+    assert_eq!(placement, observe().await.unwrap());
+    save_sidecar(
+        output.join("loopback-verdict.json"),
+        &serde_json::json!({"passed": true, "planned_bulk_calls": 2, "readback_keys": 32, "point_calls": 816}),
+    );
+}
+
+async fn observe_background(
+    members: &crate::MemberCluster,
+    probe: &RttProbe<'_>,
+    output: &Path,
+    seed: u64,
+    samples: usize,
+    rate: f64,
+    window: background::Window,
+) -> Result<Vec<u64>, String> {
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let observe = || schedule::observe(&http, &members.spec.addresses[6..9], &members.spec.names);
+    let placement = observe().await?;
+    let slots = window.slots(rate)?;
+    let plan = schedule::CellPlan::build(
+        &placement,
+        ("write", "owner", 128),
+        "rtt-background",
+        seed,
+        slots,
+    )?;
+    save_sidecar(output.join("h33-background-plan.json"), &plan);
+    save_sidecar(
+        output.join("h33-background-plan-sha256.json"),
+        &plan.digest(),
+    );
+    let preload = planned::preload(&plan, &members.clients)
+        .await
+        .map_err(|(partition, issue)| format!("preload partition {partition}: {issue:?}"))?;
+    let admitted = observe().await?;
+    save_sidecar(
+        output.join("h33-background-admission.json"),
+        &serde_json::json!({
+            "preload_operations": preload, "placement": admitted,
+            "window": window, "target_ops_per_sec": rate,
+            "probe": "fixture_to_member_capabilities", "member_rtt_qualified": false,
+        }),
+    );
+    if admitted != placement {
+        return Err("background placement changed before window".into());
+    }
+    let run = planned::Run::new(&plan, &members.clients);
+    let evidence = background::run(
+        window,
+        rate,
+        MAX_IN_FLIGHT,
+        |row, start| {
+            let run = run.clone();
+            async move { run.operation(row, start).await }
+        },
+        || probe.diagnostic_paced_sample(samples, Duration::from_nanos(window.duration_ns * 4 / 5)),
+    )
+    .await?;
+    save_sidecar(output.join("h33-background-window.json"), &evidence);
+    let after = observe().await?;
+    save_sidecar(output.join("h33-background-placement-after.json"), &after);
+    if placement != after {
+        return Err("background placement changed during window".into());
+    }
+    if !evidence.accounting.problems.is_empty() {
+        return Err(format!(
+            "invalid background window: {:?}",
+            evidence.accounting.problems
+        ));
+    }
+    if let Err(error) = &evidence.probe.result {
+        return Err(error.clone());
+    }
+    evidence.prove_overlap()?;
+    Ok(evidence
+        .probe
+        .result?
+        .into_iter()
+        .map(|sample| sample.elapsed_ns)
+        .collect())
+}
+
+pub(super) async fn background_smoke(
+    members: &crate::MemberCluster,
+    ca: &[u8],
+    output: &Path,
+    duration_secs: u64,
+) {
+    let token = node_token(&members.spec.root);
+    let http = cluster_http(ca);
+    let probe = RttProbe {
+        http: &http,
+        addresses: &members.spec.addresses[..3],
+        key_id: "w10i-fixture",
+        token: &token,
+    };
+    let idle = probe.diagnostic_sample(60).await.unwrap();
+    save_sidecar(output.join("h33-diagnostic-idle.json"), &idle);
+    let window = background::Window {
+        warmup_ns: 2_000_000_000,
+        duration_ns: ns(Duration::from_secs(duration_secs)),
+        minimum_warmup: 10,
+        minimum_completed: 20,
+        rate_tolerance: 0.10,
+        max_growth: 3,
+    };
+    let sample = observe_background(members, &probe, output, 75_007, 60, 25.0, window)
+        .await
+        .unwrap();
+    assert_eq!(sample.len(), 60);
+    save_sidecar(
+        output.join("h33-loopback-verdict.json"),
+        &serde_json::json!({
+            "passed": true, "member_rtt_qualified": false, "target_ops_per_sec": 25,
+        }),
+    );
+}
+
+fn save_sidecar(path: PathBuf, evidence: &impl Serialize) {
+    use std::io::Write;
+    let mut out = std::io::BufWriter::new(std::fs::File::create_new(path).unwrap());
+    serde_json::to_writer(&mut out, evidence).unwrap();
+    out.flush().unwrap();
+}
+
+#[cfg(test)]
+async fn init_workload(
+    env: &Od7Env,
+    cluster: &Od7Cluster<'_>,
+    idle: &[u64],
+    cells: &[CellRecord],
+    (family, endpoint, payload): (&'static str, &'static str, usize),
+) -> Workload {
+    match Workload::new(family, endpoint, payload, cluster, env.seed).await {
+        Ok(workload) => workload,
+        Err(failure) => {
+            save_sidecar(env.run_dir.join("h31-preload-failure.json"), &failure);
+            stop_run(
+                env,
+                idle,
+                cells,
+                FailureRecord {
+                    family,
+                    endpoint,
+                    payload_bytes: payload as u64,
+                    phase: "preload".into(),
+                    saturation_ops_per_sec: None,
+                    saturation_concurrency: None,
+                    error: format!("{failure:?}"),
+                },
+            );
+        }
+    }
 }
 
 /// Write the cells measured so far and the failure to `run.json`, then fail.
@@ -326,6 +740,7 @@ fn stop_run(env: &Od7Env, idle: &[u64], cells: &[CellRecord], failure: FailureRe
     );
     let record = serde_json::json!({
         "run_version": 1,
+        "fixture_profile": "fixture_v2",
         "emulated_rtt_us": env.emulated_rtt_us,
         "rtt": null,
         "idle_rtt_us": {
@@ -421,6 +836,7 @@ fn cluster_http(ca_pem: &[u8]) -> reqwest::Client {
     reqwest::Client::builder()
         .add_root_certificate(reqwest::Certificate::from_pem(ca_pem).unwrap())
         .pool_max_idle_per_host(1)
+        .timeout(Duration::from_secs(2))
         .build()
         .unwrap()
 }
@@ -432,39 +848,96 @@ struct RttProbe<'a> {
     token: &'a str,
 }
 
+#[derive(Serialize)]
+struct DiagnosticRttSample {
+    condition: &'static str,
+    id: usize,
+    endpoint: usize,
+    request_bytes: usize,
+    response_bytes: usize,
+    elapsed_ns: u64,
+}
+
 impl RttProbe<'_> {
-    async fn once(&self, index: usize) -> u64 {
-        let address = self.addresses[index % self.addresses.len()];
-        let started = Instant::now();
-        let response = self
-            .http
+    fn request(&self, address: SocketAddr) -> reqwest::RequestBuilder {
+        self.http
             .get(format!("https://{address}{CAPABILITIES_PATH}"))
             .header("x-hydracache-node-key-id", self.key_id)
             .header("x-hydracache-node-token", self.token)
+    }
+
+    async fn diagnostic_once(
+        &self,
+        index: usize,
+        condition: &'static str,
+    ) -> Result<DiagnosticRttSample, String> {
+        let endpoint = index % self.addresses.len();
+        let address = self.addresses[endpoint];
+        let started = Instant::now();
+        let failed = |stage| format!("capabilities sample {index} endpoint {endpoint}: {stage}");
+        let response = self
+            .request(address)
             .send()
             .await
-            .expect("cluster RTT probe request");
-        assert!(
-            response.status().is_success(),
-            "cluster RTT probe was refused by {address}: {}",
-            response.status()
-        );
-        response.bytes().await.expect("cluster RTT probe body");
-        started.elapsed().as_nanos() as u64
+            .map_err(|_| failed("request"))?
+            .error_for_status()
+            .map_err(|_| failed("refused"))?;
+        let response_bytes = response
+            .bytes()
+            .await
+            .map_err(|_| failed("response body"))?
+            .len();
+        Ok(DiagnosticRttSample {
+            condition,
+            id: index,
+            endpoint,
+            request_bytes: 0,
+            response_bytes,
+            elapsed_ns: ns(started.elapsed()),
+        })
+    }
+
+    async fn diagnostic_sample(&self, samples: usize) -> Result<Vec<DiagnosticRttSample>, String> {
+        let mut latencies = Vec::with_capacity(samples);
+        for index in 0..samples {
+            latencies.push(self.diagnostic_once(index, "idle").await?);
+        }
+        Ok(latencies)
+    }
+
+    async fn diagnostic_paced_sample(
+        &self,
+        samples: usize,
+        span: Duration,
+    ) -> Result<Vec<DiagnosticRttSample>, String> {
+        if samples < 2 {
+            return Err("paced probe needs at least two samples".into());
+        }
+        let start = Instant::now();
+        let mut rows = Vec::with_capacity(samples);
+        for id in 0..samples {
+            let scheduled = start + span.mul_f64(id as f64 / (samples - 1) as f64);
+            if scheduled > Instant::now() {
+                tokio::time::sleep_until(scheduled).await;
+            }
+            rows.push(self.diagnostic_once(id, "under_load").await?);
+        }
+        Ok(rows)
     }
 
     async fn warm_up(&self) {
         for index in 0..self.addresses.len() * 32 {
-            self.once(index).await;
+            self.diagnostic_once(index, "warmup").await.unwrap();
         }
     }
 
     async fn sample(&self, samples: usize) -> Vec<u64> {
-        let mut latencies = Vec::with_capacity(samples);
-        for index in 0..samples {
-            latencies.push(self.once(index).await);
-        }
-        latencies
+        self.diagnostic_sample(samples)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|sample| sample.elapsed_ns)
+            .collect()
     }
 }
 
@@ -491,6 +964,13 @@ struct Target {
     bulk: Vec<Vec<Bytes>>,
 }
 
+#[derive(Debug, Serialize)]
+struct PreloadFailure {
+    id: Option<usize>,
+    owner_slot: Option<usize>,
+    issue: Issue,
+}
+
 impl Workload {
     async fn new(
         family: &'static str,
@@ -498,8 +978,24 @@ impl Workload {
         payload: usize,
         cluster: &Od7Cluster<'_>,
         seed: u64,
-    ) -> Self {
+    ) -> Result<Self, PreloadFailure> {
         let members = cluster.clients.len();
+        if members == 0
+            || members != cluster.keys.len()
+            || cluster.keys.iter().any(|keys| {
+                if family == "bulk_group" {
+                    keys.bulk.is_empty() || keys.bulk.iter().any(Vec::is_empty)
+                } else {
+                    keys.point.is_empty()
+                }
+            })
+        {
+            return Err(PreloadFailure {
+                id: None,
+                owner_slot: None,
+                issue: Issue::InvalidInput,
+            });
+        }
         let targets = (0..members)
             .map(|owner| Target {
                 client: cluster.clients[if endpoint == "owner" {
@@ -530,12 +1026,17 @@ impl Workload {
                     let Some(key) = target.point.get(index).cloned() else {
                         continue;
                     };
-                    let applied = target
-                        .client
-                        .put(key.clone(), payload.clone(), None, None)
-                        .await
-                        .expect("OD-7 preload put");
-                    assert!(applied.applied, "OD-7 preload put was not applied");
+                    require_mutation(
+                        target
+                            .client
+                            .put(key.clone(), payload.clone(), None, None)
+                            .await,
+                    )
+                    .map_err(|issue| PreloadFailure {
+                        id: Some(pool.len()),
+                        owner_slot: Some(owner),
+                        issue,
+                    })?;
                     pool.push_back(PoolEntry {
                         owner,
                         key,
@@ -544,68 +1045,48 @@ impl Workload {
                 }
             }
         }
-        Self {
+        Ok(Self {
             family,
             targets: Arc::new(targets),
             payload,
             pool: Arc::new(Mutex::new(pool)),
+        })
+    }
+
+    async fn operation(&self, mut row: Attempt, start: Instant) -> Attempt {
+        row.worker_start_ns = Some(ns(start.elapsed()));
+        let result = self.invoke(&mut row, start).await;
+        if let Err(issue) = result {
+            if row.primary.start_ns.is_some() {
+                row.primary.issue = Some(issue);
+            } else {
+                row.issue = Some(issue);
+            }
         }
+        row.done_ns = Some(ns(start.elapsed()));
+        row
     }
 
-    async fn take(&self) -> PoolEntry {
-        self.pool
-            .lock()
-            .await
-            .pop_front()
-            .expect("OD-7 key pool is exhausted; the load point has too many requests in flight")
-    }
-
-    async fn give_back(&self, entry: PoolEntry) {
-        self.pool.lock().await.push_back(entry);
-    }
-
-    /// Run operation `sequence` and return its latency in nanoseconds.
-    ///
-    /// A client error is returned, not retried. A mutation that fails leaves its
-    /// key out of the pool, because its outcome is unknown.
-    async fn operation(&self, sequence: u64) -> Result<u64, ClientError> {
-        let target = &self.targets[(sequence % self.targets.len() as u64) as usize];
-        let round = sequence / self.targets.len() as u64;
+    async fn invoke(&self, row: &mut Attempt, start: Instant) -> Result<(), Issue> {
+        let (owner, round) = owner_round(row.id, self.targets.len());
+        let target = &self.targets[owner];
         match self.family {
             "read" => {
                 let key = pick(&target.point, round);
-                let started = Instant::now();
-                let value = target.client.get(key, None).await?;
-                let elapsed = started.elapsed();
-                assert!(value.is_some(), "OD-7 read found no preloaded value");
-                Ok(elapsed.as_nanos() as u64)
+                row.owner_slot = Some(owner);
+                row.key_ready_ns = Some(ns(start.elapsed()));
+                row.primary.start_ns = Some(ns(start.elapsed()));
+                let result = target.client.get(key, None).await;
+                row.primary.reply_ns = Some(ns(start.elapsed()));
+                let value = result.map_err(|error| Issue::sdk(error, false))?;
+                let value = value.ok_or(Issue::MissingValue)?;
+                if value.value != self.payload {
+                    return Err(Issue::WrongValue);
+                }
             }
-            "write" => {
-                // A present key is deleted and an absent key is put, so put and
-                // delete alternate per key and every write changes state.
-                let mut entry = self.take().await;
-                let client = &self.targets[entry.owner].client;
-                let started = Instant::now();
-                let result = if entry.value.is_some() {
-                    client.delete(entry.key.clone(), None).await
-                } else {
-                    client
-                        .put(entry.key.clone(), self.payload.clone(), None, None)
-                        .await
-                }?;
-                let elapsed = started.elapsed();
-                assert!(result.applied, "OD-7 write was not applied");
-                entry.value = match entry.value {
-                    Some(_) => None,
-                    None => Some(self.payload.clone()),
-                };
-                self.give_back(entry).await;
-                Ok(elapsed.as_nanos() as u64)
-            }
-            "conditional" => self.conditional_operation(sequence).await,
+            "write" | "conditional" => self.mutate(row, start).await?,
             "bulk_group" => {
-                let group = pick(&target.bulk, round);
-                let operations = group
+                let operations = pick(&target.bulk, round)
                     .into_iter()
                     .map(|key| BatchOperation::Put {
                         key,
@@ -613,90 +1094,122 @@ impl Workload {
                         ttl: None,
                     })
                     .collect();
-                let started = Instant::now();
-                let items = target.client.batch(operations, None).await?;
-                let elapsed = started.elapsed();
-                assert!(
-                    items
-                        .iter()
-                        .all(|item| item.mutation.is_some_and(|m| m.applied)),
-                    "OD-7 batch item was not applied"
-                );
-                Ok(elapsed.as_nanos() as u64)
+                row.owner_slot = Some(owner);
+                row.key_ready_ns = Some(ns(start.elapsed()));
+                row.primary.start_ns = Some(ns(start.elapsed()));
+                let result = target.client.batch(operations, None).await;
+                row.primary.reply_ns = Some(ns(start.elapsed()));
+                let items = result.map_err(|error| Issue::sdk(error, true))?;
+                if !items
+                    .iter()
+                    .all(|item| item.mutation.is_some_and(|m| m.applied))
+                {
+                    return Err(Issue::NotApplied);
+                }
             }
-            other => panic!("unknown OD-7 family {other}"),
+            _ => return Err(Issue::InvalidInput),
         }
+        Ok(())
     }
 
-    /// Compare-and-set, with every fourth operation a remove-if-value.
-    ///
-    /// Each in-flight operation takes a distinct key, so no measured request
-    /// loses a race. After a removal an unmeasured put restores the key; that
-    /// put adds load beyond the labelled rate, never less.
-    async fn conditional_operation(&self, sequence: u64) -> Result<u64, ClientError> {
-        let PoolEntry { owner, key, value } = self.take().await;
-        let current = value.expect("OD-7 conditional keys always hold a value");
-        let client = &self.targets[owner].client;
-        let mut next = current.to_vec();
-        next[8..16].copy_from_slice(&sequence.to_be_bytes());
-        let next = Bytes::from(next);
-        let started = Instant::now();
-        let elapsed;
-        if sequence % 4 == 3 {
-            let removed = client.remove_if_value(key.clone(), current, None).await?;
-            elapsed = started.elapsed();
-            assert!(
-                removed.applied,
-                "OD-7 remove_if_value lost its expected value"
-            );
-            let restored = client.put(key.clone(), next.clone(), None, None).await?;
-            assert!(restored.applied, "OD-7 restoring put was not applied");
+    async fn mutate(&self, row: &mut Attempt, start: Instant) -> Result<(), Issue> {
+        let mut entry = self
+            .pool
+            .lock()
+            .await
+            .pop_front()
+            .ok_or(Issue::PoolExhausted)?;
+        let client = &self.targets[entry.owner].client;
+        row.owner_slot = Some(entry.owner);
+        row.key_ready_ns = Some(ns(start.elapsed()));
+        // A failed or cancelled mutation leaves the key out of the pool.
+        if self.family == "conditional" {
+            let current = entry.value.take().ok_or(Issue::MissingValue)?;
+            let mut next = current.to_vec();
+            next[8..16].copy_from_slice(&row.id.to_be_bytes());
+            let next = Bytes::from(next);
+            let removes = row.id % 4 == 3;
+            row.primary.start_ns = Some(ns(start.elapsed()));
+            let response = if removes {
+                client
+                    .remove_if_value(entry.key.clone(), current, None)
+                    .await
+            } else {
+                client
+                    .compare_and_set(entry.key.clone(), current, next.clone(), None, None)
+                    .await
+            };
+            row.primary.reply_ns = Some(ns(start.elapsed()));
+            require_mutation(response)?;
+            if removes {
+                let restore = row.restore.insert(Rpc::default());
+                restore.start_ns = Some(ns(start.elapsed()));
+                let response = client
+                    .put(entry.key.clone(), next.clone(), None, None)
+                    .await;
+                restore.reply_ns = Some(ns(start.elapsed()));
+                if let Err(issue) = require_mutation(response) {
+                    restore.issue = Some(issue);
+                    return Ok(());
+                }
+            }
+            entry.value = Some(next);
         } else {
-            let swapped = client
-                .compare_and_set(key.clone(), current, next.clone(), None, None)
-                .await?;
-            elapsed = started.elapsed();
-            assert!(
-                swapped.applied,
-                "OD-7 compare_and_set lost its expected value"
-            );
+            row.primary.start_ns = Some(ns(start.elapsed()));
+            let response = if entry.value.is_some() {
+                client.delete(entry.key.clone(), None).await
+            } else {
+                client
+                    .put(entry.key.clone(), self.payload.clone(), None, None)
+                    .await
+            };
+            row.primary.reply_ns = Some(ns(start.elapsed()));
+            require_mutation(response)?;
+            entry.value = entry.value.is_none().then(|| self.payload.clone());
         }
-        self.give_back(PoolEntry {
-            owner,
-            key,
-            value: Some(next),
+        self.pool.lock().await.push_back(entry);
+        row.key_return_ns = Some(ns(start.elapsed()));
+        Ok(())
+    }
+
+    async fn phase(&self, samples: usize, mode: Mode, limit: usize) -> Phase {
+        run_phase(samples, mode, limit, |row, start| {
+            let workload = self.clone();
+            async move { workload.operation(row, start).await }
         })
-        .await;
-        Ok(elapsed.as_nanos() as u64)
+        .await
     }
 
-    /// Closed loop with one request in flight.
-    async fn closed_loop(&self, samples: usize) -> Result<Vec<u64>, ClientError> {
-        let mut latencies = Vec::with_capacity(samples);
-        for sequence in 0..samples as u64 {
-            latencies.push(self.operation(sequence).await?);
-        }
-        Ok(latencies)
-    }
-
-    /// Saturation: the best throughput of a closed loop with no refused request.
-    ///
-    /// Concurrency doubles from 1 to 32. The search stops at the first level that
-    /// has a client error or raises throughput by less than 5%, and returns the
-    /// best error-free level. A refusal at concurrency 1 fails the run.
-    async fn saturation(&self, samples: usize) -> Result<Saturation, ClientError> {
+    /// Keep a lower measured level after an observed peer read refusal.
+    /// Mutations with uncertain application and generator errors stop the run.
+    async fn saturation(
+        &self,
+        samples: usize,
+        mut observe: impl FnMut(usize, &Phase),
+    ) -> Result<Saturation, String> {
         let mut best: Option<Saturation> = None;
         for concurrency in SATURATION_LEVELS {
-            let total = samples.max(concurrency * 8) as u64;
-            let ops_per_sec = match self.closed_level(concurrency, total).await {
-                Ok(ops_per_sec) => ops_per_sec,
-                Err(error) if best.is_none() => return Err(error),
-                Err(_) => break,
-            };
-            let gained = best
-                .as_ref()
-                .is_none_or(|best| ops_per_sec >= best.ops_per_sec * SATURATION_GAIN);
-            if !gained {
+            let total = samples.max(concurrency * 8);
+            let phase = self.phase(total, Mode::Closed, concurrency).await;
+            observe(concurrency, &phase);
+            if phase.first_failure_id.is_some() {
+                if phase
+                    .attempts
+                    .iter()
+                    .filter_map(Attempt::failure)
+                    .all(Issue::read_refusal)
+                {
+                    if let Some(best) = best {
+                        return Ok(best);
+                    }
+                }
+                return Err(phase.error());
+            }
+            if phase.elapsed_ns == 0 {
+                return Err("saturation level had zero elapsed time".into());
+            }
+            let ops_per_sec = (total as f64) / (phase.elapsed_ns as f64 / 1e9);
+            if best.is_some_and(|best| ops_per_sec < best.ops_per_sec * SATURATION_GAIN) {
                 break;
             }
             best = Some(Saturation {
@@ -707,121 +1220,65 @@ impl Workload {
         Ok(best.expect("the first level either succeeds or returns its error"))
     }
 
-    /// Throughput of `total` requests over `concurrency` closed-loop workers.
-    async fn closed_level(&self, concurrency: usize, total: u64) -> Result<f64, ClientError> {
-        let next = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let started = Instant::now();
-        let workers = (0..concurrency)
-            .map(|_| {
-                let workload = self.clone();
-                let next = next.clone();
-                tokio::spawn(async move {
-                    loop {
-                        let sequence = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if sequence >= total {
-                            return Ok(());
-                        }
-                        workload.operation(sequence).await?;
-                    }
-                })
-            })
-            .collect::<Vec<_>>();
-        let mut outcome = Ok(());
-        for worker in workers {
-            if let Err(error) = worker.await.unwrap() {
-                outcome = Err(error);
-            }
-        }
-        outcome.map(|()| total as f64 / started.elapsed().as_secs_f64())
-    }
-
-    /// Open loop at `rate` operations per second; latency counts from the scheduled time.
-    async fn paced(&self, samples: usize, rate: f64) -> Result<Vec<u64>, String> {
-        paced_requests(samples, rate, MAX_IN_FLIGHT, |sequence| {
-            let workload = self.clone();
-            async move { workload.operation(sequence).await }
-        })
-        .await
-    }
-
+    #[cfg(test)]
     fn paced_until_stopped(&self, rate: f64) -> Background {
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
         let workload = self.clone();
-        let flag = stop.clone();
         let handle = tokio::spawn(async move {
-            let interval = Duration::from_secs_f64(1.0 / rate);
-            let mut ticker = tokio::time::interval(interval);
+            let mut ticker = tokio::time::interval(Duration::from_secs_f64(1.0 / rate));
+            let start = Instant::now();
             let mut sequence = 0;
             let mut tasks = tokio::task::JoinSet::new();
-            while !flag.load(std::sync::atomic::Ordering::Relaxed) {
-                ticker.tick().await;
-                let workload = workload.clone();
-                tasks.spawn(async move {
-                    if let Err(error) = workload.operation(sequence).await {
-                        panic!("OD-7 background write failed: {error}");
+            let mut failure = None;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut stopped => break,
+                    Some(result) = tasks.join_next() => {
+                        failure = background_error(result);
+                        if failure.is_some() {
+                            break;
+                        }
                     }
-                });
-                sequence += 1;
+                    scheduled = ticker.tick() => {
+                        if tasks.len() == MAX_IN_FLIGHT {
+                            failure = Some(format!("background in-flight limit at slot {sequence}"));
+                            break;
+                        }
+                        let workload = workload.clone();
+                        let mut row = Attempt::released(sequence, ns(scheduled.saturating_duration_since(start)), ns(start.elapsed()));
+                        row.permit_ns = Some(ns(start.elapsed()));
+                        tasks.spawn(async move { workload.operation(row, start).await });
+                        sequence += 1;
+                    }
+                }
             }
             while let Some(result) = tasks.join_next().await {
-                result.unwrap();
+                failure = failure.or(background_error(result));
             }
+            failure.map_or(Ok(()), Err)
         });
         Background { stop, handle }
     }
 }
 
-async fn paced_requests<F, Fut>(
-    samples: usize,
-    rate: f64,
-    in_flight_limit: usize,
-    operation: F,
-) -> Result<Vec<u64>, String>
-where
-    F: Fn(u64) -> Fut,
-    Fut: std::future::Future<Output = Result<u64, ClientError>> + Send + 'static,
-{
-    assert!(rate > 0.0, "OD-7 paced rate must be positive");
-    let interval = Duration::from_secs_f64(1.0 / rate);
-    let in_flight = Arc::new(tokio::sync::Semaphore::new(in_flight_limit));
-    let started = Instant::now();
-    let mut tasks = Vec::with_capacity(samples);
-    let mut limit_hit = None;
-    for sequence in 0..samples as u64 {
-        let scheduled = started + interval * sequence as u32;
-        tokio::time::sleep_until(scheduled).await;
-        let Ok(permit) = in_flight.clone().try_acquire_owned() else {
-            limit_hit = Some(sequence);
-            break;
-        };
-        let operation = operation(sequence);
-        tasks.push(tokio::spawn(async move {
-            let _permit = permit;
-            operation.await?;
-            Ok::<u64, ClientError>(scheduled.elapsed().as_nanos() as u64)
-        }));
+#[cfg(test)]
+fn background_error(result: Result<Attempt, tokio::task::JoinError>) -> Option<String> {
+    match result {
+        Ok(row) => row
+            .failure()
+            .map(|issue| format!("background slot {}: {issue:?}", row.id)),
+        Err(error) => Some(format!("background worker failed: {error}")),
     }
+}
 
-    let mut latencies = Vec::with_capacity(samples);
-    let mut refused = None;
-    for task in tasks {
-        match task.await.unwrap() {
-            Ok(latency) => latencies.push(latency),
-            Err(error) => refused = refused.or(Some(error)),
-        }
+fn require_mutation(result: Result<MutationResult, ClientError>) -> Result<(), Issue> {
+    let result = result.map_err(|error| Issue::sdk(error, true))?;
+    if result.applied {
+        Ok(())
+    } else {
+        Err(Issue::NotApplied)
     }
-    if let Some(sequence) = limit_hit {
-        let mut error = format!(
-            "load generator reached its in-flight limit {in_flight_limit} after issuing \
-             {sequence}/{samples} requests ({} completed successfully)",
-            latencies.len()
-        );
-        if let Some(refusal) = refused {
-            error.push_str(&format!("; first request error: {refusal}"));
-        }
-        return Err(error);
-    }
-    refused.map_or(Ok(latencies), |error| Err(error.to_string()))
 }
 
 /// Saturation found by the closed-loop search.
@@ -831,15 +1288,17 @@ struct Saturation {
     concurrency: usize,
 }
 
+#[cfg(test)]
 struct Background {
-    stop: Arc<std::sync::atomic::AtomicBool>,
-    handle: tokio::task::JoinHandle<()>,
+    stop: tokio::sync::oneshot::Sender<()>,
+    handle: tokio::task::JoinHandle<Result<(), String>>,
 }
 
+#[cfg(test)]
 impl Background {
-    async fn stop(self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        self.handle.await.unwrap();
+    async fn stop(self) -> Result<(), String> {
+        let _ = self.stop.send(());
+        self.handle.await.map_err(|error| error.to_string())?
     }
 }
 
@@ -847,6 +1306,17 @@ impl Background {
 fn pick<T: Clone>(items: &[T], round: u64) -> T {
     items[(round % items.len() as u64) as usize].clone()
 }
+
+fn owner_round(sequence: u64, owners: usize) -> (usize, u64) {
+    (
+        (sequence % owners as u64) as usize,
+        sequence / owners as u64,
+    )
+}
+
+#[cfg(test)]
+#[path = "imap_od7_audit.rs"]
+mod audit;
 
 /// Read the fixture's cluster token file.
 pub fn node_token(root: &Path) -> String {
@@ -856,58 +1326,153 @@ pub fn node_token(root: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hydracache_client_hc2::{ErrorCode, RetryAdvice};
 
-    #[tokio::test(start_paused = true)]
-    async fn paced_limit_records_overload_and_drains_issued_requests() {
-        let calls = std::cell::Cell::new(0);
-        let error = paced_requests(3, 10.0, 1, |sequence| {
-            calls.set(calls.get() + 1);
-            assert_eq!(sequence, 0);
-            async {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                Ok(0)
-            }
-        })
-        .await
-        .unwrap_err();
-        assert_eq!(calls.get(), 1);
-        assert_eq!(
-            error,
-            "load generator reached its in-flight limit 1 after issuing 1/3 requests (1 completed successfully)"
-        );
+    async fn synthetic_reply(mut row: Attempt, start: Instant, service: Duration) -> Attempt {
+        row.worker_start_ns = Some(ns(start.elapsed()));
+        row.primary.start_ns = Some(ns(start.elapsed()));
+        tokio::time::sleep(service).await;
+        row.primary.reply_ns = Some(ns(start.elapsed()));
+        row.done_ns = row.primary.reply_ns;
+        row
     }
 
     #[tokio::test(start_paused = true)]
-    async fn paced_success_reports_every_scheduled_sample() {
-        let latencies = paced_requests(3, 10.0, 1, |_| async { Ok(0) })
-            .await
-            .unwrap();
-        assert_eq!(latencies.len(), 3);
+    async fn paced_limit_records_overload_and_drains_issued_requests() {
+        let phase = run_phase(3, Mode::Paced { rate: 10.0 }, 1, |row, start| {
+            synthetic_reply(row, start, Duration::from_secs(1))
+        })
+        .await;
+        assert_eq!(phase.planned, 3);
+        assert_eq!(phase.first_failure_id, Some(1));
+        assert_eq!(phase.attempts.len(), 2);
+        assert!(phase.attempts[0].sample().is_some());
+        assert_eq!(phase.attempts[1].released_ns, 100_000_000);
+        assert!(phase.attempts[1].permit_ns.is_none());
+        assert!(matches!(
+            phase.attempts[1].failure(),
+            Some(Issue::InFlightLimit { limit: 1 })
+        ));
+        assert!(phase.samples().is_none());
     }
 
     #[tokio::test(start_paused = true)]
     async fn paced_preserves_service_refusal_with_or_without_overload() {
-        use hydracache_client_hc2::{ErrorCode, RetryAdvice};
-
-        let operation = |_| async {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            Err(ClientError::new(
-                ErrorCode::DeadlineExceeded,
-                RetryAdvice::SameConnection,
-                "owner read deadline expired",
-            ))
+        let operation = |row, start| async move {
+            let mut row = synthetic_reply(row, start, Duration::from_secs(1)).await;
+            row.primary.issue = Some(Issue::sdk(
+                ClientError::new(
+                    ErrorCode::DeadlineExceeded,
+                    RetryAdvice::Never,
+                    "peer rejected HC/2 operation",
+                ),
+                false,
+            ));
+            row
         };
-        let refusal = "HC/2 DeadlineExceeded: owner read deadline expired";
-        assert_eq!(
-            paced_requests(1, 10.0, 1, operation).await.unwrap_err(),
-            refusal
-        );
-        assert_eq!(
-            paced_requests(2, 10.0, 1, operation).await.unwrap_err(),
-            format!(
-                "load generator reached its in-flight limit 1 after issuing 1/2 requests \
-                 (0 completed successfully); first request error: {refusal}"
+        let single = run_phase(1, Mode::Paced { rate: 10.0 }, 1, operation).await;
+        let overloaded = run_phase(3, Mode::Paced { rate: 10.0 }, 1, operation).await;
+        assert_eq!(single.first_failure_id, Some(0));
+        assert_eq!(overloaded.first_failure_id, Some(1));
+        assert!(overloaded.error().contains("InFlightLimit"));
+        for phase in [single, overloaded] {
+            assert!(phase.attempts[0].failure().unwrap().read_refusal());
+            assert!(phase.samples().is_none());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn observed_refusal_stops_later_slots_but_drains_active_slots() {
+        let phase = run_phase(5, Mode::Paced { rate: 10.0 }, 2, |row, start| async move {
+            let id = row.id;
+            let mut row = synthetic_reply(
+                row,
+                start,
+                Duration::from_millis(if id == 0 { 180 } else { 350 }),
             )
+            .await;
+            if id == 0 {
+                row.primary.issue = Some(Issue::sdk(
+                    ClientError::new(
+                        ErrorCode::Unavailable,
+                        RetryAdvice::Never,
+                        "peer rejected HC/2 operation",
+                    ),
+                    false,
+                ));
+            }
+            row
+        })
+        .await;
+        assert_eq!(phase.first_failure_id, Some(0));
+        assert_eq!(phase.attempts.len(), 2);
+        assert!(phase.attempts[1].sample().is_some());
+        assert!(phase.elapsed_ns >= 450_000_000);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn h3_1_late_release_is_charged_to_its_original_slot() {
+        let phase = run_phase(3, Mode::Paced { rate: 100.0 }, 3, |row, start| async move {
+            let mut row = row;
+            row.worker_start_ns = Some(ns(start.elapsed()));
+            row.primary.start_ns = Some(ns(start.elapsed()));
+            tokio::time::advance(Duration::from_millis(3)).await;
+            row.primary.reply_ns = Some(ns(start.elapsed()));
+            row.done_ns = row.primary.reply_ns;
+            row
+        });
+        tokio::pin!(phase);
+        assert!(futures_util::poll!(&mut phase).is_pending());
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(14)).await;
+        let result = phase.await;
+        assert_eq!(result.attempts[1].scheduled_ns, 10_000_000);
+        assert_eq!(result.attempts[1].released_ns, 17_000_000);
+        assert_eq!(result.attempts[1].sample(), Some(10_000_000));
+        assert_eq!(result.attempts[2].scheduled_ns, 20_000_000);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn h3_1_worker_panic_retains_slot_and_fails_phase() {
+        let phase = run_phase(3, Mode::Closed, 1, |row, start| async move {
+            assert_eq!(row.id, 0);
+            panic_in_worker().await;
+            synthetic_reply(row, start, Duration::from_millis(1)).await
+        })
+        .await;
+        assert_eq!(phase.first_failure_id, Some(0));
+        assert_eq!(phase.attempts.len(), 1);
+        assert!(phase.attempts[0].permit_ns.is_some());
+        assert!(matches!(
+            phase.attempts[0].failure(),
+            Some(Issue::WorkerLost { cancelled: false })
+        ));
+        assert!(phase.samples().is_none());
+
+        async fn panic_in_worker() {
+            panic!("deliberate fixture worker failure");
+        }
+    }
+
+    #[test]
+    fn h3_1_transport_error_does_not_assert_mutation_application() {
+        let issue = Issue::sdk(
+            ClientError::new(
+                ErrorCode::Unavailable,
+                RetryAdvice::ReconnectIdempotent,
+                "test connection lost",
+            ),
+            true,
         );
+        assert!(matches!(
+            issue,
+            Issue::Sdk {
+                peer_refused: false,
+                connection_lost: true,
+                mutation_outcome_unproven: true,
+                ..
+            }
+        ));
+        assert!(!issue.read_refusal());
     }
 }

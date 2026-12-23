@@ -39,10 +39,10 @@ impl OwnerScope {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-struct Leader {
-    node_id: String,
-    term: u64,
-    epoch: u64,
+pub(super) struct Leader {
+    pub(super) node_id: String,
+    pub(super) term: u64,
+    pub(super) epoch: u64,
 }
 
 #[derive(Deserialize)]
@@ -248,7 +248,7 @@ pub(super) async fn run(dir: &Path) {
         .all(|row| !matches!(row.outcome, Outcome::Missing | Outcome::WrongValue)));
 }
 
-async fn leaders(http: &reqwest::Client, cluster: &MemberCluster) -> Vec<Option<Leader>> {
+pub(super) async fn leaders(http: &reqwest::Client, cluster: &MemberCluster) -> Vec<Option<Leader>> {
     let mut leaders = Vec::new();
     for address in &cluster.spec.addresses[6..9] {
         let status: Overview = http
@@ -266,7 +266,7 @@ async fn leaders(http: &reqwest::Client, cluster: &MemberCluster) -> Vec<Option<
     leaders
 }
 
-fn agreed_leader(observations: &[Option<Leader>]) -> Option<&Leader> {
+pub(super) fn agreed_leader(observations: &[Option<Leader>]) -> Option<&Leader> {
     let leader = observations.first()?.as_ref()?;
     observations
         .iter()

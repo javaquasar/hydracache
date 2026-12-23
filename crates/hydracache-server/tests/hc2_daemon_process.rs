@@ -41,8 +41,48 @@ mod imap_chrony_process;
 mod imap_od3;
 #[path = "support/imap_od7.rs"]
 mod imap_od7;
+#[cfg(all(target_os = "linux", feature = "od7-r9"))]
+#[path = "support/od7_connect214.rs"]
+mod od7_connect214;
+#[path = "support/od7_phase217.rs"]
+mod od7_phase217;
+#[cfg(all(target_os = "linux", feature = "od7-read-trace", feature = "od7-r9"))]
+#[path = "support/od7_grid189.rs"]
+mod od7_grid189;
 #[path = "support/imap_od7_read_refusal.rs"]
 mod imap_od7_read_refusal;
+#[cfg(all(target_os = "linux", not(feature = "od7-read-trace")))]
+#[path = "support/imap_od7_lane_plain.rs"]
+mod imap_od7_lane_plain;
+#[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
+#[path = "support/imap_od7_lane_process.rs"]
+mod imap_od7_lane_process;
+#[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "explicit local three-process OD-7 fixture"]
+async fn od7_lane_process_matrix() {
+    assert_eq!(std::env::var("HYDRACACHE_RUN_DAEMON_PROCESS_E2E").as_deref(), Ok("1"));
+    assert_eq!(std::env::var("HYDRACACHE_OD7_LANE_MATRIX").as_deref(), Ok("1"));
+    let output = std::env::var_os("HYDRACACHE_OD7_RUN_DIR").expect("local evidence path");
+    let _guard = async_daemon_process_guard().await;
+    imap_od7_lane_process::run(Path::new(&output)).await;
+}
+#[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
+#[path = "support/imap_od7_lane_extension.rs"]
+mod imap_od7_lane_extension;
+#[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "explicit local three-process OD-7 fixture extension"]
+async fn od7_lane_process_extension() {
+    assert_eq!(
+        std::env::var("HYDRACACHE_RUN_DAEMON_PROCESS_E2E").as_deref(),
+        Ok("1")
+    );
+    assert_eq!(std::env::var("HYDRACACHE_OD7_LANE_EXTENSION").as_deref(), Ok("1"));
+    let output = std::env::var_os("HYDRACACHE_OD7_RUN_DIR").expect("local evidence path");
+    let _guard = async_daemon_process_guard().await;
+    imap_od7_lane_extension::run(Path::new(&output)).await;
+}
 #[path = "support/imap_sdk_cohort.rs"]
 mod imap_sdk_cohort;
 
@@ -550,10 +590,114 @@ async fn od7_member_read_preflight() {
     od7_member_measure(Od7Measurement::FirstRead).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn od7_owner_queue_aa() {
+    if std::env::var_os("HYDRACACHE_OD7_OWNER_AA_TRIAL").is_some() {
+        od7_member_measure(Od7Measurement::OwnerQueueAa).await;
+    }
+}
+
 enum Od7Measurement {
     Full,
     Rtt,
     FirstRead,
+    OwnerQueueAa,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "explicit local three-process smoke test"]
+async fn od7_h32_loopback_plan_and_bulk_receipts() {
+    let output = std::env::var_os("HYDRACACHE_OD7_H32_LOOPBACK_DIR").expect("absolute evidence directory");
+    assert_eq!(std::env::var("HYDRACACHE_RUN_DAEMON_PROCESS_E2E").as_deref(), Ok("1"));
+    let output = PathBuf::from(output);
+    assert!(output.is_absolute() && output.is_dir());
+    let _guard = async_daemon_process_guard().await;
+    // Keep PKI and member directories out of the replay evidence.
+    let scratch = tempfile::tempdir().unwrap();
+    let cluster = MemberCluster::start_fixture("od7-h32-local", &pki(), MemberOptions {
+        artifact_root: Some(scratch.path().join("cluster")),
+        minimum_owned_partitions: 8,
+        ..Default::default()
+    }).await;
+    imap_od7::planned_bulk_smoke(&cluster, &output).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "explicit local H4 no-op dispatcher diagnostic"]
+async fn od7_h4_dispatch_noop() {
+    let output = imap_od7::h4::output();
+    let _guard = async_daemon_process_guard().await;
+    imap_od7::h4::noop(&output).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "explicit local three-process H4 read-only diagnostic"]
+async fn od7_h4_owner_get_smoke() {
+    let output = imap_od7::h4::output();
+    let _guard = async_daemon_process_guard().await;
+    imap_od7::h4::owner_get(&output).await;
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "write an offline preregistration for the fixed owner fixture"]
+fn od7_fixed_owners_register() {
+    imap_od7::fixed_owners::register().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "two fresh local three-member fixtures with a preregistered owner map"]
+async fn od7_fixed_owners_restarts() {
+    let _guard = async_daemon_process_guard().await;
+    imap_od7::fixed_owners::restarts().await.unwrap();
+}
+
+#[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "explicit H4 diagnostic in an isolated AX42 fixture"]
+async fn od7_h4_ax42_pair() {
+    let _guard = async_daemon_process_guard().await;
+    imap_od7::h4_ax42::run().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "explicit local three-process background smoke test"]
+async fn od7_h33_loopback_measured_background() {
+    od7_background_smoke(3).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "explicit local three-process repeated-key background test"]
+async fn od7_h33a_loopback_reused_keys() {
+    od7_background_smoke(30).await;
+}
+
+async fn od7_background_smoke(duration_secs: u64) {
+    let output = std::env::var_os("HYDRACACHE_OD7_H33_LOOPBACK_DIR").expect("absolute evidence directory");
+    assert_eq!(std::env::var("HYDRACACHE_RUN_DAEMON_PROCESS_E2E").as_deref(), Ok("1"));
+    let output = PathBuf::from(output);
+    assert!(output.is_absolute() && output.is_dir());
+    let _guard = async_daemon_process_guard().await;
+    let scratch = tempfile::tempdir().unwrap();
+    let pki = pki();
+    let cluster = MemberCluster::start_fixture("od7-h33-local", &pki, MemberOptions {
+        artifact_root: Some(scratch.path().join("cluster")),
+        minimum_owned_partitions: 8,
+        ..Default::default()
+    }).await;
+    imap_od7::background_smoke(&cluster, pki.ca.as_bytes(), &output, duration_secs).await;
+    if duration_secs == 30 {
+        let window: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(output.join("h33-background-window.json")).unwrap(),
+        ).unwrap();
+        let rows = window["background"]["attempts"].as_array().unwrap();
+        assert_eq!(rows.len(), 800);
+        assert_eq!(rows.iter().filter(|row| row["mutation_method"] == "put").count(), 271);
+        assert_eq!(rows.iter().filter(|row| row["mutation_method"] == "delete").count(), 529);
+    }
 }
 
 async fn od7_member_measure(measurement: Od7Measurement) {
@@ -592,13 +736,17 @@ async fn od7_member_measure(measurement: Od7Measurement) {
         keys: &keys,
     };
     let record = match measurement {
-        Od7Measurement::Full => imap_od7::measure(&env, inputs).await,
+        Od7Measurement::Full => imap_od7::measure(&env, inputs, &cluster).await,
         Od7Measurement::Rtt => {
             imap_od7::rtt_preflight(&env, &inputs).await;
             return;
         }
         Od7Measurement::FirstRead => {
-            imap_od7::first_read_preflight(&env, &inputs).await;
+            imap_od7::first_read_preflight(&env, &inputs, &cluster).await;
+            return;
+        }
+        Od7Measurement::OwnerQueueAa => {
+            imap_od7::owner_queue_aa::run(&env, &inputs, &cluster).await;
             return;
         }
     };
@@ -827,10 +975,14 @@ async fn owner_bulk_put_partitions_keep_order_and_recover_an_ambiguous_item() {
 }
 
 fn od7_owned_keys(cluster: &MemberCluster, seed: u64) -> Vec<imap_od7::OwnedKeys> {
+    od7_keys_for_members(&cluster.spec.names, seed)
+}
+
+fn od7_keys_for_members(names: &[String], seed: u64) -> Vec<imap_od7::OwnedKeys> {
     const POINT_KEYS: usize = 128;
     const BULK_GROUPS: usize = 8;
     let scope = fixture_imap_scope();
-    let members = placement_members(&cluster.spec.names);
+    let members = placement_members(names);
     // owner -> partition -> keys, in candidate order.
     let mut owned = vec![std::collections::BTreeMap::<u32, Vec<Bytes>>::new(); 3];
     for n in 0..400_000_u32 {
@@ -2299,6 +2451,9 @@ async fn wait_w10g_mutation(
 }
 
 struct MemberClusterSpec {
+    #[cfg(all(target_os = "linux", feature = "od7-read-trace", feature = "od7-r9"))]
+    grid189: Option<od7_grid189::PrivateFiles>,
+    ax42_read_trace: Option<PathBuf>,
     root: PathBuf,
     addresses: [SocketAddr; 12],
     names: Vec<String>,
@@ -2310,10 +2465,16 @@ struct MemberClusterSpec {
     drain_timeout_ms: Option<u64>,
     raft_compaction: bool,
     chrony_feed: Option<PathBuf>,
+    lane_matrix: bool,
 }
 
 #[derive(Default)]
 struct MemberOptions {
+    ax42_read_trace: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    fixed_owners: Option<imap_od7::fixed_owners::Roster>,
+    #[cfg(target_os = "linux")]
+    quickack_policy: Option<hydracache_client_hc2::GrpcQuickAckPolicy>,
     minimum_survivor_partitions: usize,
     /// When non-zero, also accept a roster in which every member is the primary
     /// of at least this many partitions, even if not all six pairs occur.
@@ -2324,6 +2485,7 @@ struct MemberOptions {
     raft_compaction: bool,
     chrony_fixture: bool,
     artifact_root: Option<PathBuf>,
+    lane_matrix: bool,
 }
 
 impl MemberClusterSpec {
@@ -2411,8 +2573,30 @@ impl MemberClusterSpec {
             &self.server_key,
             &self.ca,
         );
+        let token = self.root.join("cluster-token");
+        #[cfg(all(target_os = "linux", feature = "od7-read-trace", feature = "od7-r9"))]
+        let token = self.grid189.as_ref().map_or(token, |files| {
+            files.configure(&mut command, index);
+            files.token.clone()
+        });
         if let Some(fault) = &self.outbound_faults[index] {
             command.env("HYDRACACHE_TEST_RAFT_OUTBOUND_FAULT_FILE", fault);
+        }
+        if let Some(root) = &self.ax42_read_trace {
+            command
+                .env("HYDRACACHE_OD7_READ_TRACE", "1")
+                .env("HYDRACACHE_OD7_AX42_TRACE_CONTROL", root.join(format!("member-{index}")));
+        }
+        if self.lane_matrix {
+            let control = self.root.join(format!("controls-{index}"));
+            std::fs::create_dir_all(&control).unwrap();
+            let old = self.root.join(&self.names[index]).join("od7-read-trace.tsv");
+            if old.exists() {
+                std::fs::rename(old, control.join("before-restart.tsv")).unwrap();
+            }
+            command
+                .env("HYDRACACHE_OD7_READ_TRACE", "1")
+                .env("HYDRACACHE_OD7_LANE_TEST_DIR", control);
         }
         if let Some(timeout) = self.drain_timeout_ms {
             command.env("HYDRACACHE_DRAIN_TIMEOUT_MS", timeout.to_string());
@@ -2449,7 +2633,7 @@ impl MemberClusterSpec {
                 .env("HYDRACACHE_CLUSTER_AUTH_KEY_ID", "w10i-fixture")
                 .env(
                     "HYDRACACHE_CLUSTER_AUTH_TOKEN_FILE",
-                    self.root.join("cluster-token"),
+                    token,
                 )
                 .env("HYDRACACHE_CLIENT_BATCH_PROFILE", "w11-256")
                 .stdout(Stdio::from(log.try_clone().unwrap()))
@@ -2465,6 +2649,7 @@ struct MemberCluster {
     daemons: Vec<ChildGuard>,
     adapters: Vec<GrpcMtlsAdapter>,
     clients: Vec<Hc2Client>,
+    _unused_fixed_ports: Vec<StdTcpListener>,
 }
 
 impl MemberCluster {
@@ -2474,6 +2659,15 @@ impl MemberCluster {
 
     async fn start_fixture(label: &str, pki: &TestPki, options: MemberOptions) -> Self {
         let root = options.artifact_root.unwrap_or_else(|| test_root(label));
+        #[cfg(target_os = "linux")]
+        let fixed = options.fixed_owners.as_ref().map(|roster| {
+            let reservations = roster.reserve().expect("fixed owner port reservation");
+            std::fs::create_dir(&root).expect("fixed owner fixture requires a fresh storage root");
+            (roster.addresses(), reservations, roster.identities.to_vec())
+        });
+        #[cfg(not(target_os = "linux"))]
+        let fixed = None;
+        let has_fixed_owners = fixed.is_some();
         let (server_cert, server_key, ca) = write_pki(&root, pki);
         let mut pem = std::io::BufReader::new(pki.client_cert.as_bytes());
         let leaf = <rustls::pki_types::CertificateDer as rustls::pki_types::pem::PemObject>
@@ -2508,50 +2702,59 @@ impl MemberCluster {
         .unwrap();
         // Socket-derived names affect rendezvous placement. Select a roster that
         // can actually exercise each directed primary/backup pair in this suite.
-        let (addresses, reservations, names) = (0..16)
-            .find_map(|_| {
-                let (addresses, reservations) = reserve_addrs::<12>();
-                let names: Vec<String> = addresses[..3]
-                    .iter()
-                    .map(|addr| format!("member-{}", addr.to_string().replace(['.', ':'], "-")))
-                    .collect();
-                let members = placement_members(&names);
-                let mut pairs = std::collections::BTreeMap::new();
-                for n in 0..D2_PARTITION_COUNT.get() {
-                    let placement = RendezvousClusterOwnership
-                        .replicas_for_key(&format!("partition-{n}"), &members, 2)
-                        .unwrap();
-                    *pairs
-                        .entry((placement.primary, placement.backups))
-                        .or_insert(0) += 1;
-                }
-                let original_pair = (members[0].node_id.clone(), vec![members[1].node_id.clone()]);
-                let survivor_pair = (members[1].node_id.clone(), vec![members[2].node_id.clone()]);
-                let all_pairs = pairs.len() == 6
-                    && (!options.interrupt_copy || pairs[&original_pair] >= 2)
-                    && pairs[&survivor_pair] >= options.minimum_survivor_partitions;
-                // OD-7 needs only that every member owns enough partitions.
-                let owned = |member: &ClusterMember| {
-                    pairs
+        let (addresses, mut reservations, names) = fixed.unwrap_or_else(|| {
+            (0..16)
+                .find_map(|_| {
+                    let (addresses, reservations) = reserve_addrs::<12>();
+                    let names: Vec<String> = addresses[..3]
                         .iter()
-                        .filter(|((primary, _), _)| *primary == member.node_id)
-                        .map(|(_, count)| *count)
-                        .sum::<usize>()
-                };
-                let each_owns = options.minimum_owned_partitions > 0
-                    && members
-                        .iter()
-                        .all(|member| owned(member) >= options.minimum_owned_partitions);
-                (all_pairs || each_owns).then_some((addresses, reservations, names))
-            })
-            .expect("fixture could not allocate the required primary/backup partitions");
+                        .map(|addr| format!("member-{}", addr.to_string().replace(['.', ':'], "-")))
+                        .collect();
+                    let members = placement_members(&names);
+                    let mut pairs = std::collections::BTreeMap::new();
+                    for n in 0..D2_PARTITION_COUNT.get() {
+                        let placement = RendezvousClusterOwnership
+                            .replicas_for_key(&format!("partition-{n}"), &members, 2)
+                            .unwrap();
+                        *pairs
+                            .entry((placement.primary, placement.backups))
+                            .or_insert(0) += 1;
+                    }
+                    let original_pair =
+                        (members[0].node_id.clone(), vec![members[1].node_id.clone()]);
+                    let survivor_pair =
+                        (members[1].node_id.clone(), vec![members[2].node_id.clone()]);
+                    let all_pairs = pairs.len() == 6
+                        && (!options.interrupt_copy || pairs[&original_pair] >= 2)
+                        && pairs[&survivor_pair] >= options.minimum_survivor_partitions;
+                    // OD-7 needs only that every member owns enough partitions.
+                    let owned = |member: &ClusterMember| {
+                        pairs
+                            .iter()
+                            .filter(|((primary, _), _)| *primary == member.node_id)
+                            .map(|(_, count)| *count)
+                            .sum::<usize>()
+                    };
+                    let each_owns = options.minimum_owned_partitions > 0
+                        && members
+                            .iter()
+                            .all(|member| owned(member) >= options.minimum_owned_partitions);
+                    (all_pairs || each_owns).then_some((addresses, reservations, names))
+                })
+                .expect("fixture could not allocate the required primary/backup partitions")
+        });
         let seeds = addresses[..3]
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(",");
         let spec = MemberClusterSpec {
-            outbound_faults: [
+            #[cfg(all(target_os = "linux", feature = "od7-read-trace", feature = "od7-r9"))]
+            grid189: None,
+            ax42_read_trace: options.ax42_read_trace,
+            outbound_faults: if options.lane_matrix {
+                std::array::from_fn(|i| Some(root.join(&names[i]).join("lane-fault.json")))
+            } else { [
                 options
                     .interrupt_copy
                     .then(|| root.join(&names[0]).join("copy-fault.json")),
@@ -2559,7 +2762,8 @@ impl MemberCluster {
                 options
                     .event_fault
                     .then(|| root.join(&names[2]).join("event-fault.json")),
-            ],
+            ] },
+            lane_matrix: options.lane_matrix,
             drain_timeout_ms: options.drain_timeout_ms,
             raft_compaction: options.raft_compaction,
             chrony_feed,
@@ -2571,18 +2775,59 @@ impl MemberCluster {
             server_key,
             ca,
         };
-        if options.event_fault {
+        if options.lane_matrix {
+            for node in 0..3 {
+                spec.set_outbound_fault(node, (node + 1) % 3, 1, None);
+            }
+        } else if options.event_fault {
             spec.set_value_fault(1, false);
         }
         if options.interrupt_copy {
             spec.set_outbound_fault(0, 2, 1, None);
         }
+        if label == "od7-h4-ax42" {
+            if let Some(directory) = std::env::var_os("OD7_156_DIR") {
+                let directory = PathBuf::from(directory);
+                let ports = serde_json::json!({
+                    "member": addresses[..3].iter().map(SocketAddr::port).collect::<Vec<_>>(),
+                    "public": addresses[9..].iter().map(SocketAddr::port).collect::<Vec<_>>(),
+                });
+                let incoming = directory.join("ports.incoming");
+                let ready = directory.join("ports-ready");
+                assert!(!ready.exists(), "stale §156 port acknowledgement");
+                use std::io::Write;
+                let mut file = std::fs::File::create_new(&incoming).expect("§156 port roster");
+                file.write_all(&serde_json::to_vec(&ports).unwrap())
+                    .expect("write §156 port roster");
+                drop(file);
+                std::fs::hard_link(&incoming, directory.join("ports.json"))
+                    .expect("publish §156 port roster");
+                std::fs::remove_file(incoming).expect("remove §156 port staging file");
+                if std::env::var("OD7_156_PORT_GATE").as_deref() == Ok("1") {
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+                    while !ready.is_file() {
+                        assert!(
+                            tokio::time::Instant::now() < deadline,
+                            "§156 port roster was not acknowledged within 8 seconds"
+                        );
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            }
+        }
+        // Member mode disables the native client listeners. Retain these
+        // unused reservations for the lifetime of the fixed roster.
+        let unused_fixed_ports = if has_fixed_owners {
+            reservations.drain(3..6).collect()
+        } else {
+            Vec::new()
+        };
         drop(reservations);
         let daemons = (0..3).map(|index| spec.spawn(index)).collect();
         let adapters: Vec<_> = addresses[9..]
             .iter()
             .map(|address| {
-                GrpcMtlsAdapter::new(
+                let adapter = GrpcMtlsAdapter::new(
                     GrpcMtlsConfig::new(
                         format!("https://{address}"),
                         "localhost",
@@ -2591,12 +2836,21 @@ impl MemberCluster {
                         pki.client_key.as_bytes(),
                     )
                     .unwrap(),
-                )
+                );
+                #[cfg(target_os = "linux")]
+                if let Some(policy) = options.quickack_policy {
+                    return adapter.with_quickack_policy(policy);
+                }
+                adapter
             })
             .collect();
         let mut clients = Vec::new();
-        for adapter in &adapters {
-            clients.push(connect_w10i(adapter, "w10i").await);
+        for (slot, adapter) in adapters.iter().enumerate() {
+            if has_fixed_owners {
+                clients.push(connect_w10i_generation(adapter, "w10i", 75001 + slot as u64).await);
+            } else {
+                clients.push(connect_w10i(adapter, "w10i").await);
+            }
         }
         println!("HC/2 member process artifacts {}", spec.root.display());
         let deadline = tokio::time::Instant::now() + Duration::from_secs(18);
@@ -2627,6 +2881,7 @@ impl MemberCluster {
             daemons,
             adapters,
             clients,
+            _unused_fixed_ports: unused_fixed_ports,
         }
     }
 
@@ -2704,14 +2959,7 @@ async fn connect_w10i_generation(
 ) -> Hc2Client {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(18);
     loop {
-        let mut config = ClientConfig::new("w10i-sdk", tenant);
-        config.connection_generation = generation;
-        config.capabilities = vec![
-            Capability::Data,
-            Capability::Batch,
-            Capability::Subscriptions,
-        ];
-        match Hc2Client::connect(adapter, config).await {
+        match connect_w10i_once(adapter, tenant, generation).await {
             Ok(client) => return client,
             Err(error) => assert!(
                 tokio::time::Instant::now() < deadline,
@@ -2720,6 +2968,21 @@ async fn connect_w10i_generation(
         }
         tokio::time::sleep(Duration::from_millis(70)).await;
     }
+}
+
+async fn connect_w10i_once(
+    adapter: &GrpcMtlsAdapter,
+    tenant: &str,
+    generation: u64,
+) -> Result<Hc2Client, hydracache_client_hc2::ClientError> {
+    let mut config = ClientConfig::new("w10i-sdk", tenant);
+    config.connection_generation = generation;
+    config.capabilities = vec![
+        Capability::Data,
+        Capability::Batch,
+        Capability::Subscriptions,
+    ];
+    Hc2Client::connect(adapter, config).await
 }
 
 async fn retry_w10i<T, F>(mut call: impl FnMut() -> F) -> T
