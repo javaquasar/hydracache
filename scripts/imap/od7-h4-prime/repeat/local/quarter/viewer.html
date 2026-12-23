@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Темп ответов по ролям · OD-7 §172</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f5f6;color:#102d38;font:16px/1.48 system-ui,sans-serif;font-variant-numeric:tabular-nums}main{max-width:1160px;margin:auto;padding:2em 3% 3em}h1{font-size:clamp(24px,3vw,34px);line-height:1.15;margin:.34em 0}p{max-width:94ch}small,footer{font-size:14px;color:#49616d}section{background:white;border:1px solid #d5dfe3;border-radius:14px;margin:1.15em 0;padding:1.35em}h2{font-size:1.18em;margin:0 0 .65em}label{display:inline-block;font-size:15px;margin:0 .7em .7em 0;font-weight:600}select,button{font:inherit;border:1px solid #9ab0bb;color:inherit;background:white;padding:.32em .45em;margin-left:.25em;border-radius:6px}button{cursor:pointer;font-size:14px;margin:.16em .5em .16em 0;color:#006661;border-color:#76b2ac}button:hover,button:focus{background:#e2f5f3}#brief{display:flex;flex-wrap:wrap;gap:14px;margin:.65em 0}#brief div{flex:1;min-width:134px;padding:.65em .8em;border-left:3px solid #137968;background:#eff6f6}#brief b{display:block;font-size:1.35em}#legend{display:flex;flex-wrap:wrap;gap:10px 24px;font-size:14px}i{display:inline-block;width:19px;height:4px;margin:0 6px 4px 0}.scroll{overflow-x:auto}svg{display:block;min-width:735px;width:100%;margin:12px auto}svg text{fill:#294957;font:14px system-ui}svg .role{font-weight:680;fill:#123741;font-size:16px}table{width:100%;min-width:600px;border-collapse:collapse;font-size:15px}th,td{text-align:right;border-bottom:1px solid #e8edef;padding:.55em .45em}th:first-child,td:first-child{text-align:left}#details{padding:.75em 0;color:#365362}#note{color:#75451e}a{color:#006886}#state{margin:.65em 0}#sample{width:100%;accent-color:#00756f}#phase-note{font-size:14px;color:#476570}
+</style>
+<main><small>HydraCache 0.75　/　OD-7 §172　/　17 декабря 2026 г.</small>
+<h1>Локальная калибровка при 25% нагрузки</h1>
+<p>436,296 GET/с · 128 Б · Предел контроллера 360 с · Одно соединение на слот</p>
+<section><h2>План и фактические исходы</h2>
+<div class="scroll"><table><thead><tr><th>Код</th><th>Режим</th><th>Исход</th><th>GET</th><th>Пик мест</th><th>p99</th><th>CPU</th><th>Внутри пары</th></tr></thead><tbody><!--CENSUS--></tbody></table></div>
+<p>Эталон Q-base, сравнения OFF/OFF в Q-off и OFF/ON в Q-on. Количество GET и максимум занятых мест приведены для измерения. Сопоставление с эталоном проверяется отдельно. Прочерк означает отсутствие сравнимых данных.</p>
+</section>
+<div id="choices"><h2>Старты и ответы по ролям</h2>
+<button id="first">Первый блок</button><button id="second">Наибольший пик</button><button id="short">Последний блок</button>
+</div>
+<div id="interactive">
+<section>
+<label>Позиция<select id="pick"></select></label>
+<label>Блок<select id="block"></select></label>
+<label>Фаза<select id="phase"><option value="measurement">Измерение</option><option value="warmup">Прогрев</option></select></label>
+<label>Сдвиг<select id="grid"><option value="regular">0 мс</option><option value="shifted">250 мс</option></select></label>
+<div id="brief"></div><div id="state"></div>
+<div id="legend"><span><i style="background:#395a88"></i>Старт SDK, GET/с</span><span><i style="background:#007668"></i>Ответы SDK, GET/с</span><span><i style="background:#f6bf8c;height:12px;margin-bottom:-1px"></i>Устойчивый дефицит</span></div>
+<div class="scroll"><svg id="chart" role="img" aria-label="Старт и ответ SDK в полусекундных окнах на трёх участниках" viewBox="0 0 1010 456"></svg></div>
+<p id="note"></p>
+<label for="sample" id="details"></label><input id="sample" type="range" min="0" step="1">
+<div class="scroll"><table><thead><tr><th>Участник</th><th>Стартов</th><th>Ответов</th><th>Ждали в начале</th><th>Ждут в конце</th><th>Разрыв, мс</th></tr></thead><tbody id="local"></tbody></table></div>
+<p id="phase-note">Высота линии соответствует фактическому темпу на полном интервале 500 мс. Переключатель меняет границы окон. Ползунок показывает также последний укороченный интервал, если он есть. Он исключён из линий и проверки устойчивости. При сетке со сдвигом начальные 250 мс приведены в таблице ниже.</p>
+</section>
+<section><h2>Первые интервалы с начала фазы</h2>
+<div class="scroll"><table><thead><tr><th>Граница</th><th>Фолловер 0</th><th>Фолловер 1</th><th>Лидер 2</th></tr></thead><tbody id="early"></tbody></table></div>
+<p>В каждой ячейке указаны старты SDK, ответы и число ожидающих. Эти префиксы вложены друг в друга. За правой границей выдачи темп не дорисован.</p>
+</section>
+</div><footer>Выделены два или более смежных полных окна одного слота, в каждом из которых темп ответов остаётся ниже потока новых вызовов даже при исключении самого длинного занятого отрезка без ответа. Требуются ещё 250 мс занятого времени после исключения. Отсутствие такого участка само по себе не доказывает устойчивость. <a href="RESULTS.md">Итоги</a> · <a href="roles.csv">Данные по ролям</a> · <a href="cpu.csv">CPU</a></footer>
+</main><script>
+"use strict";
+const rows=/*ROWS*/null;
+const el=id=>document.getElementById(id);
+const fmt=(x,n=1)=>x.toFixed(n).replace(".",",");
+const tr=values=>"<tr>"+values.map(a=>"<td>"+a+"</td>").join("")+"</tr>";
+const opts=(a,f)=>a.map(k=>'<option value="'+k+'">'+f(k)+'</option>').join("");
+const names=["Фолловер 0","Фолловер 1","Лидер 2"];
+const current=()=>rows[el("pick").value], piece=()=>current().blocks[el("block").value][el("phase").value];
+const series=()=>piece().rates[el("grid").value];
+function render(){
+ const b=piece(),data=series(),grid=el("grid").value,i=Number(el("sample").value),n=data[0].length;
+ const complete=data[0].filter(r=>r[1]-r[0]===500000000).length;
+ const t=x=>122+x/b.ns*835;
+ const max=Math.max(100,Math.ceil(Math.max(0,...data.flat().filter(r=>r[1]-r[0]===500000000).map(r=>Math.max(r[2],r[3])*2))/100)*100);
+ let svg="";
+ for(let s=0;s<3;s++){
+  const y=v=>126+136*s-v/max*100;
+  const lane=data[s],shaded=b.regions[grid][s];
+  for(const [a,end] of shaded)svg+='<rect fill="#fee2c7" x="'+t(a)+'" y="'+y(max)+'" width="'+(t(end)-t(a))+'" height="100"/>';
+  for(const v of [max,0])svg+='<path d="M122 '+y(v)+'H957" stroke="#cfdbdf"/><text x="967" y="'+(y(v)+4)+'">'+v+'</text>';
+  svg+='<text x="2" y="'+(y(max/2)+4)+'" class="role">'+names[s]+'</text>';
+  for(const [idx,color] of [[2,"#395a88"],[3,"#007668"]]){
+   let pts=[];
+   for(const r of lane)if(r[1]-r[0]===500000000)pts.push(t(r[0])+","+y(2*r[idx]),t(r[1])+","+y(2*r[idx]));
+   if(pts.length)svg+='<polyline stroke="'+color+'" stroke-width="2.8" fill="none" points="'+pts.join(" ")+'"/>';
+  }
+  if(n)svg+='<rect x="'+t(lane[i][0])+'" y="'+y(max)+'" width="'+(t(lane[i][1])-t(lane[i][0]))+'" height="100" fill="#204b5a" fill-opacity="0.07" stroke="#577581" stroke-dasharray="4,3"/>';
+ }
+ for(let j=0;j<=6;j++)svg+='<text x="'+t(b.ns*j/6)+'" y="426" text-anchor="middle">'+fmt(b.ns*j/6e9,2)+'</text>';
+ svg+='<text x="536" y="451" text-anchor="middle">Время выдачи, с</text>';
+ el("chart").innerHTML=svg;
+ el("note").textContent=complete<2?"На этой сетке меньше двух полных окон. Проверка устойчивого дефицита недоступна.":"Полных интервалов на слот — "+complete+".";
+ el("local").innerHTML=n?data.map((a,k)=>tr([names[k],...a[i].slice(2,6),fmt(a[i][7]/1e6,2)])).join(""):"";
+ el("details").textContent=n?"Окно "+fmt(data[0][i][0]/1e9,3)+"–"+fmt(data[0][i][1]/1e9,3)+" с":"Здесь нет интервала после выбранного сдвига.";
+ el("early").innerHTML=[250,500,900].map(m=>tr([m+" мс",...names.map((_,k)=>b.cuts[m]?b.cuts[m][k].join(" / "):"нет окна")])).join("");
+}
+function refresh(){
+ const c=current(),b=piece(),n=series()[0].length;
+ el("brief").innerHTML=[["Вызовы",b.total],["Занято мест в пике",b.peak],["Ответы после выдачи",b.late],["До освобождения мест",fmt(b.drain/1e6,2)+" мс"]].map(q=>"<div><small>"+q[0]+"</small><b>"+q[1]+"</b></div>").join("");
+ el("state").textContent=(b.passed?"Фаза завершена. ":"Остановка на лимите. ")+(c.status==="calibration"?"Короткая функциональная проверка.":c.cpu===null?"Полной пары нет.":"Вся пара · CPU "+(c.cpu?"прошёл":"не прошёл")+" · p99 в допуске "+c.ranks+"/6.");
+ el("sample").max=Math.max(0,n-1);el("sample").disabled=!n;
+ let low=0;
+ for(let i=1;i<n;i++)if(series()[0][i][5]>series()[0][low][5])low=i;
+ el("sample").value=low;render();
+}
+function select(tag,block=0){
+ el("pick").value=tag;const c=current();
+ el("block").innerHTML=opts(Object.keys(c.blocks),i=>i+" · "+c.arm[i]);
+ el("block").value=String(block);refresh();
+}
+function quick(tag,block){el("phase").value="measurement";el("grid").value="regular";select(tag,block)}
+const all=Object.entries(rows).flatMap(([tag,c])=>Object.entries(c.blocks).map(([idx,b])=>[tag,idx,b.measurement.peak]));
+if(all.length){
+ el("pick").innerHTML=opts(Object.keys(rows),n=>rows[n].code+" · "+rows[n].profile);
+ el("pick").onchange=()=>select(el("pick").value);
+ for(const id of ["block","phase","grid"])el(id).onchange=refresh;
+ el("sample").oninput=render;
+ el("first").onclick=()=>quick(...all[0]);
+ el("second").onclick=()=>quick(...all.reduce((a,b)=>a[2]>=b[2]?a:b));
+ el("short").onclick=()=>quick(...all[all.length-1]);
+ el("second").onclick();
+}else{
+ el("choices").textContent="Нет измерительных блоков с выдачей.";
+ el("interactive").hidden=true;
+}
+</script></html>

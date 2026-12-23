@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="ru"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OD-7 · Первая секунда GET</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:1280px;padding:24px;color:#142d40;background:#f1f5f6;font:15px/1.48 system-ui,sans-serif;font-variant-numeric:tabular-nums}h1{font-size:clamp(25px,4vw,40px);margin:7px 0 2px;letter-spacing:-.03em}h2{font-size:20px;margin:0 0 8px}p{margin:8px 0}header{margin-bottom:20px}small,.hint{color:#496172;font-size:13px}header b{font-size:12px;letter-spacing:.13em;color:#126560}section{border:1px solid #d5e0e5;background:white;padding:18px;border-radius:12px;margin:13px 0}select,button{padding:7px 9px;border-radius:6px;border:1px solid #aebfc8;font:inherit;color:inherit;background:white}button{cursor:pointer}button:hover,button:focus{border-color:#0b6866;background:#eff8f5}label{display:flex;flex-direction:column;gap:4px;flex:auto;font-weight:600}select{font-weight:450;max-width:100%}.tools,.split,.legend{display:flex;flex-wrap:wrap;gap:11px;align-items:end}.split>*{flex:1 1 415px;min-width:0}.split{align-items:flex-start}.teal{color:#006e68}.orange{color:#af480a}svg{display:block;width:100%;margin-top:12px}svg text{font:13px system-ui;fill:#486173}.legend{font-size:14px;align-items:baseline}.card{padding:11px 14px;background:#f5f8fa;border-radius:9px;margin:10px 0}.card strong{display:block;font-size:22px}table{border-collapse:collapse;white-space:nowrap;width:100%;font-size:13px}td,th{text-align:right;border-bottom:1px solid #e1eaed;padding:7px}th{position:sticky;top:0;background:#eaf1f3}td:first-child,th:first-child{text-align:left}.scroll{overflow:auto;max-height:465px;margin-top:12px}td button{padding:2px 6px;font-size:12px}.active{background:#e5f4f2}.ref{background:#fff3e8}details{margin-top:12px}.bar{height:13px;overflow:hidden;display:flex;border-radius:3px;margin:8px 0}.bar span{height:100%}summary{cursor:pointer}a{color:#006763}td.na{color:#6b7480}@media(max-width:600px){body{padding:12px}section{padding:12px}label,select{width:100%}.tools button{font-size:13px}}
+</style></head>
+<body>
+<header><b>HYDRACACHE · 0.75 &nbsp; / &nbsp; OD-7 · §166</b>
+<h1>Первая секунда owner GET</h1>
+<p>Архивы §§163–165 · 100% нагрузки · Linux · 128 Б · Локальная диагностика</p>
+<p>При одном соединении в SDK за секунду вошло от <b>1 736</b> до <b>1 746</b> вызовов. За то же время получено от <b>1 078</b> до <b>1 745</b> ответов.</p>
+<small>Доступны 64 блока с одним соединением и 12 с двумя. Время ответа может выходить за пределы секунды. <a href="RESULTS.md">Разбор результатов</a> · <a href="first-second.csv">Таблица CSV</a></small>
+</header>
+<section>
+<h2>Сравнение двух блоков</h2>
+<div class="tools">
+<label class="teal">Выбранный блок<select id="a"></select></label>
+<label class="orange">Для сравнения<select id="b"></select></label>
+<label>Слот на графике<select id="slot"><option value="all">Все слоты</option><option value="0">Фолловер F0</option><option value="1">Фолловер F1</option><option value="2">Лидер</option></select></label>
+</div>
+<p class="tools"><button id="restart">Два старта C06 и C01</button><button id="recovery">Рост и спад в R01</button><button id="width">Одно и два соединения</button><button id="timer">Два случая U01 и U03</button></p>
+<div id="cards" class="split"></div>
+<div class="split"><div><h2>Вызовы SDK без ответа</h2><div id="pending"></div></div><div><h2>Ответы SDK за 100 мс</h2><div id="replies"></div></div></div>
+<p class="hint">Точки — точные срезы на границах по 100 мс. Линии соединяют наблюдения. Пик между срезами может быть выше. Карточки и ранги всегда охватывают все слоты.</p>
+<div id="timeline" class="scroll"></div>
+<details><summary>Как читать интервалы p99</summary><p>Для каждого блока отсортированы по задержке и ID все 1 746 GET со сроком строго до секунды. Показан один запрос на месте 1 729. Перекрытие — время, когда более ранний вызов на том же слоте ещё ждал ответа. Оно входит во время SDK. На двух соединениях учитываются обе линии. Клиентские события не показывают длину внутренней очереди сервера.</p></details>
+</section>
+<section>
+<h2>Все достигнутые блоки</h2>
+<div class="tools"><label>Серия<select id="series"><option value="one">Все с одним соединением</option><option value="U">§163 · U</option><option value="V">§163 · V без наблюдателя</option><option value="R">§164 · R, 100%</option><option value="C1">§165 · C, одно</option><option value="C2">§165 · C, два</option><option value="all">Обе ширины</option></select></label>
+<label>Номер блока<select id="part"><option value="all">Все блоки</option><option value="first">Только первые</option><option value="later">Только последующие</option></select></label>
+<label>Порядок<select id="sort"><option value="p99_ns">По убыванию p99</option><option value="pending">По остатку на 1 с</option><option value="id">По запуску</option></select></label></div>
+<p id="info" class="hint"></p><div class="scroll" id="rows"></div>
+<p class="hint">Сроки и p99 даны в мс. Пауза — середина допустимого интервала между последним ответом прогрева и первой выдачей измерения. «Стоп» означает достижение 1 024 мест позднее первой секунды. Отсутствующие блоки не замещены нулями. Кнопки I и II меняют выбранные блоки.</p></section>
+<script>
+const data=__DATA__;
+const $=id=>document.getElementById(id);
+const fmt=x=>(x/1e6).toFixed(3).replace('.',',');
+const colors=['#006e68','#b64908'];
+const text=x=>x.label+' · блок '+x.block+' · '+x.width+'×';
+function plot(pair,slot,field){
+ const series=pair.map(x=>x.flow[slot].map(y=>y[field]));
+ const max=Math.max(1,...series.flat()),top=4*Math.ceil(max/4);
+ const y=n=>194-169*n/top,x=i=>45+42*i;
+ let s='<svg viewBox="0 0 500 232" role="img" aria-label="'+(field==='pending'?'Остаток SDK':'Число ответов')+'">';
+ for(let i=0;i<5;i++){let v=i*top/4;s+='<path stroke="#dbe4e9" d="M45 '+y(v)+' H465"/><text x="38" y="'+(y(v)+4)+'" text-anchor="end">'+v+'</text>'}
+ for(let i=0;i<=10;i+=2)s+='<text x="'+x(i)+'" y="215" text-anchor="middle">'+(i*100)+'</text>';
+ s+='<text x="480" y="230">мс</text>';
+ series.forEach((v,j)=>{
+ const pts=v.map((n,i)=>[x(i+1),y(n),n]);if(field==='pending')pts.unshift([x(0),y(0),0]);
+ s+='<polyline stroke="'+colors[j]+'" stroke-width="2.6" '+(j?'stroke-dasharray="6 4"':'')+' fill="none" points="'+pts.map(p=>p.slice(0,2).join(',')).join(' ')+'"/>';
+ for(const p of pts)s+='<circle cx="'+p[0]+'" cy="'+p[1]+'" r="'+(j?3:4)+'" fill="'+colors[j]+'"><title>'+text(pair[j])+' · '+p[2]+'</title></circle>';
+ });
+ return s+'</svg>';
+}
+function table(labels,rows){return '<table><thead><tr>'+labels.map(x=>'<th>'+x+'</th>').join('')+'</tr></thead><tbody>'+rows.join('')+'</tbody></table>'}
+function tr(cells,cls=''){return '<tr class="'+cls+'">'+cells.map(x=>'<td>'+x+'</td>').join('')+'</tr>'}
+function card(x,j){
+ const vals=[x.pre_ns,x.overlap_ns,x.sdk_ns-x.overlap_ns];
+ return '<div class="card"><b style="color:'+colors[j]+'">'+(j?'II ┄ ':'I ━ ')+text(x)+'</b><strong>p99 '+fmt(x.p99_ns)+' мс</strong> ID '+x.id+' · '+['F0','F1','лидер'][x.slot]+' · '+x.earlier+' более ранних вызовов на слоте<div class="bar">'+vals.map((n,i)=>'<span style="width:'+100*n/x.p99_ns+'%;background:'+['#e1a34b','#176785','#9cb0bf'][i]+'"></span>').join('')+'</div><small>До SDK '+fmt(vals[0])+' · Перекрытие '+fmt(vals[1])+' · Остальное в SDK '+fmt(vals[2])+' мс</small><p>Вошли '+x.starts+' · Ответили '+x.replies+' · Ждут '+x.pending+'<br>После секунды ответили '+x.late+', из них вошли в SDK позже границы '+x.not_started+'.</p></div>'
+}
+function draw(){
+ const pair=[$('a'),$('b')].map(e=>data[Number(e.value)]),slot=$('slot').value;
+ $('cards').innerHTML=pair.map(card).join('');
+ for(const k of ['pending','replies'])$(k).innerHTML=plot(pair,slot,k);
+ $('timeline').innerHTML=table(['Блок','Показатель',...Array.from({length:10},(_,i)=>(i+1)*100+' мс')],pair.flatMap((v,j)=>['starts','replies','pending'].map((k,i)=>tr([text(v),['Входы','Ответы','Остаток'][i],...v.flow[slot].map(z=>z[k])],j?'ref':'active'))));
+ list();
+}
+function list(){
+ const series=$('series').value,part=$('part').value,k=$('sort').value;
+ const selected=data.filter(x=>(series==='all'||series===x.series||(series==='one'&&x.width===1))&&(part==='all'||(part==='first')===(x.block===0)));
+ if(k!=='id')selected.sort((x,y)=>y[k]-x[k]);
+ $('info').textContent='Показано блоков '+selected.length+' · Из них прерваны '+selected.filter(x=>!x.complete).length;
+ $('rows').innerHTML=table(['Запуск','Сравнить','Прогрев p99','Пауза','p99 по 1 024','p99 за 1 с','Ждут 0,5 с','Ждут 1 с','Пик','F0','F1','Лидер','Исход'],selected.map(x=>{
+ const i=data.indexOf(x);return tr([text(x),'<button data-which="a" data-index="'+i+'">I</button> <button data-which="b" data-index="'+i+'">II</button>',fmt(x.warm_p99_ns),fmt((x.gap_min_ns+x.gap_max_ns)/2),fmt(x.first_1024_ns),'<b>'+fmt(x.p99_ns)+'</b>',x.pending_half,x.pending,x.peak,x.f0,x.f1,x.leader,x.complete?'Полный':'Стоп'],i===Number($('a').value)?'active':i===Number($('b').value)?'ref':'')
+ }));
+}
+function choose(a,b,i=0,j=0){$('a').value=data.findIndex(x=>x.label===a&&x.block===i);$('b').value=data.findIndex(x=>x.label===b&&x.block===j);$('slot').value='all';draw()}
+for(const id of ['a','b'])$(id).innerHTML=data.map((x,i)=>'<option value="'+i+'">'+text(x)+'</option>').join('');
+for(const id of ['a','b','slot'])$(id).onchange=draw;
+for(const id of ['series','part','sort'])$(id).onchange=list;
+$('rows').onclick=e=>{const t=e.target.dataset;if(t.which){$(t.which).value=t.index;draw();$('a').scrollIntoView({block:'center'})}};
+$('restart').onclick=()=>choose('C06','C01');
+$('recovery').onclick=()=>choose('R01','R01',2,1);
+$('width').onclick=()=>choose('C07','C08');
+$('timer').onclick=()=>choose('U01','U03');
+$('series').value='one';$('part').value='all';$('sort').value='p99_ns';
+choose('C06','C01');
+</script></body></html>

@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OD-7 · §170 · Очередь при выключенной записи</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f6f7;font:16px/1.5 system-ui,sans-serif;color:#142930;font-variant-numeric:tabular-nums}main{max-width:1070px;margin:auto;padding:2.4em 4%}section{border:1px solid #d6e1e3;background:white;border-radius:12px;padding:1.35em;margin:1.3em 0}h1{font-size:clamp(23px,3vw,34px);line-height:1.22;margin:.35em 0}h2{font-size:20px;margin-top:0}small,footer{color:#4b6067}label{font-weight:550;display:inline-block;margin:0 12px 12px 0}select{font:inherit;margin-left:6px;padding:.3em .6em;border-radius:6px;border:1px solid #96aeb5;background:#fff;color:inherit}svg{display:block;width:100%;margin:1em 0}svg text{fill:#4a636b;font:15px system-ui}table{border-collapse:collapse;min-width:510px;width:100%}td,th{padding:.52em .35em;border-bottom:1px solid #e8edef;text-align:right}td:first-child,th:first-child{text-align:left}.scroll{overflow-x:auto}.line{display:inline-block;height:4px;width:19px;border-radius:1px;margin:0 6px 4px 0} a{color:#095e81}#stats{font-weight:620;font-size:17px}p{max-width:86ch}#legend{display:flex;flex-wrap:wrap;gap:8px 18px;font-size:15px}strong{color:#963d27}input{display:block;width:100%;accent-color:#086770}#time{margin-top:8px;display:block}footer{font-size:14px}
+</style>
+<main>
+<small>HydraCache 0.75　 /　 OD-7 §170　 /　 17 декабря 2026 г.</small>
+<h1>Как заполнялись 1 024 места генератора</h1>
+<p>Эталон и три пары OFF/OFF остановились в первом измерительном блоке. У четвёртой пары до выдачи нагрузки сменился лидер. <strong>Допуск OFF/OFF — 0 из 4.</strong> Полные OFF/ON остались без запуска.</p>
+<section><h2>Прогрев, выдача и дренаж</h2>
+<label>Позиция<select id="pick"><option value="p00-baseline">P00 · эталон</option><option value="p01-off-off">P01 · OFF/OFF</option><option value="p02-off-off">P02 · OFF/OFF</option><option value="p03-off-off">P03 · OFF/OFF</option></select></label>
+<label>Окно<select id="phase"><option value="measurement">Измерение</option><option value="warmup">Прогрев</option></select></label>
+<div id="stats"></div>
+<p id="legend"><span><i class="line" style="background:#152c38"></i>Занятые места</span><span><i class="line" style="background:#007572"></i>Ждут ответа у фолловеров</span><span><i class="line" style="background:#a14d16"></i>Ждут ответа у лидера</span></p>
+<svg viewBox="0 0 900 315" id="chart" role="img" aria-label="Число вызовов от старта фазы до освобождения всех мест"></svg>
+<small>Серая область показывает дренаж. Точки через 50 мс, дополнительно в конце выдачи и при последнем освобождении места. Между точками проведены прямые.</small>
+<label id="time" for="slider"></label><input id="slider" type="range" min="0" step="1" aria-label="Выбрать момент проверки">
+<div class="scroll"><table><thead><tr><th>Получатель</th><th>Принято</th><th>Ответов</th><th>Ждут в SDK</th><th>Занято мест</th></tr></thead><tbody id="selected"></tbody></table></div>
+</section>
+<section><h2>Через 900 мс после начала измерений</h2>
+<p>Все четыре позиции ещё выдавали GET. Сравнение описательное. Окно выбрано по завершении опыта.</p>
+<div class="scroll"><table><thead><tr><th>Позиция</th><th>Принято</th><th>Ответов</th><th>Ждут у фолловеров</th><th>У лидера</th><th>Занято</th></tr></thead><tbody id="common"></tbody></table></div>
+</section>
+<footer>В ожидание SDK включён промежуток от начала вызова до основного ответа. Занятое место учитывается до его освобождения координатором. В эти данные не входят внутренние очереди Raft как отдельная величина. <a href="RESULTS.md">Разбор</a> · <a href="queue.csv">Точки графика</a> · <a href="windows.csv">Все окна</a></footer>
+</main>
+<script>
+"use strict";
+const rows=/*ROWS*/null;
+const el=id=>document.getElementById(id);
+const tableRow=cols=>"<tr>"+cols.map(v=>"<td>"+v+"</td>").join("")+"</tr>";
+const total=a=>a.reduce((x,y)=>x+y,0);
+const names=["Фолловер 0","Фолловер 1","Лидер 2"];
+const series=()=>rows[el("pick").value][el("phase").value];
+const at=(s,i,j)=>total(s.map(a=>a[i][j]));
+const fmt=x=>(x/1e6).toFixed(2).replace(".",",")+" мс";
+function view(){
+ const s=series(), a=s[0], k=Number(el("slider").value), stop=a.findIndex(v=>v[5]);
+ const x=t=>60+t/3200000000*810, y=v=>248-v/1024*210;
+ const start=x(a[stop][0]), end=x(a.at(-1)[0]);
+ let svg='<rect x="'+start+'" y="38" width="'+(end-start)+'" height="210" fill="#ecf1f3"/>';
+ for (let n=0;n<=1024;n+=256)svg+='<path d="M60 '+y(n)+'H870" stroke="#cddadc"/><text x="50" y="'+(y(n)+5)+'" text-anchor="end">'+n+'</text>';
+ for(let n=0;n<=3000;n+=500)svg+='<text x="'+x(n*1e6)+'" y="273" text-anchor="middle">'+n+'</text>';
+ svg+='<text x="465" y="306" text-anchor="middle">Время от начала окна, мс</text>';
+ svg+='<path d="M'+start+' 32V248" stroke="#81969f" stroke-dasharray="4,4"/><text x="'+start+'" y="22" text-anchor="middle">Конец выдачи</text>';
+ for (const [color,val] of [["#152c38",i=>at(s,i,1)],["#007572",i=>s[0][i][2]+s[1][i][2]],["#a14d16",i=>s[2][i][2]]]){
+  svg+='<polyline stroke="'+color+'" stroke-width="3.2" fill="none" points="'+a.map((v,i)=>x(v[0])+","+y(val(i))).join(" ")+'"/>';
+  svg+='<circle cx="'+x(a[k][0])+'" cy="'+y(val(k))+'" r="5" fill="'+color+'" stroke="white"/>';
+ }
+ svg+='<path d="M'+x(a[k][0])+' 38V248" stroke="#315361" stroke-width="1"/>';
+ el("chart").innerHTML=svg;
+ el("stats").textContent=at(s,stop,4)+" принято, "+at(s,stop,3)+" ответов за "+fmt(a[stop][0])+". Дренаж занял "+fmt(a.at(-1)[0]-a[stop][0])+".";
+ el("time").textContent=fmt(a[k][0])+" · "+(k===stop?"конец выдачи":k<stop?"выдача":"дренаж");
+ el("selected").innerHTML=s.map((b,r)=>tableRow([names[r],...[4,3,2,1].map(j=>b[k][j])])).join("")+tableRow(["Всего",...[4,3,2,1].map(j=>at(s,k,j))]);
+}
+function choose(){
+ const a=series()[0];el("slider").max=a.length-1;el("slider").value=a.findIndex(v=>v[5]);view();
+}
+if(rows){
+ for(const [name,r] of Object.entries(rows)){
+  const s=r.measurement,i=s[0].findIndex(v=>v[0]===900000000);
+  el("common").innerHTML+=tableRow([name.slice(0,3).toUpperCase(),at(s,i,4),at(s,i,3),s[0][i][2]+s[1][i][2],s[2][i][2],at(s,i,1)]);
+ }
+ el("pick").onchange=el("phase").onchange=choose;el("slider").oninput=view;choose();
+}
+</script></html>

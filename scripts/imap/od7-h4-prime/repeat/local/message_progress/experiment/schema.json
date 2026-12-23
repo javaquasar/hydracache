@@ -1,0 +1,761 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "§169. Локальный опыт с метками задач и HTTP",
+  "description": "Нормализованное представление протокола и исходных событий. Семантические инварианты проверяет validate.py.",
+  "type": "object",
+  "properties": {
+    "version": {
+      "enum": [
+        1
+      ]
+    },
+    "synthetic": {
+      "type": "boolean"
+    },
+    "controls": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/pair"
+      },
+      "minItems": 8,
+      "maxItems": 8
+    },
+    "blocks": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/block"
+      },
+      "minItems": 1
+    }
+  },
+  "required": [
+    "version",
+    "synthetic",
+    "controls",
+    "blocks"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "profile": {
+      "type": "object",
+      "properties": {
+        "binary": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "plan": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "placement": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "parameters": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "base_marks": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      },
+      "required": [
+        "binary",
+        "plan",
+        "placement",
+        "parameters",
+        "base_marks"
+      ],
+      "additionalProperties": false
+    },
+    "witness": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,80}$"
+        },
+        "profile": {
+          "$ref": "#/$defs/profile"
+        },
+        "capture": {
+          "enum": [
+            "off",
+            "on"
+          ]
+        },
+        "p99": {
+          "type": "object",
+          "properties": {
+            "all_schedule": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "all_sdk": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "f0_schedule": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "f0_sdk": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "f1_schedule": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "f1_sdk": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "all_schedule",
+            "all_sdk",
+            "f0_schedule",
+            "f0_sdk",
+            "f1_schedule",
+            "f1_sdk"
+          ],
+          "additionalProperties": false
+        },
+        "measured": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "completed": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "failed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cpu": {
+          "type": "object",
+          "properties": {
+            "generator": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "f0": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "f1": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "leader": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "generator",
+            "f0",
+            "f1",
+            "leader"
+          ],
+          "additionalProperties": false
+        },
+        "cpu_hz": {
+          "enum": [
+            100
+          ]
+        },
+        "evidence_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      },
+      "required": [
+        "id",
+        "profile",
+        "capture",
+        "p99",
+        "measured",
+        "completed",
+        "failed",
+        "cpu",
+        "cpu_hz",
+        "evidence_sha256"
+      ],
+      "additionalProperties": false
+    },
+    "pair": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "off_off",
+            "observer"
+          ]
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,80}$"
+        },
+        "blocks_per_arm": {
+          "enum": [
+            4
+          ]
+        },
+        "order": {
+          "enum": [
+            "ABBABAAB",
+            "BAABABBA"
+          ]
+        },
+        "a": {
+          "$ref": "#/$defs/witness"
+        },
+        "b": {
+          "$ref": "#/$defs/witness"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "blocks_per_arm",
+        "order",
+        "a",
+        "b"
+      ],
+      "additionalProperties": false
+    },
+    "clock": {
+      "type": "object",
+      "properties": {
+        "slot": {
+          "enum": [
+            0,
+            1,
+            2
+          ]
+        },
+        "pid": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "instance": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,80}$"
+        },
+        "domain": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,80}$"
+        },
+        "offset_lo": {
+          "type": "integer"
+        },
+        "offset_hi": {
+          "type": "integer"
+        },
+        "first_ns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "last_ns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "receipt_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "dropped": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "slot",
+        "pid",
+        "instance",
+        "domain",
+        "offset_lo",
+        "offset_hi",
+        "first_ns",
+        "last_ns",
+        "receipt_count",
+        "dropped"
+      ],
+      "additionalProperties": false
+    },
+    "point": {
+      "type": "object",
+      "properties": {
+        "slot": {
+          "enum": [
+            0,
+            1,
+            2
+          ]
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "ns": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "slot",
+        "seq",
+        "ns"
+      ],
+      "additionalProperties": false
+    },
+    "act": {
+      "type": "object",
+      "properties": {
+        "task": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,80}$"
+        },
+        "schedule": {
+          "$ref": "#/$defs/point"
+        },
+        "poll": {
+          "$ref": "#/$defs/point"
+        }
+      },
+      "required": [
+        "task",
+        "schedule",
+        "poll"
+      ],
+      "additionalProperties": false
+    },
+    "wake": {
+      "type": "object",
+      "properties": {
+        "task": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,80}$"
+        },
+        "association": {
+          "enum": [
+            "owned",
+            "shared"
+          ]
+        },
+        "pending": {
+          "$ref": "#/$defs/point"
+        },
+        "wake": {
+          "$ref": "#/$defs/point"
+        },
+        "poll": {
+          "$ref": "#/$defs/point"
+        }
+      },
+      "required": [
+        "task",
+        "association",
+        "pending",
+        "wake",
+        "poll"
+      ],
+      "additionalProperties": false
+    },
+    "request": {
+      "type": "object",
+      "properties": {
+        "context": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{32}$"
+        },
+        "role": {
+          "enum": [
+            "owner",
+            "trigger"
+          ]
+        },
+        "owner": {
+          "enum": [
+            0,
+            1,
+            2
+          ]
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "correlation": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "read_term": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "order": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "proof_index": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "ack_seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "forward_msg_id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Подтверждённая привязка входящего MsgReadIndex. Повторы имеют другие ID."
+        }
+      },
+      "required": [
+        "context",
+        "role",
+        "owner",
+        "generation",
+        "correlation",
+        "read_term",
+        "order",
+        "proof_index",
+        "ack_seq"
+      ],
+      "additionalProperties": false
+    },
+    "ack": {
+      "type": "object",
+      "properties": {
+        "ack_seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "context": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{32}$"
+        },
+        "source": {
+          "enum": [
+            0,
+            1,
+            2
+          ]
+        },
+        "leader": {
+          "enum": [
+            0,
+            1,
+            2
+          ]
+        },
+        "read_term": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "proof_index": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "step": {
+          "$ref": "#/$defs/point"
+        }
+      },
+      "required": [
+        "ack_seq",
+        "context",
+        "source",
+        "leader",
+        "read_term",
+        "proof_index",
+        "step"
+      ],
+      "additionalProperties": false
+    },
+    "check": {
+      "type": "object",
+      "properties": {
+        "context": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{32}$"
+        },
+        "ready_ns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "resumed_ns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "epoch": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "slot": {
+          "enum": [
+            0,
+            1,
+            2
+          ]
+        },
+        "read_term": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "ack_seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "response_msg_id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Подтверждённая привязка MsgReadIndexResp к локальному, фактически готовому доказательству."
+        }
+      },
+      "required": [
+        "context",
+        "ready_ns",
+        "resumed_ns",
+        "epoch",
+        "slot",
+        "read_term",
+        "ack_seq"
+      ],
+      "additionalProperties": false
+    },
+    "block": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "capture_id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,80}$"
+        },
+        "epoch": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "term": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "leader": {
+          "enum": [
+            0,
+            1,
+            2
+          ]
+        },
+        "clocks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/clock"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "acks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ack"
+          },
+          "minItems": 1
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/request"
+          },
+          "minItems": 1
+        },
+        "proofs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/check"
+          },
+          "minItems": 0
+        },
+        "expected_messages": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "minItems": 1
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/message"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "id",
+        "capture_id",
+        "epoch",
+        "term",
+        "leader",
+        "clocks",
+        "acks",
+        "paths",
+        "proofs",
+        "expected_messages",
+        "messages"
+      ],
+      "additionalProperties": false
+    },
+    "message": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "kind": {
+          "enum": [
+            "MsgReadIndex",
+            "MsgHeartbeat",
+            "MsgHeartbeatResponse",
+            "MsgReadIndexResp"
+          ]
+        },
+        "context": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{32}$"
+        },
+        "term": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "wire_term": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "src": {
+          "enum": [
+            0,
+            1,
+            2
+          ]
+        },
+        "dst": {
+          "enum": [
+            0,
+            1,
+            2
+          ]
+        },
+        "ack_seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "retry_of": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "route": {
+          "enum": [
+            "direct",
+            "queued"
+          ]
+        },
+        "ready": {
+          "$ref": "#/$defs/point"
+        },
+        "enqueue": {
+          "$ref": "#/$defs/point"
+        },
+        "dequeue": {
+          "$ref": "#/$defs/point"
+        },
+        "queue_depth": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "batch_task": {
+          "$ref": "#/$defs/act"
+        },
+        "peer_task": {
+          "$ref": "#/$defs/act"
+        },
+        "send_start": {
+          "$ref": "#/$defs/point"
+        },
+        "http_submit": {
+          "$ref": "#/$defs/point"
+        },
+        "http_poll": {
+          "$ref": "#/$defs/point"
+        },
+        "writer": {
+          "$ref": "#/$defs/point"
+        },
+        "envelope": {
+          "$ref": "#/$defs/point"
+        },
+        "step_start": {
+          "$ref": "#/$defs/point"
+        },
+        "http_end": {
+          "$ref": "#/$defs/point"
+        },
+        "result": {
+          "enum": [
+            "received",
+            "failed",
+            "cancelled"
+          ]
+        },
+        "waits": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/wake"
+          },
+          "minItems": 0
+        },
+        "heartbeat_origin": {
+          "enum": [
+            "owner_begin",
+            "inbound_forward",
+            "tick",
+            "unknown"
+          ],
+          "description": "Путь возникновения исходящего heartbeat согласно фактическим локальным событиям."
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "context",
+        "term",
+        "wire_term",
+        "src",
+        "dst",
+        "attempt",
+        "route",
+        "ready",
+        "peer_task",
+        "send_start",
+        "http_submit",
+        "http_poll",
+        "result",
+        "waits"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

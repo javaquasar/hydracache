@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OD-7 · §168 · Путь чтения</title>
+<style>
+*{box-sizing:border-box}body{font:16px/1.5 system-ui,sans-serif;background:#f2f5f5;color:#182d39;margin:0}main{max-width:1180px;padding:24px;margin:auto}article,header{background:white;padding:clamp(16px,3vw,30px);margin:16px 0;border-radius:12px;border:1px solid #dfe6e9}header{background:#102e3d;color:#eef6fa}h1{font-size:clamp(26px,4vw,36px);line-height:1.13;margin:12px 0}h2{font-size:20px;margin-top:0}p{margin:8px 0}a{color:#006f68}header a{color:#98e6d5}label,small,.muted{color:#526372;font-size:14px}select,button{padding:9px 13px;border:1px solid #bcccd1;background:white;border-radius:6px;color:#203e51;font:inherit;cursor:pointer}select{display:block;width:100%}button:hover,button:focus{background:#e5f7f5}button{font-size:14px}.grid,.picks{display:grid;grid-template-columns:repeat(auto-fit,minmax(168px,1fr));gap:12px}.picks{margin:18px 0}.grid div{background:#f1f5f7;padding:12px;border-radius:8px;font-size:14px}.grid strong{display:block;font-size:21px;font-variant-numeric:tabular-nums}.track{display:flex;height:20px;border-radius:6px;overflow:hidden;background:#d7e2e8}.track div{min-width:0}.scroll{overflow:auto}table{width:100%;border-collapse:collapse;white-space:nowrap}th,td{text-align:right;font-size:14px;padding:8px;border-bottom:1px solid #dde5e8;font-variant-numeric:tabular-nums}th{font-size:12px;color:#526372}th:first-child,td:first-child{text-align:left}.hot{background:#fff0dd}td.bar{width:23%}.bar i{display:block;height:10px;background:#ca682c;border-radius:2px}.teal{color:#006c62}summary{cursor:pointer}footer{margin:18px 0;color:#526372;font-size:14px}
+</style></head>
+<body><main>
+<header><small style="color:#98e6d5">HYDRACACHE · 0.75 &nbsp; / &nbsp; OD-7 · §168 &nbsp; / &nbsp; 17.12.2026</small>
+<h1>Где ждал запрос на p99?</h1>
+<p>Архивы T05–T12 · 63 блока · 765 915 успешных GET · 1 остановка</p>
+<p><a href="RESULTS.md">Выводы</a>　<a href="CODE.md">Код и очереди</a>　<a href="windows.csv">Таблица окон</a>　<a href="README.md">Все данные</a></p></header>
+<article>
+<div class="picks"><button data-pick="T07/7">Долгое ожидание · T07/7</button><button data-pick="T08/1">Короткий всплеск · T08/1</button><button data-pick="T08/2">Восстановление · T08/2</button><button data-pick="T12/6">Остановка · T12/6</button></div>
+<div class="picks">
+<label>Запуск и блок<select id="pick"></select></label>
+<label>Слот в таблице<select id="slot"><option value="0">F0 · фолловер</option><option value="1">F1 · фолловер</option><option value="2">L · лидер</option></select></label>
+<label>Шаг таблицы<select id="step"><option value="full">500 мс · вся выдача</option><option value="short">100 мс · первая секунда</option></select></label>
+</div>
+<h2 id="name"></h2><div class="grid" id="facts"></div><p class="muted" id="desc"></p>
+</article>
+<article><h2>Ожидание одного GET в SDK</h2><div id="parts"></div>
+<p class="muted">Ранг 1 729 из 1 746 плановых GET первой секунды, все слоты вместе. Выбор слота ниже меняет только таблицу. Все времена в мс. Границы условны при одинаковом ходе монотонных часов.</p></article>
+<article><h2 id="heading"></h2>
+<p class="muted">Оранжевая полоса показывает число ожидающих в конце окна. Максимум шкалы выбран по пику в таблице. Выделены полные окна, где темп на занятом слоте ниже спроса даже после исключения самого длинного разрыва. Время работы и ReadIndex дано по нижней границе. ReadIndex входит в обработку.</p>
+<div class="scroll"><table><thead><tr><th>От начала, мс</th><th>Входы</th><th>Ответы</th><th>Завершено сервером</th><th>Обработка, мс</th><th>ReadIndex, мс</th><th>Пик</th><th>Осталось</th><th>Динамика</th></tr></thead><tbody id="body"></tbody></table></div>
+<p class="muted">Дренаж включает завершения после окончания выдачи. Пустая ячейка означает отсутствие измерения. У T12/6 серверные границы рассчитаны по группам вызовов. Привязка каждого ID неизвестна.</p>
+</article><footer>Только офлайн-диагностика. Допуск A/A и бюджет задержки не пересматривались.</footer>
+</main><script>
+"use strict";
+const data=/*INPUT*/;
+const el=id=>document.getElementById(id);
+const ms=n=>n==null?'—':(n/1e6).toFixed(3).replace('.',',');
+const role=s=>['F0','F1','Лидер'][s];
+const fact=(name,value)=>'<div>'+name+'<strong>'+value+'</strong></div>';
+const between=(a,b)=>a==null?'—':(a===b?a:a+'–'+b);
+function rankView(r,arm){
+ if(r.pre_min==null)return '<p>'+(arm==='A'?'В плече A серверные метки отключены.':'Клиентская привязка отсутствует. Для этого ID нельзя разделить ожидание по этапам.')+'</p>';
+ const slices=[r.previous_read_min,r.previous_service_min-r.previous_read_min,r.pre_min-r.previous_service_min,r.dispatch_to_done,r.done_to_poll,r.post_min,r.pre_max-r.pre_min];
+ if(slices.some(x=>x<0)||slices.reduce((a,b)=>a+b,0)!==r.sdk_ns)throw Error('timeline');
+ const colors=['#00766b','#66b7ab','#a8c3d1','#274b69','#ca682c','#f0b970','#ccc'];
+ const bars=slices.map((x,i)=>'<div style="background:'+colors[i]+';width:'+100*x/r.sdk_ns+'%"></div>').join('');
+ return '<div class="track">'+bars+'</div><p class="teal">До начала обработки прошло '+ms(r.pre_min)+'–'+ms(r.pre_max)+' мс. На этом же потоке предыдущие вызовы занимали не менее '+ms(r.previous_service_min)+' мс, из них ReadIndex — не менее '+ms(r.previous_read_min)+' мс.</p><div class="grid">'+fact('Собственная обработка',ms(r.dispatch_to_done))+fact('В ней ReadIndex',ms(r.begin_to_read_state))+fact('От завершения до опроса',ms(r.done_to_poll))+fact('После опроса, не более',ms(r.post_max))+'</div><p class="muted">Слева направо — ReadIndex предыдущих вызовов, остальное время их обработки, прочее ожидание до обработки, сама обработка, выдача до опроса gRPC, нижняя граница после опроса и неопределённость часов. Перекрытие по времени не устанавливает место хранения запроса.</p>';
+}
+function show(){
+ const key=el('pick').value, slot=Number(el('slot').value), step=el('step').value;
+ const {meta:m,rank:r,windows}=data[key];
+ el('name').textContent=key+' · '+m.mode+' · '+m.mask+' · '+m.arm+(m.stopped?' · остановлен':'');
+ el('facts').innerHTML=fact('p99 первой секунды',ms(m.p99_ns)+' мс')+fact('Ранговый GET',role(r.slot)+' · ID '+r.id)+fact('Внутри SDK',ms(r.sdk_ns)+' мс')+fact('До входа в SDK',ms(r.before_sdk)+' мс');
+ el('desc').textContent=m.success+' успешных GET за блок. Пик занятых мест генератора — '+m.peak+' из 1 024. Привязано к серверу — '+m.identities+'.';
+ el('parts').innerHTML=rankView(r,m.arm);
+ const selected=windows.filter(w=>w[0]===slot&&(w[1]===step||step==='full'&&['partial','drain'].includes(w[1])));
+ const top=Math.max(1,...selected.map(v=>v[7]));
+ el('heading').textContent=role(slot)+' · темп завершений и остаток';
+ el('body').innerHTML=selected.map(w=>{
+  const [s,kind,a,b,starts,replies,pending,peak,lo,hi,busy,read,robust]=w;
+  const cells=[kind==='drain'?'Дренаж':Math.round(a/1e6)+'–'+Math.round(b/1e6),starts,replies,between(lo,hi),ms(busy),ms(read),peak,pending];
+  return '<tr class="'+(kind==='full'&&robust?'hot':'')+'">'+cells.map(v=>'<td>'+v+'</td>').join('')+'<td class="bar"><i style="width:'+100*pending/top+'%"></i></td></tr>';
+ }).join('');
+}
+function pick(name){
+ el('pick').value=name;el('slot').value=String(data[name].rank.slot);
+ el('step').value=name==='T08/1'?'short':'full';show();
+}
+el('pick').innerHTML=Object.keys(data).map(k=>'<option value="'+k+'">'+k+' · '+data[k].meta.arm+'</option>').join('');
+el('pick').onchange=()=>pick(el('pick').value);
+el('slot').onchange=show;el('step').onchange=show;
+document.querySelectorAll('button').forEach(b=>b.onclick=()=>pick(b.dataset.pick));
+pick('T07/7');
+</script></body></html>

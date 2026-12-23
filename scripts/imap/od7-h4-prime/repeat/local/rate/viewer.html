@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="ru"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>OD-7 · §164 · Темп выдачи и очередь</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#192f42;background:#f2f5f7;font:16px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1180px;margin:auto;padding:32px 28px 60px}h1{font-size:clamp(28px,4vw,47px);letter-spacing:-.04em;margin:8px 0 12px;line-height:1.13}
+h2{font-size:23px;margin:6px 0 10px;line-height:1.3}p{margin:6px 0 12px}small,.note{font-size:14px;color:#496277}
+.cap{letter-spacing:.11em;font-size:12px;font-weight:750;color:#28665d}section,.card{border:1px solid #d6dfe4;background:white;border-radius:12px;padding:21px 23px;margin:17px 0}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.card{margin:8px 0 0}.card b{font-size:26px;letter-spacing:-.04em;margin-right:8px}
+.controls{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:15px 0}
+select{font:inherit;font-weight:600;background:white;color:#1b4456;border:1px solid #9db4c4;padding:6px 12px;border-radius:6px;margin-left:6px}
+.scroll{overflow:auto}table{width:100%;border-collapse:collapse;font-size:14px;white-space:nowrap}td,th{text-align:right;padding:8px 11px;border-bottom:1px solid #e6ecf1}
+td:first-child,th:first-child{text-align:left}th{background:#f1f5f7;color:#496277;font-weight:600}tr:last-child td{border-bottom:0}
+.bad{font-weight:600;color:#963c24}.ok{color:#246948;font-weight:600}.swatch{display:inline-block;width:11px;height:11px;border-radius:3px;margin:0 6px 0 12px}
+.key{margin:10px 0 4px;font-size:14px}.graph{background:#f8fafc;padding:14px;border-radius:8px}.graph b{font-size:18px}
+.graph svg{width:100%;display:block}svg text{font:13px system-ui;fill:#41576b}.labels{display:flex;flex-wrap:wrap;gap:10px}.meter{display:flex;height:12px;margin:8px 0;border-radius:2px;overflow:hidden}
+details{margin-top:14px;font-size:14px}summary{cursor:pointer;font-weight:650}summary:focus,select:focus{outline:2px solid #126fa9}
+@media(max-width:760px){.grid{grid-template-columns:1fr}main{padding:18px 10px}.card,section{padding:15px}.graph{padding:7px}.controls label{display:flex;flex-direction:column;align-items:flex-start}select{margin:4px 0}}
+@media print{body{background:white}section,.card{break-inside:avoid}main{padding:0}td,th{padding:4px}}
+</style></head>
+<body><main>
+<div class="cap">HYDRACACHE 0.75 &nbsp; / &nbsp; OD-7 &nbsp; / &nbsp; §164 &nbsp; · &nbsp; ЛОКАЛЬНАЯ ДИАГНОСТИКА</div>
+<h1>Темп выдачи, очередь и p99</h1>
+<p>Owner GET 128 Б · E/Linux · одно соединение HC/2 на слот · оба плеча без меток</p>
+<div id="levels" class="grid"></div>
+<section><h2>Все восемь позиций</h2>
+<p class="note">A и B имеют одинаковый целевой темп внутри позиции. Для допуска нужны 6 из 6 сравнений p99 в пределах ±5% и прохождение проверки CPU. При остановке ранги допуска отсутствуют.</p>
+<div class="scroll"><table><thead><tr><th>Запуск</th><th>Темп</th><th>GET¹</th><th>Пик²</th><th>p99 A, мс</th><th>p99 B, мс</th><th>±5%</th><th>CPU</th><th>Решение</th></tr></thead><tbody id="cases"></tbody></table></div>
+<small>¹ Успешные измерительные GET с дренажом. &nbsp; ² Пик занятых мест генератора в измерении. Предел 1 024.</small></section>
+<section>
+<h2>Как растёт и убывает очередь</h2>
+<p>По умолчанию выбран блок 5 в R05 при 50%. Он не попал в сравнение двух темпов, поскольку R06 остановилась в первом блоке. Здесь доступны все измерительные блоки.</p>
+<div class="controls"><label>Запуск и блок<select id="trace"></select></label></div>
+<p id="traceNote" class="note"></p>
+<div class="key" id="traceKey"></div>
+<div class="graph scroll" id="tracePlot" aria-live="polite"></div>
+<small>Точки через 0,5 с. Входы и ответы суммируются за интервал, остаток измерен на его правой границе. Три слота вместе. Последняя неполная часть и дренаж исключены.</small>
+<details><summary>Числа по интервалам</summary><div id="traceRows" class="scroll"></div></details>
+</section>
+<section>
+<h2>Сравнение в пределах раунда</h2>
+<p>Выберите один и тот же блок двух запусков. На графиках показано максимальное число вызовов SDK без ответа на каждом слоте за очередные 500 мс. Вертикальная шкала общая для двух графиков.</p>
+<div class="controls"><label>Раунд<select id="round"></select></label><label>Блок<select id="block"></select></label></div>
+<div class="key" id="legend"></div>
+<div class="grid" id="plots" aria-live="polite"></div>
+<div id="counts" class="note"></div>
+<details><summary>Числа по интервалам</summary><div id="series" class="scroll"></div></details>
+</section>
+<section>
+<h2>Где прошла задержка GET на ранге p99</h2>
+<p id="same"></p>
+<div id="splitkey" class="key"></div><div id="parts" class="grid"></div>
+<p class="note">Каждая полоса показывает доли времени одного GET. Перекрытие означает, что на том же слоте ещё ждали ответа на более ранний вызов. Время серверной очереди, протокол и сеть здесь не разделены. Ранги в этом разделе рассчитаны по общему префиксу ID выбранного блока и служат для анализа.</p>
+</section>
+<p class="note">17 декабря 2026 г. · Архив §164 · Нагрузка 50% вдвое увеличивает длительность выдачи одного и того же набора запросов. Локальные результаты не засчитываются в релизные A/A.</p>
+<noscript>Для переключения раундов включите JavaScript или откройте RESULTS.md из комплекта.</noscript>
+</main><script>
+"use strict";
+const D=__DATA__, el=id=>document.getElementById(id);
+const fmt=(n,d=0)=>n==null?"—":n.toLocaleString("ru-RU",{maximumFractionDigits:d,minimumFractionDigits:d});
+const ms=n=>n==null?"—":fmt(n/1e6,3), palette=["#255eab","#c35b18","#13816a"], colors=["#6457b8","#bb5a1d","#258277"];
+const legend=(names,c)=>names.map((n,i)=>'<span class="swatch" style="background:'+c[i]+'"></span>'+n).join(' ');
+el("legend").innerHTML=legend(["F0","F1","Лидер, слот 2"],palette);
+el("splitkey").innerHTML=legend(["До SDK","Перекрытие с более ранним GET","Остаток до ответа"],colors);
+el("levels").innerHTML=[100,50].map(n=>{
+ const g=D.levels[n];
+ return '<div class="card"><div class="cap">'+n+'% &nbsp; · &nbsp; '+fmt(1745.185762579507*n/100,1)+' GET/с</div><b>'+g.accepted+' из 4</b> прошли допуск<p>Завершены '+g.complete+' из 4. Выполнено '+fmt(g.successful_measurements)+' измерительных GET.</p></div>'
+}).join("");
+el("cases").innerHTML=D.cases.map(r=>{
+ const label=r.status==="verified"?"Прошла":r.status==="not_admitted"?"Не прошла":r.stop!=null?"Стоп, ID "+fmt(r.stop):"Отказ старта";
+ return "<tr>"+[r.tag,r.percent+"%",fmt(r.count),fmt(r.peak),ms(r.a),ms(r.b),r.ranks==null?"—":r.ranks+"/6",r.cpu==null?"—":r.cpu?"Да":"Нет"].map(v=>"<td>"+v+"</td>").join("")+'<td class="'+(r.status==="verified"?"ok":"bad")+'">'+label+"</td></tr>"
+}).join("");
+const labels=["100%","50%"], options=["full","half"];
+function plot(row,index,count,top){
+ const X=j=>42+(j+.5)*430/count,Y=v=>207-v/top*178;
+ let svg='<svg role="img" aria-label="Пики вызовов без ответа за каждые 500 мс, '+labels[index]+'" viewBox="0 0 490 245">';
+ for(let k=0;k<=4;k++){
+   let v=k*top/4,y=Y(v);
+   svg+='<line x1="40" x2="476" y1="'+y+'" y2="'+y+'" stroke="#d7e1e9"/><text x="34" y="'+(y+4)+'" text-anchor="end">'+fmt(v)+'</text>';
+ }
+ for(let j=0;j<count;j++){
+   if(j%2===1||count<=7)svg+='<text x="'+X(j)+'" y="229" text-anchor="middle">'+fmt((j+1)/2,(j+1)%2)+'</text>';
+   for(let c=0;c<3;c++){
+     let value=row.lines[c][j], width=Math.min(17,430/count/4), mid=X(j)+(c-1)*width;
+     svg+='<rect x="'+(mid-width*.46)+'" y="'+Y(value)+'" width="'+(width*.92)+'" height="'+(207-Y(value))+'" fill="'+palette[c]+'"><title>'+fmt(j/2,1)+'–'+fmt((j+1)/2,1)+' с · слот '+c+' · '+fmt(value)+'</title></rect>';
+   }
+ }
+ return '<div class="graph"><b>'+labels[index]+'</b> · максимум на слоте '+fmt(Math.max(...row.lines.flat()))+svg+'</svg></div>'
+}
+function draw(){
+ const rr=D.matches[Number(el("round").value)],r=rr.blocks[Number(el("block").value)];
+ for(let id of ["plots","series","parts","same","counts"])el(id).innerHTML="";
+ if(!r){el("plots").textContent="Общих измерительных блоков нет.";return}
+ let max=Math.max(...r.full.lines.flat(),...r.half.lines.flat(),1);
+ let top=Math.ceil(max/4)*4;
+ if(r.points){
+   el("plots").innerHTML=options.map((key,i)=>plot(r[key],i,r.points,top)).join("");
+   el("counts").textContent="Время по горизонтали в секундах. Сопоставлены первые "+fmt(r.points/2,1)+" с выдачи без дренажа. Пики разных слотов могли возникнуть в разные моменты.";
+   let rows="<table><thead><tr>"+["Интервал, с","100% F0","100% F1","100% Л","50% F0","50% F1","50% Л"].map(n=>"<th>"+n+"</th>").join("")+"</tr></thead><tbody>";
+   for(let j=0;j<r.points;j++)rows+="<tr><td>"+fmt(j/2,1)+"–"+fmt((j+1)/2,1)+"</td>"+options.flatMap(k=>r[k].lines.map(group=>"<td>"+fmt(group[j])+"</td>")).join("")+"</tr>";
+   el("series").innerHTML=rows+"</tbody></table>";
+ }else el("plots").textContent="Нет общего интервала длиной 500 мс.";
+ el("same").textContent="Сравниваются первые "+fmt(r.n)+" GET в каждом запуске. "+(r.full.whole&&r.half.whole?"Оба блока выданы полностью.":"Хотя бы один блок был прерван.");
+ el("parts").innerHTML=options.map((key,i)=>{
+   let x=r[key],values=[x.pre,x.overlap,x.end];
+   return '<div class="graph"><b>'+labels[i]+" · "+ms(x.p99)+' мс</b><div class="meter">'+values.map((v,k)=>'<span style="background:'+colors[k]+';width:'+v/x.p99*100+'%"></span>').join("")+'</div><div class="labels">'+values.map((v,k)=>'<span><b style="color:'+colors[k]+'">'+ms(v)+'</b> мс</span>').join("")+'</div><p>Более ранних GET без ответа на слоте при входе в SDK — '+fmt(x.earlier)+'.</p></div>'
+ }).join("");
+}
+function pick(){
+ const rr=D.matches[Number(el("round").value)];
+ el("block").innerHTML=rr.blocks.map((r,i)=>'<option value="'+i+'">'+r.index+" · "+r.arm+"</option>").join("");
+ el("block").value="0";el("block").disabled=!rr.blocks.length;draw()
+}
+el("round").innerHTML=D.matches.map((p,i)=>'<option value="'+i+'">'+(i+1)+" · "+p.full.slice(0,3).toUpperCase()+" / "+p.half.slice(0,3).toUpperCase()+"</option>").join("");
+el("round").value="0";el("round").onchange=pick;el("block").onchange=draw;pick();
+const traces=el("trace"), traceColors=["#255eab","#13816a","#bb5a1d"];
+el("traceKey").innerHTML=legend(["Входы SDK","Ответы SDK","Ждут ответа на конец интервала"],traceColors);
+traces.innerHTML=D.blocks.map((r,i)=>'<option value="'+i+'">'+r.tag+' · '+D.cases.find(x=>x.tag===r.tag).percent+'% · блок '+r.block+' · '+r.arm+(r.complete?"":" · остановка")+'</option>').join("");
+function changeTrace(){
+ const entry=D.blocks[Number(traces.value)], s=entry.samples;
+ const peak=Math.max(...s.map(p=>p[2])), top=4*Math.ceil(Math.max(1,...s.flat())/4);
+ const X=j=>60+j*814/s.length, Y=v=>230-202*v/top;
+ let svg='<svg role="img" aria-label="Входы, ответы и остаток по времени" style="min-width:620px" viewBox="0 0 912 265">';
+ for(let j=0;j<=4;j++){
+   const h=top*j/4;
+   svg+='<path stroke="#d7e2e8" d="M60 '+Y(h)+'H874"/><text x="50" y="'+(Y(h)+5)+'" text-anchor="end">'+fmt(h)+'</text>';
+ }
+ for(let j=0;j<=s.length;j+=s.length>16?2:1)
+   svg+='<text x="'+X(j)+'" y="252" text-anchor="middle">'+fmt(j/2,1)+'</text>';
+ for(let k=0;k<3;k++){
+   svg+='<polyline fill="none" stroke="'+traceColors[k]+'" stroke-width="2.7" points="'+s.map((point,i)=>X(i+1)+','+Y(point[k])).join(" ")+'"/>';
+   for(let j=0;j<s.length;j++)svg+='<circle r="3" cx="'+X(j+1)+'" cy="'+Y(s[j][k])+'" fill="'+traceColors[k]+'"><title>'+fmt((j+1)/2,1)+' с · '+fmt(s[j][k])+'</title></circle>';
+ }
+ el("tracePlot").innerHTML=svg+'</svg>';
+ el("traceRows").innerHTML='<table><thead><tr><th>Время, с</th><th>Входы</th><th>Ответы</th><th>Остаток</th></tr></thead><tbody>'+s.map((pt,i)=>'<tr><td>'+fmt(i/2,1)+'–'+fmt((i+1)/2,1)+'</td>'+pt.map(v=>'<td>'+fmt(v)+'</td>').join('')+'</tr>').join('')+'</tbody></table>';
+ el("traceNote").textContent="Максимальный остаток на границах интервалов — "+fmt(peak)+" GET. По горизонтали показаны секунды от начала выдачи.";
+}
+traces.value=String(Math.max(0,D.blocks.findIndex(b=>b.tag==="R05"&&b.block===5)));
+traces.onchange=changeTrace;changeTrace();
+</script></body></html>

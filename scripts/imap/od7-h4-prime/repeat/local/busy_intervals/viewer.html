@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="ru"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OD-7 · Паузы и темп ответов</title>
+<style>
+*{box-sizing:border-box}body{max-width:1260px;margin:auto;padding:26px 26px 56px;font:15px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums;color:#183346;background:#f2f6f7}h1{font-size:clamp(24px,4vw,36px);margin:7px 0 0;letter-spacing:-.03em}h2{font-size:20px;margin:0 0 10px}p{margin:8px 0}section{border:1px solid #d5e0e5;background:#fff;padding:18px;border-radius:12px;margin:15px 0}small,.hint{color:#486175;font-size:13px}.eyebrow{letter-spacing:.14em;color:#006963;font-weight:700;font-size:12px}.flex,.tools{display:flex;flex-wrap:wrap;gap:12px}.tools{align-items:end}label{flex:1 1 175px;display:grid;gap:4px;font-weight:600}select,button{padding:7px;border-radius:6px;border:1px solid #aebfc8;font:inherit;color:inherit;background:white;max-width:100%;font-weight:450}button{cursor:pointer}button:hover,button:focus{border-color:#046860;background:#e8f7f5}a{color:#006963}.scroll{overflow:auto;max-height:430px}table{width:100%;border-collapse:collapse;white-space:nowrap;font-size:13px;text-align:right}td,th{padding:7px;border-bottom:1px solid #e1eaed}th{position:sticky;top:0;background:#eaf1f3}td:first-child,th:first-child{text-align:left}td button{padding:2px 6px}.sel{background:#e8f6f4}.card{background:#f4f7f9;padding:12px 14px;border-radius:9px;flex:1 1 250px}strong{font-size:22px;display:block}.sharp{color:#a03916}.cool{color:#006e68}.track{display:flex;height:12px;border-radius:4px;background:#dce7ed;margin:6px 0;overflow:hidden}.track span:first-child{background:#b94a1e}.track span:nth-child(2){background:#e7ad55}.track span:nth-child(3){background:#29787b}.chart{display:grid;grid-template-columns:52px 1fr;align-items:center;margin:10px 0}.tiles{display:flex;gap:4px}.tiles button{flex:1;min-width:0;border:1px solid transparent;padding:8px 0;font-size:13px}.tiles .chosen{outline:2px solid #182e47;outline-offset:1px}.key{display:inline-block;width:11px;height:11px;border-radius:2px;margin:0 4px 0 10px}.thin{font-size:13px;font-weight:500}summary{cursor:pointer;font-weight:600}@media(max-width:660px){body{padding:12px}section{padding:12px}.tiles{gap:2px}.tiles button{font-size:10px}td{padding:6px}}
+</style></head>
+<body>
+<header><div class="eyebrow">HYDRACACHE · 0.75 &nbsp;/&nbsp; OD-7 · §167</div>
+<h1>Пауза или нехватка темпа?</h1>
+<p>При одном соединении на слот в 181 из 186 наблюдений с дефицитом пришлось бы ускорить и остальные ответы. Удаления одного максимального разрыва недостаточно.</p>
+<small>64 измерительных блока · 837 полных окон по 500 мс · 3 слота · Только архивные данные. <a href="RESULTS.md">Разбор результатов</a> · <a href="slot-windows.csv">Окна CSV</a></small></header>
+<section>
+<div class="tools">
+<label>Запуск и блок<select id="pick"></select></label>
+<label>Интервал измерения<select id="win"></select></label>
+<label>Порог долгой паузы<select id="threshold"><option value="5">5 мс</option><option value="10" selected>10 мс</option><option value="20">20 мс</option></select></label>
+</div>
+<p class="tools"><button id="sustained">Снижение темпа · V01/5</button><button id="mixed">Все слоты · C06/0</button><button id="isolated">Влияние паузы · C01/0</button><button id="recover">Восстановление · R01/2</button></p>
+<h2>Темп ответов по слотам</h2>
+<p id="caption" class="hint"></p>
+<div id="slots" class="flex"></div>
+<p class="hint">Полоса показывает занятое время. <span class="key" style="background:#b94a1e"></span>Самый длинный разрыв <span class="key" style="background:#e7ad55"></span>Ещё четыре <span class="key" style="background:#29787b"></span>Остальное время</p>
+<div id="flow" class="scroll"></div>
+<p id="overlap"></p>
+<details><summary>Как сравнивать темп</summary><p>Входы делятся на длину окна. Ответы делятся только на время с ожидающими вызовами. Столбец «Без максимума» исключает длительность разрыва и ответы на его границах. Верхние оценки сохраняют все ответы в числителе. Знак * отмечает случаи, когда после удаления осталось меньше половины окна занятого времени. Это расчёт чувствительности, он не меняет записи вызовов.</p></details>
+</section>
+<section>
+<h2>Все полные полусекунды блока</h2>
+<p class="hint">Число в ячейке — остаток SDK на правой границе. Нажмите на ячейку, чтобы увидеть расчёт для выбранного интервала.</p>
+<div id="chart"></div>
+<p id="key" class="hint"></p>
+<p id="episode"></p>
+</section>
+<section>
+<h2>Запрос на ранге p99 первой секунды</h2>
+<div id="rank" class="flex"></div><p class="hint">Показан весь путь GET с места 1 729 из 1 746, включая время после 1 с. Окно в верхнем меню влияет только на таблицу слотов. Длительность самого длинного разрыва внутри GET может отличаться от максимума всего слота.</p>
+</section>
+<section>
+<h2>Выбор блока</h2>
+<div class="tools">
+<label>Расположение<select id="part"><option value="any">Все блоки</option><option value="initial">Первые</option><option value="later">Последующие</option></select></label>
+<label>Исход<select id="state"><option value="any">Любой</option><option value="complete">Полные</option><option value="stop">Остановка</option></select></label>
+<label>Сортировка<select id="sort"><option value="p99">По убыванию p99</option><option value="max">По доле максимума</option><option value="id">По запуску</option></select></label></div>
+<p class="hint" id="count"></p><div class="scroll" id="list"></div>
+<p class="hint">Серии считаются отдельно по слотам за весь блок. Блоки одного запуска зависимы. Агрегаты не дают оценки стоимости конкретного этапа ReadIndex.</p>
+</section>
+<script>
+const data=__DATA__, $=id=>document.getElementById(id);
+const fmt=(x,n=1)=>x==null?'—':Number(x).toFixed(n).replace('.',',');
+const ms=x=>fmt(x/1e6,3), pct=x=>x==null?'—':fmt(100*x,2)+'%';
+const role=['F0','F1','Лидер'];
+const palette={below_even_upper:['#ffcebb','Дефицит остался'],one_gap_sensitive:['#ffe5ab','Влияет максимум'],boundary_dependent:['#f7d8f6','Зависит от границ'],recovery:['#b8e4de','Остаток сократился']};
+const neutral=['#e6edf2','Прочие окна'];
+const group=x=>palette[x.mode]||neutral;
+const tr=(a,c='')=>'<tr class="'+c+'">'+a.map(v=>'<td>'+v+'</td>').join('')+'</tr>';
+const table=(fields,rows)=>'<table><thead><tr>'+fields.map(v=>'<th>'+v+'</th>').join('')+'</tr></thead><tbody>'+rows.join('')+'</tbody></table>';
+const span=w=>fmt(w.a/1e9,3)+'–'+fmt(w.b/1e9,3)+' с';
+const winLabel=(w)=>w.k==='first'?'Первая секунда':(w.k==='drain'?'Дренаж ':'')+span(w)+(w.k==='regular'&&!w.full?' · часть':'');
+const opts=(a,f)=>a.map((v,i)=>'<option value="'+i+'">'+f(v)+'</option>').join('');
+const bar=(one,five)=>one==null?'':('<div class="track">'+[one,five-one,1-five].map(x=>'<span style="width:'+100*x+'%"></span>').join('')+'</div>');
+const active=()=>data[Number($('pick').value)];
+function select(name,i=0){
+ $('pick').value=data.findIndex(x=>x.name===name);
+ $('win').innerHTML=opts(active().w,winLabel);$('win').value=i;draw()
+}
+function draw(){
+ const r=active(),k=Number($('win').value),w=r.w[k],t=$('threshold').value,p=r.p;
+ $('caption').textContent=r.name+' · '+winLabel(w)+' · '+(r.complete?'блок завершён':'остановка на 1 024 местах')+' · '+(w.k==='drain'?'Дренаж не участвует в поиске серий.':'Темп в вызовах в секунду.');
+ $('slots').innerHTML=w.s.map((s,i)=>'<div class="card"><b>'+role[i]+'</b> · '+s.starts+' входов, '+s.replies+' ответов<strong>'+fmt(s.rate_hz)+' → '+fmt(s.after_hz)+'</strong><small>До и после удаления максимума</small>'+bar(s.share1,s.share5)+'Макс. '+ms(s.top1_ns)+' мс · '+pct(s.share1)+'<br><small>Пять крупнейших '+pct(s.share5)+' · Ждут '+s.pending_L+' → '+s.pending_R+'</small></div>').join('');
+ $('flow').innerHTML=table(['Слот','Занято, мс','Входы/с','Ответы/с','Без максимума','Верхняя без пяти','Верхняя без ≥'+t+' мс','Осталось, мс'],w.s.map((s,i)=>tr([role[i],ms(s.busy_ns),fmt(s.starts_hz),fmt(s.rate_hz),fmt(s.after_hz)+(2*s.adjusted_busy_ns<w.b-w.a?' *':''),fmt(s.upper5_hz)+(2*(s.busy_ns-s.top5_ns)<w.b-w.a?' *':''),fmt(s.long[t].upper_hz)+(s.long[t].enough?'':' *'),ms(s.long[t].rest_ns)])));
+ const c=w.shared[t];
+ $('overlap').textContent='Разрывы F0 и F1 от '+t+' мс совпали на '+ms(c.coincident_ns)+' мс. Внутри '+c.pieces+' пересечений лидер дал '+c.leader_replies+' ответов. С длинными разрывами лидера совпало '+ms(c.three_ns)+' мс.';
+ $('chart').innerHTML=role.map((f,s)=>'<div class="chart"><b>'+f+'</b><div class="tiles">'+r.w.map((cell,j)=>cell.full?'<button title="'+span(cell)+' · '+group(cell.s[s])[1]+'" class="'+(k===j?'chosen':'')+'" data-index="'+j+'" style="background:'+group(cell.s[s])[0]+'">'+cell.s[s].pending_R+'</button>':'').join('')+'</div></div>').join('');
+ $('key').innerHTML=[...Object.values(palette),neutral].map(z=>'<span class="key" style="background:'+z[0]+'"></span>'+z[1]).join(' ');
+ $('episode').textContent=r.e.length?'Две и более половины подряд с дефицитом после удаления максимума. '+r.e.map(e=>role[e.slot]+' '+span({a:e.a_ns,b:e.b_ns})).join(' · '):'Двух соседних полных интервалов с устойчивым дефицитом на одном слоте нет.';
+ $('rank').innerHTML='<div class="card">'+r.name+' · ID '+p.id+' · '+role[p.slot]+'<strong>p99 '+ms(p.latency_ns)+' мс</strong>В SDK '+ms(p.sdk_duration_ns)+' мс'+(p.drained?' · ответ в дренаже':'')+'</div><div class="card">Ответы того же слота внутри вызова<strong>'+p.interior_replies+'</strong>Макс. разрыв '+ms(p.max_gap_ns)+' мс'+bar(p.share1,p.share5)+'<small>Доля максимума '+pct(p.share1)+' · Пяти '+pct(p.share5)+'</small></div>';
+ list()
+}
+function list(){
+ const part=$('part').value,state=$('state').value,sort=$('sort').value;
+ let rows=data.filter(x=>(part==='any'||(part==='initial')===(x.index===0))&&(state==='any'||(state==='complete')===x.complete));
+ if(sort!=='id')rows.sort((l,r)=>sort==='max'?r.p.share1-l.p.share1:r.p.latency_ns-l.p.latency_ns);
+ $('count').textContent='Блоков '+rows.length+' · С сериями дефицита '+rows.filter(x=>x.e.length).length;
+ $('list').innerHTML=table(['Блок','p99, мс','В SDK, мс','Ответы внутри','Макс., мс','Доля макс.','Доля пяти','Серии','Исход'],rows.map(x=>tr(['<button data-name="'+x.name+'">'+x.name+'</button>',ms(x.p.latency_ns),ms(x.p.sdk_duration_ns),x.p.interior_replies,ms(x.p.max_gap_ns),pct(x.p.share1),pct(x.p.share5),x.e.length,x.complete?'Полный':'Стоп'],x===active()?'sel':'')))
+}
+$('pick').innerHTML=opts(data,x=>x.name+' · '+(x.complete?'полный':'стоп'));
+$('pick').onchange=()=>select(active().name);$('win').onchange=draw;$('threshold').onchange=draw;
+for(const k of ['part','state','sort'])$(k).onchange=list;
+$('chart').onclick=e=>{if(e.target.dataset.index){$('win').value=e.target.dataset.index;draw()}};
+$('list').onclick=e=>{if(e.target.dataset.name){select(e.target.dataset.name);$('pick').scrollIntoView({block:'center'})}};
+$('sustained').onclick=()=>select('V01/5');$('mixed').onclick=()=>select('C06/0');
+$('isolated').onclick=()=>select('C01/0',10);$('recover').onclick=()=>select('R01/2');
+select('C06/0');
+</script></body></html>
