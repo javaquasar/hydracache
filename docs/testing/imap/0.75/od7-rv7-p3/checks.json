@@ -1,0 +1,151 @@
+{
+  "scope": "RV7 offline and functional tests only",
+  "ax42": false,
+  "qualification": false,
+  "release_eligible": false,
+  "forced_stop": false,
+  "previous_report": {
+    "bytes": 2456743,
+    "sha256": "14ba7b3cc7b0c5aa94230ce06c7b122395502bf219401307978540ba68acab51",
+    "unchanged": true
+  },
+  "inputs": {
+    "comparison-e-linux-1.csv.gz": "4ea1e4e70faef3b2df390e6d3f0d328a400e32e6eea9345bf55a73659fd41c7b",
+    "comparison-e-linux-2.csv.gz": "50184bb84ec6adfa73b3b8eacffb7e664302442e8bce147cf9cb15c66f2119e6"
+  },
+  "sources": {
+    "crates/hydracache-server/src/hc2.rs": "2940d97fb1c6151768dde7cba3b26c86470bd204f872c9b27b1108abadc069d6",
+    "crates/hydracache-server/src/hc2_p3.rs": "c77535971b7263999afbec79c4941c460868833426979314ec0f26cc51462bda",
+    "crates/hydracache-server/src/hc2_p3_tests.rs": "5e50cbf2b9f472473182918d8322b551972dd639394a7dce3e8ad37022ead398",
+    "crates/hydracache-server/src/imap_hc2_route.rs": "5bcdf641efd3ad4fcca649753a2cafd49fc158dfe874e79a0286edebb45986d1",
+    "crates/hydracache-server/src/imap_owner_read.rs": "13f7422ede4a6818096d8671a95b6147c9337f3c0fa9346f0954f31511d4ac92",
+    "crates/hydracache-server/tests/support/imap_od7_local189.rs": "6f68639173cdd6aa0aa8f7c07ed6879514475c63ff6e11a036d3f9f33f5c22ab",
+    "crates/hydracache-server/tests/support/imap_od7_i5.rs": "32f61f62fce09a39c47af8dfd8b359bba37f17e27b2d07a7edbdd9a610bb5bd9",
+    "scripts/imap/od7-h4-prime/rv7_preflight.py": "6dab885f61903005cb1ec8c61ed1b91cc19aa03bff4cedd251262517e100b406"
+  },
+  "commands": [
+    "cargo +1.94.0 test --offline --locked --message-format=short -p hydracache-server --lib hc2:: -- --test-threads=2",
+    "cargo +1.94.0 test --offline --locked --message-format=short -p hydracache-server --features od7-read-trace --lib hc2::p3:: -- --test-threads=2",
+    "cargo +1.94.0 test --offline --locked --message-format=short -p hydracache-server --lib imap_value_plane::tests::contention:: -- --test-threads=2",
+    "cargo +1.94.0 test --offline --locked --message-format=short -p hydracache-server --features od7-r9,od7-read-trace --test hc2_daemon_process --no-run"
+  ],
+  "raw_directory": "target/od7-pipeline-075/rv7-p3",
+  "logs": {
+    "baseline.log": {
+      "sha256": "a263f938c9d4dcdb8ec4a421a2ad058f8318e9d06e1de38f6e7e9541ce444843",
+      "result": "default toolchain failed resolving imports in cluster testkit"
+    },
+    "baseline194.log": {
+      "sha256": "9a9925a41ee5d08a69981be904286890e0c2a6538d07c7d433b0decd1e3b1c7e",
+      "result": "ok. 10 passed; 0 failed; 0 ignored; 0 measured; 174 filtered out; finished in 55.69s"
+    },
+    "compile01.log": {
+      "sha256": "99dd3799d5ded87780273fd0961ed04a34fcd241e91869bbba9c8f1063724fda",
+      "result": "FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 184 filtered out; finished in 0.36s"
+    },
+    "contention.log": {
+      "sha256": "7cd90e9d8107cd734080fa0538041b42e9cd5bd1e9c51ea237dc0cc24d4c932d",
+      "result": "ok. 14 passed; 0 failed; 0 ignored; 0 measured; 183 filtered out; finished in 8.09s",
+      "tests": [
+        "imap_value_plane::tests::contention::cancelled_fifo_waiter_cannot_release_another_holder",
+        "imap_value_plane::tests::contention::audit_capture_and_recipient_install_respect_the_same_lane",
+        "imap_value_plane::tests::contention::get_uses_remaining_deadline_and_never_looks_up_after_expiry",
+        "imap_value_plane::tests::contention::p1_flush_blocks_another_key_only_within_its_partition",
+        "imap_value_plane::tests::contention::p1_split_flush_and_independent_get",
+        "imap_value_plane::tests::contention::p2_split_reader_between_durable_ack_and_proposal",
+        "imap_value_plane::tests::contention::p3_split_independent_proven_readers",
+        "imap_value_plane::tests::contention::poisoned_storage_and_wrong_scope_are_not_waitable_contention",
+        "imap_value_plane::tests::contention::promotion_fences_a_queued_proposal_and_separates_old_ids_from_new_work",
+        "imap_value_plane::tests::contention::proposal_wait_preserves_ambiguity_fencing_and_cancellation",
+        "imap_value_plane::tests::contention::queued_proposal_rechecks_the_exact_image_and_predecessor_after_wait",
+        "imap_value_plane::tests::contention::r1_does_not_queue_ttl_preinstall_or_a_non_put_proposal",
+        "imap_value_plane::tests::contention::stale_or_cancelled_queued_get_cannot_use_its_proof",
+        "imap_value_plane::tests::contention::cancelled_post_ack_put_reopens_pending_on_both_disks_and_replays_once"
+      ]
+    },
+    "functional02.log": {
+      "sha256": "bb3a0f814231a5def4192e6d46ab67ab66533710f3519d713e19ca16228f5a55",
+      "result": "FAILED. 0 passed; 5 failed; 0 ignored; 0 measured; 184 filtered out; finished in 2.26s"
+    },
+    "functional03.log": {
+      "sha256": "28c9585bed50c58da0ebea92ed5d20fdf899399b6ebfa393b9c4657ea5cae4a5",
+      "result": "ok. 5 passed; 0 failed; 0 ignored; 0 measured; 184 filtered out; finished in 0.39s"
+    },
+    "functional04.log": {
+      "sha256": "251d8283a880fa535964841b544e5cb1e31e04c0247a1961bfc322cdf0a46184",
+      "result": "ok. 10 passed; 0 failed; 0 ignored; 0 measured; 184 filtered out; finished in 2.58s"
+    },
+    "functional05.log": {
+      "sha256": "c0fc25c18e65a51ba300293d369e5bafd2c406f54b9720cbbe8ed944093b51b5",
+      "result": "ok. 12 passed; 0 failed; 0 ignored; 0 measured; 184 filtered out; finished in 2.11s"
+    },
+    "functional06.log": {
+      "sha256": "201b3de0d7014a80476aec0dbc9b34491eea118fa120d74906af99442d39ed09",
+      "result": "ok. 25 passed; 0 failed; 0 ignored; 0 measured; 172 filtered out; finished in 47.83s",
+      "tests": [
+        "hc2::bulk::tests::whole_batch_pre_admission_rejects_duplicates_and_empty_operations",
+        "hc2::bulk::tests::replay_ids_are_stable_ordered_and_cannot_alias_public_tokens",
+        "hc2::p3::tests::default_member_stays_serial_without_test_window",
+        "hc2::p3::tests::cancel_one_position_repeatedly_preserves_the_other",
+        "hc2::p3::tests::delayed_first_get_distinct_proofs_and_ordered_values_on_one_rpc",
+        "hc2::p3::tests::full_queue_holds_both_replies_in_order_and_releases_budget",
+        "hc2::p3::tests::drain_preserves_admitted_get_and_denies_deferred_put",
+        "hc2::p3::tests::invalid_generation_and_duplicate_live_id_drop_both_positions",
+        "hc2::p3::tests::occupied_member_window_unnegotiated_data_and_unsafe_ids_fall_back",
+        "hc2::p3::tests::same_key_same_partition_and_put_cannot_overtake",
+        "hc2::p3::tests::stale_route_rejected_without_owner_dispatch_and_scope_restored",
+        "hc2::p3::tests::ready_b_expiring_behind_head_loses_its_value",
+        "hc2::p3::tests::stream_loss_releases_proof_and_waiting_reply",
+        "hc2::p3::tests::terminal_error_survives_full_queue",
+        "hc2::tests::asynchronous_invocation_releases_pending_accounting_on_completion_and_disconnect",
+        "hc2::tests::conditional_remove_and_fenced_lock_use_the_shared_dispatch",
+        "hc2::tests::distributed_hc2_rejects_unavailable_operations_and_checks_epoch_tokens",
+        "hc2::tests::event_fanout_shares_immutable_payload_and_preserves_frames",
+        "hc2::tests::missing_tenant_and_expired_deadline_fail_before_dispatch",
+        "hc2::tests::operations_use_the_existing_verified_dispatch_state",
+        "hc2::tests::outbound_byte_admission_allows_one_oversize_and_releases_on_disconnect",
+        "hc2::tests::outbound_byte_admission_charges_encoded_length_and_releases_on_poll",
+        "hc2::tests::prometheus_accounting_has_only_bounded_privacy_safe_labels",
+        "hc2::p3::tests::stalled_output_times_out_without_leaking_permits",
+        "hc2::tests::real_socket_requires_mtls_dispatches_pushes_and_drains_to_zero"
+      ]
+    },
+    "trace.log": {
+      "sha256": "d15a85ae77cb6fd427efcfc6f0f3db6f68c3a02d9a829e43d40a704cc847126a",
+      "result": "ok. 13 passed; 0 failed; 0 ignored; 0 measured; 185 filtered out; finished in 2.60s",
+      "tests": [
+        "hc2::p3::tests::default_member_stays_serial_without_test_window",
+        "hc2::p3::tests::cancel_one_position_repeatedly_preserves_the_other",
+        "hc2::p3::tests::delayed_first_get_distinct_proofs_and_ordered_values_on_one_rpc",
+        "hc2::p3::tests::full_queue_holds_both_replies_in_order_and_releases_budget",
+        "hc2::p3::tests::invalid_generation_and_duplicate_live_id_drop_both_positions",
+        "hc2::p3::tests::drain_preserves_admitted_get_and_denies_deferred_put",
+        "hc2::p3::tests::occupied_member_window_unnegotiated_data_and_unsafe_ids_fall_back",
+        "hc2::p3::tests::same_key_same_partition_and_put_cannot_overtake",
+        "hc2::p3::tests::stale_route_rejected_without_owner_dispatch_and_scope_restored",
+        "hc2::p3::tests::ready_b_expiring_behind_head_loses_its_value",
+        "hc2::p3::tests::stream_loss_releases_proof_and_waiting_reply",
+        "hc2::p3::tests::terminal_error_survives_full_queue",
+        "hc2::p3::tests::stalled_output_times_out_without_leaking_permits"
+      ]
+    },
+    "v3-build01.log": {
+      "sha256": "a5aad0cd7250f4ef0e90b14db9619ac6c49e544952965d9c63e0448939c37b49",
+      "result": "compiled only, no execution"
+    },
+    "v3-check.log": {
+      "sha256": "a5f4b7f59107bf46b0dc3d032bb242853571639ca261a7aff93a3f3a99ad9153",
+      "result": [
+        "rejected original interrupted archive",
+        "historical projection only 5 rungs 30000 cell GETs",
+        "rejected loaded idle window",
+        "rejected wrong value",
+        "rejected missing terminal",
+        "OK"
+      ]
+    }
+  },
+  "reader": "Temporary historical projection only. Run python -B docs/testing/imap/0.75/od7-rv7-p3/check_v3.py.txt from repo root with local \u00a7189 attempt 04 and existing raw directory.",
+  "historical_source": "section-189/unpacked/04",
+  "synthetic_projection": true
+}

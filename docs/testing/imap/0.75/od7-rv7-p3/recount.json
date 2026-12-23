@@ -1,0 +1,122 @@
+{
+  "1A": {
+    "all": {
+      "n": 49152,
+      "p99_ns": 1317609
+    },
+    "leader": {
+      "n": 16328,
+      "p99_ns": 594945
+    },
+    "follower_first": {
+      "n": 21768,
+      "p99_ns": 1060039
+    },
+    "follower_later": {
+      "n": 11056,
+      "p99_ns": 1501596
+    },
+    "leader_or_first": {
+      "n": 38096,
+      "p99_ns": 990625
+    },
+    "leader_or_idle": {
+      "n": 37836,
+      "p99_ns": 973505
+    },
+    "overlap_distinct_partition": {
+      "n": 11336,
+      "p99_ns": 1528058
+    }
+  },
+  "1B": {
+    "all": {
+      "n": 49152,
+      "p99_ns": 1311309
+    },
+    "leader": {
+      "n": 16328,
+      "p99_ns": 597989
+    },
+    "follower_first": {
+      "n": 21768,
+      "p99_ns": 1047911
+    },
+    "follower_later": {
+      "n": 11056,
+      "p99_ns": 1486373
+    },
+    "leader_or_first": {
+      "n": 38096,
+      "p99_ns": 983533
+    },
+    "leader_or_idle": {
+      "n": 37866,
+      "p99_ns": 969744
+    },
+    "overlap_distinct_partition": {
+      "n": 11316,
+      "p99_ns": 1491139
+    }
+  },
+  "2A": {
+    "all": {
+      "n": 49152,
+      "p99_ns": 1323019
+    },
+    "leader": {
+      "n": 16328,
+      "p99_ns": 598964
+    },
+    "follower_first": {
+      "n": 21768,
+      "p99_ns": 1054544
+    },
+    "follower_later": {
+      "n": 11056,
+      "p99_ns": 1577823
+    },
+    "leader_or_first": {
+      "n": 38096,
+      "p99_ns": 982334
+    },
+    "leader_or_idle": {
+      "n": 37816,
+      "p99_ns": 964502
+    },
+    "overlap_distinct_partition": {
+      "n": 11365,
+      "p99_ns": 1637665
+    }
+  },
+  "2B": {
+    "all": {
+      "n": 49152,
+      "p99_ns": 1328749
+    },
+    "leader": {
+      "n": 16328,
+      "p99_ns": 599193
+    },
+    "follower_first": {
+      "n": 21768,
+      "p99_ns": 1034657
+    },
+    "follower_later": {
+      "n": 11056,
+      "p99_ns": 1508686
+    },
+    "leader_or_first": {
+      "n": 38096,
+      "p99_ns": 973743
+    },
+    "leader_or_idle": {
+      "n": 37814,
+      "p99_ns": 958897
+    },
+    "overlap_distinct_partition": {
+      "n": 11375,
+      "p99_ns": 1549904
+    }
+  }
+}

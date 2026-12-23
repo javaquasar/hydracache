@@ -728,3 +728,102 @@ async fn local189_processes() {
     assert!(!stop.load(Ordering::Acquire));
     driver.observe("final").await;
 }
+
+/// Measurement body for od7_member_read_preflight on a *borrowed* V3 fixture.
+/// The supervisor owns authorization, netem, affinity, reserve monitoring, raw
+/// export and the final V2 decision. Returning here never authorizes teardown.
+/// No live entry point until independent ownership of the children is in place.
+#[allow(dead_code)]
+pub(crate) async fn rv7_first_read(
+    env: &Od7Env,
+    members: &crate::MemberCluster,
+    stop: &AtomicBool,
+    timer_cpu: usize,
+) -> Result<(), String> {
+    let root = env.run_dir.as_path();
+    if env.samples != 10_000
+        || env.seed != 75007
+        || env.emulated_rtt_us != Some(200)
+        || stop.load(Ordering::Acquire)
+        || root.join("stop").try_exists().map_err(|e| e.to_string())?
+    {
+        return Err("V3 scope or stop".into());
+    }
+    let grid = read(root.join("grid.json"));
+    let registration = grid["registration_sha256"]
+        .as_str()
+        .ok_or("missing registration")?;
+    if grid["leader_slot"] != 2
+        || grid["term"] != 1
+        || grid["quorum_ok"] != true
+        || grid["map_sha256"] != "710c5fcdcae0dd9dfc8fe104a14f32e4c37f51e40d3afb4f22d146ac6e8a3a77"
+        || grid["owners"].as_array().map(Vec::len) != Some(271)
+        || registration.len() != 64
+        || !registration.bytes().all(|c| c.is_ascii_hexdigit())
+    {
+        return Err("V3 S2/R11 registration".into());
+    }
+    for slot in 0..3 {
+        let ready = read(root.join(format!("results/ready-{slot}.json")));
+        if ready["registration_sha256"] != registration
+            || ready["slot"] != slot
+            || ready != grid["members"][slot]["s2_listener"]
+        {
+            return Err("V3 R9 identity".into());
+        }
+    }
+    for path in ["commands", "i5-native"] {
+        if fs::read_dir(root.join(path))
+            .map_err(|e| e.to_string())?
+            .next()
+            .is_some()
+        {
+            return Err("V3 requires empty commands and native output".into());
+        }
+    }
+    let output = root.join("i5-native");
+    let host = OwnerGet {
+        env,
+        clients: &members.clients,
+        members,
+        http: reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .map_err(|e| e.to_string())?,
+        output: &output,
+        stop,
+        timer_cpu,
+    };
+    let placement = host.observe().await?;
+    if placement.leader.term != 1
+        || grid["epoch"] != placement.leader.epoch
+        || grid["members"][2]["node_id"] != placement.leader.node_id
+        || !placement
+            .primary
+            .iter()
+            .enumerate()
+            .all(|(p, slot)| grid["owners"][p]["primary"] == *slot)
+    {
+        return Err("V3 placement mismatch".into());
+    }
+    let mut driver = Driver {
+        root,
+        registration: registration.to_owned(),
+        seq: 0,
+        host: &host,
+        placement,
+    };
+    driver.idle().await;
+    if stop.load(Ordering::Acquire) || root.join("stop").try_exists().map_err(|e| e.to_string())? {
+        return Err("V3 stopped after idle".into());
+    }
+    driver.observe("native-before").await;
+    let result = host.measure_sizes(registration, &[128]).await;
+    driver.observe("native-after").await;
+    result?;
+    if stop.load(Ordering::Acquire) {
+        return Err("V3 stopped during reads".into());
+    }
+    Ok(())
+}

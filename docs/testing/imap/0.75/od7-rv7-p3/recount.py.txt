@@ -1,0 +1,39 @@
+# Run from the repository root with Python 3. No files are modified.
+import collections, csv, gzip, json, math
+from pathlib import Path
+def target(k):
+ return Path("target/od7-pipeline-075") / f"section-{k}"
+import heapq
+fields=['all','leader','follower_first','follower_later','leader_or_first','leader_or_idle','overlap_distinct_partition']
+out={}
+for i in [1,2]:
+ path=target(176)/f'timeline/comparison-e-linux-{i}.csv.gz'
+ data=collections.defaultdict(list)
+ with gzip.open(path,'rt')as fh:
+  for row in csv.DictReader(fh):
+   assert row['policy']=='E' and row['phase']=='comparison'
+   data[int(row['block'])].append(tuple(int(row[k]) for k in ('id','owner','partition','scheduled_ns','start_ns','reply_ns'))+(row['arm'],))
+ assert len(data)==8
+ arms={arm:{key:[]for key in fields}for arm in 'AB'}
+ for rows in data.values():
+  rows.sort()
+  assert len(rows)==len(set(r[0]for r in rows))==12288
+  active=collections.defaultdict(list)
+  for n,o,p,s,t,r,arm in sorted(rows,key=lambda a:(a[4],a[0])):
+   q=active[o]
+   while q and q[0][0]<=t:heapq.heappop(q)
+   values=arms[arm]
+   assert r>=t>=s
+   if o==2 or not q:values['leader_or_idle'].append(r-s)
+   if q and any(pp!=p for _,pp in q):values['overlap_distinct_partition'].append(r-s)
+   heapq.heappush(q,(r,p))
+  prev=None
+  for n,o,p,s,t,r,arm in rows:
+   values=arms[arm]
+   values['all'].append(r-s)
+   values['leader' if o==2 else 'follower_later' if prev==o else 'follower_first'].append(r-s)
+   if o==2 or o!=prev:values['leader_or_first'].append(r-s)
+   prev=o
+ for arm,values in arms.items():
+  out[str(i)+arm]={k:dict(n=len(v),p99_ns=sorted(v)[math.ceil(.99*len(v))-1]) for k,v in values.items()}
+print(json.dumps(out,indent=2))

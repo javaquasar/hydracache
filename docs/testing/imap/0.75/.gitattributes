@@ -1,0 +1,5 @@
+# These two OD-7 kits bind exact bytes to SHA-256, including the H4 inputs to H5/H6.
+od7-ax42-154/** -text !eol
+od7-h5-h6-155/** -text !eol
+# Preserve the mixed line endings recorded by the RV7 SHA-256 manifest.
+od7-rv7-p3/** -text whitespace=cr-at-eol

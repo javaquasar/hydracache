@@ -1,0 +1,51 @@
+"""Only copies public diagnostic receipt files into an isolated historical projection."""
+from pathlib import Path
+import tempfile, sys, shutil, json
+sys.path.insert(0, "scripts/imap/od7-h4-prime")
+import rv7_preflight as v
+from read_grid import read_grid
+
+root = Path("target/od7-pipeline-075/section-189/unpacked/04")
+def reject(name, fn, reason):
+    try:
+        fn()
+    except ValueError as ex:
+        assert reason in str(ex), (name, str(ex))
+        print("rejected", name)
+    else:
+        raise AssertionError(name)
+
+reject("original interrupted archive", lambda: v.replay(root), "missing receipt")
+with tempfile.TemporaryDirectory(dir="target/od7-pipeline-075/rv7-p3") as dest:
+    out = Path(dest)
+    for pattern in ("grid.json", "build.txt", "listeners/ready-*.json", "results/ready-*.json",
+                    "commands/[012].json", "index-[012].json", "results/[012]-[012].json",
+                    "i5-native/128-saturation.json", "i5-native/128-*/*.json"):
+        for p in root.glob(pattern):
+            target = out / p.relative_to(root)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(p, target)
+    data = v.replay(out)
+    assert data["idle"]["n"] == 10002 and len(data["cells"]) == 3
+    assert not data["stop_authorized"] and not data["release_eligible"]
+    assert all(data[k] is None for k in ("L", "R_release", "budget", "margin", "verdict"))
+    print("historical projection only", len(data["ladder"]["rungs"]), "rungs",
+          sum(r["terminal"] for r in data["cells"].values()), "cell GETs")
+    idle = read_grid(out)
+    idle["windows"]["idle"]["loaded"] = True
+    reject("loaded idle window", lambda: v.single_idle(idle), "idle R9")
+    grid = v.read(out / "grid.json")
+    profile = v._profile(grid, 128)
+    def rung():
+        v.phase_report(v.V3Evidence(out), profile, "saturation-1", 10000, 1)
+    p = out / "i5-native/128-saturation-1/phase.json"
+    native = v.read(p)
+    ledger = native["measurement"]["ledger"]
+    ledger["attempts"][0]["observed_value_sha256"] = "0"*64
+    p.write_text(json.dumps(native))
+    reject("wrong value", rung, "unexpected GET value")
+    ledger["attempts"][0]["observed_value_sha256"] = v.EXPECTED
+    native["measurement"]["dispatch"]["reaps"].pop()
+    p.write_text(json.dumps(native))
+    reject("missing terminal", rung, "incomplete ID coverage")
+    print("OK")
