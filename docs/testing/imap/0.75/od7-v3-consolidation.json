@@ -1,0 +1,549 @@
+{
+  "scope": "Local consolidation before V3. No performance or qualification run.",
+  "base": "885302834d581280b0369402110bcd20e64b230f",
+  "backup": {
+    "name": "source-before.zip",
+    "files": 7115,
+    "bytes": 255911595,
+    "sha256": "232588305c1f07a7fb9b7900aead7cc17062beeaf5cf046ac983c4e5dfdee794",
+    "ignored_outputs_included": false
+  },
+  "main_before_documentation": [
+    {
+      "commit": "209d3fb1576cdd01c6785d246e54a207a260bf1e",
+      "subject": "Implement Linux HC/2 QUICKACK policy, transport checks and SDK observations"
+    },
+    {
+      "commit": "455e422b0b74defe97b919e9b6af03ab5fcaa2e4",
+      "subject": "Bound owner contention waits and separate value installation from durable flush"
+    },
+    {
+      "commit": "29ab2a4f6f9e421763232ae9318538991827704f",
+      "subject": "Register isolated R9 member RTT probes and S2 listener controls"
+    },
+    {
+      "commit": "57e6e6e317a8cabf29fecf1d9cfc64bc53a2f4d8",
+      "subject": "Drain daemon tasks once and track outstanding Redis connection guards"
+    },
+    {
+      "commit": "dd9e9ed27ec0175ad662dd970df3c622e319ccfb",
+      "subject": "Verify synthetic H3 clocks, partition schedules and RTT receipts offline"
+    },
+    {
+      "commit": "4beb7942ad007276cdedb7197e7cbcf417b6f2af",
+      "subject": "Keep native D1 counters and standalone R9 checks in diagnostic tests"
+    },
+    {
+      "commit": "0387ff6f8ade5942718ae9a00f18901926d5daba",
+      "subject": "Generate bound HC/2 fixture receipts for owner and background phases"
+    },
+    {
+      "commit": "e2d49185c2e84ff43714871655eb16234b9685b4",
+      "subject": "Require independent fixture replay before reporting OD-7 diagnostics"
+    },
+    {
+      "commit": "a08d9ce69ecfa6bbfc039c1e04373e40f403d4b9",
+      "subject": "Exercise ordered pairs of independent owner GETs in the HC/2 test harness"
+    },
+    {
+      "commit": "897f9d4ed68080e523b251b890b1f9614f3af177",
+      "subject": "Replay native I5 schedules, values and R9 member receipts offline"
+    },
+    {
+      "commit": "39bbb7f0195852566f8f847f7c395675d72e458c",
+      "subject": "Prepare the unarmed V3 owner read body, protocol and offline verifier"
+    },
+    {
+      "commit": "93d61b84af24a8ccd578596af0df41127b3b3e37",
+      "subject": "Correlate read traces with scheduler observations and C1 boundaries"
+    },
+    {
+      "commit": "da69154796c487c6ca0f30855d939679e2cf48df",
+      "subject": "Validate CPU observation controls and diagnostic admission decisions"
+    },
+    {
+      "commit": "406e54b9b8fe7fd1231d3f9c4d9b383ed3cabcb6",
+      "subject": "Bind D1 counters and UAP controller decisions to primary receipts"
+    },
+    {
+      "commit": "d8bf5a52d52ed01238365205c40756c6cec4a3b1",
+      "subject": "Add HC/2 diagnostic controllers and independent H4 to H6 verifiers"
+    },
+    {
+      "commit": "b82508e9d0ab66a454532acd28de63c7603198cb",
+      "subject": "Record repeat controls and replay Linux timer runs"
+    },
+    {
+      "commit": "30874a29b0bb011eb9634328a6d9e016e9e15a43",
+      "subject": "Analyze archived follower timing, service gaps and queue formation"
+    },
+    {
+      "commit": "6e1c68522f12d6df88a6f5ef8298d42636bd39ac",
+      "subject": "Keep S2, ordered owner and continuous C4 comparison fixtures reproducible"
+    },
+    {
+      "commit": "b5fbf45a9b23f5d82748dcbe5c026a95d7ded901",
+      "subject": "Retain diagnostic preparation, calibration and receipt readers for P and C1"
+    },
+    {
+      "commit": "ce9120edbecb38edcb163d3d294d93eff7ec8c95",
+      "subject": "Document owner GET, H4 controls and transport findings"
+    },
+    {
+      "commit": "07fb9837194462760952ec2b441a5e689b28f66a",
+      "subject": "Document I5 admission, receipt checks and daemon shutdown decisions"
+    }
+  ],
+  "managed_branch": "feature/managed-recovery-seal-reopen",
+  "managed": [
+    {
+      "commit": "add5e31f70df835ec2e35c8c1c98dfbd25e60e27",
+      "subject": "Isolate Seal and Reopen codecs, rollback refusal and golden vectors"
+    },
+    {
+      "commit": "ed52a19febf4e1afdd176f3cdd3df17ea65a9e01",
+      "subject": "Validate signed supervision and admission of three custody roots"
+    },
+    {
+      "commit": "7c23b75a6f4df899f693c88be32ea06e16de5ade",
+      "subject": "Fence mutations during closed Raft inspection"
+    },
+    {
+      "commit": "ebaf8d21ae3e87163bfdbe66312f6e2a60144d34",
+      "subject": "Verify paired volume copies and extract sealed IMap and Raft state"
+    },
+    {
+      "commit": "d5cde33ac3bfd0f6b017279f734669ea36694f2c",
+      "subject": "Validate recovery membership before starting the daemon"
+    },
+    {
+      "commit": "efc20b21999f2139b1343cdf751409f6922d270b",
+      "subject": "Bind authority, registry receipts and single-use first GET claims"
+    },
+    {
+      "commit": "362378065dd62ecfec24c93aa46eccf5a57f2b32",
+      "subject": "Exercise closed descriptor handover and durable custody acknowledgements"
+    }
+  ],
+  "managed_paths": {
+    "original_files_preserved": 113,
+    "branch_only": 102,
+    "shared_paths_restored": 11
+  },
+  "test_groups": {
+    "01-sdk-sdk": {
+      "passed": 17,
+      "ignored": 0
+    },
+    "01-sdk-tls": {
+      "passed": 3,
+      "ignored": 0
+    },
+    "02-read-serial": {
+      "passed": 31,
+      "ignored": 0
+    },
+    "02-read-repeat": {
+      "passed": 14,
+      "ignored": 0
+    },
+    "02-read-recheck": {
+      "passed": 31,
+      "ignored": 0
+    },
+    "02-read-barrier": {
+      "passed": 3,
+      "ignored": 0
+    },
+    "03-r9-rtt": {
+      "passed": 6,
+      "ignored": 0
+    },
+    "03-r9-window": {
+      "passed": 7,
+      "ignored": 1
+    },
+    "04-shutdown-daemon": {
+      "passed": 6,
+      "ignored": 0
+    },
+    "04-shutdown-budget": {
+      "passed": 7,
+      "ignored": 0
+    },
+    "05-fixture-xtask": {
+      "passed": 10,
+      "ignored": 0
+    },
+    "05-fixture-d1": {
+      "passed": 4,
+      "ignored": 1
+    },
+    "05-fixture-simulated": {
+      "passed": 1,
+      "ignored": 0
+    },
+    "06-p3r-default": {
+      "passed": 25,
+      "ignored": 0
+    },
+    "p3fix-default": {
+      "passed": 13,
+      "ignored": 0
+    },
+    "p3fix-serial": {
+      "passed": 13,
+      "ignored": 0
+    },
+    "p3fix-pair": {
+      "passed": 13,
+      "ignored": 0
+    },
+    "m222-commands": {
+      "passed": 6,
+      "ignored": 0
+    },
+    "m222-snapshots-corrected": {
+      "passed": 10,
+      "ignored": 0
+    },
+    "m222-vectors": {
+      "passed": 1,
+      "ignored": 0
+    },
+    "m224r-gate": {
+      "passed": 5,
+      "ignored": 0
+    },
+    "m224r-capacity": {
+      "passed": 5,
+      "ignored": 0
+    },
+    "m232r-codecs": {
+      "passed": 6,
+      "ignored": 0
+    },
+    "m239r-gate": {
+      "passed": 5,
+      "ignored": 0
+    },
+    "m239r-scenarios": {
+      "passed": 26,
+      "ignored": 0
+    },
+    "m226r-guards": {
+      "passed": 2,
+      "ignored": 0
+    },
+    "py-188": {
+      "passed": 14,
+      "skipped": 0
+    },
+    "py-189-linux": {
+      "passed": 21,
+      "skipped": 0
+    },
+    "py-211-linux": {
+      "passed": 19,
+      "skipped": 0
+    },
+    "py-217-linux": {
+      "passed": 30,
+      "skipped": 0
+    },
+    "h3-linux": {
+      "passed": 6,
+      "skipped": 1
+    },
+    "h34-sealed": {
+      "passed": 9,
+      "skipped": 1
+    }
+  },
+  "recorded_issues": {
+    "setup": "An incomplete source export omitted fuzz. The workspace manifest inputs were restored before testing.",
+    "02-read-read": "One DeadlineExceeded. The same binary passed a two-thread repeat. Cause unresolved.",
+    "06-p3-trace": "Initial PUT 2 returned unavailable. Cause unresolved.",
+    "06-p3r-serial": "ID 4 deadline expired. Its construction moved to just before each send. Prior RV7 hashes describe the earlier source.",
+    "stale_filters": "Zero matches, old binaries and the initial partial HC/2 suite excluded. Corrected filters and refreshed relevant source mtimes on re-extraction.",
+    "h34-replay": "First input lacked its manifest. Sealed and replayed the same synthetic export.",
+    "python": "Early local checks omitted H3 inputs, encountered a temporary-directory error and timed out in the Windows harness. Rechecked affected suites in Linux."
+  },
+  "compile_only": [
+    "05-fixture-standalone",
+    "05-fixture-compile",
+    "07-v3r-compile",
+    "m223-build",
+    "m226r-build",
+    "m226r-imap",
+    "m227r-entry",
+    "m232r-build",
+    "m239r-build",
+    "m239r-combined"
+  ],
+  "no_live_v3": true,
+  "qualification": false,
+  "pushed": false,
+  "raw_logs": {
+    "01-sdk-sdk.log": {
+      "sha256": "53b38b8de9ccad3ba81d93834d3dbe4a00c2cdb7db56b3c946231f46593c6b8c",
+      "bytes": 4165
+    },
+    "01-sdk-tls.log": {
+      "sha256": "a82c1f0c863b6def3dadfd2b7e1664263a718dbe1ef089fa172af0f5b578e2d5",
+      "bytes": 626
+    },
+    "02-read-barrier.log": {
+      "sha256": "1d57aeca638a3d5057fa05050c428f092f2a895f034de22b269f1980f7ab857a",
+      "bytes": 2900
+    },
+    "02-read-hooks.log": {
+      "sha256": "a4edca40a006a24530f8263c829920894a9ddd049abd6d83ce85d22fc842071c",
+      "bytes": 7981
+    },
+    "02-read-read.log": {
+      "sha256": "8e6c4bb8534eefdb07d01566587eb522943702237604c12fe34b1acaabb2f985",
+      "bytes": 4797
+    },
+    "02-read-recheck.log": {
+      "sha256": "4249a3d9f9360c68518ab0a2754e2ff0777f8f4aa84e262d7dfe9a74a79befa4",
+      "bytes": 3299
+    },
+    "02-read-repeat.log": {
+      "sha256": "02f0cd6a2dd8e948bf8f8bc3e82759bc6957a0f15899603e76b7e64d9e3f1410",
+      "bytes": 1757
+    },
+    "02-read-serial.log": {
+      "sha256": "db72568324b8dcc14eb4c8bd4be2d957e45b2cb950fd0a5a572e0eaef1380cf2",
+      "bytes": 3474
+    },
+    "03-r9-rtt.log": {
+      "sha256": "cf231f6ad250134ce8be43a8494e4f04fc07d8bafc1adfcfbd9a13a1177b9857",
+      "bytes": 884
+    },
+    "03-r9-window.log": {
+      "sha256": "9aea62d70ab33bd766a282e2af4413a8164912f627f977846123714d44dffc23",
+      "bytes": 980
+    },
+    "03-r9-worker.log": {
+      "sha256": "1129a9274ca17f9830fea80862eb0f5f6ff1ce5342894665a50b889c2a218619",
+      "bytes": 169
+    },
+    "04-shutdown-budget.log": {
+      "sha256": "ec1b86052500c720da68db324eb09d0a3a0f0cb35db723c333478ecc37a49c76",
+      "bytes": 1054
+    },
+    "04-shutdown-daemon.log": {
+      "sha256": "6f841564999b4f8211875b03a108a7fb10b384b9e4eba25a2deb5ddde69a2ed3",
+      "bytes": 946
+    },
+    "05-fixture-compile.log": {
+      "sha256": "03bac7b7b41be7952f7b79100a7474575bc96266054197039053e3d73f9663b3",
+      "bytes": 805
+    },
+    "05-fixture-d1.log": {
+      "sha256": "aab3158463da8e3302a07a0069dc26b04139930f5cfc5077dd550384299d11ac",
+      "bytes": 1981
+    },
+    "05-fixture-simulated.log": {
+      "sha256": "9e1fd76ba2f41b2ede0fac19dd71c8df7c5c12511d9fc440fe31f69cd42ed02b",
+      "bytes": 374
+    },
+    "05-fixture-standalone.log": {
+      "sha256": "c859072e93c2b943b31483e65869f981524bbbc21eeb2c9a69ddc512c9a29168",
+      "bytes": 336
+    },
+    "05-fixture-xtask.log": {
+      "sha256": "4e8e5692bccc698ed137e3b0b1f8029d5dd4404a4b229633e50614f410d50f33",
+      "bytes": 48088
+    },
+    "06-p3-hc2.log": {
+      "sha256": "abd4a33181c7f63151a6d25d01b548887c785194f7205c3a49dbf8d126ea96da",
+      "bytes": 1418
+    },
+    "06-p3-trace.log": {
+      "sha256": "9a2743930e3495d02aca96bb7281c4758e964cd68d35f9a5757f033d08938d6f",
+      "bytes": 2102
+    },
+    "06-p3r-default.log": {
+      "sha256": "91d893c4aee9832a53f461fc23f7d3006734906b2b92db69369e96b84ffb3b37",
+      "bytes": 2566
+    },
+    "06-p3r-serial.log": {
+      "sha256": "78a3ecda5507d9e6d7eefedeefe430ab764274eee9385927fd130d218379108b",
+      "bytes": 2107
+    },
+    "07-v3r-compile.log": {
+      "sha256": "06d72c49c8c84e87378261191d776eabf1600b11763528c8bd84d5c358704070",
+      "bytes": 281
+    },
+    "h3-help-linux.log": {
+      "sha256": "8b9d2107d5d2c6fa17ef72add918a63f5448b1d0f58ec7e6d9db9eb9d66f6330",
+      "bytes": 398
+    },
+    "h3-linux.log": {
+      "sha256": "7d27130fa36f2ab1c1850516cbaa21afa7c0443df4207b42c66c6cfebcfc9035",
+      "bytes": 117
+    },
+    "h3-readers.log": {
+      "sha256": "fc338186854e137f84a7ba5ad44c22c79fb5d33c73753b99aff44338302f99e8",
+      "bytes": 5637
+    },
+    "h34-help.log": {
+      "sha256": "90fb3f62e02ce35cf9c9078d1d9240f932a903d52571d22e2aa6e693dd435cac",
+      "bytes": 412
+    },
+    "h34-replay.log": {
+      "sha256": "1b5c2decdebfffdf87a222521f4a1248e64f8cdcd1862331c39ca10b1f28e310",
+      "bytes": 14608
+    },
+    "h34-sealed.log": {
+      "sha256": "87cc2177585f9bef70e9ce76320ed0d5d86ba7099a9e3bd0f5f621807b65420c",
+      "bytes": 122
+    },
+    "h4-import.log": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    "m222-commands.log": {
+      "sha256": "8ee3953f77aa5b0ef9a6255ff072ed87c775fb75a59f9dab182eaca658d3bf70",
+      "bytes": 1177
+    },
+    "m222-snapshots-corrected.log": {
+      "sha256": "85c25e901b27950435f4802eafdcff70f2b907e04f96fb30f0f7c6b8c5017283",
+      "bytes": 1349
+    },
+    "m222-snapshots.log": {
+      "sha256": "19ef02cf421702407e3aafb3f4184e7e4a4080e554538e68c8c1786ca81026a3",
+      "bytes": 352
+    },
+    "m222-vectors.log": {
+      "sha256": "c1fc64bd0f465fe95c09f8dfc72571fd9ae680ec159104b0ba4f6e81e3334d55",
+      "bytes": 546
+    },
+    "m223-build.log": {
+      "sha256": "91c4e04cab726cab69e38ca7718f26dda55157473902d9de4b2b92734b9c9398",
+      "bytes": 746
+    },
+    "m224-capacity.log": {
+      "sha256": "f3a46dee02c2c044e5232ed938536e587f21c073f839d3c92f70e1c9910277c3",
+      "bytes": 296
+    },
+    "m224-gate.log": {
+      "sha256": "f3a46dee02c2c044e5232ed938536e587f21c073f839d3c92f70e1c9910277c3",
+      "bytes": 296
+    },
+    "m224r-capacity.log": {
+      "sha256": "c3eacb04a0ffef20bca65559ed9f1c85e3e39b7dff336e2fd91abf0ad77371b0",
+      "bytes": 910
+    },
+    "m224r-gate.log": {
+      "sha256": "f746a15ffd657f4810f5dc24c64ab9b00fd791ef28ed2e3b39b49278bff55310",
+      "bytes": 1035
+    },
+    "m226-build.log": {
+      "sha256": "c73c0b0a4c8b5bb3181e6a9a843c684c6b831440dab979254ed3b528478354f8",
+      "bytes": 181
+    },
+    "m226-imap.log": {
+      "sha256": "2f87e74f07f3db1137fd63786aea8c5332e964d2e3abd57f2952e2182c9d66dc",
+      "bytes": 702
+    },
+    "m226r-build.log": {
+      "sha256": "f208ac7e59df1562ba8b3cca6d954bd3acb176dca6516938a8a5353bcc178fbc",
+      "bytes": 461
+    },
+    "m226r-guards.log": {
+      "sha256": "4d03e549a97c8c713945476da6c22495148f47a592d1f72566dc64b745200c99",
+      "bytes": 335
+    },
+    "m226r-imap.log": {
+      "sha256": "c098cc1959c4a9f58d581ff701daaf434c01e108882d9870b961267e57c1df8c",
+      "bytes": 636
+    },
+    "m227-entry.log": {
+      "sha256": "3a86e3489d8e8eb8ddafb83802b636c4cbec056c0f820cf0eb0b151c60502e4b",
+      "bytes": 345
+    },
+    "m227r-entry.log": {
+      "sha256": "a9484970b5cc8544cc31d3e08c26ccd038de1c07998926297a45c766e0aebe4d",
+      "bytes": 2900
+    },
+    "m232-build.log": {
+      "sha256": "36b3c9e407e68d0c766052cbfa776644e250d320bdf298788712e09d78a9e8e0",
+      "bytes": 239
+    },
+    "m232r-build.log": {
+      "sha256": "c56cf520caaca7ef0def4b7af054f44a8cc969dad3bc123bb3cd322a438b5daf",
+      "bytes": 404
+    },
+    "m232r-codecs.log": {
+      "sha256": "58f8e8e5a90c866f98816b8840a5e76bc751fa33772b8f6006890b51cdc1e6a1",
+      "bytes": 898
+    },
+    "m239-build.log": {
+      "sha256": "7e75c64db6596af2133a2e6d999f149e474bd75454a38eb9c46a32edf81d7a6a",
+      "bytes": 579
+    },
+    "m239-combined.log": {
+      "sha256": "57a86a1c310041445c238b29acd09a53a986d313e0589711015ad2ef676a1951",
+      "bytes": 794
+    },
+    "m239-gate.log": {
+      "sha256": "d699e1976039c8dec92ca1c76d0725a8f10d49941a08dbb82e05d9950828e2eb",
+      "bytes": 813
+    },
+    "m239r-build.log": {
+      "sha256": "e67257f185fe028385dcbd7bc0c36a14bbaebbbdf271a241bae33fa6379c5374",
+      "bytes": 404
+    },
+    "m239r-combined.log": {
+      "sha256": "0b8198f33e74c0c87fdf9fe54aab3e158920dc3d70d7535beed521d19369aa8e",
+      "bytes": 276
+    },
+    "m239r-gate.log": {
+      "sha256": "92fd7986f4e3bff5a0913e90cd0415285710008adaf23fde61d0336e5778c265",
+      "bytes": 813
+    },
+    "m239r-scenarios.log": {
+      "sha256": "d220242a1db7cef46732761aa9902ff42eda52fe9d5ccdafb153dc86463d1683",
+      "bytes": 4198
+    },
+    "p3fix-default.log": {
+      "sha256": "bf5ec4e4e2775f39ae2bd80af83950f164b1d623c413fadfbf21f439c89c36fd",
+      "bytes": 1499
+    },
+    "p3fix-pair.log": {
+      "sha256": "43540891e26281e93c0e48b53fb9f46d4c6d508c86395fc87cc08a0658bd3716",
+      "bytes": 1343
+    },
+    "p3fix-serial.log": {
+      "sha256": "9b9056cd17fd3618199b216511210f6df68585b5533916a6129d4f43808eae38",
+      "bytes": 1441
+    },
+    "py-188.log": {
+      "sha256": "c43e67a0323da9bd3db634ce8ce09efbd3f2f8e9eb8ff5e1ac444159fce07a34",
+      "bytes": 119
+    },
+    "py-189-linux.log": {
+      "sha256": "ec390bb78060ef83c60fa91c4c872ee22f4f9723d0e81545dd7e455025b9ede8",
+      "bytes": 120
+    },
+    "py-189.log": {
+      "sha256": "02fdee9f8f057e1abc79883b13ab7f2556f1ecf54d2e53b6b6a09e8485cbfe3a",
+      "bytes": 3295
+    },
+    "py-211-linux.log": {
+      "sha256": "086be14f27602d040fa773e4f452a64c218c8d4a2fc14e6f532aa9ca3ab9c4a8",
+      "bytes": 118
+    },
+    "py-217-linux.log": {
+      "sha256": "8e512d0a92e0c52394ea40806d5f94601374a0b443c199824a00a9b26cb2bf8c",
+      "bytes": 129
+    },
+    "v3-final.log": {
+      "sha256": "a5f4b7f59107bf46b0dc3d032bb242853571639ca261a7aff93a3f3a99ad9153",
+      "bytes": 173
+    }
+  }
+}
