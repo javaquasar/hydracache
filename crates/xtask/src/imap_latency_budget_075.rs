@@ -863,22 +863,27 @@ fn validate_run(budget: &LatencyBudget, run: &ReportRun, label: &str, problems: 
     }
 }
 
-/// `cargo xtask imap-latency-budget-evaluate --release 0.75 --report <file> [--output <file>]`
+/// `cargo xtask imap-latency-budget-evaluate --release 0.75 --historical --report <file> [--output <file>]`
 pub fn run_evaluate(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     let mut release = None;
     let mut report_path = None;
     let mut output = None;
+    let mut historical = false;
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--release" => release = iter.next(),
             "--report" => report_path = iter.next().map(PathBuf::from),
             "--output" => output = iter.next().map(PathBuf::from),
+            "--historical" if !historical => historical = true,
             other => return Err(format!("unknown argument {other}").into()),
         }
     }
     if release.as_deref() != Some(RELEASE) {
         return Err(format!("imap-latency-budget-evaluate requires --release {RELEASE}").into());
+    }
+    if !historical {
+        return Err("a standalone report is historical evidence only; use --historical for arithmetic replay or imap-od7-run for evidence admission".into());
     }
     let report_path = report_path.ok_or("imap-latency-budget-evaluate requires --report")?;
     let bytes = fs::read(&report_path)

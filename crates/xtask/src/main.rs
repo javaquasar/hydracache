@@ -208,7 +208,7 @@ fn print_usage() {
          cargo xtask fast-suite-check --release 0.64  # validate fast-suite budgets and receipts\n  \
          cargo xtask gated-test-check  # validate every ignored/cfg/env-gated test registration\n  \
          cargo xtask imap-contract-check --release 0.75  # validate the provisional Extended IMap W0 contracts\n  \
-         cargo xtask imap-latency-budget-evaluate --release 0.75 --report <file> [--output <file>]  # evaluate an OD-7 latency report against the accepted budget\n  \
+         cargo xtask imap-latency-budget-evaluate --release 0.75 --historical --report <file> [--output <file>]  # replay the budget arithmetic for an archived OD-7 report\n  \
          cargo xtask imap-fsync-probe --dir <journal-dir> [--samples N] [--payload-bytes B] [--output <file>]  # measure append+sync_data p99 on a journal volume\n  \
          cargo xtask imap-od7-run --release 0.75 --output <new-dir> --local-p99-us <us> --local-baseline <receipt> [--emulated-rtt-us 200,500,1000 --netem-hook <script>] [--samples N]  # run the OD-7 three-member latency measurement and evaluate it\n  \
          cargo xtask imap-api-differential --release 0.75 [--seed <u64>] [--steps <n>]  # compare real Rust and Java local IMap execution traces\n  \

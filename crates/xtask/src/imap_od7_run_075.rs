@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 const RELEASE: &str = "0.75";
 const SCENARIO: &str = "od7_member_latency_run";
@@ -89,6 +90,9 @@ pub fn parse(args: Vec<String>) -> RunResult<Options> {
     if samples == 0 {
         return Err("--samples must be positive".into());
     }
+    if samples > 100_000 {
+        return Err("--samples exceeds the bounded OD-7 fixture plan".into());
+    }
     Ok(Options {
         output: PathBuf::from(output.ok_or("imap-od7-run requires --output <new directory>")?),
         local_p99_us,
@@ -119,6 +123,8 @@ pub fn run(args: Vec<String>) -> RunResult<()> {
         )
         .into());
     }
+    let checker = root.join("scripts/imap/od7_verify_fixture.py");
+    check_replayer(&checker)?;
     let hook = opts
         .netem_hook
         .as_ref()
@@ -134,6 +140,20 @@ pub fn run(args: Vec<String>) -> RunResult<()> {
         let label = rtt.map_or("unemulated".to_owned(), |rtt| format!("rtt-{rtt}us"));
         let directory = output.join(&label);
         fs::create_dir(&directory)?;
+        let run_id = evidence_run_id(&source, &directory, &label)?;
+        let registration = json!({
+            "schema_version": 1,
+            "run_id": run_id,
+            "source_commit": source,
+            "evidence_class": "diagnostic",
+            "seed": opts.seed,
+            "samples": opts.samples,
+            "emulated_rtt_us": rtt,
+        });
+        fs::write(
+            directory.join("h34-registration.json"),
+            serde_json::to_vec(&registration)?,
+        )?;
         let mut cargo = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
         cargo
             .current_dir(&root)
@@ -155,6 +175,7 @@ pub fn run(args: Vec<String>) -> RunResult<()> {
             .env("HYDRACACHE_OD7_RUN_DIR", &directory)
             .env("HYDRACACHE_OD7_SAMPLES", opts.samples.to_string())
             .env("HYDRACACHE_OD7_SEED", opts.seed.to_string())
+            .env("HYDRACACHE_OD7_EVIDENCE_RUN_ID", &run_id)
             .env_remove("HYDRACACHE_OD7_EMULATED_RTT_US")
             .env_remove("HYDRACACHE_OD7_NETEM_HOOK");
         if let (Some(rtt), Some(hook)) = (rtt, &hook) {
@@ -198,12 +219,24 @@ pub fn run(args: Vec<String>) -> RunResult<()> {
             )
             .into());
         }
+        let record = match admit_run(
+            &checker,
+            &directory,
+            &output.join(format!("{label}-evidence.json")),
+            &registration,
+        ) {
+            Ok(record) => record,
+            Err(error) => {
+                fs::write(output.join("evidence-error.txt"), error.to_string())?;
+                return Err(error);
+            }
+        };
+        require_reportable_fixture(&record)?;
         let fsync = crate::imap_fsync_probe_075::probe(&directory, opts.samples, 4096)?;
         fs::write(
             directory.join("fsync.json"),
             serde_json::to_vec_pretty(&fsync)?,
         )?;
-        let record: Value = serde_json::from_slice(&fs::read(directory.join("run.json"))?)?;
         runs.push(report_run(&record, &fsync, opts.local_p99_us)?);
         println!("OD-7 {label} measured into {}", directory.display());
     }
@@ -250,12 +283,150 @@ pub fn run(args: Vec<String>) -> RunResult<()> {
     }
 }
 
+fn sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn evidence_run_id(source: &str, directory: &Path, label: &str) -> RunResult<String> {
+    let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    Ok(sha256(
+        format!(
+            "{source}/{}/{label}/{}/{time:?}",
+            directory.display(),
+            std::process::id()
+        )
+        .as_bytes(),
+    ))
+}
+
+fn python(checker: &Path) -> Command {
+    let mut command = Command::new("python3");
+    command.args(["-I", "-B"]).arg(checker);
+    command
+}
+
+fn check_replayer(checker: &Path) -> RunResult<()> {
+    let output = python(checker)
+        .arg("--help")
+        .output()
+        .map_err(|error| format!("start OD-7 evidence verifier with python3: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "OD-7 evidence verifier unavailable: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn replay_run(
+    checker: &Path,
+    directory: &Path,
+    replay_output: &Path,
+    registration: &Value,
+) -> RunResult<Value> {
+    let seal = python(checker).arg(directory).arg("--seal").output()?;
+    if !seal.status.success() {
+        return Err(format!(
+            "OD-7 evidence sealing failed: {}",
+            String::from_utf8_lossy(&seal.stderr).trim()
+        )
+        .into());
+    }
+    let digest = sha256(&fs::read(directory.join("manifest.json"))?);
+    let replay = python(checker)
+        .arg(directory)
+        .args(["--manifest-sha256", &digest])
+        .arg("--output")
+        .arg(replay_output)
+        .output()?;
+    if !replay.status.success() {
+        return Err(format!(
+            "OD-7 evidence replay failed: {}",
+            String::from_utf8_lossy(&replay.stderr).trim()
+        )
+        .into());
+    }
+    let result: Value = serde_json::from_slice(&fs::read(replay_output)?)?;
+    verify_replay_binding(&result, registration, &digest)?;
+    Ok(result)
+}
+
+fn admit_run(
+    checker: &Path,
+    directory: &Path,
+    replay_output: &Path,
+    registration: &Value,
+) -> RunResult<Value> {
+    let replay = replay_run(checker, directory, replay_output, registration)?;
+    let record = verified_phase_record(directory, registration, &replay)?;
+    require_publishable_replay(&replay)?;
+    Ok(record)
+}
+
+fn verify_replay_binding(replay: &Value, registration: &Value, digest: &str) -> RunResult<()> {
+    if replay["schema_version"] != 1
+        || replay["manifest_sha256"].as_str() != Some(digest)
+        || !["run_id", "source_commit", "evidence_class"]
+            .into_iter()
+            .all(|key| registration[key].is_string() && registration[key] == replay[key])
+    {
+        return Err("OD-7 replay belongs to a different run, source or manifest".into());
+    }
+    Ok(())
+}
+
+fn verified_phase_record(
+    directory: &Path,
+    registration: &Value,
+    replay: &Value,
+) -> RunResult<Value> {
+    let manifest = fs::read(directory.join("manifest.json"))?;
+    verify_replay_binding(replay, registration, &sha256(&manifest))?;
+    let registered = fs::read(directory.join("h34-registration.json"))?;
+    if serde_json::from_slice::<Value>(&registered)? != *registration
+        || replay["registration_sha256"].as_str() != Some(sha256(&registered).as_str())
+    {
+        return Err("OD-7 run registration differs from the verified settings".into());
+    }
+    let raw = fs::read(directory.join("run.json"))?;
+    if replay["run_sha256"].as_str() != Some(sha256(&raw).as_str()) {
+        return Err("OD-7 run.json SHA-256 differs from verified replay".into());
+    }
+    Ok(serde_json::from_slice(&raw)?)
+}
+
+fn require_publishable_replay(replay: &Value) -> RunResult<()> {
+    if replay["publishable"] != true {
+        return Err(format!(
+            "OD-7 report publication blocked: {}",
+            replay["publication_blocker"]
+                .as_str()
+                .unwrap_or("missing publication evidence")
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn require_reportable_fixture(record: &Value) -> RunResult<()> {
+    if record.get("fixture_profile").is_some() {
+        return Err("diagnostic OD-7 fixture evidence cannot enter a release report".into());
+    }
+    Ok(())
+}
+
 /// Convert one scenario `run.json` and its fsync probe into a report run.
-pub fn report_run(
+fn report_run(
     record: &Value,
     fsync: &crate::imap_fsync_probe_075::FsyncProbeReport,
     local_p99_us: f64,
 ) -> RunResult<Value> {
+    require_reportable_fixture(record)?;
     if record["run_version"] != 1 {
         return Err("unsupported OD-7 run.json version".into());
     }
@@ -420,5 +591,109 @@ mod tests {
         assert!(report_run(&json!({"run_version": 2}), &fsync, 2.5).is_err());
         let refused = json!({"run_version": 1, "failure": {"phase": "util_50"}});
         assert!(report_run(&refused, &fsync, 2.5).is_err());
+        let mut diagnostic = record;
+        diagnostic["fixture_profile"] = json!("fixture_v2");
+        assert!(report_run(&diagnostic, &fsync, 2.5)
+            .unwrap_err()
+            .to_string()
+            .contains("diagnostic"));
+    }
+
+    #[test]
+    fn h34_requires_replay_and_rechecks_source_manifest_and_raw_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let registration =
+            json!({"source_commit":"source","run_id":"run","evidence_class":"diagnostic"});
+        let manifest = b"manifest";
+        fs::write(root.join("manifest.json"), manifest).unwrap();
+        let run = b"{\"run_version\":1}";
+        fs::write(root.join("run.json"), run).unwrap();
+        let registered = serde_json::to_vec(&registration).unwrap();
+        fs::write(root.join("h34-registration.json"), &registered).unwrap();
+        let replay = json!({"schema_version":1,"manifest_sha256":sha256(manifest),"run_sha256":sha256(run),
+            "registration_sha256":sha256(&registered),
+            "run_id":"run","source_commit":"source","evidence_class":"diagnostic","publishable":false,
+            "publication_blocker":"member RTT qualification unavailable"});
+        assert!(verified_phase_record(root, &registration, &json!({})).is_err());
+        assert_eq!(
+            verified_phase_record(root, &registration, &replay).unwrap()["run_version"],
+            1
+        );
+        assert!(require_publishable_replay(&replay)
+            .unwrap_err()
+            .to_string()
+            .contains("member RTT"));
+        let mut foreign = replay.clone();
+        foreign["source_commit"] = json!("elsewhere");
+        assert!(verified_phase_record(root, &registration, &foreign).is_err());
+        fs::write(root.join("h34-registration.json"), b"{}").unwrap();
+        assert!(verified_phase_record(root, &registration, &replay)
+            .unwrap_err()
+            .to_string()
+            .contains("verified settings"));
+        fs::write(root.join("h34-registration.json"), registered).unwrap();
+        fs::write(root.join("run.json"), b"{\"run_version\":2}").unwrap();
+        assert!(verified_phase_record(root, &registration, &replay)
+            .unwrap_err()
+            .to_string()
+            .contains("run.json SHA-256"));
+        fs::write(root.join("manifest.json"), b"other").unwrap();
+        assert!(verified_phase_record(root, &registration, &replay)
+            .unwrap_err()
+            .to_string()
+            .contains("manifest"));
+    }
+
+    #[test]
+    #[ignore = "requires the local synthetic H3.4 export and python3"]
+    fn h34_runner_executes_replay_and_blocks_sealed_diagnostic_evidence() {
+        let input =
+            std::env::var_os("HYDRACACHE_OD7_H34_RUNNER_INPUT").expect("synthetic evidence input");
+        let input = PathBuf::from(input);
+        let scratch = tempfile::tempdir().unwrap();
+        let directory = scratch.path().join("evidence");
+        fs::create_dir(&directory).unwrap();
+        for entry in fs::read_dir(input).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name() != "manifest.json" {
+                fs::copy(entry.path(), directory.join(entry.file_name())).unwrap();
+            }
+        }
+        let registration: Value =
+            serde_json::from_slice(&fs::read(directory.join("h34-registration.json")).unwrap())
+                .unwrap();
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let checker = repo.join("scripts/imap/od7_verify_fixture.py");
+        check_replayer(&checker).unwrap();
+        let replay_output = scratch.path().join("verified.json");
+        let error = admit_run(&checker, &directory, &replay_output, &registration).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("publication blocked: synthetic evidence"));
+        let replay: Value = serde_json::from_slice(&fs::read(replay_output).unwrap()).unwrap();
+        assert_eq!(
+            replay["cells"]["read-owner-128-inflight_1"]["p99_us"],
+            3000.0
+        );
+        let replay = scratch.path().join("absent.json");
+        fs::create_dir(scratch.path().join("legacy")).unwrap();
+        fs::write(
+            scratch.path().join("legacy/run.json"),
+            b"{\"run_version\":1}",
+        )
+        .unwrap();
+        let error = admit_run(
+            &checker,
+            &scratch.path().join("legacy"),
+            &replay,
+            &registration,
+        )
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("required evidence missing from manifest"));
+        assert!(!replay.exists());
+        println!("H3.4 native runner replay verified and blocked both synthetic and aggregate-only inputs");
     }
 }

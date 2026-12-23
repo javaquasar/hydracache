@@ -307,12 +307,29 @@ fn command_exit_status_follows_the_verdict() {
     let passed = temp.path().join("passed.json");
     fs::write(&passed, serde_json::to_vec(&report(400.0)).unwrap()).unwrap();
     let output = temp.path().join("verdict.json");
+    let rejected = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .current_dir(root())
+        .args([
+            "imap-latency-budget-evaluate",
+            "--release",
+            "0.75",
+            "--report",
+        ])
+        .arg(&passed)
+        .arg("--output")
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("historical evidence only"));
+    assert!(!output.exists());
     let status = Command::new(env!("CARGO_BIN_EXE_xtask"))
         .current_dir(root())
         .args([
             "imap-latency-budget-evaluate",
             "--release",
             "0.75",
+            "--historical",
             "--report",
         ])
         .arg(&passed)
@@ -332,6 +349,7 @@ fn command_exit_status_follows_the_verdict() {
             "imap-latency-budget-evaluate",
             "--release",
             "0.75",
+            "--historical",
             "--report",
         ])
         .arg(&missed)
