@@ -223,6 +223,8 @@ impl<S: RaftLogStore, V: OwnerReadValues> RaftOwnerReadBackend<S, V> {
         #[cfg(feature = "od7-read-trace")]
         let quorum_started = trace::start();
         let proof = request_read_index(&self.raft, &self.transport, deadline).await?;
+        #[cfg(test)]
+        crate::hc2::p3::after_proof(invocation_id.get()).await;
         #[cfg(feature = "od7-read-trace")]
         let context = proof.trace_context();
         #[cfg(feature = "od7-read-trace")]

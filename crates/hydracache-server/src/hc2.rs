@@ -47,6 +47,10 @@ use crate::value_plane_subscription::{
 #[path = "hc2_bulk.rs"]
 mod bulk;
 
+#[cfg(test)]
+#[path = "hc2_p3.rs"]
+pub(crate) mod p3;
+
 #[cfg(feature = "od7-read-trace")]
 tokio::task_local! {
     static OD7_INVOCATION: (u64, u64);
@@ -159,6 +163,8 @@ pub struct Hc2ClientPlaneService {
     cluster_id: Arc<str>,
     accounting: Arc<Accounting>,
     member: Option<DistributedMember>,
+    #[cfg(test)]
+    pub(crate) p3: Option<Arc<p3::Window>>,
 }
 
 #[derive(Debug, Clone)]
@@ -186,6 +192,8 @@ impl Hc2ClientPlaneService {
             cluster_id: Arc::from(cluster_id.into()),
             accounting: Arc::new(Accounting::default()),
             member: None,
+            #[cfg(test)]
+            p3: None,
         }
     }
 
@@ -433,6 +441,8 @@ impl ClientPlaneAlpha for Hc2ClientPlaneService {
         let (outbound, receiver) =
             OutboundQueue::new(self.state.limits().max_streams_per_connection);
         let service = self.clone();
+        #[cfg(test)]
+        let (failure, terminal) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let guard = ConnectionGuard::new(Arc::clone(&service.accounting));
             if let Err(status) = serve_connection(&service, &peer_id, &mut inbound, &outbound).await
@@ -443,10 +453,20 @@ impl ClientPlaneAlpha for Hc2ClientPlaneService {
                     None,
                     format_args!("{:?}\t{:?}", status.code(), status.message()),
                 );
+                #[cfg(test)]
+                if service.p3.is_some() {
+                    // The terminal error has its own slot even if the data queue is full.
+                    let _ = failure.send(status);
+                    return;
+                }
                 let _ = outbound.send(Err(status)).await;
             }
             drop(guard);
         });
+        #[cfg(test)]
+        if self.p3.is_some() {
+            return Ok(Response::new(Box::pin(p3::responses(receiver, terminal))));
+        }
         Ok(Response::new(Box::pin(
             ReceiverStream::new(receiver).map(|queued| {
                 #[cfg(feature = "od7-read-trace")]
@@ -567,6 +587,11 @@ async fn serve_connection(
         reject(&service.accounting);
         return Err(Status::failed_precondition("unsupported HC/2 generation"));
     }
+    #[cfg(test)]
+    let mut lookahead = p3::Lookahead::new(
+        first.correlation_id,
+        handshake.requested.contains(&(Capability::Data as i32)),
+    );
     let identity = SessionIdentity {
         protocol_generation: first.generation,
         connection_generation: first.connection_generation,
@@ -630,6 +655,20 @@ async fn serve_connection(
                 "invalid HC/2 envelope identity",
             ));
         }
+        #[cfg(test)]
+        let envelope = if let Some(window) = service.p3.as_deref() {
+            let stream = p3::Connection {
+                service, peer_id, outbound, identity, window,
+            };
+            let plain = subscriptions.is_empty() && clustered.is_empty() && sessions.is_empty();
+            match lookahead.process(&stream, inbound, envelope, plain).await? {
+                p3::Next::Serial(frame) => frame,
+                p3::Next::Continue => continue,
+                p3::Next::End => return Ok(()),
+            }
+        } else {
+            envelope
+        };
         match envelope.message {
             Some(client_envelope::Message::Invocation(invocation)) => {
                 let event = service
@@ -1098,6 +1137,8 @@ async fn execute_normalized(
         envelope = envelope.with_deadline_ms(deadline_unix_ms);
         tokio::time::Instant::now().checked_add(std::time::Duration::from_millis(remaining_ms))
     };
+    #[cfg(test)]
+    let deadline = p3::clamp_deadline(deadline);
     if let Some(request_identity) = request_identity {
         envelope = envelope.with_idempotency_key(request_identity);
     }

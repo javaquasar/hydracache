@@ -217,6 +217,16 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
         self.owner.event_page(peer, epoch, request).await
     }
 
+    #[cfg(test)]
+    pub(crate) fn p3_candidate(&self, principal: &str, tenant: &str, request: &ClientRequest)
+        -> Option<PartitionPlacement>
+    {
+        if !matches!(request, ClientRequest::Get { .. }) { return None; }
+        self.authorize(principal, tenant).ok()?;
+        let placement = self.placement(tenant, request).ok()?;
+        (placement.primary == *self.local_member()).then_some(placement)
+    }
+
     fn placement(
         &self,
         tenant: &str,
@@ -349,6 +359,10 @@ impl<S: RaftLogStore + 'static> ClientDataBackend for RoutedValueBackend<S> {
             let tenant = request.identity().tenant().to_owned();
             self.authorize(&principal, &tenant)?;
             let placement = self.placement(&tenant, &request.envelope().request)?;
+            #[cfg(test)]
+            if !crate::hc2::p3::matches_route(&placement, self.event_scope(), &tenant) {
+                return Err(unavailable());
+            }
             let remaining = deadline
                 .saturating_duration_since(Instant::now())
                 .as_millis() as u64;
