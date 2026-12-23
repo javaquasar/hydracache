@@ -114,6 +114,21 @@ class GridReaderTest(unittest.TestCase):
         self.assertEqual(idle["first_ns"], 72_000_000_000 + grid.FIRST + 2000)
         self.assertEqual(idle["last_ns"], 72_000_000_000 + grid.FIRST + grid.STEP * 10001 + 17001)
 
+    def test_standalone_commands_require_one_consistent_registered_digest(self):
+        registration, _ = grid.grid_identity(self.root)
+        paths = [self.root / f"commands/{i}.json" for i in range(3)]
+        for path in paths:
+            write(path, dict(grid.read(path), registration_sha256=registration))
+        self.assertTrue(grid.read_grid(self.root)["complete"])
+        write(paths[1], dict(grid.read(paths[1]), registration_sha256="bad"))
+        with self.assertRaisesRegex(ValueError, "foreign R9 command"):
+            grid.read_grid(self.root)
+        old = grid.read(paths[0])
+        del old["registration_sha256"]
+        write(paths[0], old)
+        with self.assertRaisesRegex(ValueError, "command schema"):
+            grid.read_grid(self.root)
+
     def test_stopped_final_phase_keeps_completed_window_and_confirmed_ids(self):
         for sequence in range(3, 6):
             seed_phase(self.root, self.identities, sequence, "write-on", stopped=sequence == 5)

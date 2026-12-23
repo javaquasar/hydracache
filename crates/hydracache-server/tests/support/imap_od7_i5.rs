@@ -1,6 +1,7 @@
 //! Diagnostic owner GET generator for the first I5 read matrix.
 
 use std::future::Future;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -11,8 +12,8 @@ use tokio::time::Instant;
 
 use super::ax42_timer::{AbsolutePacer, Clock, TimerReport};
 use super::measurement::{
-    ns, paced_offset, run_pair_phase, Attempt, Completion, DispatchTrace, Mode, PairObservation,
-    Phase, WakeKind,
+    ns, paced_offset, run_pair_with_receipts, AdmissionReceipts, Attempt, Completion,
+    DispatchTrace, Mode, PairObservation, Phase, WakeKind,
 };
 use super::saturation_evidence::{self, Decision};
 use super::schedule::{self, CellPlan, Operation, Placement};
@@ -20,6 +21,10 @@ use super::{planned, save_sidecar, Od7Cluster, Od7Env, Saturation};
 use super::{MAX_IN_FLIGHT, PAYLOADS, SATURATION_LEVELS};
 
 const START_LEAD: Duration = Duration::from_millis(20);
+
+#[path = "imap_od7_rv7_receipts.rs"]
+mod rv7_receipts;
+use rv7_receipts::{PhaseReceipts, Receipts};
 
 #[derive(Clone, Copy, PartialEq, Serialize)]
 struct Profile<'a> {
@@ -289,6 +294,7 @@ impl PhaseEvidence {
     }
 }
 
+#[cfg(test)]
 async fn run_phase<F, Fut>(
     count: usize,
     mode: Mode,
@@ -317,6 +323,34 @@ where
     F: Fn(Attempt, Instant) -> Fut,
     Fut: Future<Output = Attempt> + Send + 'static,
 {
+    run_phase_recorded(
+        count,
+        mode,
+        limit,
+        timer_cpu,
+        stop,
+        operation,
+        aligned_clock,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_phase_recorded<F, Fut>(
+    count: usize,
+    mode: Mode,
+    limit: usize,
+    timer_cpu: Option<usize>,
+    stop: &AtomicBool,
+    operation: F,
+    aligned_clock: Option<Clock>,
+    receipts: Option<&PhaseReceipts<'_>>,
+) -> Result<PhaseEvidence, String>
+where
+    F: Fn(Attempt, Instant) -> Fut,
+    Fut: Future<Output = Attempt> + Send + 'static,
+{
     if stop.load(Ordering::Relaxed) {
         return Err("external_disk_stop".into());
     }
@@ -334,7 +368,7 @@ where
         }
     };
     let mut stop_reason = None;
-    let ledger = run_pair_phase(
+    let ledger = run_pair_with_receipts(
         count,
         mode,
         limit,
@@ -348,9 +382,14 @@ where
         },
         &mut dispatch,
         operation,
+        None,
+        receipts.map(|r| r as &dyn AdmissionReceipts),
     )
     .await;
     let timer = timer.map(AbsolutePacer::finish);
+    if let Some(reason) = receipts.and_then(AdmissionReceipts::stop_before_admission) {
+        stop_reason.get_or_insert(reason);
+    }
     if stop.load(Ordering::Relaxed) {
         stop_reason.get_or_insert("external_disk_stop");
     }
@@ -370,6 +409,7 @@ async fn preload_owner<F, Fut>(
     output: &Path,
     digest: &str,
     stop: &AtomicBool,
+    receipts: Option<&PhaseReceipts<'_>>,
     mut put: F,
 ) -> Result<usize, String>
 where
@@ -379,10 +419,19 @@ where
     let planned = targets.len();
     let mut confirmed = Vec::with_capacity(planned);
     let mut failed = None;
+    let mut attempted = 0;
+    if let Some(receipts) = receipts {
+        receipts.preload_start()?;
+    }
     for (partition, endpoint) in targets {
         if stop.load(Ordering::Acquire) {
             break;
         }
+        if let Some(reason) = receipts.and_then(AdmissionReceipts::stop_before_admission) {
+            failed = Some(reason.into());
+            break;
+        }
+        attempted += 1;
         match put(partition, endpoint).await {
             Ok(()) => confirmed.push(partition),
             Err(error) => {
@@ -391,9 +440,13 @@ where
             }
         }
     }
-    let attempted = confirmed.len() + usize::from(failed.is_some());
+    if let Some(receipts) = receipts {
+        if let Err(error) = receipts.preload_end(confirmed.len()) {
+            failed.get_or_insert(error);
+        }
+    }
     if failed.is_none() && (confirmed.len() < planned || stop.load(Ordering::Acquire)) {
-        failed = Some("external_disk_stop".to_owned());
+        failed = Some("external_disk_stop".into());
     }
     save_sidecar(
         output.join("preload.json"),
@@ -411,7 +464,9 @@ where
 struct OwnerGet<'a> {
     env: &'a Od7Env,
     clients: &'a [hydracache_client_hc2::Hc2Client],
-    members: &'a crate::MemberCluster,
+    admin_addresses: &'a [SocketAddr],
+    names: &'a [String],
+    receipts: Option<&'a Receipts>,
     http: reqwest::Client,
     output: &'a Path,
     stop: &'a AtomicBool,
@@ -420,12 +475,7 @@ struct OwnerGet<'a> {
 
 impl OwnerGet<'_> {
     async fn observe(&self) -> Result<Placement, String> {
-        schedule::observe(
-            &self.http,
-            &self.members.spec.addresses[6..9],
-            &self.members.spec.names,
-        )
-        .await
+        schedule::observe(&self.http, self.admin_addresses, self.names).await
     }
 
     async fn execute(
@@ -463,11 +513,19 @@ impl OwnerGet<'_> {
             .map(|s| (s.partitions[0], s.endpoint))
             .collect();
         let value = planned::payload(plan.seed, plan.payload_bytes, 0);
+        let stop_file = self.env.run_dir.join("stop");
+        let receipts = self.receipts.map(|sink| PhaseReceipts {
+            sink,
+            phase,
+            clients: self.clients,
+            stop_file: &stop_file,
+        });
         let preload = preload_owner(
             targets,
             &output,
             &plan_sha256,
             self.stop,
+            receipts.as_ref(),
             |partition, endpoint| {
                 let key = plan.keys[partition][0].clone();
                 let value = value.clone();
@@ -492,7 +550,7 @@ impl OwnerGet<'_> {
             return Err("I5 placement or authority changed before issue".into());
         }
         let run = planned::Run::new(&plan, self.clients);
-        let evidence = run_phase(
+        let evidence = run_phase_recorded(
             count,
             mode,
             limit,
@@ -502,6 +560,8 @@ impl OwnerGet<'_> {
                 let run = run.clone();
                 async move { run.operation(row, start).await }
             },
+            None,
+            receipts.as_ref(),
         )
         .await?;
         save_phase(&output, profile, &plan_sha256, mode, limit, &evidence);
@@ -568,12 +628,21 @@ impl OwnerGet<'_> {
 
     async fn measure_sizes(&self, run_id: &str, sizes: &[usize]) -> Result<(), String> {
         let placement = self.observe().await?;
+        self.measure_at_placement(run_id, sizes, &placement).await
+    }
+
+    async fn measure_at_placement(
+        &self,
+        run_id: &str,
+        sizes: &[usize],
+        placement: &Placement,
+    ) -> Result<(), String> {
         for &payload_bytes in sizes {
             let profile = Profile {
                 run_id,
                 seed: self.env.seed,
                 payload_bytes,
-                placement: &placement,
+                placement,
             };
             let accepted = self
                 .ladder(profile)
@@ -629,7 +698,9 @@ pub(crate) async fn measure_registered_owner_get(
     let fixture = OwnerGet {
         env,
         clients: cluster.clients,
-        members,
+        admin_addresses: &members.spec.addresses[6..9],
+        names: &members.spec.names,
+        receipts: None,
         output: &output,
         stop,
         timer_cpu,
@@ -669,6 +740,7 @@ mod tests {
                 dir.path(),
                 "plan",
                 &stop,
+                None,
                 |_, _| {
                     puts += 1;
                     let signal = &stop;

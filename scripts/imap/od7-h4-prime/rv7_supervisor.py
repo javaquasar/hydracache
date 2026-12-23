@@ -33,6 +33,17 @@ class _Member:
     pidfd: io.FileIO | None = None
 
 
+def _file_state(*roots):
+    records = {}
+    for root in roots:
+        root = Path(root)
+        for item in (root, *root.rglob("*")):
+            meta = item.lstat()
+            records[item] = (meta.st_dev, meta.st_ino, meta.st_mode, meta.st_nlink,
+                             meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns)
+    return records
+
+
 def _serialized(operation):
     @wraps(operation)
     def call(owner, *args, **kwargs):
@@ -165,7 +176,7 @@ class Supervisor:
             raise ValueError("registered member set is incomplete or a member exited")
 
     @_serialized
-    def run_measurement(self, argv):
+    def run_measurement(self, argv, *, observe=None):
         """Wait for a separate measurer. Its exit status alone cannot authorize stop."""
         if self._state == "finished":
             return False
@@ -176,6 +187,9 @@ class Supervisor:
             self._record("measurement_launch_authorized")
             self._measurement = self._spawn(argv)
             self._record("measurement_started", pid=self._measurement.pid)
+            if observe is not None:
+                # The child may only start issuance after this owner accepts its channel.
+                observe(self._measurement)
             try:
                 _, wait_status = os.waitpid(self._measurement.pid, 0)
             except ChildProcessError:
@@ -187,7 +201,7 @@ class Supervisor:
                 return self._q4(f"measurement exited with status {status}")
             self._state = "measurement_complete"
             return True
-        except (OSError, ValueError, TypeError) as error:
+        except Exception as error:
             return self._q4(f"measurement supervision failed: {error}")
         except KeyboardInterrupt:
             return self._q4("measurement supervision was interrupted")
@@ -225,7 +239,7 @@ class Supervisor:
                 raise ValueError(f"member {slot} exited without confirmed forced termination")
 
     @_serialized
-    def finish(self, source, exported, witness):
+    def finish(self, source, exported, witness, *, before_signal=None, guard=None):
         """Attempt independent verification and V2 termination once for this group."""
         if self._state == "finished":
             return self._report
@@ -237,9 +251,16 @@ class Supervisor:
             receipt = self._verified_export(source, exported, witness)
             self._require_live_members()
             self._record("termination_authorized", receipt=receipt)
-            # A failed or delayed journal flush can outlive an exported file.
+            if before_signal is not None:
+                before_signal()
+            # Reopen both trees after every potentially slow callback and journal flush.
+            sealed = _file_state(source, exported)
             recheck(source, exported, receipt["manifest"])
+            if guard is not None:
+                guard()
             self._require_live_members()
+            if sealed != _file_state(source, exported):
+                raise ValueError("evidence changed before termination")
             self._end_members()
             for member in self._members:
                 member.pidfd.close()

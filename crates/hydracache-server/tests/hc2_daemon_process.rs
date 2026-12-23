@@ -49,6 +49,9 @@ mod od7_phase217;
 #[cfg(all(target_os = "linux", feature = "od7-read-trace", feature = "od7-r9"))]
 #[path = "support/od7_grid189.rs"]
 mod od7_grid189;
+#[cfg(all(target_os = "linux", feature = "od7-read-trace", feature = "od7-r9"))]
+#[path = "support/od7_v3_entry.rs"]
+mod od7_v3_entry;
 #[path = "support/imap_od7_read_refusal.rs"]
 mod imap_od7_read_refusal;
 #[cfg(all(target_os = "linux", not(feature = "od7-read-trace")))]
@@ -587,6 +590,17 @@ async fn od7_member_rtt_preflight() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn od7_member_read_preflight() {
+    if std::env::vars_os().any(|(key, _)| {
+        key.as_encoded_bytes().starts_with(b"OD7_RV7_V3_")
+    }) {
+        #[cfg(all(target_os = "linux", feature = "od7-read-trace", feature = "od7-r9"))]
+        {
+            od7_v3_entry::run().await.expect("supervised V3 FirstRead");
+            return;
+        }
+        #[cfg(not(all(target_os = "linux", feature = "od7-read-trace", feature = "od7-r9")))]
+        panic!("supervised V3 FirstRead requires Linux, od7-read-trace and od7-r9");
+    }
     od7_member_measure(Od7Measurement::FirstRead).await;
 }
 
@@ -2564,6 +2578,22 @@ impl MemberClusterSpec {
             .append(true)
             .open(self.root.join(format!("member-{index}.log")))
             .unwrap();
+        ChildGuard(
+            self.member_command(index, value_profile, binary, start)
+                .stdout(Stdio::from(log.try_clone().unwrap()))
+                .stderr(Stdio::from(log))
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    fn member_command(
+        &self,
+        index: usize,
+        value_profile: bool,
+        binary: &Path,
+        start: &str,
+    ) -> Command {
         let mut command = daemon_command_for(
             binary,
             self.addresses[3 + index],
@@ -2617,30 +2647,22 @@ impl MemberClusterSpec {
                 .env("HYDRACACHE_HC2_ENABLED", "false")
                 .env_remove("HYDRACACHE_DISTRIBUTED_HC2_CONFIG");
         }
-        ChildGuard(
-            command
-                .env("HYDRACACHE_CLIENT_API_ENABLED", "false")
-                .env("HYDRACACHE_ROLE", "member")
-                .env("HYDRACACHE_CLUSTER_START", start)
-                .env("HYDRACACHE_CLUSTER_ADDR", self.addresses[index].to_string())
-                .env(
-                    "HYDRACACHE_CLUSTER_ADVERTISE_ADDR",
-                    self.addresses[index].to_string(),
-                )
-                .env("HYDRACACHE_NODE_ID", &self.names[index])
-                .env("HYDRACACHE_SEEDS", &self.seeds)
-                .env("HYDRACACHE_STORAGE_DIR", self.root.join(&self.names[index]))
-                .env("HYDRACACHE_CLUSTER_AUTH_KEY_ID", "w10i-fixture")
-                .env(
-                    "HYDRACACHE_CLUSTER_AUTH_TOKEN_FILE",
-                    token,
-                )
-                .env("HYDRACACHE_CLIENT_BATCH_PROFILE", "w11-256")
-                .stdout(Stdio::from(log.try_clone().unwrap()))
-                .stderr(Stdio::from(log))
-                .spawn()
-                .unwrap(),
-        )
+        command
+            .env("HYDRACACHE_CLIENT_API_ENABLED", "false")
+            .env("HYDRACACHE_ROLE", "member")
+            .env("HYDRACACHE_CLUSTER_START", start)
+            .env("HYDRACACHE_CLUSTER_ADDR", self.addresses[index].to_string())
+            .env(
+                "HYDRACACHE_CLUSTER_ADVERTISE_ADDR",
+                self.addresses[index].to_string(),
+            )
+            .env("HYDRACACHE_NODE_ID", &self.names[index])
+            .env("HYDRACACHE_SEEDS", &self.seeds)
+            .env("HYDRACACHE_STORAGE_DIR", self.root.join(&self.names[index]))
+            .env("HYDRACACHE_CLUSTER_AUTH_KEY_ID", "w10i-fixture")
+            .env("HYDRACACHE_CLUSTER_AUTH_TOKEN_FILE", token)
+            .env("HYDRACACHE_CLIENT_BATCH_PROFILE", "w11-256");
+        command
     }
 }
 

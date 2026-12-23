@@ -151,6 +151,7 @@ fn stable_index(snapshot: &Value) -> u64 {
 
 struct Session<'a> {
     trace: &'a mut LocalH6,
+    members: &'a crate::MemberCluster,
     grid: Value,
     position: &'a str,
     pids: [u32; 3],
@@ -188,7 +189,7 @@ impl Session<'_> {
         save_sidecar(out.join("plan.json"), &plan);
         driver.preload(&plan, &out, &digest).await;
         if calibrating || series {
-            let check = h6_connections(host.members).unwrap();
+            let check = h6_connections(self.members).unwrap();
             let base = driver.root.parent().unwrap();
             let cpu = self.cpu.as_mut().unwrap();
             if series {
@@ -222,7 +223,7 @@ impl Session<'_> {
         if let Some(last) = self.previous {
             assert_eq!(before, last + 271, "unexpected inter-block write");
         }
-        let connections = h6_connections(host.members).unwrap();
+        let connections = h6_connections(self.members).unwrap();
         save_sidecar(out.join("connections-before.json"), &connections);
         if series {
             validate_h6_connections(
@@ -241,7 +242,7 @@ impl Session<'_> {
         let mut stop_reason = None;
         let mut observed = None;
         self.trace.begin(index, marked, self.pids).await.unwrap();
-        let ack = Window::start(&host.members.adapters, stamp);
+        let ack = Window::start(&self.members.adapters, stamp);
         if let Some(cpu) = self.cpu.as_mut() {
             cpu.before(index, &digest)
                 .expect("CPU snapshot before issuance");
@@ -340,7 +341,7 @@ impl Session<'_> {
         let marks = marks.unwrap();
         save_sidecar(out.join("marks.json"), &marks);
         ack_result.unwrap();
-        let after = h6_connections(host.members).unwrap();
+        let after = h6_connections(self.members).unwrap();
         save_sidecar(out.join("connections-after.json"), &after);
         validate_h6_connections(&connections, &after).unwrap();
         assert!(!host.stop.load(Ordering::Acquire) && evidence.stop_reason.is_none());
@@ -469,7 +470,9 @@ async fn run_fixture(root: &Path, stop: Arc<AtomicBool>, mode: Option<&str>) {
     let host = OwnerGet {
         env: &env,
         clients: &members.clients,
-        members: &members,
+        admin_addresses: &members.spec.addresses[6..9],
+        names: &members.spec.names,
+        receipts: None,
         http: reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(3))
@@ -495,6 +498,7 @@ async fn run_fixture(root: &Path, stop: Arc<AtomicBool>, mode: Option<&str>) {
             .all(|(p, owner)| grid["owners"][p]["primary"] == *owner));
         let pids = std::array::from_fn(|i| members.daemons[i].0.id());
         let mut session = Session {
+            members: &members,
             trace: &mut trace,
             grid,
             position: &position,

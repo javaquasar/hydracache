@@ -15,6 +15,26 @@ fn read(path: impl AsRef<Path>) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
+fn journal_mount(device: u64) -> Result<String, String> {
+    let device = format!(
+        "{}:{}",
+        rustix::fs::major(device),
+        rustix::fs::minor(device)
+    );
+    let mounts = fs::read_to_string("/proc/self/mountinfo").map_err(|error| error.to_string())?;
+    let filesystem = mounts.lines().find_map(|line| {
+        let (fields, backing) = line.split_once(" - ")?;
+        (fields.split_whitespace().nth(2)? == device)
+            .then_some(backing)?
+            .split_whitespace()
+            .next()
+    });
+    if filesystem != Some("ext4") {
+        return Err(format!("V3 journal device {device} is not mounted on ext4"));
+    }
+    Ok(format!("{device} ext4"))
+}
+
 struct Driver<'a> {
     root: &'a Path,
     registration: String,
@@ -25,10 +45,15 @@ struct Driver<'a> {
 
 impl Driver<'_> {
     async fn observe(&self, label: &str) {
+        self.observe_recorded(label).await.unwrap();
+    }
+
+    async fn observe_recorded(&self, label: &str) -> Result<(), String> {
         let mut rows = vec![];
+        let mut receipt_error = None;
         use std::os::unix::fs::MetadataExt;
         let mut journals = vec![];
-        for name in &self.host.members.spec.names {
+        for name in self.host.names {
             let path = self
                 .host
                 .env
@@ -37,17 +62,21 @@ impl Driver<'_> {
                 .join(name)
                 .join("imap-hc2");
             let metadata = fs::metadata(&path).unwrap();
-            let mount = std::process::Command::new("findmnt")
-                .args(["-n", "-o", "MAJ:MIN,FSTYPE", "-T"])
-                .arg(&path)
-                .output()
-                .unwrap();
-            assert!(mount.status.success());
-            let mount = String::from_utf8(mount.stdout).unwrap();
+            let mount = if self.host.receipts.is_some() {
+                journal_mount(metadata.dev())?
+            } else {
+                let mount = std::process::Command::new("findmnt")
+                    .args(["-n", "-o", "MAJ:MIN,FSTYPE", "-T"])
+                    .arg(&path)
+                    .output()
+                    .unwrap();
+                assert!(mount.status.success());
+                String::from_utf8(mount.stdout).unwrap()
+            };
             assert_eq!(mount.split_whitespace().last(), Some("ext4"));
             journals.push(json!({"member":name,"dev":metadata.dev(),"inode":metadata.ino(),"mount":mount.trim()}));
         }
-        for address in &self.host.members.spec.addresses[6..9] {
+        for (slot, address) in self.host.admin_addresses.iter().enumerate() {
             let ready: Value = self
                 .host
                 .http
@@ -92,20 +121,49 @@ impl Driver<'_> {
                 .as_u64()
                 .expect("observed applied index");
             assert!(applied <= commit);
-            rows.push(json!({"at_ns":monotonic_ns(),"imap":ready["imap"],"leader":c["leader"],"term":c["term"],"epoch":c["epoch"],"voters":c["voter_ids"],"members":c["member_ids"],"quorum":c["quorum_ok"],"commit":commit,"applied":applied,"dashboard":consensus}));
+            let row = json!({"at_ns":monotonic_ns(),"imap":ready["imap"],"leader":c["leader"],"term":c["term"],"epoch":c["epoch"],"voters":c["voter_ids"],"members":c["member_ids"],"quorum":c["quorum_ok"],"commit":commit,"applied":applied,"dashboard":consensus});
+            if let Some(receipts) = self.host.receipts {
+                if let Err(error) =
+                    receipts.status(label, slot, &self.host.names[slot], &row, self.host.clients)
+                {
+                    receipt_error.get_or_insert(error);
+                }
+            }
+            rows.push(row);
         }
         let placement = self.host.observe().await.unwrap();
         save_sidecar(
             self.root.join(format!("{label}.json")),
             &json!({"placement":placement,"status":rows,"journals":journals}),
         );
+        if let Some(error) = receipt_error {
+            return Err(error);
+        }
+        if self.host.receipts.is_some()
+            && rows.iter().any(|row| {
+                row["leader"] != self.placement.leader.node_id
+                    || row["term"] != self.placement.leader.term
+                    || row["epoch"] != self.placement.leader.epoch
+                    || row["imap"]["ready"] != true
+                    || row["imap"]["epoch"] != self.placement.leader.epoch
+            })
+        {
+            return Err(format!(
+                "V3 member authority or readiness changed at {label}"
+            ));
+        }
         assert_eq!(placement, self.placement);
         assert!(rows.iter().all(|r| r["quorum"] == true));
+        Ok(())
     }
     fn issue(&mut self, label: &str, stage: &str, loaded: bool, start: u64) {
         assert!(
             !self.host.stop.load(Ordering::Acquire)
                 && !self.root.join("stop").try_exists().unwrap()
+                && self
+                    .host
+                    .receipts
+                    .is_none_or(|receipts| receipts.check().is_ok())
         );
         let dir = self.root.join("commands");
         let run = self.seq + 1;
@@ -114,10 +172,11 @@ impl Driver<'_> {
             &json!({"label":label,"published_ns":monotonic_ns()}),
         );
         let tmp = dir.join("pending");
-        save_sidecar(
-            tmp.clone(),
-            &json!({"run":run,"stage":stage,"loaded":loaded,"start_ns":start}),
-        );
+        let mut command = json!({"run":run,"stage":stage,"loaded":loaded,"start_ns":start});
+        if self.host.receipts.is_some() {
+            command["registration_sha256"] = json!(self.registration);
+        }
+        save_sidecar(tmp.clone(), &command);
         fs::rename(tmp, dir.join(format!("{}.json", self.seq))).unwrap();
         self.seq += 1;
     }
@@ -159,12 +218,16 @@ impl Driver<'_> {
         }
     }
     async fn idle(&mut self) {
+        self.idle_recorded().await.unwrap();
+    }
+
+    async fn idle_recorded(&mut self) -> Result<(), String> {
         eprintln!("idle start {}", monotonic_ns());
-        self.observe("idle-before").await;
+        self.observe_recorded("idle-before").await?;
         self.prepare("idle", false).await;
         self.issue("idle", "measurement", false, monotonic_ns() + 200_000_000);
         self.collect(10002).await;
-        self.observe("idle-after").await;
+        self.observe_recorded("idle-after").await
     }
     async fn preload(&self, plan: &CellPlan<'_>, output: &Path, digest: &str) {
         crate::imap_od7::idle_guard::entering(crate::imap_od7::idle_guard::Path::DriverPreload);
@@ -179,6 +242,7 @@ impl Driver<'_> {
             output,
             digest,
             stop,
+            None,
             |p, i| {
                 let key = plan.keys[p][0].clone();
                 let value = value.clone();
@@ -586,7 +650,9 @@ async fn local189_processes() {
     let host = OwnerGet {
         env: &env,
         clients: &members.clients,
-        members: &members,
+        admin_addresses: &members.spec.addresses[6..9],
+        names: &members.spec.names,
+        receipts: None,
         http: reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(3))
@@ -736,7 +802,7 @@ async fn local189_processes() {
 #[allow(dead_code)]
 pub(crate) async fn rv7_first_read(
     env: &Od7Env,
-    members: &crate::MemberCluster,
+    members: &crate::od7_grid189::ExternalMembers,
     stop: &AtomicBool,
     timer_cpu: usize,
 ) -> Result<(), String> {
@@ -753,6 +819,9 @@ pub(crate) async fn rv7_first_read(
     let registration = grid["registration_sha256"]
         .as_str()
         .ok_or("missing registration")?;
+    let run_id = grid["registration_id"]
+        .as_str()
+        .ok_or("missing V3 run ID")?;
     if grid["leader_slot"] != 2
         || grid["term"] != 1
         || grid["quorum_ok"] != true
@@ -768,6 +837,8 @@ pub(crate) async fn rv7_first_read(
         if ready["registration_sha256"] != registration
             || ready["slot"] != slot
             || ready != grid["members"][slot]["s2_listener"]
+            || grid["members"][slot]["pid"] != members.member_pids[slot]
+            || grid["members"][slot]["node_id"] != members.names[slot]
         {
             return Err("V3 R9 identity".into());
         }
@@ -781,11 +852,21 @@ pub(crate) async fn rv7_first_read(
             return Err("V3 requires empty commands and native output".into());
         }
     }
+    let receipts = Receipts::connect(
+        &root.join("private/v2.sock"),
+        run_id,
+        registration,
+        members.member_pids,
+        &members.clients,
+    )
+    .map_err(|error| format!("V2 receipt registration: {error}"))?;
     let output = root.join("i5-native");
     let host = OwnerGet {
         env,
         clients: &members.clients,
-        members,
+        admin_addresses: &members.admin_addresses,
+        names: &members.names,
+        receipts: Some(&receipts),
         http: reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(3))
@@ -814,16 +895,19 @@ pub(crate) async fn rv7_first_read(
         host: &host,
         placement,
     };
-    driver.idle().await;
+    driver.idle_recorded().await?;
     if stop.load(Ordering::Acquire) || root.join("stop").try_exists().map_err(|e| e.to_string())? {
         return Err("V3 stopped after idle".into());
     }
-    driver.observe("native-before").await;
-    let result = host.measure_sizes(registration, &[128]).await;
-    driver.observe("native-after").await;
+    driver.observe_recorded("native-before").await?;
+    let result = host
+        .measure_at_placement(registration, &[128], &driver.placement)
+        .await;
+    let after = driver.observe_recorded("native-after").await;
     result?;
-    if stop.load(Ordering::Acquire) {
+    after?;
+    if stop.load(Ordering::Acquire) || root.join("stop").try_exists().map_err(|e| e.to_string())? {
         return Err("V3 stopped during reads".into());
     }
-    Ok(())
+    receipts.finish(&members.clients)
 }

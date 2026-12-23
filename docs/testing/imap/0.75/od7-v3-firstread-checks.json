@@ -1,0 +1,121 @@
+{
+  "base": "74c55afb761c66878e213d04754ce7b90b42e59a",
+  "scope": "Local offline V2 and FirstRead integration. Synthetic issue stream, inert children, simulated metrics and CPU/network. No live member, load, qualification or latency conclusion.",
+  "release_eligible": false,
+  "live_gets": 0,
+  "live_members": 0,
+  "required_replay_input": "target/od7-pipeline-075/section-189/unpacked/04",
+  "local_evidence": "target/od7-pipeline-075/v2-firstread",
+  "logs_sha256": {
+    "final-01.log": "85364dfca61957b620364ed60beb48a54102c30e07e7f0c12514ebf7a640fbde",
+    "grid-01.log": "6f2948399b508f30de5897f5e6bce157b96d1f2320df3e9c5b3c71d56eed2fa5",
+    "final-isolated-tests.log": "cd635a4ff2310c3bb593669633a28b9a78585bab1e195ef7d004fd4180bf9a80",
+    "final-no-run.log": "c08178078c643839789c5e845060914f6b3f75ff7c10f218fd8d009188596f62",
+    "preparation-02.json": "a8a39ce272347ff9b8b90d507f569a3e4b5da2c810dc97b5a703c56685e14dbf"
+  },
+  "linux_python": {
+    "command": "RV7_INTEGRATION_ARTIFACT=<fresh-local-directory> python3 -B -W error::ResourceWarning -m unittest discover -s scripts/imap/od7-h4-prime -p 'test_rv7*.py' -v",
+    "passed": {
+      "test_rv7_firstread": 16,
+      "test_rv7_observer": 12,
+      "test_rv7_supervisor": 22,
+      "test_rv7_v2_export": 21,
+      "test_rv7_v2_integration": 12
+    },
+    "skipped": 0
+  },
+  "grid": {
+    "command": "python -B -m unittest discover -s scripts/imap/od7-h4-prime/local189 -p test_read_grid.py -v",
+    "passed": 4
+  },
+  "rust": {
+    "build": "cargo +1.94.0 test --locked --offline -p hydracache-server --test hc2_daemon_process --no-run",
+    "variants": [
+      "default",
+      "--features od7-r9,od7-read-trace"
+    ],
+    "passed_by_filter": {
+      "od7_v3_entry::v3_": 3,
+      "od7_grid189::v3_": 2,
+      "v2_receipts": 5
+    },
+    "separate_prepare": "--ignored --exact od7_v3_entry::v3_prepare_real_member_plan",
+    "prepared": {
+      "commands": 3,
+      "spawned_members": 0,
+      "profile": "local unoptimized test; plan only",
+      "plan_hash": "4798ff0ef114da92124c72c1b2f579db24906ee4e86c714b80cd0da46e5583e6",
+      "daemon_sha256": "b5781ef6df013c423923789a251358ffe00327eae78672874304844001fc22b0",
+      "measurer_sha256": "451c8464eca8bcb65b45eecdc746f42db89d87380dc793371a72fb7c495f21f0",
+      "permissions": "0o600"
+    },
+    "legacy_env_rejections": 3
+  },
+  "integration": {
+    "test_bad_idle_before_preload": {
+      "outcome": "q4_departure_unproved",
+      "reason": "measurement supervision failed: clock bridge or publication order",
+      "signals": 0,
+      "alive_before_cleanup": 3
+    },
+    "test_complete_ordered_stream": {
+      "outcome": "forced end of a disposable group",
+      "reason": null,
+      "signals": 3,
+      "alive_before_cleanup": 0,
+      "barriers": 19,
+      "files": 76,
+      "public_bytes": 60191946
+    },
+    "test_copy_failure_after_seal": {
+      "outcome": "q4_departure_unproved",
+      "reason": "FirstRead refused: copy interrupted",
+      "signals": 0,
+      "alive_before_cleanup": 3
+    },
+    "test_foreign_issue_after_disconnect": {
+      "outcome": "q4_departure_unproved",
+      "reason": "V2 failed: Incomplete: slot 0 IMap: direct_total mismatch",
+      "signals": 0,
+      "alive_before_cleanup": 3,
+      "direct_total": [
+        27608,
+        27609
+      ]
+    },
+    "test_loss_of_measurer": {
+      "outcome": "q4_departure_unproved",
+      "reason": "measurement supervision failed: truncated measurement stream",
+      "signals": 0,
+      "alive_before_cleanup": 3
+    }
+  },
+  "corrections": [
+    "Initial stream-01 copy failed on nested paths. stream-02 passed after recursive parent creation.",
+    "Linux socket reset after STOP is accepted by the revocation test only if no extra event follows.",
+    "preparation-01 used historical startup. Only preparation-02 checks native S2 commands."
+  ],
+  "limitations": [
+    "No live Rust-to-owner measurement, native election, R9 exchange, active placement, network emulation or performance validation.",
+    "No release build or stand admission. Loss of the process owner and storage recovery remain outside scope."
+  ],
+  "files_lf_sha256": {
+    "crates/hydracache-server/tests/hc2_daemon_process.rs": "f818f017969de67689ebf4d92407e5e5e5bd341908c0cf4293dbf6418fd9376c",
+    "crates/hydracache-server/tests/support/imap_od7_i5.rs": "8c2f1c0265c5ac90d4a13998389c064a726c24fc97862f043f770990a565e685",
+    "crates/hydracache-server/tests/support/imap_od7_local189.rs": "fa1aad5e01689562b6bb074098a8247df19b452a2e10615b108ec5c9b5ece779",
+    "crates/hydracache-server/tests/support/imap_od7_local194.rs": "20d69667cca0102a2ddaa1f5551382b5da7a2212fbce5d25254ef0bfd5d73adf",
+    "crates/hydracache-server/tests/support/imap_od7_measurement.rs": "3693bdeadedfad587369c6a727e023064122bb67c8f738b3b63850fb1fe0a39d",
+    "crates/hydracache-server/tests/support/imap_od7_rv7_receipts.rs": "c9477bff7f84101e21350fc73e58571ff47c7dc46122bab89c5f136be32988cc",
+    "crates/hydracache-server/tests/support/od7_grid189.rs": "cd620daa92df01e1bcea2fe62ca80218c84447da1d6aa397e23b41a7f9c2cdeb",
+    "crates/hydracache-server/tests/support/od7_v3_entry.rs": "5df24158ec78cd06ae7739b82696b49eb587e5a60ab50ff051eae9d9c6ea6bf3",
+    "scripts/imap/od7-h4-prime/local189/read_grid.py": "19afde6c8f4883c27e6349ca4c701211e52ae7c88aa890ea0e399f7c2c19a84f",
+    "scripts/imap/od7-h4-prime/local189/test_read_grid.py": "542484426810309cfc1d1c43ab7b548269b2533b10e3db85b55a87afca24092d",
+    "scripts/imap/od7-h4-prime/rv7_supervisor.py": "6500d0d374c06c9229b01214721d0c307fe8ff162ebc3a00998bd27b556c9786",
+    "scripts/imap/od7-h4-prime/test_rv7_supervisor.py": "f61d6b1ff1f83f1e762e45eae151fcb70943024bb36ee75e601b3a78571fb0c4",
+    "scripts/imap/od7-h4-prime/rv7_firstread.py": "33d6909b6092c47e65670e00f55ddac9d5893b3a3a988259a40ab327280719c9",
+    "scripts/imap/od7-h4-prime/rv7_v3.py": "71e74c2b6c40b987a77678c6e418f99e6730d4a92c0b6c535c9feccf5080eff1",
+    "scripts/imap/od7-h4-prime/rv7_observer.py": "7f93a28b47c1018d0ce46879c52e3de08af255f34b3483d212ff8bf5ef6228b2",
+    "scripts/imap/od7-h4-prime/test_rv7_firstread.py": "3f99839e3ac8875835fd76e2074d7341e9bcadeb8ed0089bf042acb0e02f535b",
+    "scripts/imap/od7-h4-prime/test_rv7_observer.py": "bdddc005a0259faa8926a6ce4b5f5698d934d1b948317918859d03cdc97723df"
+  }
+}

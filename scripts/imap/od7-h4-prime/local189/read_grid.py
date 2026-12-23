@@ -283,6 +283,7 @@ def _read_grid(root, partial):
     label = None
     last_finish = 0
     interruption = None
+    standalone = None
     for sequence in sorted(issued):
         stage = sequence % len(STAGES)
         final = sequence == max(issued)
@@ -293,7 +294,13 @@ def _read_grid(root, partial):
             break
         command = read(root / "commands" / f"{sequence}.json")
         mark = read(root / f"index-{sequence}.json")
-        need(set(command) == {"stage", "run", "loaded", "start_ns"}, "command schema")
+        if standalone is None:
+            standalone = "registration_sha256" in command
+        fields = {"stage", "run", "loaded", "start_ns"}
+        if standalone:
+            fields.add("registration_sha256")
+            need(command.get("registration_sha256") == registration_sha, "foreign R9 command")
+        need(set(command) == fields, "command schema")
         published = uint(mark["published_ns"], "controller publication")
         start = uint(command["start_ns"], "command clock")
         run = uint(command["run"], "command run")

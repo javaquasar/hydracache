@@ -337,6 +337,7 @@ where
             limit,
             start,
             stop,
+            receipts: None,
         },
         Completion::Rpc,
         None,
@@ -367,6 +368,7 @@ where
             limit,
             start,
             stop: None,
+            receipts: None,
         },
         completion,
         Some(trace),
@@ -377,12 +379,13 @@ where
     .await
 }
 
-struct PhaseCycle {
+struct PhaseCycle<'a> {
     planned: usize,
     mode: Mode,
     limit: usize,
     start: Instant,
     stop: Option<Instant>,
+    receipts: Option<&'a dyn AdmissionReceipts>,
 }
 
 #[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
@@ -394,9 +397,24 @@ pub(super) struct PairObservation<'a> {
     pub stop_reason: &'a mut Option<&'static str>,
 }
 
+pub(super) trait AdmissionReceipts: Sync {
+    #[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
+    fn lost(&self) -> bool;
+    #[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
+    fn stop_before_admission(&self) -> Option<&'static str>;
+    fn issued(&self, id: u64) -> bool;
+    fn terminal(&self, row: &Attempt);
+    fn closed(&self);
+    fn drained(&self, active: usize);
+}
+
 #[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
 impl PairObservation<'_> {
-    fn externally_stopped(&mut self) -> bool {
+    fn externally_stopped(&mut self, receipts: Option<&dyn AdmissionReceipts>) -> bool {
+        if receipts.is_some_and(AdmissionReceipts::lost) {
+            *self.stop_reason = Some("v2_receipt_lost");
+            return true;
+        }
         if self.stop.load(std::sync::atomic::Ordering::Relaxed) {
             *self.stop_reason = Some("external_disk_stop");
             return true;
@@ -441,6 +459,29 @@ where
     F: Fn(Attempt, Instant) -> Fut,
     Fut: Future<Output = Attempt> + Send + 'static,
 {
+    run_pair_with_receipts(
+        planned, mode, limit, completion, pair, trace, operation, stop, None,
+    )
+    .await
+}
+
+#[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_pair_with_receipts<F, Fut>(
+    planned: usize,
+    mode: Mode,
+    limit: usize,
+    completion: Completion,
+    pair: PairObservation<'_>,
+    trace: &mut DispatchTrace,
+    operation: F,
+    stop: Option<Instant>,
+    receipts: Option<&dyn AdmissionReceipts>,
+) -> Phase
+where
+    F: Fn(Attempt, Instant) -> Fut,
+    Fut: Future<Output = Attempt> + Send + 'static,
+{
     run_phase_impl(
         PhaseCycle {
             planned,
@@ -448,6 +489,7 @@ where
             limit,
             start: pair.clock.start,
             stop,
+            receipts,
         },
         completion,
         Some(trace),
@@ -458,7 +500,7 @@ where
 }
 
 async fn run_phase_impl<F, Fut>(
-    cycle: PhaseCycle,
+    cycle: PhaseCycle<'_>,
     completion: Completion,
     mut trace: Option<&mut DispatchTrace>,
     #[cfg(all(target_os = "linux", feature = "od7-read-trace"))] mut pair: Option<
@@ -476,6 +518,7 @@ where
         limit,
         start,
         stop,
+        receipts,
     } = cycle;
     assert!(planned > 0 && limit > 0);
     if let Mode::Paced { rate } = mode {
@@ -495,7 +538,7 @@ where
         #[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
         if pair
             .as_mut()
-            .is_some_and(PairObservation::externally_stopped)
+            .is_some_and(|pair| pair.externally_stopped(receipts))
         {
             break;
         }
@@ -507,6 +550,7 @@ where
                 completion,
                 trace.as_deref_mut(),
                 start,
+                receipts,
             );
             continue;
         }
@@ -518,6 +562,7 @@ where
                 completion,
                 trace.as_deref_mut(),
                 start,
+                receipts,
             );
             continue;
         }
@@ -540,7 +585,7 @@ where
             let result = tokio::select! {
                 biased;
                 Some(result) = tasks.join_next_with_id() => {
-                    record_task(&mut phase, &mut admitted, result, completion, trace.as_deref_mut(), start);
+                    record_task(&mut phase, &mut admitted, result, completion, trace.as_deref_mut(), start, receipts);
                     continue;
                 }
                 ticket = pair.timer.as_mut().unwrap().receive() => ticket,
@@ -561,7 +606,7 @@ where
             tokio::select! {
                 biased;
                 Some(result) = tasks.join_next_with_id() => {
-                    record_task(&mut phase, &mut admitted, result, completion, trace.as_deref_mut(), start);
+                    record_task(&mut phase, &mut admitted, result, completion, trace.as_deref_mut(), start, receipts);
                     continue;
                 }
                 () = tokio::time::sleep_until(scheduled) => trace.as_ref().map(|_| ns(start.elapsed()))
@@ -581,8 +626,15 @@ where
         #[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
         if pair
             .as_mut()
-            .is_some_and(PairObservation::externally_stopped)
+            .is_some_and(|pair| pair.externally_stopped(receipts))
         {
+            break;
+        }
+        #[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
+        if let Some(reason) = receipts.and_then(AdmissionReceipts::stop_before_admission) {
+            if let Some(pair) = pair.as_mut() {
+                *pair.stop_reason = Some(reason);
+            }
             break;
         }
         let released = ns(start.elapsed());
@@ -622,6 +674,13 @@ where
         }
         let permit = ns(start.elapsed());
         row.permit_ns = Some(permit);
+        if receipts.is_some_and(|receipts| !receipts.issued(next)) {
+            #[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
+            if let Some(pair) = pair.as_mut() {
+                *pair.stop_reason = Some("v2_receipt_lost");
+            }
+            break;
+        }
         let task = tasks.spawn(operation(row, start)).id();
         admitted.insert(task, (next, ns(scheduled - start), released, permit));
         phase.peak_active = phase.peak_active.max(tasks.len());
@@ -630,6 +689,9 @@ where
     if let Some(trace) = trace.as_deref_mut() {
         trace.window_end_ns = ns(start.elapsed());
         trace.active_at_window_end = tasks.len();
+    }
+    if let Some(receipts) = receipts {
+        receipts.closed();
     }
     #[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
     if let Some(pair) = pair {
@@ -643,9 +705,13 @@ where
             completion,
             trace.as_deref_mut(),
             start,
+            receipts,
         );
     }
     phase.elapsed_ns = ns(start.elapsed());
+    if let Some(receipts) = receipts {
+        receipts.drained(admitted.len());
+    }
     phase.attempts.sort_unstable_by_key(|row| row.id);
     phase
 }
@@ -657,6 +723,7 @@ fn record_task(
     completion: Completion,
     trace: Option<&mut DispatchTrace>,
     start: Instant,
+    receipts: Option<&dyn AdmissionReceipts>,
 ) {
     let row = match result {
         Ok((task, row)) => {
@@ -679,6 +746,9 @@ fn record_task(
             sequence: trace.sequence(),
             reaped_ns: ns(start.elapsed()),
         });
+    }
+    if let Some(receipts) = receipts {
+        receipts.terminal(&row);
     }
     phase.record(row, completion);
 }
@@ -707,6 +777,7 @@ mod tests {
             Completion::Rpc,
             None,
             Instant::now(),
+            None,
         );
         assert!(admitted.is_empty());
         assert_eq!(phase.first_failure_id, Some(0));

@@ -181,6 +181,24 @@ class SupervisorTests(unittest.TestCase):
             sender.assert_not_called()
         self.assertEqual(self.read_journal()[-1]["event"], "q4")
 
+    def test_loss_during_final_observation_prevents_first_signal(self):
+        owner = self.measured()
+        with patch.object(supervision, "verify", return_value=self.receipt(owner)), \
+                patch.object(signal, "pidfd_send_signal") as sender:
+            result = owner.finish(self.root / "source", self.root / "export", self.witness,
+                                  before_signal=lambda: (self.root / "export/fixture.json").unlink())
+            self.assertEqual(result["outcome"], supervision.Q4)
+            sender.assert_not_called()
+
+    def test_loss_during_counter_guard_prevents_first_signal(self):
+        owner = self.measured()
+        with patch.object(supervision, "verify", return_value=self.receipt(owner)), \
+                patch.object(signal, "pidfd_send_signal") as sender:
+            result = owner.finish(self.root / "source", self.root / "export", self.witness,
+                                  guard=lambda: (self.root / "export/fixture.json").unlink())
+            self.assertEqual(result["outcome"], supervision.Q4)
+            sender.assert_not_called()
+
     def test_reader_digest_cannot_disagree_with_manifest(self):
         owner = self.measured()
         receipt = self.receipt(owner, manifest_sha256="7" * 64)

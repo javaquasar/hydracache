@@ -1,5 +1,6 @@
 //! Local §189 cluster with the registered R11 roster and three R9 participants.
 
+use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
@@ -8,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hydracache_client_hc2::{GrpcMtlsAdapter, GrpcMtlsConfig, GrpcQuickAckPolicy};
+use hydracache_client_hc2::{GrpcMtlsAdapter, GrpcMtlsConfig, GrpcQuickAckPolicy, Hc2Client};
 use hydracache_server::od7_rtt::{Member, Registration};
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
@@ -31,6 +32,7 @@ const MAP_SHA256: &str = "710c5fcdcae0dd9dfc8fe104a14f32e4c37f51e40d3afb4f22d146
 
 pub(super) struct PrivateFiles {
     root: PathBuf,
+    s2_id: Option<String>,
     registration: PathBuf,
     pub(super) token: PathBuf,
     certs: [PathBuf; 3],
@@ -42,9 +44,20 @@ impl PrivateFiles {
         command
             .env("HYDRACACHE_TLS_CERT_PATH", &self.certs[slot])
             .env("HYDRACACHE_TLS_KEY_PATH", &self.keys[slot])
-            .env("HYDRACACHE_OD7_RTT_REGISTRATION", &self.registration)
-            .env("OD7_LOCAL_189_DIR", &self.root)
-            .env("OD7_LOCAL_189_SLOT", slot.to_string());
+            .env("HYDRACACHE_OD7_RTT_REGISTRATION", &self.registration);
+        if let Some(id) = &self.s2_id {
+            // The supervisor supplies HC_OD7_S2_PARENT when it starts the members.
+            command
+                .env("HC_OD7_S2_DIR", self.root.join("private/s2"))
+                .env("HC_OD7_S2_ID", id)
+                .env("HC_OD7_S2_SLOT", slot.to_string())
+                .env("OD7_R9_DIR", &self.root)
+                .env("OD7_R9_SLOT", slot.to_string());
+        } else {
+            command
+                .env("OD7_LOCAL_189_DIR", &self.root)
+                .env("OD7_LOCAL_189_SLOT", slot.to_string());
+        }
     }
 }
 
@@ -52,6 +65,25 @@ impl PrivateFiles {
 struct Roster {
     ports: [u16; 12],
     identities: [String; 3],
+}
+
+impl Roster {
+    fn fixed() -> Self {
+        let identities = std::array::from_fn(|slot| format!("member-127-0-0-1-{}", PORTS[slot]));
+        assert_eq!(
+            (0..3).min_by_key(|&slot| hydracache::fnv1a64_bytes(identities[slot].as_bytes())),
+            Some(LEADER),
+        );
+        Self {
+            ports: PORTS,
+            identities,
+        }
+    }
+
+    fn addresses(&self) -> [SocketAddr; 12] {
+        self.ports
+            .map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+    }
 }
 
 fn private_write(path: &Path, contents: impl AsRef<[u8]>) {
@@ -94,6 +126,76 @@ pub(crate) async fn start_h6(root: &Path, pki: &TestPki, trace_root: &Path) -> M
 
 async fn start_grid(root: &Path, pki: &TestPki, trace_root: Option<PathBuf>) -> MemberCluster {
     let root = root.canonicalize().expect("existing §189 run directory");
+    let storage = fresh_storage(&root);
+    let roster = Roster::fixed();
+    let addresses = roster.addresses();
+    let mut reservations: Vec<_> = addresses
+        .iter()
+        .map(|&address| TcpListener::bind(address).expect("reserve the fixed R11 roster"))
+        .collect();
+    let binary = Path::new(env!("CARGO_BIN_EXE_hydracache-server"));
+    let (spec, registration, cluster_ca) =
+        prepare_grid(&root, storage, pki, &roster, binary, trace_root, None);
+    let unused_ports = reservations.drain(3..6).collect();
+    let mut connections = spec.ax42_read_trace.as_ref().map(|_| {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(root.join("connect-194.jsonl"))
+            .expect("fresh H6 connection receipt")
+    });
+    drop(reservations);
+    let daemons: Vec<_> = (0..3).map(|slot| spec.spawn(slot)).collect();
+    let adapters = adapters(&addresses, &cluster_ca, &pki.client_cert, &pki.client_key);
+    let mut clients = Vec::new();
+    let mut generations = Vec::new();
+    let registration_sha256 = registration_digest(&registration);
+    for (slot, adapter) in adapters.iter().enumerate() {
+        let generation = 75001 + slot as u64;
+        if let Some(output) = &mut connections {
+            let (client, accepted) = connect_observed(
+                output,
+                adapter,
+                slot,
+                daemons[slot].0.id(),
+                &registration_sha256,
+                generation,
+            )
+            .await;
+            clients.push(client);
+            generations.push(accepted);
+        } else {
+            clients.push(crate::connect_w10i_generation(adapter, "w10i", generation).await);
+        }
+    }
+    let http = ready_http(&addresses).await;
+    let pids = std::array::from_fn(|slot| daemons[slot].0.id());
+    let diagnostic = std::env::var("OD7_LOCAL_SCOPE").as_deref() == Ok("role191");
+    let captured = observe(
+        &root,
+        &http,
+        &registration,
+        &roster,
+        GridConnections {
+            adapters: &adapters,
+            pids,
+            generations: &generations,
+        },
+        diagnostic,
+    )
+    .await;
+    publish_grid(&root, &captured);
+    MemberCluster {
+        spec,
+        daemons,
+        adapters,
+        clients,
+        _unused_fixed_ports: unused_ports,
+    }
+}
+
+fn fresh_storage(root: &Path) -> PathBuf {
     let private = root.join("private");
     DirBuilder::new()
         .mode(0o700)
@@ -101,20 +203,20 @@ async fn start_grid(root: &Path, pki: &TestPki, trace_root: Option<PathBuf>) -> 
         .expect("fresh §189 private directory");
     let storage = private.join("cluster");
     fs::create_dir(&storage).expect("fresh §189 cluster storage");
-    let roster = Roster {
-        ports: PORTS,
-        identities: std::array::from_fn(|slot| format!("member-127-0-0-1-{}", PORTS[slot])),
-    };
-    assert_eq!(
-        (0..3).min_by_key(|&slot| hydracache::fnv1a64_bytes(roster.identities[slot].as_bytes())),
-        Some(LEADER),
-    );
-    let addresses = PORTS.map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
-    let mut reservations: Vec<_> = addresses
-        .iter()
-        .map(|&address| TcpListener::bind(address).expect("reserve the fixed R11 roster"))
-        .collect();
-    let binary = Path::new(env!("CARGO_BIN_EXE_hydracache-server"));
+    storage
+}
+
+fn prepare_grid(
+    root: &Path,
+    storage: PathBuf,
+    pki: &TestPki,
+    roster: &Roster,
+    binary: &Path,
+    trace_root: Option<PathBuf>,
+    s2_id: Option<String>,
+) -> (MemberClusterSpec, Registration, String) {
+    let private = root.join("private");
+    let addresses = roster.addresses();
     let build_sha256 = hash_file(binary);
     let mut ca_params = CertificateParams::default();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -123,7 +225,8 @@ async fn start_grid(root: &Path, pki: &TestPki, trace_root: Option<PathBuf>) -> 
     let ca = private.join("ca.pem");
     private_write(&ca, format!("{cluster_ca}\n{}", pki.ca));
     let files = PrivateFiles {
-        root: root.clone(),
+        root: root.to_owned(),
+        s2_id,
         registration: private.join("r9-registration.json"),
         token: private.join("cluster-token"),
         certs: std::array::from_fn(|slot| private.join(format!("member-{slot}.pem"))),
@@ -156,7 +259,10 @@ async fn start_grid(root: &Path, pki: &TestPki, trace_root: Option<PathBuf>) -> 
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let now_ms = u64::try_from(now.as_millis()).unwrap();
     let registration = Registration {
-        id: format!("local-189-{}-{}", std::process::id(), now.as_nanos()),
+        id: files
+            .s2_id
+            .clone()
+            .unwrap_or_else(|| format!("local-189-{}-{}", std::process::id(), now.as_nanos())),
         not_before_unix_ms: now_ms,
         expires_unix_ms: now_ms + 15 * 60 * 1000,
         build_sha256,
@@ -197,60 +303,32 @@ async fn start_grid(root: &Path, pki: &TestPki, trace_root: Option<PathBuf>) -> 
         lane_matrix: false,
         grid189: Some(files),
     };
-    let unused_ports = reservations.drain(3..6).collect();
-    let mut connections = spec.ax42_read_trace.as_ref().map(|_| {
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(root.join("connect-194.jsonl"))
-            .expect("fresh H6 connection receipt")
-    });
-    drop(reservations);
-    let daemons: Vec<_> = (0..3).map(|slot| spec.spawn(slot)).collect();
-    let adapters: Vec<_> = addresses[9..]
+    (spec, registration, cluster_ca)
+}
+
+fn adapters(addresses: &[SocketAddr; 12], ca: &str, cert: &str, key: &str) -> Vec<GrpcMtlsAdapter> {
+    addresses[9..]
         .iter()
         .map(|address| {
             let config = GrpcMtlsConfig::new(
                 format!("https://{address}"),
                 "localhost",
-                cluster_ca.as_bytes(),
-                pki.client_cert.as_bytes(),
-                pki.client_key.as_bytes(),
+                ca.as_bytes(),
+                cert.as_bytes(),
+                key.as_bytes(),
             )
             .unwrap();
             GrpcMtlsAdapter::new(config)
                 .with_quickack_policy(GrpcQuickAckPolicy::ValueAndWindowUpdate)
         })
-        .collect();
-    let mut clients = Vec::new();
-    let mut generations = Vec::new();
-    let registration_sha256 = crate::sha256_hex(&serde_json::to_vec(&registration).unwrap());
-    for (slot, adapter) in adapters.iter().enumerate() {
-        let generation = 75001 + slot as u64;
-        if let Some(output) = &mut connections {
-            let (client, accepted) = connect_observed(
-                output,
-                adapter,
-                slot,
-                daemons[slot].0.id(),
-                &registration_sha256,
-                generation,
-            )
-            .await;
-            clients.push(client);
-            generations.push(accepted);
-        } else {
-            clients.push(crate::connect_w10i_generation(adapter, "w10i", generation).await);
-        }
-    }
-    let cluster = MemberCluster {
-        spec,
-        daemons,
-        adapters,
-        clients,
-        _unused_fixed_ports: unused_ports,
-    };
+        .collect()
+}
+
+fn registration_digest(registration: &Registration) -> String {
+    crate::sha256_hex(&serde_json::to_vec(registration).unwrap())
+}
+
+async fn ready_http(addresses: &[SocketAddr; 12]) -> reqwest::Client {
     let http = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(2))
@@ -259,15 +337,417 @@ async fn start_grid(root: &Path, pki: &TestPki, trace_root: Option<PathBuf>) -> 
     for &address in &addresses[6..9] {
         crate::wait_imap_readiness(&http, address, "ready").await;
     }
-    let captured = observe(&root, &http, &cluster, &registration, &roster, &generations).await;
-    let staging = private.join("grid.incoming");
+    http
+}
+
+fn publish_grid(root: &Path, captured: &Value) {
+    let staging = root.join("private/grid.incoming");
     let mut output = File::create_new(&staging).expect("fresh §189 grid observation");
-    serde_json::to_writer_pretty(&mut output, &captured).expect("write §189 grid observation");
+    serde_json::to_writer_pretty(&mut output, captured).expect("write §189 grid observation");
     output.write_all(b"\n").unwrap();
     drop(output);
     fs::hard_link(&staging, root.join("grid.json")).expect("publish §189 grid observation");
     fs::remove_file(staging).expect("remove §189 grid observation staging file");
-    cluster
+}
+
+#[derive(Serialize)]
+struct MemberCommand {
+    argv: Vec<String>,
+    env: BTreeMap<String, String>,
+    env_remove: Vec<String>,
+    log: PathBuf,
+}
+
+impl MemberCommand {
+    fn prepare(spec: &MemberClusterSpec, slot: usize, binary: &Path) -> Self {
+        let command = spec.member_command(slot, true, binary, "bootstrap");
+        let argv = std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(|part| part.to_str().expect("UTF-8 member command").to_owned())
+            .collect();
+        let mut env = BTreeMap::new();
+        let mut env_remove = Vec::new();
+        for (key, value) in command.get_envs() {
+            let key = key
+                .to_str()
+                .expect("UTF-8 member environment name")
+                .to_owned();
+            if let Some(value) = value {
+                env.insert(
+                    key,
+                    value
+                        .to_str()
+                        .expect("UTF-8 member environment value")
+                        .to_owned(),
+                );
+            } else {
+                env_remove.push(key);
+            }
+        }
+        Self {
+            argv,
+            env,
+            env_remove,
+            log: spec.root.join(format!("member-{slot}.log")),
+        }
+    }
+}
+
+pub(super) fn prepare_external(root: &Path, binary: &Path, measurer: &Path) {
+    let storage = fresh_storage(root);
+    for name in ["commands", "results", "i5-native", "private/s2"] {
+        DirBuilder::new()
+            .mode(0o700)
+            .create(root.join(name))
+            .expect("fresh V3 directory");
+    }
+    let pki = crate::pki();
+    let roster = Roster::fixed();
+    let mut group = [0; 16];
+    File::open("/dev/urandom")
+        .and_then(|mut source| source.read_exact(&mut group))
+        .expect("random V3 startup identity");
+    let s2_id = crate::hex_digest(&group);
+    let (spec, registration, cluster_ca) = prepare_grid(
+        root,
+        storage,
+        &pki,
+        &roster,
+        binary,
+        None,
+        Some(s2_id.clone()),
+    );
+    let private = root.join("private");
+    private_write(&private.join("cluster-ca.pem"), cluster_ca);
+    private_write(&private.join("client.pem"), pki.client_cert);
+    private_write(&private.join("client.key"), pki.client_key);
+    let member_commands: [_; 3] =
+        std::array::from_fn(|slot| MemberCommand::prepare(&spec, slot, binary));
+    let plan = json!({
+        "schema_version": 1,
+        "run_id": registration.id,
+        "s2_id": s2_id,
+        "registration_sha256": registration_digest(&registration),
+        "member_binary_sha256": crate::hex_digest(&registration.build_sha256),
+        "measurement_binary": measurer,
+        "measurement_binary_sha256": crate::hex_digest(&hash_file(measurer)),
+        "member_commands": member_commands,
+    });
+    let staging = private.join("member-plan.incoming");
+    private_write(&staging, serde_json::to_vec_pretty(&plan).unwrap());
+    fs::hard_link(&staging, private.join("member-plan.json"))
+        .expect("publish fresh V3 member plan");
+    fs::remove_file(staging).expect("remove V3 member plan staging file");
+}
+
+#[test]
+fn v3_external_plan_prepares_three_commands_without_running_the_binary() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let binary = temp.path().join("not-an-executable");
+    fs::write(&binary, b"V3 plan test").unwrap();
+    let root = temp.path().join("run");
+    fs::create_dir(&root).unwrap();
+    prepare_external(&root, &binary, &binary);
+    let plan_path = root.join("private/member-plan.json");
+    let plan = read_receipt(&plan_path).unwrap();
+    assert_eq!(
+        fs::metadata(plan_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(plan["schema_version"], 1);
+    assert_eq!(
+        plan["member_binary_sha256"],
+        crate::hex_digest(&hash_file(&binary))
+    );
+    let commands = plan["member_commands"].as_array().unwrap();
+    assert_eq!(commands.len(), 3);
+    let registration: Registration =
+        serde_json::from_reader(File::open(root.join("private/r9-registration.json")).unwrap())
+            .unwrap();
+    let digest = plan["registration_sha256"].as_str().unwrap();
+    let roster = Roster::fixed();
+    validate_external_registration(&registration, digest, &roster).unwrap();
+    assert!(validate_external_registration(&registration, &"0".repeat(64), &roster).is_err());
+    for (slot, command) in commands.iter().enumerate() {
+        let env = command["env"].as_object().unwrap();
+        assert_eq!(command["argv"], json!([binary]));
+        assert_eq!(command["env_remove"], json!([]));
+        assert_eq!(env["HYDRACACHE_NODE_ID"], roster.identities[slot]);
+        assert_eq!(env["HYDRACACHE_CLUSTER_START"], "bootstrap");
+        assert_eq!(env["HC_OD7_S2_ID"], plan["s2_id"]);
+        assert_eq!(env["HC_OD7_S2_SLOT"], slot.to_string());
+        assert_eq!(env["HC_OD7_S2_DIR"], json!(root.join("private/s2")));
+        assert_eq!(env["OD7_R9_SLOT"], slot.to_string());
+        assert_eq!(env["OD7_R9_DIR"], json!(root));
+        assert!(!env.contains_key("OD7_LOCAL_189_SLOT"));
+        assert!(!env.contains_key("HC_OD7_S2_PARENT"));
+        assert!(!env.contains_key("HYDRACACHE_OD7_READ_TRACE"));
+        assert!(!Path::new(command["log"].as_str().unwrap()).exists());
+    }
+    assert!(!root.join("listeners").exists());
+    assert!(!root.join("private/s2/roster.json").exists());
+    assert!(!root.join("grid.json").exists());
+}
+
+/// A client-side view of a group whose processes remain under independent supervision.
+pub(crate) struct ExternalMembers {
+    pub(crate) clients: Vec<Hc2Client>,
+    pub(crate) admin_addresses: [SocketAddr; 3],
+    pub(crate) names: Vec<String>,
+    pub(crate) member_pids: [u32; 3],
+}
+
+fn validate_external_registration(
+    registration: &Registration,
+    digest: &str,
+    roster: &Roster,
+) -> io::Result<()> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let addresses = roster.addresses();
+    if registration_digest(registration) != digest
+        || now < u128::from(registration.not_before_unix_ms)
+        || now >= u128::from(registration.expires_unix_ms)
+        || !registration
+            .members
+            .iter()
+            .enumerate()
+            .all(|(slot, member)| {
+                member.node_id == roster.identities[slot]
+                    && member.address == addresses[slot]
+                    && member.generation == 1
+                    && member.tls_name == "localhost"
+            })
+    {
+        return Err(invalid(
+            "V3 registration does not match the admitted R11 roster",
+        ));
+    }
+    Ok(())
+}
+
+fn member_identity(slot: usize, pid: u32, digest: &str) -> Value {
+    json!({"pid": pid, "slot": slot, "registration_sha256": digest})
+}
+
+fn read_receipt(path: &Path) -> io::Result<Value> {
+    Ok(serde_json::from_reader(File::open(path)?)?)
+}
+
+fn process_parent(stat: &str) -> Option<u32> {
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+fn verify_native_s2_marks(control: &Path, slot: usize, expected: &Value) -> io::Result<()> {
+    for label in ["ready", "release-tick", "release-campaign"] {
+        let path = control.join(format!("{label}-{slot}.json"));
+        if label == "release-campaign" && slot != LEADER {
+            if path.try_exists()? {
+                return Err(invalid("V3 S2 recorded an unexpected campaign slot"));
+            }
+        } else if read_receipt(&path)? != *expected {
+            return Err(invalid(
+                "V3 native S2 startup mark does not match the live member",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn v3_native_s2_marks_require_the_matching_campaign_release() {
+    let files = tempfile::tempdir().unwrap();
+    let id = "1".repeat(32);
+    let digest = "2".repeat(64);
+    let mark = |slot| {
+        json!({
+            "id": id, "parent": 10, "slot": slot, "pid": 11 + slot, "start": 14,
+            "registration_sha256": digest,
+        })
+    };
+    for slot in 0..3 {
+        for label in ["ready", "release-tick"] {
+            private_write(
+                &files.path().join(format!("{label}-{slot}.json")),
+                serde_json::to_vec(&mark(slot)).unwrap(),
+            );
+        }
+    }
+    assert!(verify_native_s2_marks(files.path(), 0, &mark(0)).is_ok());
+    assert!(verify_native_s2_marks(files.path(), LEADER, &mark(LEADER)).is_err());
+    let campaign = files.path().join("release-campaign-2.json");
+    private_write(&campaign, serde_json::to_vec(&mark(1)).unwrap());
+    assert!(verify_native_s2_marks(files.path(), LEADER, &mark(LEADER)).is_err());
+    fs::write(campaign, serde_json::to_vec(&mark(LEADER)).unwrap()).unwrap();
+    assert!(verify_native_s2_marks(files.path(), LEADER, &mark(LEADER)).is_ok());
+    private_write(
+        &files.path().join("release-campaign-0.json"),
+        serde_json::to_vec(&mark(0)).unwrap(),
+    );
+    assert!(verify_native_s2_marks(files.path(), 0, &mark(0)).is_err());
+}
+
+fn verify_native_s2(root: &Path, pids: [u32; 3], id: &str, digest: &str) -> io::Result<()> {
+    let control = root.join("private/s2");
+    if control.join("stop").try_exists()?
+        || !id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || id.len() != 32
+    {
+        return Err(invalid("V3 requires an admitted native S2 startup"));
+    }
+    let me = fs::read_to_string("/proc/self/stat")?;
+    let parent = process_parent(&me)
+        .filter(|parent| *parent > 1)
+        .ok_or_else(|| invalid("missing V3 supervisor parent"))?;
+    let roster = read_receipt(&control.join("roster.json"))?;
+    let mut members = Vec::new();
+    for (slot, pid) in pids.into_iter().enumerate() {
+        let process = PathBuf::from(format!("/proc/{pid}"));
+        let stat = fs::read_to_string(process.join("stat"))?;
+        let start = task_start(&stat)
+            .filter(|ticks| *ticks > 0)
+            .ok_or_else(|| invalid("missing V3 participant start ticks"))?;
+        if process_parent(&stat) != Some(parent) {
+            return Err(invalid("V3 participant has a different supervisor parent"));
+        }
+        members.push(json!({"slot": slot, "pid": pid, "start": start}));
+        let expected = json!({
+            "id": id, "parent": parent, "slot": slot, "pid": pid, "start": start,
+            "registration_sha256": digest,
+        });
+        verify_native_s2_marks(&control, slot, &expected)?;
+        let grid = read_receipt(&control.join(format!("grid-{slot}.json")))?;
+        let tid = grid["tid"]
+            .as_u64()
+            .filter(|tid| *tid > 0 && *tid <= u64::from(u32::MAX))
+            .ok_or_else(|| invalid("missing native S2 reactor TID"))?;
+        if grid != json!({"slot": slot, "pid": pid, "tid": tid})
+            || fs::read_to_string(process.join(format!("task/{tid}/comm")))?.trim()
+                != "hydracache-grid"
+        {
+            return Err(invalid(
+                "native S2 reactor does not belong to the registered participant",
+            ));
+        }
+    }
+    if roster != json!({"id": id, "parent": parent, "members": members}) {
+        return Err(invalid("V3 native S2 roster differs from the live members"));
+    }
+
+    // The historical reader's listener receipt is a projection of the native S2 marks.
+    let output = root.join("listeners");
+    DirBuilder::new().mode(0o700).create(&output)?;
+    for (slot, pid) in pids.into_iter().enumerate() {
+        private_write(
+            &output.join(format!("ready-{slot}.json")),
+            serde_json::to_vec(&member_identity(slot, pid, digest)).unwrap(),
+        );
+    }
+    Ok(())
+}
+
+async fn wait_for_external_members(
+    root: &Path,
+    addresses: &[SocketAddr; 12],
+    pids: [u32; 3],
+    digest: &str,
+    build_sha256: [u8; 32],
+) -> io::Result<()> {
+    for pid in pids {
+        let executable = PathBuf::from(format!("/proc/{pid}/exe"));
+        if hash_file(&executable) != build_sha256 {
+            return Err(invalid("V3 member executable differs from registration"));
+        }
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    for (slot, pid) in pids.into_iter().enumerate() {
+        let expected = member_identity(slot, pid, digest);
+        loop {
+            let path = root.join("results").join(format!("ready-{slot}.json"));
+            let ready = match read_receipt(&path) {
+                Ok(seen) if seen == expected => true,
+                Ok(_) => return Err(invalid("V3 readiness receipt identity differs")),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                Err(error) => return Err(error),
+            };
+            let live = sockets(pid)?;
+            if ready
+                && [addresses[slot], addresses[6 + slot], addresses[9 + slot]]
+                    .iter()
+                    .all(|address| {
+                        live.iter()
+                            .any(|socket| socket.local == *address && socket.state == "0A")
+                    })
+            {
+                break;
+            }
+            if root.join("stop").try_exists()? || tokio::time::Instant::now() >= deadline {
+                return Err(invalid("stopped or missing V3 registered listeners"));
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn join_external(
+    root: &Path,
+    pids: [u32; 3],
+    digest: &str,
+) -> io::Result<ExternalMembers> {
+    let roster = Roster::fixed();
+    let addresses = roster.addresses();
+    let private = root.join("private");
+    let registration: Registration =
+        serde_json::from_reader(File::open(private.join("r9-registration.json"))?)?;
+    validate_external_registration(&registration, digest, &roster)?;
+    wait_for_external_members(root, &addresses, pids, digest, registration.build_sha256).await?;
+    verify_native_s2(root, pids, &registration.id, digest)?;
+    let http = ready_http(&addresses).await;
+    let adapters = adapters(
+        &addresses,
+        &fs::read_to_string(private.join("cluster-ca.pem"))?,
+        &fs::read_to_string(private.join("client.pem"))?,
+        &fs::read_to_string(private.join("client.key"))?,
+    );
+    let generations = [75001, 75002, 75003];
+    let mut clients = Vec::new();
+    for (adapter, generation) in adapters.iter().zip(generations) {
+        clients.push(
+            crate::connect_w10i_once(adapter, "w10i", generation)
+                .await
+                .map_err(io::Error::other)?,
+        );
+    }
+    let captured = observe(
+        root,
+        &http,
+        &registration,
+        &roster,
+        GridConnections {
+            adapters: &adapters,
+            pids,
+            generations: &generations,
+        },
+        false,
+    )
+    .await;
+    publish_grid(root, &captured);
+    Ok(ExternalMembers {
+        clients,
+        admin_addresses: std::array::from_fn(|slot| addresses[6 + slot]),
+        names: roster.identities.to_vec(),
+        member_pids: pids,
+    })
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -390,18 +870,28 @@ fn owner_slot(pages: &[MemberPage], part: usize, list: impl Fn(&MemberPage) -> &
     slot
 }
 
+struct GridConnections<'a> {
+    adapters: &'a [GrpcMtlsAdapter],
+    pids: [u32; 3],
+    generations: &'a [u64],
+}
+
 async fn observe(
     root: &Path,
     http: &reqwest::Client,
-    cluster: &MemberCluster,
     registration: &Registration,
     roster: &Roster,
-    generations: &[u64],
+    connections: GridConnections<'_>,
+    diagnostic: bool,
 ) -> Value {
-    let addresses = cluster.spec.addresses;
+    let addresses = roster.addresses();
+    let GridConnections {
+        adapters,
+        pids,
+        generations,
+    } = connections;
     let view = authority(http, addresses[6]).await;
     assert_eq!(view.source, "live");
-    let diagnostic = std::env::var("OD7_LOCAL_SCOPE").as_deref() == Ok("role191");
     let expected = if diagnostic {
         match std::env::var("OD7_LOCAL_191_LEADER").as_deref() {
             Ok("0") => 0,
@@ -456,9 +946,9 @@ async fn observe(
             "r11_projection_sha256":map_sha256,"release_eligible":false});
         private_write(&root.join("role.json"), serde_json::to_vec(&role).unwrap());
     }
-    let registration_sha256 = crate::sha256_hex(&serde_json::to_vec(registration).unwrap());
+    let registration_sha256 = registration_digest(registration);
     let members: Vec<_> = registration.members.iter().enumerate().map(|(slot, member)| {
-        let pid = cluster.daemons[slot].0.id();
+        let pid = pids[slot];
         let receipt = root.join("listeners").join(format!("ready-{slot}.json"));
         let listener: Value = serde_json::from_reader(File::open(receipt).unwrap()).unwrap();
         assert_eq!(listener, json!({"pid": pid, "slot": slot, "registration_sha256": registration_sha256}));
@@ -469,7 +959,7 @@ async fn observe(
         }
         let hc2_connections = server_sockets.iter().filter(|socket| socket.local == addresses[9 + slot] && socket.state == "01").count();
         assert!(hc2_connections > 0, "§189 HC/2 listener has no live connection");
-        assert_eq!(cluster.adapters[slot].quickack_policy(), GrpcQuickAckPolicy::ValueAndWindowUpdate);
+        assert_eq!(adapters[slot].quickack_policy(), GrpcQuickAckPolicy::ValueAndWindowUpdate);
         let mut member = json!({
             "slot": slot, "node_id": member.node_id, "generation": member.generation, "pid": pid,
             "cluster_addr": member.address, "admin_addr": addresses[6 + slot], "hc2_addr": addresses[9 + slot],
