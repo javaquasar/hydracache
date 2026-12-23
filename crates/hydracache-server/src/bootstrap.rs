@@ -389,6 +389,11 @@ impl ServerRuntime {
     /// Validate config and construct a runtime.
     pub fn new(config: ServerConfig) -> Result<Self, ServerConfigError> {
         config.validate()?;
+        if crate::grid_host::s2_requested() && config.role != ServerRole::Member {
+            return Err(ServerConfigError::GridHostStart(
+                "OD7 S2 requires a networked member".to_owned(),
+            ));
+        }
         let (cache, cluster_status, grid_control, distributed_hc2_service) = match config.role {
             ServerRole::Member => {
                 let member = crate::grid_host::build_member(&config)?;

@@ -102,6 +102,11 @@ pub(crate) struct MemberServices {
 /// Build the grid-mode cache used by a member-role daemon.
 pub(crate) fn build_member(config: &ServerConfig) -> Result<MemberServices, ServerConfigError> {
     if use_inprocess_grid() {
+        if s2_requested() {
+            return Err(ServerConfigError::GridHostStart(
+                "OD7 S2 requires a networked member".to_owned(),
+            ));
+        }
         if config.distributed_hc2.is_some() {
             return Err(ServerConfigError::InvalidDistributedHc2(
                 "requires the networked grid",
@@ -110,6 +115,12 @@ pub(crate) fn build_member(config: &ServerConfig) -> Result<MemberServices, Serv
         return build_inprocess_member(config);
     }
     build_networked_member(config)
+}
+
+pub(crate) fn s2_requested() -> bool {
+    ["HC_OD7_S2_DIR", "HC_OD7_S2_ID", "HC_OD7_S2_SLOT", "HC_OD7_S2_PARENT"]
+        .into_iter()
+        .any(|key| env::var_os(key).is_some())
 }
 
 fn build_inprocess_member(config: &ServerConfig) -> Result<MemberServices, ServerConfigError> {
@@ -174,6 +185,39 @@ fn start_networked_member_stack_without_current(
 }
 
 async fn networked_member_stack(config: &ServerConfig) -> CacheResult<NetworkedMemberStack> {
+    #[cfg(not(all(feature = "od7-r9", target_os = "linux")))]
+    if s2_requested() {
+        return Err(CacheError::Backend(
+            "OD7 S2 requires the od7-r9 server feature on Linux".to_owned(),
+        ));
+    }
+    #[cfg(not(feature = "od7-r9"))]
+    if env::var_os("HYDRACACHE_OD7_RTT_REGISTRATION").is_some() {
+        return Err(CacheError::Backend(
+            "R9 registration requires the od7-r9 server feature".to_owned(),
+        ));
+    }
+    #[cfg(not(all(feature = "od7-r9", target_os = "linux")))]
+    if env::var_os("OD7_R9_DIR").is_some() || env::var_os("OD7_R9_SLOT").is_some() {
+        return Err(CacheError::Backend(
+            "the R9 probe worker requires the od7-r9 server feature on Linux".to_owned(),
+        ));
+    }
+    #[cfg(not(all(feature = "od7-r9", feature = "od7-read-trace", target_os = "linux")))]
+    if [
+        "OD7_LOCAL_189_DIR",
+        "OD7_LOCAL_189_SLOT",
+        "OD7_LOCAL_190_TRACE",
+        "OD7_LOCAL_190_HOLD",
+    ]
+    .into_iter()
+    .any(|key| env::var_os(key).is_some())
+    {
+        return Err(CacheError::Backend(
+            "the local OD7 worker and observer require both od7-r9 and od7-read-trace on Linux"
+                .to_owned(),
+        ));
+    }
     let test_snapshot_handler_delay = test_snapshot_handler_delay_from_env(config)?;
     let storage_dir = config.storage_dir.as_ref().ok_or_else(|| {
         CacheError::Backend("member role requires storage_dir before grid host startup".to_owned())
@@ -195,6 +239,28 @@ async fn networked_member_stack(config: &ServerConfig) -> CacheResult<NetworkedM
         ))
     })?;
     let start_mode = resolved_start_mode(config);
+    #[cfg(all(feature = "od7-r9", feature = "od7-read-trace", target_os = "linux"))]
+    let local_189 = Local189Startup::from_env(config, &topology, start_mode, raft_node_id)?;
+    #[cfg(all(feature = "od7-r9", target_os = "linux"))]
+    let mut s2 = crate::od7_s2::Gate::from_env()?;
+    #[cfg(all(feature = "od7-r9", target_os = "linux"))]
+    if let Some(gate) = &s2 {
+        if start_mode != ResolvedClusterStartMode::Bootstrap
+            || topology.voters.len() != 3
+            || !config.cluster_addr.ip().is_loopback()
+            || config.cluster_advertise_endpoint() != config.cluster_addr.to_string()
+            || topology.peers.values().any(|peer| {
+                !peer.endpoint.parse::<SocketAddr>().is_ok_and(|address| address.ip().is_loopback())
+            })
+        {
+            return Err(crate::od7_s2::refuse("S2 requires three loopback bootstrap voters"));
+        }
+        #[cfg(feature = "od7-read-trace")]
+        if local_189.is_some() {
+            return Err(crate::od7_s2::refuse("S2 cannot be combined with the historical startup barrier"));
+        }
+        gate.check_campaign_slot(raft_node_id == topology.bootstrap_raft_node_id)?;
+    }
 
     let raft_config = match start_mode {
         ResolvedClusterStartMode::Bootstrap => RaftMetadataRuntimeConfig::multi_voter(
@@ -277,7 +343,20 @@ async fn networked_member_stack(config: &ServerConfig) -> CacheResult<NetworkedM
         drive_diagnostics.clone(),
         shutdown.subscribe(),
     );
+    #[cfg(all(feature = "od7-r9", target_os = "linux"))]
+    let (release_tick, wait_tick) = {
+        let gated = s2.is_some();
+        #[cfg(feature = "od7-read-trace")]
+        let gated = gated || local_189.is_some();
+        gated.then(tokio::sync::oneshot::channel).unzip()
+    };
+    #[cfg(all(feature = "od7-r9", target_os = "linux"))]
+    let (report_grid, wait_grid) = s2.as_ref().map(|_| tokio::sync::oneshot::channel()).unzip();
     spawn_grid_drive(
+        #[cfg(all(feature = "od7-r9", target_os = "linux"))]
+        wait_tick,
+        #[cfg(all(feature = "od7-r9", target_os = "linux"))]
+        s2.clone().zip(report_grid),
         GridDriveHandles {
             raft: raft.clone(),
             message_sink: message_sink.clone(),
@@ -298,6 +377,10 @@ async fn networked_member_stack(config: &ServerConfig) -> CacheResult<NetworkedM
         shutdown.subscribe(),
     );
     spawn_admission_drive(bridge.clone(), shutdown.subscribe());
+    #[cfg(all(feature = "od7-r9", target_os = "linux"))]
+    let s2_deadline = s2.as_ref().map(|_| crate::od7_s2::deadline());
+    #[cfg(all(feature = "od7-r9", target_os = "linux"))]
+    let (first_pending, wait_pending) = s2.as_ref().map(|_| tokio::sync::oneshot::channel()).unzip();
     spawn_cluster_transport(
         config,
         node_id.clone(),
@@ -311,15 +394,56 @@ async fn networked_member_stack(config: &ServerConfig) -> CacheResult<NetworkedM
             value_replica: value_replica.clone(),
             owner_service: owner_service.clone(),
             draining: draining.clone(),
+            test_snapshot_handler_delay,
+            #[cfg(all(feature = "od7-r9", target_os = "linux"))]
+            first_pending,
         },
         route_auth.clone(),
-        test_snapshot_handler_delay,
         shutdown.subscribe(),
+        #[cfg(all(feature = "od7-r9", feature = "od7-read-trace", target_os = "linux"))]
+        local_189.as_ref(),
     )
     .await?;
+    #[cfg(all(feature = "od7-r9", target_os = "linux"))]
+    let s2_roster = match (s2.as_mut(), wait_pending, s2_deadline) {
+        (Some(gate), Some(pending), Some(deadline)) => Some(gate.before_tick(pending, deadline).await?),
+        _ => None,
+    };
+    #[cfg(all(feature = "od7-r9", target_os = "linux"))]
+    if let (Some(wait), Some(deadline)) = (wait_grid, s2_deadline) {
+        tokio::time::timeout_at(deadline, wait)
+            .await
+            .map_err(|_| crate::od7_s2::refuse("timed out waiting for the grid thread"))?
+            .map_err(|_| crate::od7_s2::refuse("grid thread ended before startup release"))??;
+    }
+    #[cfg(all(feature = "od7-r9", target_os = "linux"))]
+    if let Some(release) = release_tick {
+        release
+            .send(())
+            .map_err(|_| CacheError::Backend("OD7 grid drive ended before startup release".to_owned()))?;
+    }
     match start_mode {
         ResolvedClusterStartMode::Bootstrap if use_network_sink => {
-            if raft_node_id == topology.bootstrap_raft_node_id {
+            let campaign = raft_node_id == topology.bootstrap_raft_node_id;
+            #[cfg(all(feature = "od7-r9", feature = "od7-read-trace", target_os = "linux"))]
+            let campaign = match local_189.as_ref() {
+                // Only after the registered three-member loopback listener barrier.
+                Some(local) if std::env::var("OD7_LOCAL_SCOPE").as_deref() == Ok("role191") => {
+                    match std::env::var("OD7_LOCAL_191_LEADER").as_deref() {
+                        Ok("0") => local.slot == 0,
+                        Ok("2") => local.slot == 2,
+                        _ => return Err(Local189Startup::error("expected local leader 0 or 2")),
+                    }
+                }
+                _ => campaign,
+            };
+            if campaign {
+                #[cfg(all(feature = "od7-r9", target_os = "linux"))]
+                if let (Some(gate), Some(roster), Some(deadline)) =
+                    (s2.as_ref(), s2_roster.as_ref(), s2_deadline)
+                {
+                    gate.before_campaign(roster, deadline).await?;
+                }
                 let _ = send_raft_messages_with_diagnostics(
                     &message_sink,
                     raft.campaign()?,
@@ -328,6 +452,10 @@ async fn networked_member_stack(config: &ServerConfig) -> CacheResult<NetworkedM
                 .await;
             }
             wait_for_raft_leader(&raft).await?;
+            #[cfg(all(feature = "od7-r9", target_os = "linux"))]
+            if s2.is_some() && raft.leader_id() != Some(topology.bootstrap_raft_node_id) {
+                return Err(crate::od7_s2::refuse("the observed leader differs from S2 slot 2"));
+            }
         }
         ResolvedClusterStartMode::Join => {
             wait_for_join_complete(&raft, raft_node_id, config.join_timeout()).await?;
@@ -496,6 +624,9 @@ fn start_inprocess_member_cache(
 }
 
 struct ClusterTransportHandles {
+    test_snapshot_handler_delay: Option<Duration>,
+    #[cfg(all(feature = "od7-r9", target_os = "linux"))]
+    first_pending: Option<tokio::sync::oneshot::Sender<Option<String>>>,
     raft: Arc<NetworkedRaftRuntime>,
     message_sink: Arc<dyn RaftMessageSink>,
     read_transport: ReadTransportSender,
@@ -566,15 +697,152 @@ impl LocalManagementSnapshotProvider for RaftLocalManagementSnapshotProvider {
     }
 }
 
+#[cfg(all(feature = "od7-r9", feature = "od7-read-trace", target_os = "linux"))]
+struct Local189Startup {
+    root: PathBuf,
+    slot: u8,
+}
+
+#[cfg(all(feature = "od7-r9", feature = "od7-read-trace", target_os = "linux"))]
+impl Local189Startup {
+    const WAIT: Duration = Duration::from_secs(4);
+
+    fn from_env(
+        config: &ServerConfig,
+        topology: &RaftTopology,
+        mode: ResolvedClusterStartMode,
+        raft_node_id: u64,
+    ) -> CacheResult<Option<Self>> {
+        let Some(root) = env::var_os("OD7_LOCAL_189_DIR") else {
+            return Ok(None);
+        };
+        let slot = match env::var("OD7_LOCAL_189_SLOT").as_deref() {
+            Ok("0") => 0,
+            Ok("1") => 1,
+            Ok("2") => 2,
+            _ => return Err(Self::error("OD7_LOCAL_189_SLOT must be 0, 1 or 2")),
+        };
+        if !config.cluster_addr.ip().is_loopback()
+            || env::var_os("HYDRACACHE_OD7_RTT_REGISTRATION").is_none()
+        {
+            return Err(Self::error(
+                "a loopback cluster listener and R9 registration are required",
+            ));
+        }
+        if mode != ResolvedClusterStartMode::Bootstrap
+            || topology.voters.len() != 3
+            || (raft_node_id == topology.bootstrap_raft_node_id) != (slot == 2)
+        {
+            return Err(Self::error(
+                "three bootstrap voters with explicit campaign in slot 2 are required",
+            ));
+        }
+        Ok(Some(Self {
+            root: fs::canonicalize(root).map_err(Self::error)?,
+            slot,
+        }))
+    }
+
+    async fn wait_for_roster(
+        &self,
+        endpoint: &crate::od7_rtt::RttEndpoint,
+        listen: axum_server::Handle<SocketAddr>,
+        mut server: tokio::task::JoinHandle<std::io::Result<()>>,
+        address: SocketAddr,
+    ) -> CacheResult<()> {
+        use std::io::Write;
+
+        #[derive(Deserialize, Serialize)]
+        struct Ready {
+            slot: u8,
+            pid: u32,
+            registration_sha256: String,
+        }
+
+        if endpoint.slot() != self.slot
+            || endpoint
+                .registration()
+                .members
+                .iter()
+                .any(|m| !m.address.ip().is_loopback())
+        {
+            return Err(Self::error("registered slot or loopback roster differs"));
+        }
+        let wait = async {
+            if listen.listening().await != Some(address) {
+                return Err(Self::error("local R9 listener did not report its registered address"));
+            }
+            let directory = self.root.join("listeners");
+            fs::create_dir_all(&directory).map_err(Self::error)?;
+            let mark_path = |slot| directory.join(format!("ready-{slot}.json"));
+            let registration_sha256 = endpoint.registration_sha256();
+            let mut receipt = tempfile::NamedTempFile::new_in(&directory).map_err(Self::error)?;
+            serde_json::to_writer(
+                &mut receipt,
+                &Ready {
+                    slot: self.slot,
+                    pid: std::process::id(),
+                    registration_sha256: registration_sha256.to_owned(),
+                },
+            )
+            .map_err(Self::error)?;
+            receipt.flush().map_err(Self::error)?;
+            receipt
+                .persist_noclobber(mark_path(self.slot))
+                .map_err(Self::error)?;
+
+            loop {
+                if self.root.join("stop").try_exists().map_err(Self::error)? {
+                    return Err(Self::error(
+                        "controller stopped before all R9 listeners became ready",
+                    ));
+                }
+                let mut pids = BTreeSet::new();
+                for slot in 0..3 {
+                    let bytes = match fs::read(mark_path(slot)) {
+                        Ok(bytes) => bytes,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                        Err(error) => return Err(Self::error(error)),
+                    };
+                    let ready: Ready = serde_json::from_slice(&bytes).map_err(Self::error)?;
+                    if ready.slot != slot
+                        || ready.registration_sha256 != registration_sha256
+                        || ready.pid == 0
+                        || !pids.insert(ready.pid)
+                    {
+                        return Err(Self::error("R9 listener receipt differs from the roster"));
+                    }
+                }
+                if pids.len() == 3 {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            result = tokio::time::timeout(Self::WAIT, wait) => {
+                result.map_err(|_| Self::error("timed out waiting for all R9 listeners"))?
+            }
+            _ = &mut server => Err(Self::error("local R9 listener exited during startup")),
+        }
+    }
+
+    fn error(error: impl fmt::Display) -> CacheError {
+        CacheError::Backend(format!("OD7 §189 startup refused: {error}"))
+    }
+}
+
 async fn spawn_cluster_transport(
     config: &ServerConfig,
     node_id: ClusterNodeId,
     generation: ClusterGeneration,
     handles: ClusterTransportHandles,
     auth: ClusterRouteAuth,
-    test_snapshot_handler_delay: Option<Duration>,
     mut shutdown: watch::Receiver<bool>,
+    #[cfg(all(feature = "od7-r9", feature = "od7-read-trace", target_os = "linux"))] local_189: Option<&Local189Startup>,
 ) -> CacheResult<()> {
+    #[cfg(all(feature = "od7-r9", target_os = "linux"))]
+    let first_pending = handles.first_pending;
     TlsStartupPolicy::new(config.cluster_addr, config.tls.enabled)
         .acknowledge_insecure(config.tls.acknowledge_insecure)
         .validate()
@@ -608,12 +876,39 @@ async fn spawn_cluster_transport(
             value_replica: handles.value_replica,
             owner_service: handles.owner_service,
             draining: handles.draining,
-            test_snapshot_handler_delay,
+            test_snapshot_handler_delay: handles.test_snapshot_handler_delay,
         }),
         auth.clone(),
     )
     .routes()
     .merge(ManagementSnapshotRpcService::new(snapshot_provider, auth).routes());
+    #[cfg(feature = "od7-r9")]
+    if let Some((endpoint, registration_path)) = crate::od7_rtt::RttEndpoint::from_grid(
+        node_id.as_str(),
+        generation.value(),
+        config.cluster_addr,
+        &config.tls,
+    )
+    .map_err(|error| CacheError::Backend(error.to_string()))?
+    {
+        let listen = axum_server::Handle::new();
+        let _server = endpoint
+            .clone()
+            .serve_with_handle(
+                listener, routes, shutdown.clone(), listen.clone(),
+                #[cfg(target_os = "linux")]
+                first_pending,
+            )
+            .map_err(|error| CacheError::Backend(format!("failed to start R9 TLS cluster listener: {error}")))?;
+        #[cfg(all(feature = "od7-read-trace", target_os = "linux"))]
+        if let Some(gate) = local_189 {
+            gate.wait_for_roster(&endpoint, listen, _server, config.cluster_addr)
+                .await?;
+        }
+        endpoint.publish_grid(config.cluster_addr);
+        endpoint.watch_grid_registration(registration_path, shutdown);
+        return Ok(());
+    }
     // Keep small, latency-sensitive Raft responses from waiting on TCP coalescing.
     let acceptor = axum_server::accept::NoDelayAcceptor::new();
     if config.tls.enabled {
@@ -649,10 +944,10 @@ async fn spawn_cluster_transport(
                 wait_for_shutdown(&mut shutdown).await;
                 shutdown_handle.graceful_shutdown(None);
             });
-            let _ = server
-                .handle(handle)
-                .serve(routes.into_make_service())
-                .await;
+            let serving = server.handle(handle).serve(routes.into_make_service());
+            #[cfg(all(feature = "od7-r9", target_os = "linux"))]
+            let serving = crate::od7_s2::serve(serving, first_pending.map(|sender| (sender, None)));
+            let _ = serving.await;
         });
     } else {
         let server = axum_server::from_tcp(listener)
@@ -667,10 +962,10 @@ async fn spawn_cluster_transport(
                 wait_for_shutdown(&mut shutdown).await;
                 shutdown_handle.graceful_shutdown(None);
             });
-            let _ = server
-                .handle(handle)
-                .serve(routes.into_make_service())
-                .await;
+            let serving = server.handle(handle).serve(routes.into_make_service());
+            #[cfg(all(feature = "od7-r9", target_os = "linux"))]
+            let serving = crate::od7_s2::serve(serving, first_pending.map(|sender| (sender, None)));
+            let _ = serving.await;
         });
     }
     Ok(())
@@ -790,11 +1085,29 @@ struct GridDriveHandles {
 mod ax42_grid_thread;
 
 fn spawn_grid_drive(
+    #[cfg(all(feature = "od7-r9", target_os = "linux"))]
+    wait_tick: Option<tokio::sync::oneshot::Receiver<()>>,
+    #[cfg(all(feature = "od7-r9", target_os = "linux"))]
+    report_grid: Option<(crate::od7_s2::Gate, tokio::sync::oneshot::Sender<CacheResult<()>>)>,
     handles: GridDriveHandles,
     discovery: Arc<ChitchatDiscovery>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
+        #[cfg(all(feature = "od7-r9", target_os = "linux"))]
+        if let Some((gate, report)) = report_grid {
+            let result = gate.publish_grid();
+            let failed = result.is_err();
+            if report.send(result).is_err() || failed {
+                return;
+            }
+        }
+        #[cfg(all(feature = "od7-r9", target_os = "linux"))]
+        if let Some(wait_tick) = wait_tick {
+            if wait_tick.await.is_err() {
+                return;
+            }
+        }
         #[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
         let mut ax42_thread_witness = ax42_grid_thread::pending();
         let mut interval = tokio::time::interval(GRID_DRIVE_INTERVAL);

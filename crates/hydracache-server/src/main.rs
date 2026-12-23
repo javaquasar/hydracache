@@ -12,6 +12,9 @@ use hydracache_server::{
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
+#[cfg(all(feature = "od7-r9", target_os = "linux"))]
+mod od7_worker189;
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let mut arguments = std::env::args_os().skip(1);
@@ -34,6 +37,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         };
     }
     let config = ServerConfig::from_env()?;
+    #[cfg(all(feature = "od7-r9", target_os = "linux"))]
+    let r9_worker = od7_worker189::WorkerConfig::from_env(&config)?;
     let admin_enabled = config.admin_api.enabled;
     let admin_addr = config.admin_api.listen_addr;
     let client_enabled = config.client_api.enabled;
@@ -70,6 +75,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         None
     };
 
+    #[cfg(all(feature = "od7-r9", target_os = "linux"))]
+    let cluster_addr = config.cluster_addr;
     let runtime = ServerRuntime::new(config)?.start();
     let mut admin_surface = AdminHttpSurface::new(runtime);
     let shared_runtime = admin_surface.runtime();
@@ -81,6 +88,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let (failure_tx, mut failure_rx) = mpsc::unbounded_channel::<String>();
     let mut listener_tasks = Vec::new();
     let mut hc2_observer = None;
+
+    #[cfg(all(feature = "od7-r9", target_os = "linux"))]
+    if let Some(worker_config) = r9_worker {
+        let worker = od7_worker189::Worker::new(worker_config, cluster_addr)?;
+        listener_tasks.push(tokio::spawn(worker.run(shutdown_rx.clone())));
+    }
 
     if let Some(state) = dispatch_state.as_ref().map(Arc::clone) {
         let mut shutdown = shutdown_rx.clone();

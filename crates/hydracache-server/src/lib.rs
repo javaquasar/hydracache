@@ -52,6 +52,14 @@ mod management_http;
 pub mod management_operations;
 pub mod management_security;
 pub mod management_topology;
+#[cfg(feature = "od7-r9")]
+#[doc(hidden)]
+pub mod od7_r9_window;
+#[cfg(feature = "od7-r9")]
+#[doc(hidden)]
+pub mod od7_rtt;
+#[cfg(all(feature = "od7-r9", target_os = "linux"))]
+mod od7_s2;
 pub mod redis_tcp;
 pub mod services;
 pub mod upgrade;
