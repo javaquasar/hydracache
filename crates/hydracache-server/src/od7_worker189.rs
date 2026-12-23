@@ -227,16 +227,15 @@ impl Worker {
         })
     }
 
-    pub(super) async fn run(self, mut shutdown: watch::Receiver<bool>) {
-        if let Err(error) = self.run_stages(&mut shutdown).await {
-            eprintln!("OD7 §189 worker {} failed: {error}", self.identity.slot);
-            if let Err(error) = publish_local_stop(&self.stop_file) {
-                eprintln!(
-                    "OD7 §189 worker {} failed to signal stop: {error}",
-                    self.identity.slot
-                );
-            }
+    pub(super) async fn run(self, mut shutdown: watch::Receiver<bool>) -> io::Result<()> {
+        let Err(error) = self.run_stages(&mut shutdown).await else {
+            return Ok(());
+        };
+        let mut detail = format!("worker slot {} failed: {error}", self.identity.slot);
+        if let Err(stop_error) = publish_local_stop(&self.stop_file) {
+            detail.push_str(&format!("; failed to signal stop: {stop_error}"));
         }
+        Err(io::Error::new(error.kind(), detail))
     }
 
     async fn run_stages(&self, shutdown: &mut watch::Receiver<bool>) -> io::Result<()> {
@@ -326,9 +325,14 @@ impl Worker {
                 }
             };
             let finish_ns = monotonic_ns();
-            let failed = series.stopped.is_some();
+            let stopped = series.stopped.is_some();
+            let failed = stage_failure(
+                &series,
+                observed.get().is_some(),
+                publication_result.get().is_some(),
+            );
             let notified = publication_result.into_inner().unwrap_or_else(|| {
-                if failed {
+                if stopped {
                     publish_local_stop(&self.stop_file)
                 } else {
                     Ok(false)
@@ -370,12 +374,31 @@ impl Worker {
             }
             stop_check?;
             notified?;
-            if failed {
+            if let Some(reason) = failed {
+                return Err(io::Error::other(format!(
+                    "stage {sequence} failed: {reason}"
+                )));
+            }
+            if stopped {
                 return Ok(());
             }
         }
         Ok(())
     }
+}
+
+fn stage_failure(
+    series: &Series,
+    stop_observed: bool,
+    local_detection: bool,
+) -> Option<&'static str> {
+    // The local callback can publish the marker while earlier probes are
+    // draining. Reading our own marker later must not mask that failure.
+    let external_stop = stop_observed && !local_detection;
+    series
+        .stopped
+        .filter(|&reason| reason != "disabled" || !external_stop)
+        .or_else(|| series.samples.iter().find_map(|probe| probe.issue))
 }
 
 fn check_command_scope(command: &Command, standalone: bool, registration: &str) -> io::Result<()> {
@@ -410,7 +433,10 @@ async fn wait_for_stop(path: &Path, shutdown: &mut watch::Receiver<bool>) -> io:
             return Ok(());
         }
         tokio::select! {
-            _ = shutdown.wait_for(|requested| *requested) => return publish_local_stop(path).map(drop),
+            stopped = shutdown.wait_for(|requested| *requested) => {
+                stopped.map_err(|error| io::Error::new(io::ErrorKind::BrokenPipe, error))?;
+                return publish_local_stop(path).map(drop);
+            }
             () = sleep(POLL) => {}
         }
     }
@@ -439,6 +465,7 @@ fn invalid(message: &'static str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hydracache_server::od7_r9_window::Probe;
     use std::net::{Ipv4Addr, SocketAddrV4};
 
     fn config(ip: Ipv4Addr, role: ServerRole) -> ServerConfig {
@@ -454,6 +481,51 @@ mod tests {
             directory: Some(root.as_os_str().to_owned()),
             slot: Some(slot.into()),
         }
+    }
+
+    #[test]
+    fn stage_failure_distinguishes_external_stop_and_probe_errors() {
+        let mut series = Series {
+            stage: Stage::Warmup,
+            run: 1,
+            loaded: false,
+            samples: Vec::new(),
+            stopped: None,
+        };
+        assert_eq!(stage_failure(&series, false, false), None);
+        series.stopped = Some("disabled");
+        assert_eq!(stage_failure(&series, true, false), None);
+        assert_eq!(stage_failure(&series, false, true), Some("disabled"));
+        assert_eq!(stage_failure(&series, true, true), Some("disabled"));
+
+        series.samples.push(Probe {
+            id: 0,
+            from: 0,
+            to: 1,
+            planned_ns: 0,
+            sent_ns: 1,
+            received_ns: 2,
+            request: Vec::new(),
+            response: Vec::new(),
+            issue: Some("wrong_reply"),
+        });
+        assert_eq!(stage_failure(&series, true, false), Some("wrong_reply"));
+        series.stopped = Some("timeout");
+        assert_eq!(stage_failure(&series, true, true), Some("timeout"));
+        series.stopped = Some("disabled");
+        series.samples[0].issue = None;
+        assert_eq!(stage_failure(&series, true, true), Some("disabled"));
+    }
+
+    #[tokio::test]
+    async fn losing_the_stop_channel_is_a_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join("stop");
+        let (sender, mut shutdown) = watch::channel(false);
+        drop(sender);
+        let error = wait_for_stop(&marker, &mut shutdown).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(!marker.exists());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use std::error::Error;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, TryLockError};
+use std::time::Duration;
 
 use hydracache_client_transport_axum::{
     AxumClientSurface, CLIENT_SURFACE_EXPIRY_SWEEP_INTERVAL_MS,
@@ -10,8 +11,10 @@ use hydracache_server::{
     B74RollbackCheck, Hc2ListenerTls, ServerConfig, ServerRuntime,
 };
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
+use tokio::time::Instant;
 
+mod daemon_shutdown;
 #[cfg(all(feature = "od7-r9", target_os = "linux"))]
 mod od7_worker189;
 
@@ -85,183 +88,162 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .expect("server runtime mutex")
         .client_dispatch_state();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let (failure_tx, mut failure_rx) = mpsc::unbounded_channel::<String>();
-    let mut listener_tasks = Vec::new();
+    let mut tasks = daemon_shutdown::DaemonTasks::default();
     let mut hc2_observer = None;
 
-    #[cfg(all(feature = "od7-r9", target_os = "linux"))]
-    if let Some(worker_config) = r9_worker {
-        let worker = od7_worker189::Worker::new(worker_config, cluster_addr)?;
-        listener_tasks.push(tokio::spawn(worker.run(shutdown_rx.clone())));
-    }
+    let stop = async {
+        // Complete fallible preparation before any task begins serving.
+        #[cfg(all(feature = "od7-r9", target_os = "linux"))]
+        let worker = r9_worker
+            .map(|config| od7_worker189::Worker::new(config, cluster_addr))
+            .transpose()?;
+        let (redis_server, redis_tls, health) = {
+            let runtime = shared_runtime.lock().expect("server runtime mutex");
+            let redis_server = runtime.redis_resp_server()?;
+            let redis_tls = if redis_server.is_some() && redis_listener.is_some() {
+                runtime.redis_tls_acceptor()?
+            } else {
+                None
+            };
+            #[cfg(target_os = "linux")]
+            runtime.publish_w11_effective_config()?;
+            (redis_server, redis_tls, runtime.health())
+        };
 
-    if let Some(state) = dispatch_state.as_ref().map(Arc::clone) {
-        let mut shutdown = shutdown_rx.clone();
-        listener_tasks.push(tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_millis(
-                CLIENT_SURFACE_EXPIRY_SWEEP_INTERVAL_MS,
-            ));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    _ = interval.tick() => {
-                        state.reap_expired_entries_for_maintenance();
-                    }
-                    changed = shutdown.changed() => {
-                        if changed.is_err() || *shutdown.borrow() {
-                            break;
+        #[cfg(all(feature = "od7-r9", target_os = "linux"))]
+        if let Some(worker) = worker {
+            let shutdown = shutdown_rx.clone();
+            tasks.spawn("R9 worker", async move {
+                worker.run(shutdown).await.map_err(|error| error.to_string())
+            });
+        }
+        if let Some(state) = dispatch_state.as_ref().map(Arc::clone) {
+            let shutdown = wait_for_shutdown(shutdown_rx.clone());
+            tasks.spawn("client expiry sweep", async move {
+                let mut interval = tokio::time::interval(Duration::from_millis(
+                    CLIENT_SURFACE_EXPIRY_SWEEP_INTERVAL_MS,
+                ));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                tokio::pin!(shutdown);
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = &mut shutdown => return Ok(()),
+                        _ = interval.tick() => {
+                            state.reap_expired_entries_for_maintenance();
                         }
                     }
                 }
-            }
-        }));
-    }
-
-    if let Some(listener) = client_listener {
-        let state = dispatch_state
-            .as_ref()
-            .map(Arc::clone)
-            .expect("client API has shared dispatch state");
-        let routes = AxumClientSurface::from_state(state).routes();
-        let mut shutdown = shutdown_rx.clone();
-        let failure = failure_tx.clone();
-        listener_tasks.push(tokio::spawn(async move {
-            let result = axum::serve(listener, routes)
-                .with_graceful_shutdown(async move {
-                    while shutdown.changed().await.is_ok() {
-                        if *shutdown.borrow() {
-                            break;
-                        }
-                    }
-                })
-                .await;
-            if let Err(error) = result {
-                let _ = failure.send(format!("HC/1 client listener failed: {error}"));
-            }
-        }));
-    }
-
-    if let Some(listener) = hc2_listener {
-        let service = shared_runtime
-            .lock()
-            .expect("server runtime mutex")
-            .hc2_client_service()
-            .expect("enabled HC/2 has an attached dispatcher");
-        hc2_observer = Some(service.clone());
-        admin_surface = admin_surface.with_hc2_metrics(service.clone());
-        let shutdown = shutdown_rx.clone();
-        let failure = failure_tx.clone();
-        let tls = hc2_tls.expect("enabled HC/2 has eagerly validated TLS");
-        listener_tasks.push(tokio::spawn(async move {
-            if let Err(error) = serve_hc2_listener(listener, service, tls, shutdown).await {
-                let _ = failure.send(error.to_string());
-            }
-        }));
-    }
-
-    let redis_server = {
-        shared_runtime
-            .lock()
-            .expect("server runtime mutex")
-            .redis_resp_server()?
-    };
-    if let (Some(redis_server), Some(listener)) = (redis_server, redis_listener) {
-        let redis_tls = {
-            let runtime = shared_runtime.lock().expect("server runtime mutex");
-            runtime.redis_tls_acceptor()?
-        };
-        let runtime = Arc::clone(&shared_runtime);
-        let redis_shutdown_rx = shutdown_rx.clone();
-        let failure = failure_tx.clone();
-        listener_tasks.push(tokio::spawn(async move {
-            if let Err(error) = serve_redis_listener(
-                listener,
-                Arc::new(redis_server),
-                runtime,
-                redis_tls,
-                redis_shutdown_rx,
-            )
-            .await
-            {
-                let _ = failure.send(error.to_string());
-            }
-        }));
-    }
-    let health = {
-        let runtime = shared_runtime.lock().expect("server runtime mutex");
-        #[cfg(target_os = "linux")]
-        runtime.publish_w11_effective_config()?;
-        runtime.health()
-    };
-    println!("{}", serde_json_like_health(health.status));
-    let admin = async move {
-        if let Some(listener) = admin_listener {
-            axum::serve(listener, admin_surface.routes()).await?;
-        } else {
-            std::future::pending::<Result<(), std::io::Error>>().await?;
+            });
         }
-        Ok::<(), std::io::Error>(())
-    };
-    let drain_runtime = Arc::clone(&shared_runtime);
-    let drain_requested = async move {
-        loop {
-            if drain_runtime
+        if let Some(listener) = client_listener {
+            let state = dispatch_state
+                .as_ref()
+                .map(Arc::clone)
+                .expect("client API has shared dispatch state");
+            let routes = AxumClientSurface::from_state(state).routes();
+            let shutdown = shutdown_rx.clone();
+            tasks.spawn("HC/1 client listener", async move {
+                axum::serve(listener, routes)
+                    .with_graceful_shutdown(wait_for_shutdown(shutdown))
+                    .await
+                    .map_err(|error| error.to_string())
+            });
+        }
+        if let Some(listener) = hc2_listener {
+            let service = shared_runtime
                 .lock()
                 .expect("server runtime mutex")
-                .shutdown_requested()
-            {
-                break;
+                .hc2_client_service()
+                .expect("enabled HC/2 has an attached dispatcher");
+            hc2_observer = Some(service.clone());
+            admin_surface = admin_surface.with_hc2_metrics(service.clone());
+            let shutdown = shutdown_rx.clone();
+            let tls = hc2_tls.expect("enabled HC/2 has eagerly validated TLS");
+            tasks.spawn("HC/2 listener", async move {
+                serve_hc2_listener(listener, service, tls, shutdown)
+                    .await
+                    .map_err(|error| error.to_string())
+            });
+        }
+        if let (Some(redis_server), Some(listener)) = (redis_server, redis_listener) {
+            let runtime = Arc::clone(&shared_runtime);
+            let shutdown = shutdown_rx.clone();
+            tasks.spawn("Redis listener", async move {
+                serve_redis_listener(listener, Arc::new(redis_server), runtime, redis_tls, shutdown)
+                    .await
+                    .map_err(|error| error.to_string())
+            });
+        }
+        println!("{}", serde_json_like_health(health.status));
+        if let Some(listener) = admin_listener {
+            let routes = admin_surface.routes();
+            tasks.spawn("admin listener", async move {
+                axum::serve(listener, routes)
+                    .with_graceful_shutdown(wait_for_shutdown(shutdown_rx))
+                    .await
+                    .map_err(|error| error.to_string())
+            });
+        }
+
+        let drain_requested = async {
+            loop {
+                match shared_runtime.try_lock() {
+                    Ok(runtime) if runtime.shutdown_requested() => return None,
+                    Err(TryLockError::Poisoned(_)) => return Some("server runtime mutex poisoned".into()),
+                    _ => {}
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    };
-    let stop_error = tokio::select! {
-        result = admin => result.err().map(|error| format!("admin listener failed: {error}")),
-        result = tokio::signal::ctrl_c() => result.err().map(|error| format!("signal listener failed: {error}")),
-        () = drain_requested => None,
-        failure = failure_rx.recv() => failure,
-    };
-    let _ = shutdown_tx.send(true);
-    let listener_drain = async {
-        for task in &mut listener_tasks {
-            let _ = task.await;
-        }
-    };
-    let listener_drain_timed_out = tokio::time::timeout(drain_timeout, listener_drain)
+        };
+        let stop_error = tokio::select! {
+            result = tokio::signal::ctrl_c() => result.err().map(|error| format!("signal listener failed: {error}")),
+            error = drain_requested => error,
+            () = tasks.wait_for_failure() => None,
+        };
+        Ok::<_, Box<dyn Error>>(stop_error)
+    }
+    .await;
+    let stop_error = stop.unwrap_or_else(|error| Some(format!("daemon startup failed: {error}")));
+    tasks
+        .finish(
+            &shutdown_tx,
+            stop_error,
+            drain_timeout,
+            |tasks_stopped, deadline| {
+                if !tasks_stopped {
+                    return Err("daemon task termination could not be established".into());
+                }
+                if hc2_observer.is_some_and(|service| !service.accounting().live_resources_zero()) {
+                    return Err("HC/2 listener retained resources after drain".into());
+                }
+                let mut runtime = shared_runtime.try_lock().map_err(|error| match error {
+                    TryLockError::WouldBlock => "server runtime still in use during finalization",
+                    TryLockError::Poisoned(_) => "server runtime mutex poisoned",
+                })?;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(
+                        "daemon shutdown deadline expired before runtime finalization".into(),
+                    );
+                }
+                if runtime.graceful_shutdown_with_budget(remaining).timed_out {
+                    return Err(if runtime.config().distributed_hc2.is_some() {
+                        "distributed IMap drain could not prove safe departure".into()
+                    } else {
+                        "runtime drain could not finish within the shutdown budget".into()
+                    });
+                }
+                Ok(())
+            },
+        )
         .await
-        .is_err();
-    if listener_drain_timed_out {
-        for task in &listener_tasks {
-            task.abort();
-        }
-        for task in &mut listener_tasks {
-            let _ = task.await;
-        }
-    }
-    let hc2_accounting = hc2_observer.map(|service| service.accounting());
-    let value_drain_failed = {
-        let mut runtime = shared_runtime.lock().expect("server runtime mutex");
-        let distributed = runtime.config().distributed_hc2.is_some();
-        runtime.graceful_shutdown().timed_out && distributed
-    };
-    if value_drain_failed {
-        return Err("distributed IMap drain could not prove safe departure".into());
-    }
-    if listener_drain_timed_out {
-        return Err("client listener drain exceeded configured deadline".into());
-    }
-    if hc2_accounting.is_some_and(|snapshot| {
-        snapshot.active_connections != 0
-            || snapshot.active_subscriptions != 0
-            || snapshot.active_sessions != 0
-            || snapshot.pending_invocations != 0
-    }) {
-        return Err("HC/2 listener retained resources after drain".into());
-    }
-    if let Some(error) = stop_error {
-        return Err(error.into());
-    }
+        .into_result()?;
     Ok(())
+}
+
+async fn wait_for_shutdown(mut shutdown: watch::Receiver<bool>) {
+    let _ = shutdown.wait_for(|requested| *requested).await;
 }
 
 fn serde_json_like_health(status: &str) -> String {

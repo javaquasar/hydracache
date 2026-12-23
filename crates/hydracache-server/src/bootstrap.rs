@@ -112,6 +112,9 @@ pub struct ServerAdminAction {
 pub struct RedisSurfaceRuntime {
     accepting: bool,
     active_connections: u64,
+    // The modeled drain clears active_connections before detached Redis
+    // connection guards necessarily drop. Keep real releases independent.
+    outstanding_guards: u64,
     accepted_connections: u64,
     closed_connections: u64,
     rejected_connections: u64,
@@ -122,6 +125,7 @@ impl RedisSurfaceRuntime {
         Self {
             accepting: false,
             active_connections: 0,
+            outstanding_guards: 0,
             accepted_connections: 0,
             closed_connections: 0,
             rejected_connections: 0,
@@ -142,11 +146,13 @@ impl RedisSurfaceRuntime {
             return false;
         }
         self.active_connections = self.active_connections.saturating_add(1);
+        self.outstanding_guards = self.outstanding_guards.saturating_add(1);
         self.accepted_connections = self.accepted_connections.saturating_add(1);
         true
     }
 
     fn finish_connection(&mut self) {
+        self.outstanding_guards = self.outstanding_guards.saturating_sub(1);
         if self.active_connections > 0 {
             self.closed_connections = self.closed_connections.saturating_add(1);
         }
@@ -377,6 +383,10 @@ impl IMapDrainWork {
                 return leave_only();
             }
             ops.membership_left.store(true, Ordering::Release);
+        }
+        if remaining().is_zero() {
+            record("readiness", false);
+            return leave_only();
         }
         self.cluster.begin_drain();
         let completed = self.cluster.wait_for_drain_ready(remaining());
@@ -861,13 +871,65 @@ impl ServerRuntime {
         let mut outcome = GracefulShutdown::new(drain_timeout.saturating_sub(started.elapsed()))
             .drain(&mut self.services);
         outcome.timed_out |= !control_plane_drained;
+        self.complete_shutdown(outcome);
+        outcome
+    }
+
+    /// Finalize a daemon that has drained its tasks, using the remaining shutdown budget.
+    pub fn graceful_shutdown_with_budget(&mut self, timeout: std::time::Duration) -> DrainOutcome {
+        if self.state == ServerState::Stopped {
+            return self.graceful_shutdown();
+        }
+        let started = Instant::now();
+        let remaining = || timeout.saturating_sub(started.elapsed());
+        let failure = DrainOutcome {
+            started_with: self.services.in_flight(),
+            remaining: self.services.in_flight(),
+            timed_out: true,
+        };
+        // An admin request can disappear while its blocking IMap worker still
+        // owns the drain. Never start a second evacuation or leave in parallel.
+        let redis_busy = self
+            .redis_surface
+            .as_ref()
+            .is_some_and(|s| s.outstanding_guards != 0);
+        if self.imap_drain_running || redis_busy || remaining().is_zero() {
+            return failure;
+        }
+        self.begin_local_drain();
+        if remaining().is_zero() {
+            return failure;
+        }
+        let control_plane_drained = if let Some(work) = self.imap_drain_work(remaining()) {
+            self.last_drain.is_some_and(|result| !result.timed_out) || work.run().0
+        } else {
+            let needs_leave = matches!(self.config.role, ServerRole::Member | ServerRole::Client);
+            let left = !needs_leave
+                || block_on_cluster_leave_bounded(&self.cache, Some(remaining())).is_ok();
+            if !left || remaining().is_zero() {
+                return failure;
+            }
+            self.cluster_status.begin_drain();
+            self.cluster_status.wait_for_drain_ready(remaining())
+        };
+        if !control_plane_drained || remaining().is_zero() {
+            return failure;
+        }
+        let mut outcome = GracefulShutdown::new(remaining()).drain(&mut self.services);
+        outcome.timed_out |= remaining().is_zero();
+        if !outcome.timed_out {
+            self.complete_shutdown(outcome);
+        }
+        outcome
+    }
+
+    fn complete_shutdown(&mut self, outcome: DrainOutcome) {
         self.flushed = true;
         self.storage_open = false;
         self.cluster_ready = false;
         self.services.stop();
         self.state = ServerState::Stopped;
         self.last_drain = Some(outcome);
-        outcome
     }
 
     /// Backward-compatible alias for graceful shutdown.
@@ -1503,4 +1565,126 @@ fn overview_cluster_grid_counters(
         .consistency_level_operations_total
         .saturating_add(right.consistency_level_operations_total);
     left
+}
+
+#[cfg(test)]
+mod shutdown_budget_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[derive(Debug)]
+    enum Readiness {
+        Refused,
+        Late,
+    }
+
+    impl ClusterStatusProvider for Readiness {
+        fn cluster_status(&self, runtime: ClusterStatusRuntime) -> ClusterStatus {
+            ModeledClusterStatus.cluster_status(runtime)
+        }
+
+        fn wait_for_drain_ready(&self, remaining: Duration) -> bool {
+            match self {
+                Self::Refused => false,
+                Self::Late => {
+                    // This seam uses std::time, independent of the paused Tokio clock.
+                    std::thread::sleep(remaining);
+                    true
+                }
+            }
+        }
+    }
+
+    fn local_runtime() -> ServerRuntime {
+        let config = ServerConfig::default();
+        assert_eq!(config.role, ServerRole::Local);
+        let mut runtime = ServerRuntime::new(config).unwrap();
+        runtime.services.begin_request();
+        runtime
+    }
+
+    fn assert_incomplete(runtime: &ServerRuntime, outcome: DrainOutcome) {
+        assert!(outcome.timed_out);
+        assert_eq!((outcome.started_with, outcome.remaining), (1, 1));
+        assert_eq!(runtime.services.in_flight(), 1);
+        assert!(!runtime.flushed());
+        assert_ne!(runtime.health().state, ServerState::Stopped);
+    }
+
+    #[test]
+    fn unfinished_admin_worker_excludes_a_second_drain() {
+        let mut runtime = local_runtime();
+        runtime.imap_drain_running = true;
+        let outcome = runtime.graceful_shutdown_with_budget(Duration::from_secs(1));
+        assert_incomplete(&runtime, outcome);
+        assert!(runtime.imap_drain_running);
+        assert_eq!(runtime.health().state, ServerState::Created);
+    }
+
+    #[test]
+    fn live_redis_connection_is_not_erased_by_modeled_drain() {
+        let mut runtime = local_runtime();
+        let mut redis = RedisSurfaceRuntime::new();
+        redis.start();
+        assert!(redis.begin_connection());
+        runtime.redis_surface = Some(redis);
+        let outcome = runtime.graceful_shutdown_with_budget(Duration::from_secs(1));
+        assert_incomplete(&runtime, outcome);
+        assert_eq!(runtime.redis_active_connections(), 1);
+    }
+
+    #[test]
+    fn admin_drain_cannot_substitute_for_redis_guard_release() {
+        let mut runtime = local_runtime();
+        let mut redis = RedisSurfaceRuntime::new();
+        redis.start();
+        assert!(redis.begin_connection());
+        runtime.redis_surface = Some(redis);
+        assert!(!runtime.request_admin_drain().timed_out);
+        assert_eq!(runtime.redis_active_connections(), 0);
+        let budget = Duration::from_secs(1);
+        assert!(runtime.graceful_shutdown_with_budget(budget).timed_out);
+        assert!(!runtime.flushed());
+        runtime.finish_redis_connection();
+        assert!(!runtime.graceful_shutdown_with_budget(budget).timed_out);
+        assert!(runtime.flushed());
+    }
+
+    #[test]
+    fn zero_budget_cannot_clear_inflight_work() {
+        let mut runtime = local_runtime();
+        let outcome = runtime.graceful_shutdown_with_budget(Duration::ZERO);
+        assert_incomplete(&runtime, outcome);
+    }
+
+    #[test]
+    fn refused_readiness_does_not_publish_a_flush() {
+        let mut runtime =
+            local_runtime().with_cluster_status_provider(Arc::new(Readiness::Refused));
+        let outcome = runtime.graceful_shutdown_with_budget(Duration::from_secs(1));
+        assert_incomplete(&runtime, outcome);
+        assert!(runtime.is_draining());
+    }
+
+    #[test]
+    fn late_readiness_cannot_restart_the_budget() {
+        let mut runtime = local_runtime().with_cluster_status_provider(Arc::new(Readiness::Late));
+        let outcome = runtime.graceful_shutdown_with_budget(Duration::from_millis(5));
+        assert_incomplete(&runtime, outcome);
+    }
+
+    #[test]
+    fn completed_runtime_returns_original_outcome_without_draining_twice() {
+        let mut runtime = local_runtime();
+        let outcome = runtime.graceful_shutdown_with_budget(Duration::from_secs(1));
+        assert_eq!((outcome.started_with, outcome.remaining), (1, 0));
+        assert!(!outcome.timed_out);
+        assert_eq!(runtime.health().state, ServerState::Stopped);
+        assert!(runtime.flushed());
+        assert_eq!(
+            runtime.graceful_shutdown_with_budget(Duration::ZERO),
+            outcome
+        );
+        assert_eq!(runtime.graceful_shutdown(), outcome);
+    }
 }
