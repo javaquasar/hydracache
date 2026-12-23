@@ -1,0 +1,163 @@
+{
+  "base": "480bf5c8559991c7be1ea272157e75a7cc23ea0f",
+  "scope": "Local Linux pidfd simulators with a selected, interrupted section 189 attempt 04 as input. Simulated PID bindings, dashboard indices, owner observations and preload bounds.",
+  "live_group": false,
+  "live_gets": 0,
+  "release_eligible": false,
+  "command": "RV7_INTEGRATION_ARTIFACT=target/od7-pipeline-075/v2/final-02 python3 -B -W error::ResourceWarning -m unittest discover -s scripts/imap/od7-h4-prime -p 'test_rv7*.py' -v",
+  "required_local_input": "target/od7-pipeline-075/section-189/unpacked/04",
+  "local_evidence": "target/od7-pipeline-075/v2/final-02",
+  "test_log_sha256": "0050e4c5ebf3607ee32a29af1d26fee2bbcbfec7b72935d4bcd206921f790baa",
+  "passed": {
+    "test_rv7_supervisor": 20,
+    "test_rv7_v2_export": 21,
+    "test_rv7_v2_integration": 12
+  },
+  "skipped": 0,
+  "integration": {
+    "test_complete_export": {
+      "exit": 0,
+      "signals": 3,
+      "outcome": "forced end of a disposable group",
+      "reason": null,
+      "case_sha256": "fcd9656ea95af2bffea0e13fa91e0d92bfb87752011774da02e1124536a9dbdc",
+      "owner_sha256": "6ee2910f9240a9ff49a3363d9f5437af9b12afaa4251130229ae9b3488bea6d5",
+      "files": 76,
+      "manifest_sha256": "de205f28d3cc678143cb818be55acb98a0fd4693714739e7e647c50dd1140f4a",
+      "issued": 80000,
+      "terminal": 80000,
+      "active": 0,
+      "idle_probes": 10002,
+      "completed_in_drain": {
+        "inflight_1": 1,
+        "saturation-1": 1,
+        "saturation-16": 16,
+        "saturation-2": 2,
+        "saturation-4": 4,
+        "saturation-8": 8,
+        "util_50": 28,
+        "util_80": 3
+      }
+    },
+    "test_export_lost_phase": {
+      "exit": 0,
+      "signals": 0,
+      "outcome": "q4_departure_unproved",
+      "reason": "V2 failed: ValueError: export differs from source",
+      "case_sha256": "1113da2fffb46fe573b7f382baae2056f60b2d461e9b270eaaa242d71f1059c3",
+      "owner_sha256": "0dcdb3165b9eee2fb83b88b819d80aed1b1febb4728799e7a6a6a01a1e29a849"
+    },
+    "test_foreign_issue": {
+      "exit": 0,
+      "signals": 0,
+      "outcome": "q4_departure_unproved",
+      "reason": "V2 failed: ValueError: outstanding, foreign or reserve",
+      "case_sha256": "d84b23c10909c910c84901f52c84bb88466f04013865a4607dcbc6fe5081444f",
+      "owner_sha256": "eb56f36e088c2667568fd53a2424e5a94b7e5b56327dec1527d6d018d759d27e"
+    },
+    "test_foreign_registration": {
+      "exit": 0,
+      "signals": 0,
+      "outcome": "q4_departure_unproved",
+      "reason": "V2 failed: ValueError: wrong owner or session",
+      "case_sha256": "d040e55eac8216d9d9f5bf025ec448712edd5b519557570df9c0d4e09038b435",
+      "owner_sha256": "d845b2b6066a281075424ed7d9b6c0f2b94d52268dbc3d4e6ef1d6e0af11f6c5"
+    },
+    "test_measurement_failed_after_export": {
+      "exit": 73,
+      "signals": 0,
+      "outcome": "q4_departure_unproved",
+      "reason": "measurement exited with status 73",
+      "case_sha256": "d2a97381f4755d4632bf0827b63fab55b71f04f79dffed83f040326a5d1af510",
+      "owner_sha256": "841ca2f7ad42cdf312272a51ea3278d27e7567d27dc4fcbf325bad8cbe313979"
+    },
+    "test_measurement_killed_after_export": {
+      "exit": -9,
+      "signals": 0,
+      "outcome": "q4_departure_unproved",
+      "reason": "measurement exited with status -9",
+      "case_sha256": "babcbde401ebb9d3bd8bb16627584d527bcd1ff31f9680cd64fcb41a0991b48d",
+      "owner_sha256": "b13d1ebf5def734dc7afc26ee24bb5322c74f7933057cc3e5dc2d767c4ee76a4"
+    },
+    "test_mirrored_status": {
+      "exit": 0,
+      "signals": 0,
+      "outcome": "q4_departure_unproved",
+      "reason": "V2 failed: ValueError: duplicated or reversed status",
+      "case_sha256": "fef11267cb00dba43b6fdef506200c851f260ebcbdb15476065bc859eb69063f",
+      "owner_sha256": "5350d104ac30fbd9c973466b66d93ab331ce9c625b773008cd3916f45c74c754"
+    },
+    "test_missing_shared_snapshot": {
+      "exit": 0,
+      "signals": 0,
+      "outcome": "q4_departure_unproved",
+      "reason": "V2 failed: ValueError: source manifest or required files",
+      "case_sha256": "6a240b21d1a73e55ca6b4bfd5bb80473521b9983cd0f2528edda9b3f106326d8",
+      "owner_sha256": "a99de61afd8669c440246665fdc64385adf41efc87bd6f77fce138c7698d12bc"
+    },
+    "test_pending_drain": {
+      "exit": 0,
+      "signals": 0,
+      "outcome": "q4_departure_unproved",
+      "reason": "V2 failed: ValueError: outstanding, foreign or reserve",
+      "case_sha256": "f938a8cafffac4f179587b01d226049464add02a4120d771074515209e6acf82",
+      "owner_sha256": "e1a24e1379311c0d8894da780c527d8423bf4d0341d33fec98d2fa229eede615"
+    },
+    "test_same_size_corruption": {
+      "exit": 0,
+      "signals": 0,
+      "outcome": "q4_departure_unproved",
+      "reason": "V2 failed: ValueError: export differs from source",
+      "case_sha256": "e09db04014f5505d55c6480ddb4c77ea11c6286e4dd2a4b756c2b10db5df2c57",
+      "owner_sha256": "b6d6dfc75744f5fefee178e6a4c5013ffaa593918f0016c3092d8ff4c8ed6120"
+    },
+    "test_semantically_corrupt_copies": {
+      "exit": 0,
+      "signals": 0,
+      "outcome": "q4_departure_unproved",
+      "reason": "V2 failed: Incomplete: incomplete ID coverage: planned=10000, attempts=10000, releases=10000, reaps=9999, stop=None, first_failure_id=None",
+      "case_sha256": "c8ee673b47f17072bdddb22e757ea1d028c5c9cfcb5e42b76f80e30ed5c9dd02",
+      "owner_sha256": "53bdee0386499ebf50d58498bf5797c3b47a1081695362800295517b8b113c51"
+    },
+    "test_shared_file": {
+      "exit": 0,
+      "signals": 0,
+      "outcome": "q4_departure_unproved",
+      "reason": "V2 failed: ValueError: not an independent file",
+      "case_sha256": "b10b239f7c8aad1044b5b2cbdb03ba79260882bdb1af67393dacd5fbdc03bb0c",
+      "owner_sha256": "afd9aedd74d6238fe04a6ce92ab35716f70007eada41f1a16c27022917bc9640"
+    }
+  },
+  "unchanged_inputs_sha256_lf": {
+    "scripts/imap/od7-h4-prime/local188/i5_cells.py": "10394f5e653e2e85173b029fc33f42406e64968b1019077154c5dacc1066bbd0",
+    "scripts/imap/od7-h4-prime/local188/i5_common.py": "a4c186ced837f432abbf8878d5565ce5159aa76180f12dd0b574ef422ef9e7b2",
+    "scripts/imap/od7-h4-prime/local188/i5_native.py": "ec1919d360bc157442d793c2b456dc477a46b3b369c123b406c6ed4bb7bdc677",
+    "scripts/imap/od7-h4-prime/local189/read_grid.py": "c29ff2febe09bd54a4cb2df510bbda2349b0c7d69799d90f4d0cae5f7e83aa5a",
+    "scripts/imap/od7-h4-prime/local189/read_load.py": "395ddd776c6479eab8b648021be95107d89011ede9927c7ce717170970a1e1b5",
+    "scripts/imap/od7-h4-prime/rv7_preflight.py": "6dab885f61903005cb1ec8c61ed1b91cc19aa03bff4cedd251262517e100b406",
+    "scripts/imap/od7-h4-prime/rv7_supervisor.py": "48dc1e173ede040759a69781658978e94f3a7cb2174cc09e92a0f93b16587da4",
+    "scripts/imap/od7-h4-prime/rv7_v2_export.py": "95dd0c7dff0611b0d765b6e819f73207c0d24572c26eccd39fb6565e7ecf6ccf",
+    "scripts/imap/od7-h4-prime/test_rv7_supervisor.py": "78541641631156c2427254e45e90827806de71c31d05d19775e92f0d734913d3",
+    "scripts/imap/od7-h4-prime/test_rv7_v2_export.py": "839685dbec4dc3b0f38c020559bdca7965aca12930818f56c9c6686d63c36344",
+    "scripts/imap/od7-h4-prime/test_rv7_v2_integration.py": "90c0a3271d58eaed94f764d136ecee11355ce7327ed2a2a2a06adc403ec7c517"
+  },
+  "independent_repeat": {
+    "path": "target/od7-pipeline-075/v2/integration/stable-20261223-164533",
+    "passed": 12,
+    "skipped": 0,
+    "unchanged_inputs_sha256_lf": {
+      "scripts/imap/od7-h4-prime/rv7_supervisor.py": "48dc1e173ede040759a69781658978e94f3a7cb2174cc09e92a0f93b16587da4",
+      "scripts/imap/od7-h4-prime/rv7_v2_export.py": "cae714b596e3f7728fd42076c9e0ff1a656260eafd42a4696b38aa4f0a92311f",
+      "scripts/imap/od7-h4-prime/rv7_preflight.py": "6dab885f61903005cb1ec8c61ed1b91cc19aa03bff4cedd251262517e100b406",
+      "scripts/imap/od7-h4-prime/test_rv7_v2_export.py": "6a26ff2553981ad5a23b07f4617d0a9925d90f2d822e0ecd4ba70985ef2896fa",
+      "scripts/imap/od7-h4-prime/test_rv7_v2_integration.py": "90c0a3271d58eaed94f764d136ecee11355ce7327ed2a2a2a06adc403ec7c517",
+      "scripts/imap/od7-h4-prime/local188/i5_common.py": "a4c186ced837f432abbf8878d5565ce5159aa76180f12dd0b574ef422ef9e7b2",
+      "scripts/imap/od7-h4-prime/local188/i5_native.py": "ec1919d360bc157442d793c2b456dc477a46b3b369c123b406c6ed4bb7bdc677",
+      "scripts/imap/od7-h4-prime/local188/i5_cells.py": "10394f5e653e2e85173b029fc33f42406e64968b1019077154c5dacc1066bbd0",
+      "scripts/imap/od7-h4-prime/local189/read_grid.py": "c29ff2febe09bd54a4cb2df510bbda2349b0c7d69799d90f4d0cae5f7e83aa5a",
+      "scripts/imap/od7-h4-prime/local189/read_load.py": "395ddd776c6479eab8b648021be95107d89011ede9927c7ce717170970a1e1b5"
+    },
+    "log_sha256": "efa7c02aad9e249693e0433a70881e62a645fd687e364dde7052f78b4ca0787a",
+    "scope": "Before removal of a single trailing blank line in rv7_v2_export.py and test_rv7_v2_export.py. All integration cases ran again in the final suite."
+  }
+}
