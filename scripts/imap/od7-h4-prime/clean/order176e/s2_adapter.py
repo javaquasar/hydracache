@@ -1,0 +1,144 @@
+"""Compose a separate S2 controller for the pinned order experiment. No remote entry point."""
+import hashlib
+import json
+from pathlib import Path
+import re
+import sys
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+from order176d import matrix as m
+from order176e import export, freeze
+from stand_s2 import adapter as s2
+
+need = m.need
+once = s2.once
+LOCK = "bc846b756ad599477da18b8875729511882b4076582695639b39ed33cbf95f23"
+ISSUED = "imap_od7::h4_ax42::order176e::od7_order176e_s2_issued"
+SUFFIX = dict(calibration="cal", aa="aa", comparison="cross")
+# There is deliberately no authorization for this snapshot. Only the owner can
+# supply a new, independently pinned campaign after a new environment freeze.
+OWNER_PIN = None
+
+
+def raw(value):
+    return (json.dumps(value, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
+
+
+def digest(value):
+    return hashlib.sha256(raw(value)).hexdigest()
+
+
+def pins():
+    paths = [HERE / name for name in ("runtime.py", "freeze.py", "install.py", "adapter.rs", "admission.rs",
+                                       "s2_adapter.py", "stops.py", "reader.py", "export.py")]
+    paths += [HERE.parent / "order176d/matrix.py", HERE.parent / "order176c/witness.py",
+              HERE.parent / "order176d/reader.py", HERE / "preflight.py", m.MATRIX,
+              m.MATRIX.parents[2] / "od7-local-176/tables/order.csv"]
+    return s2.pins() | {p.resolve().relative_to(s2.ctl.ROOT).as_posix(): m.sha(p) for p in paths}
+
+
+def build_identity(build):
+    b = build["binaries"]
+    need(set(b) == {"hc2_daemon_process", "hydracache-server"}, "binary inventory")
+    result = dict(harness_sha256=b["hc2_daemon_process"]["sha256"], daemon_sha256=b["hydracache-server"]["sha256"])
+    need(all(re.fullmatch("[a-f0-9]{64}", v) for v in result.values()), "binary SHA")
+    return result
+
+
+def registration(frozen, source, build):
+    rows = m.catalog(frozen)
+    lock = m.read(source / "source-lock.json")
+    need(m.sha(source / "source-lock.json") == LOCK == build["source_lock_sha256"]
+         and build["archive_sha256"] == m.sha(source / "source.tar.gz") == lock["archive_sha256"]
+         and build["source_files_checked"] == len(lock["files"]) == 1056, "source or build lock")
+    if OWNER_PIN is None:
+        need(build.get("purpose") == "local-preflight" and build.get("execution_authorized") is False,
+             "offline composition requires a non-issuable local build")
+    else:
+        need(build.get("purpose") == "final" and type(build["exit_code"]) is int and build["exit_code"] == 0,
+             "missing final build receipt")
+    reg = dict(schema_version=1, scope=freeze.SCOPE, diagnostic_only=True, qualification=False,
+               source_sha256=m.SOURCE, matrix_sha256=m.MATRIX_SHA,
+               overlay_sha256=lock["diagnostic"]["overlay_sha256"], build=build_identity(build),
+               positions=[{k: p[k] for k in ("position", "binding", "plans")} for p in rows.values()])
+    return rows, reg
+
+
+def reference_pins(p):
+    phases = [blk[r] for blk in p["blocks"] for r in ("warmup", "measurement")]
+    return dict(roster=m.ROSTER, owners=m.OWNERS, order176b=m.digest(p["binding"]),
+                blocks=m.digest([f["block"] for f in phases]),
+                plans=m.digest({f["block"]["name"]: f["contract"] for f in phases}))
+
+
+def spec(p, i, scope, protocol, build_pin):
+    stage = "policy_comparison" if p["phase"] == "comparison" else p["phase"]
+    return dict(slot=i, scope=scope, attempt_id=p["position"], cell="e-linux-off", profile="plain",
+                replicate=p["traversal"], schema_version=2, group=stage+"-linux", kind="owner_get",
+                stage=stage, order=p["block_order"], sensors="off", arm_a=dict(generator="linux", marked=False),
+                arm_b=dict(generator="linux", marked=False), operations_per_block=p["measured"],
+                warmup_operations=p["warmup"], quickack_variant="E", map_sha256=m.MAP, protocol_sha256=protocol,
+                build_receipt_sha256=build_pin, network={"kind": "private_netns"}, control={"pacer_cpu": 4},
+                requires_gates=[])
+
+
+class Adapter:
+    def __init__(self, frozen, source, build, scope):
+        need(re.fullmatch("order176e-[a-z0-9-]+", scope), "new campaign scope required")
+        self.rows, self.registration = registration(frozen, source, build)
+        self.build = build
+        self.scope = scope
+        self.dependencies = pins()
+        self._identity = (digest(self.rows), digest(self.registration), digest(self.build))
+        self.protocol = digest(dict(scope=scope, registration=digest(self.registration),
+                                    build=digest(build), source=LOCK, controller_inputs=self.dependencies,
+                                    authority=OWNER_PIN, qualification=False))
+
+    def compose(self, phase, budget, scratch):
+        """Return generated bytes and the exact registered rows. No session is created."""
+        need(pins() == self.dependencies and self._identity ==
+             (digest(self.rows), digest(self.registration), digest(self.build)), "changed dependency")
+        scope = self.scope + "-" + SUFFIX[phase]
+        parent = s2.original.base.c.parent
+        need(parent.ID.fullmatch(scope) and type(scratch) is int and scratch > 0, "scope or scratch")
+        parent.validate_budget(budget)
+        specs = [spec(p, i, scope, self.protocol, digest(self.build)) for i, p in enumerate(self.rows.values())
+                 if p["phase"] == phase]
+        stage = specs[0]["stage"]
+        profile = dict(profile="plain", phase=stage, scope=scope, attempts=specs, budget=budget, scratch=scratch)
+        prior = s2.bridge.clean_modules()[1]
+        src = prior.Controller(profile).compose().decode("utf8")
+        src = once(src, 'PRIME_SHA = "'+prior.PIN+'"', 'PRIME_SHA = "'+self.protocol+'"')
+        src = once(src, 'spec["stage"] in ("calibration", "observation", "aa")',
+                   'spec["stage"] == '+repr(stage)+' and spec["sensors"] == "off"')
+        src = once(src, 'spec["kind"] == "owner_get" and spec["stage"] != "aa"', 'False')
+        src = once(src, 'spec["quickack_variant"] in set("ABCDE")', 'spec["quickack_variant"] == "E"')
+        src = once(src, 'in REPEAT_ROWS, "unregistered repeat measure")',
+                   'in REPEAT_ROWS and json_bytes({k:v for k,v in spec.items() if k != "reference_sha256"}) '
+                   'in [json_bytes(row) for row in REPEAT_ROWS], "unregistered order measure")')
+        src = export.extend_controller(s2.add_stand(src))
+        src = once(src, 'TEST = "od7_h4_ax42_pair"', 'TEST = "'+ISSUED+'"')
+        src = once(src, 'return {"HC_OD7_REPEAT_OBSERVATION":',
+                   'return {"HC_OD7_ORDER176B_POSITION": attempt["attempt_id"], "HC_OD7_REPEAT_OBSERVATION":')
+        anchor = '            attempt["reference_sha256"] = digest(raw)'
+        src = once(src, anchor, '            e_reference(spec, obj)\n' + anchor)
+        # Reject the unissued package before any system action, including direct private entry.
+        anchor = '        if action == "private":\n            try:'
+        src = once(src, anchor, '        if action == "private":\n            e_dispatch(request)\n            try:')
+        for fn, guard in (("prime_register", "e_authority"), ("remote_attempt", "e_dispatch"),
+                          ("private_attempt", "e_dispatch")):
+            anchor = "def "+fn+"(request):"
+            src = once(src, anchor, anchor + "\n    "+guard+"(request)")
+        anchor = '        env.append("HC_OD7_STAND_S2_DIR=" + str(stage / "stand-s2"))'
+        src = once(src, anchor, anchor + '\n        env.extend(f"{k}={v}" for k, v in '
+                   'e_environment(request, stage, reference, cfg, uid, gid).items())')
+        anchor = '    receipt = state | {"attempt": request["attempt"],'
+        src = once(src, anchor, anchor+' "order176e_registration_sha256": E_REG_SHA,')
+        block = "\n".join(("E_REG = "+repr(self.registration), "E_REG_SHA = "+repr(digest(self.registration)),
+                           "E_AUTHORITY_SHA = "+repr(OWNER_PIN),
+                           "E_REFERENCES = "+repr({n: reference_pins(p) for n, p in self.rows.items()}),
+                           (HERE / "runtime.py").read_text("utf8")))
+        src = once(src, "def prime_env(attempt, reference):", block+"\ndef prime_env(attempt, reference):")
+        compile(src, "order-controller.py", "exec")
+        return src, specs
