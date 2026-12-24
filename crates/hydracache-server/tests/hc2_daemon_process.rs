@@ -32,40 +32,46 @@ use tokio::sync::{Mutex, MutexGuard};
 #[path = "support/hc2_pki.rs"]
 mod hc2_pki;
 use hc2_pki::{pki, write_pki, TestPki};
-#[path = "support/imap_hc2_campaign.rs"]
-mod imap_hc2_campaign;
 #[cfg(target_os = "linux")]
 #[path = "support/imap_chrony_process.rs"]
 mod imap_chrony_process;
+#[path = "support/imap_hc2_campaign.rs"]
+mod imap_hc2_campaign;
 #[path = "support/imap_od3.rs"]
 mod imap_od3;
 #[path = "support/imap_od7.rs"]
 mod imap_od7;
-#[cfg(all(target_os = "linux", feature = "od7-r9"))]
-#[path = "support/od7_connect214.rs"]
-mod od7_connect214;
-#[path = "support/od7_phase217.rs"]
-mod od7_phase217;
-#[cfg(all(target_os = "linux", feature = "od7-read-trace", feature = "od7-r9"))]
-#[path = "support/od7_grid189.rs"]
-mod od7_grid189;
-#[cfg(all(target_os = "linux", feature = "od7-read-trace", feature = "od7-r9"))]
-#[path = "support/od7_v3_entry.rs"]
-mod od7_v3_entry;
-#[path = "support/imap_od7_read_refusal.rs"]
-mod imap_od7_read_refusal;
 #[cfg(all(target_os = "linux", not(feature = "od7-read-trace")))]
 #[path = "support/imap_od7_lane_plain.rs"]
 mod imap_od7_lane_plain;
 #[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
 #[path = "support/imap_od7_lane_process.rs"]
 mod imap_od7_lane_process;
+#[path = "support/imap_od7_read_refusal.rs"]
+mod imap_od7_read_refusal;
+#[cfg(all(target_os = "linux", feature = "od7-r9"))]
+#[path = "support/od7_connect214.rs"]
+mod od7_connect214;
+#[cfg(all(target_os = "linux", feature = "od7-read-trace", feature = "od7-r9"))]
+#[path = "support/od7_grid189.rs"]
+mod od7_grid189;
+#[path = "support/od7_phase217.rs"]
+mod od7_phase217;
+#[cfg(all(target_os = "linux", feature = "od7-read-trace", feature = "od7-r9"))]
+#[path = "support/od7_v3_entry.rs"]
+mod od7_v3_entry;
 #[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "explicit local three-process OD-7 fixture"]
 async fn od7_lane_process_matrix() {
-    assert_eq!(std::env::var("HYDRACACHE_RUN_DAEMON_PROCESS_E2E").as_deref(), Ok("1"));
-    assert_eq!(std::env::var("HYDRACACHE_OD7_LANE_MATRIX").as_deref(), Ok("1"));
+    assert_eq!(
+        std::env::var("HYDRACACHE_RUN_DAEMON_PROCESS_E2E").as_deref(),
+        Ok("1")
+    );
+    assert_eq!(
+        std::env::var("HYDRACACHE_OD7_LANE_MATRIX").as_deref(),
+        Ok("1")
+    );
     let output = std::env::var_os("HYDRACACHE_OD7_RUN_DIR").expect("local evidence path");
     let _guard = async_daemon_process_guard().await;
     imap_od7_lane_process::run(Path::new(&output)).await;
@@ -81,7 +87,10 @@ async fn od7_lane_process_extension() {
         std::env::var("HYDRACACHE_RUN_DAEMON_PROCESS_E2E").as_deref(),
         Ok("1")
     );
-    assert_eq!(std::env::var("HYDRACACHE_OD7_LANE_EXTENSION").as_deref(), Ok("1"));
+    assert_eq!(
+        std::env::var("HYDRACACHE_OD7_LANE_EXTENSION").as_deref(),
+        Ok("1")
+    );
     let output = std::env::var_os("HYDRACACHE_OD7_RUN_DIR").expect("local evidence path");
     let _guard = async_daemon_process_guard().await;
     imap_od7_lane_extension::run(Path::new(&output)).await;
@@ -540,9 +549,14 @@ async fn distributed_hc2_routes_public_requests_and_recovers_after_owner_kill() 
     let drain = if profile.live_drain {
         Some(
             imap_hc2_campaign::exercise_live_drain(
-                &mut cluster, started, profile.duration, profile.interrupt_copy, hot_partition,
+                &mut cluster,
+                started,
+                profile.duration,
+                profile.interrupt_copy,
+                hot_partition,
                 std::future::ready(()),
-            ).await,
+            )
+            .await,
         )
     } else {
         None
@@ -590,9 +604,7 @@ async fn od7_member_rtt_preflight() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn od7_member_read_preflight() {
-    if std::env::vars_os().any(|(key, _)| {
-        key.as_encoded_bytes().starts_with(b"OD7_RV7_V3_")
-    }) {
+    if std::env::vars_os().any(|(key, _)| key.as_encoded_bytes().starts_with(b"OD7_RV7_V3_")) {
         #[cfg(all(target_os = "linux", feature = "od7-read-trace", feature = "od7-r9"))]
         {
             od7_v3_entry::run().await.expect("supervised V3 FirstRead");
@@ -602,6 +614,17 @@ async fn od7_member_read_preflight() {
         panic!("supervised V3 FirstRead requires Linux, od7-read-trace and od7-r9");
     }
     od7_member_measure(Od7Measurement::FirstRead).await;
+}
+
+#[tokio::test]
+#[ignore = "explicit disposable S2 connection lifecycle under a V2 owner"]
+async fn od7_p3_connect_only() {
+    #[cfg(all(target_os = "linux", feature = "od7-p3"))]
+    od7_v3_entry::run_connect_only()
+        .await
+        .expect("supervised P3 connection lifecycle");
+    #[cfg(not(all(target_os = "linux", feature = "od7-p3")))]
+    panic!("the P3 connection lifecycle requires Linux and od7-p3");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -621,18 +644,27 @@ enum Od7Measurement {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "explicit local three-process smoke test"]
 async fn od7_h32_loopback_plan_and_bulk_receipts() {
-    let output = std::env::var_os("HYDRACACHE_OD7_H32_LOOPBACK_DIR").expect("absolute evidence directory");
-    assert_eq!(std::env::var("HYDRACACHE_RUN_DAEMON_PROCESS_E2E").as_deref(), Ok("1"));
+    let output =
+        std::env::var_os("HYDRACACHE_OD7_H32_LOOPBACK_DIR").expect("absolute evidence directory");
+    assert_eq!(
+        std::env::var("HYDRACACHE_RUN_DAEMON_PROCESS_E2E").as_deref(),
+        Ok("1")
+    );
     let output = PathBuf::from(output);
     assert!(output.is_absolute() && output.is_dir());
     let _guard = async_daemon_process_guard().await;
     // Keep PKI and member directories out of the replay evidence.
     let scratch = tempfile::tempdir().unwrap();
-    let cluster = MemberCluster::start_fixture("od7-h32-local", &pki(), MemberOptions {
-        artifact_root: Some(scratch.path().join("cluster")),
-        minimum_owned_partitions: 8,
-        ..Default::default()
-    }).await;
+    let cluster = MemberCluster::start_fixture(
+        "od7-h32-local",
+        &pki(),
+        MemberOptions {
+            artifact_root: Some(scratch.path().join("cluster")),
+            minimum_owned_partitions: 8,
+            ..Default::default()
+        },
+    )
+    .await;
     imap_od7::planned_bulk_smoke(&cluster, &output).await;
 }
 
@@ -690,27 +722,47 @@ async fn od7_h33a_loopback_reused_keys() {
 }
 
 async fn od7_background_smoke(duration_secs: u64) {
-    let output = std::env::var_os("HYDRACACHE_OD7_H33_LOOPBACK_DIR").expect("absolute evidence directory");
-    assert_eq!(std::env::var("HYDRACACHE_RUN_DAEMON_PROCESS_E2E").as_deref(), Ok("1"));
+    let output =
+        std::env::var_os("HYDRACACHE_OD7_H33_LOOPBACK_DIR").expect("absolute evidence directory");
+    assert_eq!(
+        std::env::var("HYDRACACHE_RUN_DAEMON_PROCESS_E2E").as_deref(),
+        Ok("1")
+    );
     let output = PathBuf::from(output);
     assert!(output.is_absolute() && output.is_dir());
     let _guard = async_daemon_process_guard().await;
     let scratch = tempfile::tempdir().unwrap();
     let pki = pki();
-    let cluster = MemberCluster::start_fixture("od7-h33-local", &pki, MemberOptions {
-        artifact_root: Some(scratch.path().join("cluster")),
-        minimum_owned_partitions: 8,
-        ..Default::default()
-    }).await;
+    let cluster = MemberCluster::start_fixture(
+        "od7-h33-local",
+        &pki,
+        MemberOptions {
+            artifact_root: Some(scratch.path().join("cluster")),
+            minimum_owned_partitions: 8,
+            ..Default::default()
+        },
+    )
+    .await;
     imap_od7::background_smoke(&cluster, pki.ca.as_bytes(), &output, duration_secs).await;
     if duration_secs == 30 {
         let window: serde_json::Value = serde_json::from_slice(
             &std::fs::read(output.join("h33-background-window.json")).unwrap(),
-        ).unwrap();
+        )
+        .unwrap();
         let rows = window["background"]["attempts"].as_array().unwrap();
         assert_eq!(rows.len(), 800);
-        assert_eq!(rows.iter().filter(|row| row["mutation_method"] == "put").count(), 271);
-        assert_eq!(rows.iter().filter(|row| row["mutation_method"] == "delete").count(), 529);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row["mutation_method"] == "put")
+                .count(),
+            271
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row["mutation_method"] == "delete")
+                .count(),
+            529
+        );
     }
 }
 
@@ -811,13 +863,25 @@ async fn od7_bulk_lost_replica_ack_replays_one_certified_version() {
             artifact_root: std::env::var_os("HYDRACACHE_OD7_BULK_DIR").map(PathBuf::from),
             ..Default::default()
         },
-    ).await;
+    )
+    .await;
     let client = connect_w10i_generation(&cluster.adapters[2], "w10i", 75007).await;
     let key = cluster.key_for(2, Some(1), "od7-bulk-ack/target/");
     let control = cluster.key_for(0, None, "od7-bulk-ack/control/");
-    assert!(client.put(key.clone(), Bytes::from_static(b"prior"), None, None).await.unwrap().applied);
-    assert!(cluster.clients[0].put(control.clone(), Bytes::from_static(b"control"), None, None)
-        .await.unwrap().applied);
+    assert!(
+        client
+            .put(key.clone(), Bytes::from_static(b"prior"), None, None)
+            .await
+            .unwrap()
+            .applied
+    );
+    assert!(
+        cluster.clients[0]
+            .put(control.clone(), Bytes::from_static(b"control"), None, None)
+            .await
+            .unwrap()
+            .applied
+    );
     let get = |key: &Bytes| BatchOperation::Get { key: key.clone() };
     let visible = client.batch_outcomes(vec![get(&key)], None).await.unwrap();
     let before = visible[0].receipt.unwrap().applied.unwrap();
@@ -834,24 +898,67 @@ async fn od7_bulk_lost_replica_ack_replays_one_certified_version() {
         },
         get(&control),
     ];
-    cluster.spec.set_outbound_fault(2, 1, 2, Some(serde_json::json!({
-        "kind": "value_apply_ack_drop",
-        "version": lost_version,
-    })));
-    let lost = client.batch_outcomes(batch.clone(), Some(options.clone())).await.unwrap();
+    cluster.spec.set_outbound_fault(
+        2,
+        1,
+        2,
+        Some(serde_json::json!({
+            "kind": "value_apply_ack_drop",
+            "version": lost_version,
+        })),
+    );
+    let lost = client
+        .batch_outcomes(batch.clone(), Some(options.clone()))
+        .await
+        .unwrap();
     let error = lost[0].result.as_ref().unwrap_err();
     assert_eq!(error.code(), ErrorCode::Unavailable);
     assert_eq!(error.retry_advice(), RetryAdvice::ReconnectIdempotent);
-    assert_eq!(lost[0].receipt.unwrap().state, BatchItemState::OutcomeUnknown);
+    assert_eq!(
+        lost[0].receipt.unwrap().state,
+        BatchItemState::OutcomeUnknown
+    );
     assert_eq!(lost[0].receipt.unwrap().applied, None);
-    assert_eq!(lost[1].result.as_ref().unwrap().value.as_ref().unwrap().value, b"control"[..]);
+    assert_eq!(
+        lost[1]
+            .result
+            .as_ref()
+            .unwrap()
+            .value
+            .as_ref()
+            .unwrap()
+            .value,
+        b"control"[..]
+    );
     let during = client.batch_outcomes(vec![get(&key)], None).await.unwrap();
     assert_eq!(during[0].receipt.unwrap().applied, Some(before));
-    assert_eq!(during[0].result.as_ref().unwrap().value.as_ref().unwrap().value, b"prior"[..]);
+    assert_eq!(
+        during[0]
+            .result
+            .as_ref()
+            .unwrap()
+            .value
+            .as_ref()
+            .unwrap()
+            .value,
+        b"prior"[..]
+    );
 
     cluster.spec.set_outbound_fault(2, 1, 3, None);
-    let recovered = client.batch_outcomes(batch.clone(), Some(options.clone())).await.unwrap();
-    assert!(recovered[0].result.as_ref().unwrap().mutation.as_ref().unwrap().applied);
+    let recovered = client
+        .batch_outcomes(batch.clone(), Some(options.clone()))
+        .await
+        .unwrap();
+    assert!(
+        recovered[0]
+            .result
+            .as_ref()
+            .unwrap()
+            .mutation
+            .as_ref()
+            .unwrap()
+            .applied
+    );
     let receipt = recovered[0].receipt.unwrap();
     assert_eq!(receipt.state, BatchItemState::Confirmed);
     assert_eq!(receipt.applied.unwrap().version, lost_version);
@@ -859,10 +966,23 @@ async fn od7_bulk_lost_replica_ack_replays_one_certified_version() {
     assert_eq!(replay[0].receipt, Some(receipt));
     let final_read = client.batch_outcomes(vec![get(&key)], None).await.unwrap();
     assert_eq!(final_read[0].receipt.unwrap().applied, receipt.applied);
-    assert_eq!(final_read[0].result.as_ref().unwrap().value.as_ref().unwrap().value, b"after"[..]);
+    assert_eq!(
+        final_read[0]
+            .result
+            .as_ref()
+            .unwrap()
+            .value
+            .as_ref()
+            .unwrap()
+            .value,
+        b"after"[..]
+    );
     println!(
         "OD-7 bulk fault epoch={} partition={} prior={} recovered={} replay={}",
-        before.epoch, receipt.partition_id, before.version, lost_version,
+        before.epoch,
+        receipt.partition_id,
+        before.version,
+        lost_version,
         replay[0].receipt.unwrap().applied.unwrap().version,
     );
 }
@@ -904,11 +1024,13 @@ async fn owner_bulk_put_partitions_keep_order_and_recover_an_ambiguous_item() {
     // The fault matches the target backup and version. Use an affected
     // version beyond the two fresh mutations on the healthy partition.
     for marker in 0_u8..7 {
-        assert!(client
-            .put(affected.clone(), Bytes::from(vec![marker]), None, None)
-            .await
-            .unwrap()
-            .applied);
+        assert!(
+            client
+                .put(affected.clone(), Bytes::from(vec![marker]), None, None)
+                .await
+                .unwrap()
+                .applied
+        );
     }
     let get = |key: &Bytes| BatchOperation::Get { key: key.clone() };
     let before = client
@@ -1940,7 +2062,9 @@ async fn w10h_failed_drain_keeps_membership_when_a_spare_is_down() {
         "services",
     ] {
         assert!(
-            log.contains(&format!("HYDRACACHE_IMAP_DRAIN stage={stage} complete=true")),
+            log.contains(&format!(
+                "HYDRACACHE_IMAP_DRAIN stage={stage} complete=true"
+            )),
             "missing drain evidence for {stage}: {log}"
         );
     }
@@ -2613,14 +2737,18 @@ impl MemberClusterSpec {
             command.env("HYDRACACHE_TEST_RAFT_OUTBOUND_FAULT_FILE", fault);
         }
         if let Some(root) = &self.ax42_read_trace {
-            command
-                .env("HYDRACACHE_OD7_READ_TRACE", "1")
-                .env("HYDRACACHE_OD7_AX42_TRACE_CONTROL", root.join(format!("member-{index}")));
+            command.env("HYDRACACHE_OD7_READ_TRACE", "1").env(
+                "HYDRACACHE_OD7_AX42_TRACE_CONTROL",
+                root.join(format!("member-{index}")),
+            );
         }
         if self.lane_matrix {
             let control = self.root.join(format!("controls-{index}"));
             std::fs::create_dir_all(&control).unwrap();
-            let old = self.root.join(&self.names[index]).join("od7-read-trace.tsv");
+            let old = self
+                .root
+                .join(&self.names[index])
+                .join("od7-read-trace.tsv");
             if old.exists() {
                 std::fs::rename(old, control.join("before-restart.tsv")).unwrap();
             }
@@ -2776,15 +2904,17 @@ impl MemberCluster {
             ax42_read_trace: options.ax42_read_trace,
             outbound_faults: if options.lane_matrix {
                 std::array::from_fn(|i| Some(root.join(&names[i]).join("lane-fault.json")))
-            } else { [
-                options
-                    .interrupt_copy
-                    .then(|| root.join(&names[0]).join("copy-fault.json")),
-                None,
-                options
-                    .event_fault
-                    .then(|| root.join(&names[2]).join("event-fault.json")),
-            ] },
+            } else {
+                [
+                    options
+                        .interrupt_copy
+                        .then(|| root.join(&names[0]).join("copy-fault.json")),
+                    None,
+                    options
+                        .event_fault
+                        .then(|| root.join(&names[2]).join("event-fault.json")),
+                ]
+            },
             lane_matrix: options.lane_matrix,
             drain_timeout_ms: options.drain_timeout_ms,
             raft_compaction: options.raft_compaction,

@@ -113,11 +113,9 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
         request: &'a ClientRequest,
     ) -> Option<(&'a Namespace, &'a StructuredKey)> {
         match request {
-            ClientRequest::Put { ns, key, ttl_ms, .. }
-                if ttl_ms.is_none() || self.ttl_configured() =>
-            {
-                Some((ns, key))
-            }
+            ClientRequest::Put {
+                ns, key, ttl_ms, ..
+            } if ttl_ms.is_none() || self.ttl_configured() => Some((ns, key)),
             ClientRequest::Get { ns, key }
             | ClientRequest::Invalidate { ns, key }
             | ClientRequest::CompareAndSet { ns, key, .. }
@@ -217,21 +215,44 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
         self.owner.event_page(peer, epoch, request).await
     }
 
-    #[cfg(test)]
-    pub(crate) fn p3_candidate(&self, principal: &str, tenant: &str, request: &ClientRequest)
-        -> Option<PartitionPlacement>
-    {
-        if !matches!(request, ClientRequest::Get { .. }) { return None; }
+    #[cfg(any(test, feature = "od7-p3"))]
+    pub(crate) fn p3_candidate(
+        &self,
+        principal: &str,
+        tenant: &str,
+        request: &ClientRequest,
+    ) -> Option<(PartitionPlacement, u64)> {
+        if !matches!(request, ClientRequest::Get { .. }) {
+            return None;
+        }
         self.authorize(principal, tenant).ok()?;
-        let placement = self.placement(tenant, request).ok()?;
-        (placement.primary == *self.local_member()).then_some(placement)
+        let (placement, term) = self.placement_with_term(tenant, request).ok()?;
+        (placement.primary == *self.local_member()).then_some((placement, term))
     }
 
-    fn placement(
+    #[cfg(any(test, feature = "od7-p3"))]
+    pub(crate) fn p3_route_current(
+        &self,
+        view: &hydracache_cluster_raft::RaftPartitionSnapshot,
+        expected: &PartitionPlacement,
+        term: u64,
+    ) -> bool {
+        view.term == term
+            && view.applied_index == view.commit_index
+            && self.owner.replica.roster_compatible(view)
+            && self
+                .owner
+                .replica
+                .placement(view, expected.partition)
+                .as_ref()
+                == Some(expected)
+    }
+
+    fn placement_with_term(
         &self,
         tenant: &str,
         request: &ClientRequest,
-    ) -> Result<PartitionPlacement, ClientErrorEnvelope> {
+    ) -> Result<(PartitionPlacement, u64), ClientErrorEnvelope> {
         let (ns, key) = self.operation_key(request).ok_or_else(unsupported)?;
         let partition = self
             .owner
@@ -249,6 +270,7 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
         self.owner
             .replica
             .placement(&view, partition)
+            .map(|placement| (placement, view.term))
             .ok_or_else(unavailable)
     }
 
@@ -312,7 +334,9 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
             .raft
             .partition_snapshot()
             .ok_or_else(unavailable)?;
-        let (namespace, key) = self.operation_key(&call.envelope.request).ok_or_else(unsupported)?;
+        let (namespace, key) = self
+            .operation_key(&call.envelope.request)
+            .ok_or_else(unsupported)?;
         let partition = self
             .owner
             .replica
@@ -358,9 +382,10 @@ impl<S: RaftLogStore + 'static> ClientDataBackend for RoutedValueBackend<S> {
             let principal = request.identity().client_id().to_owned();
             let tenant = request.identity().tenant().to_owned();
             self.authorize(&principal, &tenant)?;
-            let placement = self.placement(&tenant, &request.envelope().request)?;
-            #[cfg(test)]
-            if !crate::hc2::p3::matches_route(&placement, self.event_scope(), &tenant) {
+            let (placement, _term) =
+                self.placement_with_term(&tenant, &request.envelope().request)?;
+            #[cfg(any(test, feature = "od7-p3"))]
+            if !crate::hc2::p3::matches_route(&placement, _term, self.event_scope(), &tenant) {
                 return Err(unavailable());
             }
             let remaining = deadline

@@ -14,15 +14,18 @@ pub mod config;
 mod generated_console_assets;
 mod grid_host;
 pub mod hc2;
+#[cfg(test)]
+#[path = "../tests/support/hc2_pki.rs"]
+mod hc2_test_pki;
 #[doc(hidden)]
 pub mod imap_chrony;
 mod imap_hc2_route;
 mod imap_ops;
 pub use imap_ops::{IMapPartitionCounts, IMapReadiness, IMapReadinessReason};
-#[doc(hidden)]
-pub mod imap_owner_read;
 #[cfg(feature = "od7-read-trace")]
 mod imap_od7_lane_probe;
+#[doc(hidden)]
+pub mod imap_owner_read;
 #[doc(hidden)]
 pub mod imap_read_barrier;
 #[doc(hidden)]
@@ -36,10 +39,10 @@ mod imap_value_journal;
 pub use imap_value_journal::od7_read_closed_journal;
 mod imap_value_repair;
 mod value_plane_subscription;
+pub use imap_value_plane::audit::IMapReplicaDigest;
 #[cfg(feature = "od7-read-trace")]
 #[doc(hidden)]
 pub use imap_value_plane::od7_lane_extension::od7_audit_closed_repaired_journal;
-pub use imap_value_plane::audit::IMapReplicaDigest;
 #[doc(hidden)]
 pub use imap_value_plane::ReplicaRebalanceReport;
 #[doc(hidden)]
@@ -52,6 +55,7 @@ mod management_http;
 pub mod management_operations;
 pub mod management_security;
 pub mod management_topology;
+mod od7_p3_startup;
 #[cfg(feature = "od7-r9")]
 #[doc(hidden)]
 pub mod od7_r9_window;

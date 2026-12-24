@@ -23,7 +23,7 @@ use super::{MAX_IN_FLIGHT, PAYLOADS, SATURATION_LEVELS};
 const START_LEAD: Duration = Duration::from_millis(20);
 
 #[path = "imap_od7_rv7_receipts.rs"]
-mod rv7_receipts;
+pub(crate) mod rv7_receipts;
 use rv7_receipts::{PhaseReceipts, Receipts};
 
 #[derive(Clone, Copy, PartialEq, Serialize)]
@@ -77,6 +77,69 @@ impl Load {
 struct FreshSaturation<'a> {
     profile: Profile<'a>,
     value: Saturation,
+}
+
+#[cfg(feature = "od7-p3")]
+const V3_FIXED_CELLS: [(Load, Mode, usize, &str); 3] = [
+    (
+        Load::Inflight1,
+        Mode::Closed,
+        1,
+        "a5f46af7f5c2d1e0e4ed71441d870dc836d624e1b0a482fce0f220b7b9758de6",
+    ),
+    (
+        Load::Util50,
+        // Preserve the V3 f64 calculation. Dividing the rational rate directly
+        // moves IDs 2500 and 7500 by one nanosecond with paced_offset.
+        Mode::Paced {
+            rate: 1987.4002425789731,
+        },
+        MAX_IN_FLIGHT,
+        "9568831147c927fc58e555f94bb32b3137842059d9428ed76ccfc3ffc5bcdf8a",
+    ),
+    (
+        Load::Util80,
+        Mode::Paced {
+            rate: 3179.840388126357,
+        },
+        MAX_IN_FLIGHT,
+        "7a1ca05597f217eaae6d9f42e861c88dc831ac15a5e1715074863623a6b91bc3",
+    ),
+];
+
+#[cfg(feature = "od7-p3")]
+fn v3_fixed_plans<'a>(
+    profile: Profile<'a>,
+    samples: usize,
+) -> Result<Vec<(CellPlan<'a>, Mode, usize)>, String> {
+    V3_FIXED_CELLS
+        .into_iter()
+        .map(|(load, mode, limit, expected)| {
+            let (samples, expected) = match (samples, load.label()) {
+                (10_000, _) | (50_000, "inflight_1") => (10_000, expected),
+                (50_000, "util_50") => (
+                    50_000,
+                    "74454e8338660583def808e7cfba311130c004dd4a65f165a09b0afcb5ed5f19",
+                ),
+                (50_000, "util_80") => (
+                    50_000,
+                    "a212e92ab3abc7ba1d8a3843bd983d2aacb1953ff48b26aa91f4abfef3d5afb7",
+                ),
+                _ => return Err("unregistered fixed count".into()),
+            };
+            let plan = CellPlan::build(
+                profile.placement,
+                ("read", "owner", profile.payload_bytes),
+                load.label(),
+                profile.seed,
+                samples,
+            )?;
+            if plan.digest() != expected {
+                return Err(format!("V3 fixed plan differs for {}", plan.phase));
+            }
+            Ok((plan, mode, limit))
+        })
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -486,10 +549,6 @@ impl OwnerGet<'_> {
         mode: Mode,
         limit: usize,
     ) -> Result<PhaseEvidence, String> {
-        let output = self
-            .output
-            .join(format!("{}-{phase}", profile.payload_bytes));
-        std::fs::create_dir(&output).map_err(|error| error.to_string())?;
         let plan = CellPlan::build(
             profile.placement,
             ("read", "owner", profile.payload_bytes),
@@ -497,8 +556,23 @@ impl OwnerGet<'_> {
             profile.seed,
             count,
         )?;
+        self.execute_plan(profile, &plan, mode, limit).await
+    }
+
+    async fn execute_plan(
+        &self,
+        profile: Profile<'_>,
+        plan: &CellPlan<'_>,
+        mode: Mode,
+        limit: usize,
+    ) -> Result<PhaseEvidence, String> {
+        let phase = plan.phase;
+        let output = self
+            .output
+            .join(format!("{}-{phase}", profile.payload_bytes));
+        std::fs::create_dir(&output).map_err(|error| error.to_string())?;
         let plan_sha256 = plan.digest();
-        save_sidecar(output.join("plan.json"), &plan);
+        save_sidecar(output.join("plan.json"), plan);
         if self.stop.load(Ordering::Relaxed) {
             return Err("external_disk_stop".into());
         }
@@ -549,9 +623,9 @@ impl OwnerGet<'_> {
         if before != *profile.placement {
             return Err("I5 placement or authority changed before issue".into());
         }
-        let run = planned::Run::new(&plan, self.clients);
+        let run = planned::Run::new(plan, self.clients);
         let evidence = run_phase_recorded(
-            count,
+            plan.slots.len(),
             mode,
             limit,
             Some(self.timer_cpu),
@@ -570,7 +644,7 @@ impl OwnerGet<'_> {
         if after != before {
             return Err("I5 placement or authority changed during issue".into());
         }
-        evidence.verify_routes(&plan)?;
+        evidence.verify_routes(plan)?;
         Ok(evidence)
     }
 
@@ -664,6 +738,37 @@ impl OwnerGet<'_> {
                     &summary,
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "od7-p3")]
+    async fn measure_v3_fixed(
+        &self,
+        run_id: &str,
+        placement: &Placement,
+        paced_samples: usize,
+    ) -> Result<(), String> {
+        let profile = Profile {
+            run_id,
+            seed: self.env.seed,
+            payload_bytes: 128,
+            placement,
+        };
+        let plans = v3_fixed_plans(profile, paced_samples)?;
+        for (plan, mode, limit) in plans {
+            let label = plan.phase;
+            let phase = self
+                .execute_plan(profile, &plan, mode, limit)
+                .await
+                .map_err(|error| format!("128 B {label}: {error}"))?;
+            let summary = phase
+                .check(mode, limit)
+                .map_err(|error| format!("128 B {label}: {error}"))?;
+            save_sidecar(
+                self.output.join(format!("128-{label}/summary.json")),
+                &summary,
+            );
         }
         Ok(())
     }
@@ -776,6 +881,73 @@ mod tests {
             payload_bytes,
             placement,
         }
+    }
+
+    #[cfg(feature = "od7-p3")]
+    #[test]
+    fn v3_fixed_cells_match_every_registered_offset() {
+        let [(c1, mode, limit, _), util_50, util_80] = V3_FIXED_CELLS;
+        assert_eq!(c1.label(), "inflight_1");
+        assert!(matches!(mode, Mode::Closed));
+        assert_eq!(limit, 1);
+        for ((load, mode, limit, _), (label, divisor)) in [util_50, util_80]
+            .into_iter()
+            .zip([("util_50", 5000), ("util_80", 8000)])
+        {
+            assert_eq!(load.label(), label);
+            assert_eq!(limit, MAX_IN_FLIGHT);
+            let Mode::Paced { rate } = mode else {
+                panic!("{label} must use the absolute pacer");
+            };
+            for id in 0..50_000 {
+                // Duration::from_secs_f64 rounds these four half-ns ties down.
+                let round_down =
+                    matches!((divisor, id), (5000, 17500 | 22500) | (8000, 28000 | 36000));
+                let expected_ns =
+                    (id * 2_515_849_547 + divisor / 2) / divisor - u64::from(round_down);
+                assert_eq!(
+                    paced_offset(rate, id),
+                    Duration::from_nanos(expected_ns),
+                    "{label} ID {id}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "od7-p3")]
+    #[test]
+    #[ignore = "offline V3 plan required"]
+    fn v3_fixed_scout_plans_from_archived_placement() {
+        let file = std::fs::File::open(std::env::var_os("OD7_V3_PLAN").unwrap()).unwrap();
+        let plan: serde_json::Value = serde_json::from_reader(file).unwrap();
+        let observed = &plan["placement"];
+        let placement = Placement {
+            members: serde_json::from_value(observed["members"].clone()).unwrap(),
+            leader: serde_json::from_value(observed["leader"].clone()).unwrap(),
+            primary: serde_json::from_value(observed["primary"].clone()).unwrap(),
+        };
+        let plans = v3_fixed_plans(profile(&placement, 128), 50_000).unwrap();
+        assert_eq!(
+            plans
+                .iter()
+                .map(|(p, _, _)| p.slots.len())
+                .collect::<Vec<_>>(),
+            [10_000, 50_000, 50_000]
+        );
+        for (plan, _, _) in plans {
+            eprintln!("{} {} {}", plan.phase, plan.slots.len(), plan.digest());
+        }
+        assert!(v3_fixed_plans(profile(&placement, 128), 49_999).is_err());
+    }
+
+    #[cfg(feature = "od7-p3")]
+    #[test]
+    fn v3_fixed_plans_reject_different_placement() {
+        let placement = schedule::model([91, 90, 90]);
+        let error = v3_fixed_plans(profile(&placement, 128), 10_000)
+            .err()
+            .unwrap();
+        assert_eq!(error, "V3 fixed plan differs for inflight_1");
     }
 
     fn known_ladder<'a>(profile: Profile<'a>, output: Option<&Path>) -> FreshSaturation<'a> {

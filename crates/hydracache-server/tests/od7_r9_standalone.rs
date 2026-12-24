@@ -245,7 +245,7 @@ fn standalone_r9_daemon_preflight() {
     wait_for_files(&mut daemons, &receipts);
     for (slot, path) in receipts.iter().enumerate() {
         if let Some(out) = &export {
-            fs::copy(&path, out.join(format!("receipt-{slot}.json"))).unwrap();
+            fs::copy(path, out.join(format!("receipt-{slot}.json"))).unwrap();
         }
         let receipt: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert_eq!(receipt["pid"], ready[slot].pid);

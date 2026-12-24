@@ -183,6 +183,7 @@ async fn start_grid(root: &Path, pki: &TestPki, trace_root: Option<PathBuf>) -> 
             generations: &generations,
         },
         diagnostic,
+        false,
     )
     .await;
     publish_grid(&root, &captured);
@@ -596,7 +597,7 @@ fn v3_native_s2_marks_require_the_matching_campaign_release() {
     assert!(verify_native_s2_marks(files.path(), 0, &mark(0)).is_err());
 }
 
-fn verify_native_s2(root: &Path, pids: [u32; 3], id: &str, digest: &str) -> io::Result<()> {
+fn verify_native_s2(root: &Path, pids: [u32; 3], id: &str, digest: &str) -> io::Result<Value> {
     let control = root.join("private/s2");
     if control.join("stop").try_exists()?
         || !id.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -642,7 +643,10 @@ fn verify_native_s2(root: &Path, pids: [u32; 3], id: &str, digest: &str) -> io::
     if roster != json!({"id": id, "parent": parent, "members": members}) {
         return Err(invalid("V3 native S2 roster differs from the live members"));
     }
+    Ok(roster)
+}
 
+fn publish_listener_receipts(root: &Path, pids: [u32; 3], digest: &str) -> io::Result<()> {
     // The historical reader's listener receipt is a projection of the native S2 marks.
     let output = root.join("listeners");
     DirBuilder::new().mode(0o700).create(&output)?;
@@ -704,6 +708,26 @@ pub(super) async fn join_external(
     pids: [u32; 3],
     digest: &str,
 ) -> io::Result<ExternalMembers> {
+    join_external_grid(root, pids, digest, false)
+        .await
+        .map(|(members, _)| members)
+}
+
+#[cfg(feature = "od7-p3")]
+pub(super) async fn join_external_connect_only(
+    root: &Path,
+    pids: [u32; 3],
+    digest: &str,
+) -> io::Result<(ExternalMembers, Value)> {
+    join_external_grid(root, pids, digest, true).await
+}
+
+async fn join_external_grid(
+    root: &Path,
+    pids: [u32; 3],
+    digest: &str,
+    connect_only: bool,
+) -> io::Result<(ExternalMembers, Value)> {
     let roster = Roster::fixed();
     let addresses = roster.addresses();
     let private = root.join("private");
@@ -711,8 +735,14 @@ pub(super) async fn join_external(
         serde_json::from_reader(File::open(private.join("r9-registration.json"))?)?;
     validate_external_registration(&registration, digest, &roster)?;
     wait_for_external_members(root, &addresses, pids, digest, registration.build_sha256).await?;
-    verify_native_s2(root, pids, &registration.id, digest)?;
+    let s2_roster = verify_native_s2(root, pids, &registration.id, digest)?;
+    publish_listener_receipts(root, pids, digest)?;
     let http = ready_http(&addresses).await;
+    let before = if connect_only {
+        Some(observe_r11(root, &http, &registration, &roster, false, true).await)
+    } else {
+        None
+    };
     let adapters = adapters(
         &addresses,
         &fs::read_to_string(private.join("cluster-ca.pem"))?,
@@ -721,14 +751,33 @@ pub(super) async fn join_external(
     );
     let generations = [75001, 75002, 75003];
     let mut clients = Vec::new();
-    for (adapter, generation) in adapters.iter().zip(generations) {
-        clients.push(
+    let mut attempts = if connect_only {
+        Some(
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(root.join("connect-attempts.jsonl"))?,
+        )
+    } else {
+        None
+    };
+    for (slot, (adapter, generation)) in adapters.iter().zip(generations).enumerate() {
+        let client = if let Some(output) = &mut attempts {
+            connect_observed(output, adapter, slot, pids[slot], digest, generation)
+                .await
+                .0
+        } else {
             crate::connect_w10i_once(adapter, "w10i", generation)
                 .await
-                .map_err(io::Error::other)?,
-        );
+                .map_err(io::Error::other)?
+        };
+        clients.push(client);
     }
-    let captured = observe(
+    if let Some(attempts) = attempts {
+        attempts.sync_data()?;
+    }
+    let mut captured = observe(
         root,
         &http,
         &registration,
@@ -739,15 +788,25 @@ pub(super) async fn join_external(
             generations: &generations,
         },
         false,
+        connect_only,
     )
     .await;
+    if let Some((view, _, _, _, _)) = before {
+        if captured["epoch"] != view.leader.epoch {
+            return Err(invalid("R11 changed during connect-only attachment"));
+        }
+        captured["scope"] = json!("connect-only");
+        captured["s2_roster"] = s2_roster;
+        captured["opened_mono_ns"] = json!(monotonic_ns());
+    }
     publish_grid(root, &captured);
-    Ok(ExternalMembers {
+    let members = ExternalMembers {
         clients,
         admin_addresses: std::array::from_fn(|slot| addresses[6 + slot]),
         names: roster.identities.to_vec(),
         member_pids: pids,
-    })
+    };
+    Ok((members, captured))
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -805,7 +864,12 @@ struct MemberPage {
     backup: Vec<usize>,
 }
 
-async fn owner_pages(http: &reqwest::Client, address: SocketAddr, epoch: u64) -> MemberPage {
+async fn owner_pages(
+    http: &reqwest::Client,
+    address: SocketAddr,
+    epoch: u64,
+    empty: bool,
+) -> MemberPage {
     let base = format!("http://{address}{}?limit=64", crate::MANAGEMENT_IMAP_PATH);
     for _ in 0..8 {
         let mut result = MemberPage {
@@ -843,6 +907,10 @@ async fn owner_pages(http: &reqwest::Client, address: SocketAddr, epoch: u64) ->
             assert!(!rows.is_empty() && rows.len() <= 64);
             for row in rows {
                 assert_eq!(row["id"], next);
+                if empty {
+                    assert_eq!(row["state"], "empty", "R11 requires empty partitions");
+                    assert_eq!(row["certified_version"], 0, "R11 requires version zero");
+                }
                 if row["local_primary"].as_bool().unwrap() {
                     result.primary.push(next);
                 }
@@ -876,20 +944,15 @@ struct GridConnections<'a> {
     generations: &'a [u64],
 }
 
-async fn observe(
+async fn observe_r11(
     root: &Path,
     http: &reqwest::Client,
     registration: &Registration,
     roster: &Roster,
-    connections: GridConnections<'_>,
     diagnostic: bool,
-) -> Value {
+    empty: bool,
+) -> (Authority, usize, Vec<MemberPage>, Vec<Owners>, String) {
     let addresses = roster.addresses();
-    let GridConnections {
-        adapters,
-        pids,
-        generations,
-    } = connections;
     let view = authority(http, addresses[6]).await;
     assert_eq!(view.source, "live");
     let expected = if diagnostic {
@@ -923,7 +986,7 @@ async fn observe(
     let mut pages = Vec::new();
     for &address in &addresses[6..9] {
         assert_eq!(authority(http, address).await, view);
-        pages.push(owner_pages(http, address, view.leader.epoch).await);
+        pages.push(owner_pages(http, address, view.leader.epoch, empty).await);
     }
     for &address in &addresses[6..9] {
         assert_eq!(authority(http, address).await, view);
@@ -946,6 +1009,26 @@ async fn observe(
             "r11_projection_sha256":map_sha256,"release_eligible":false});
         private_write(&root.join("role.json"), serde_json::to_vec(&role).unwrap());
     }
+    (view, actual, pages, owners, map_sha256)
+}
+
+async fn observe(
+    root: &Path,
+    http: &reqwest::Client,
+    registration: &Registration,
+    roster: &Roster,
+    connections: GridConnections<'_>,
+    diagnostic: bool,
+    empty: bool,
+) -> Value {
+    let addresses = roster.addresses();
+    let GridConnections {
+        adapters,
+        pids,
+        generations,
+    } = connections;
+    let (view, actual, pages, owners, map_sha256) =
+        observe_r11(root, http, registration, roster, diagnostic, empty).await;
     let registration_sha256 = registration_digest(registration);
     let members: Vec<_> = registration.members.iter().enumerate().map(|(slot, member)| {
         let pid = pids[slot];
@@ -986,6 +1069,35 @@ async fn observe(
         "leader_slot": actual, "term": view.leader.term, "epoch": view.leader.epoch, "quorum_ok": true,
         "map_sha256": map_sha256, "roster": roster, "owners": owners, "members": members,
     })
+}
+
+#[cfg(feature = "od7-p3")]
+pub(super) async fn recheck_external_connect_only(
+    root: &Path,
+    pids: [u32; 3],
+    digest: &str,
+    before: &Value,
+) -> io::Result<()> {
+    let registration: Registration =
+        serde_json::from_reader(File::open(root.join("private/r9-registration.json"))?)?;
+    let roster = Roster::fixed();
+    validate_external_registration(&registration, digest, &roster)?;
+    let addresses = roster.addresses();
+    wait_for_external_members(root, &addresses, pids, digest, registration.build_sha256).await?;
+    if verify_native_s2(root, pids, &registration.id, digest)? != before["s2_roster"] {
+        return Err(invalid("S2 roster changed during connect-only attachment"));
+    }
+    let http = ready_http(&addresses).await;
+    let (view, actual, _, _, map_sha256) =
+        observe_r11(root, &http, &registration, &roster, false, true).await;
+    if before["leader_slot"] != actual
+        || before["term"] != view.leader.term
+        || before["epoch"] != view.leader.epoch
+        || before["map_sha256"] != map_sha256
+    {
+        return Err(invalid("R11 changed during connect-only attachment"));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]

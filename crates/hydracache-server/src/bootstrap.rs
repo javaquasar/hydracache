@@ -399,6 +399,9 @@ impl ServerRuntime {
     /// Validate config and construct a runtime.
     pub fn new(config: ServerConfig) -> Result<Self, ServerConfigError> {
         config.validate()?;
+        crate::od7_p3_startup::reject_unavailable_feature()?;
+        #[cfg(all(feature = "od7-p3", target_os = "linux"))]
+        let p3_scope = crate::od7_p3_startup::Scope::from_env(&config)?;
         if crate::grid_host::s2_requested() && config.role != ServerRole::Member {
             return Err(ServerConfigError::GridHostStart(
                 "OD7 S2 requires a networked member".to_owned(),
@@ -423,6 +426,11 @@ impl ServerRuntime {
                 None,
                 None,
             ),
+        };
+        #[cfg(all(feature = "od7-p3", target_os = "linux"))]
+        let distributed_hc2_service = match p3_scope {
+            Some(scope) => Some(scope.attach(&config, distributed_hc2_service)?),
+            None => distributed_hc2_service,
         };
         let client_surface = if config.client_api.enabled {
             Some(

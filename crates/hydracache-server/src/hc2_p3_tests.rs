@@ -1,6 +1,7 @@
 use super::*;
 use crate::cluster_status::{Reachability, ReshardPhase};
 use crate::config::DistributedHc2Config;
+use crate::hc2_test_pki as pki;
 use crate::imap_hc2_route::RoutedValueBackend;
 use crate::imap_ops::IMapOps;
 use crate::imap_owner_read::RaftOwnerReadBackend;
@@ -22,9 +23,6 @@ use hydracache_cluster_raft::{
 };
 use rustls::pki_types::{pem::PemObject, CertificateDer};
 use tonic::transport::{ClientTlsConfig, Endpoint};
-
-#[path = "../tests/support/hc2_pki.rs"]
-mod pki;
 
 #[derive(Debug)]
 struct Grid(Arc<RaftMetadataRuntime<SledRaftLogStore>>);
@@ -124,6 +122,8 @@ fn cancel(id: u64, target: u64) -> ClientEnvelope {
 
 use crate::imap_value_plane::{ReplicaApply, ReplicaApplyAck, ReplicaPrefix, ReplicaTransport};
 struct Backup {
+    withhold_ack: AtomicBool,
+    applied: AtomicBool,
     raft: Arc<RaftMetadataRuntime<SledRaftLogStore>>,
     source: ClusterNodeId,
     replica: ValueReplica,
@@ -131,12 +131,18 @@ struct Backup {
 #[async_trait::async_trait]
 impl ReplicaTransport for Backup {
     async fn apply(&self, r: ReplicaApply) -> hydracache::CacheResult<ReplicaApplyAck> {
-        self.replica.apply_replica(
+        let ack = self.replica.apply_replica(
             &self.raft.partition_snapshot().unwrap(),
             self.source.as_str(),
             r.epoch(),
             r,
-        )
+        )?;
+        self.applied.store(true, Ordering::Release);
+        if self.withhold_ack.load(Ordering::Acquire) {
+            std::future::pending().await
+        } else {
+            Ok(ack)
+        }
     }
     async fn probe(&self, _: ReplicaPrefix) -> hydracache::CacheResult<ReplicaPrefix> {
         unreachable!()
@@ -144,6 +150,8 @@ impl ReplicaTransport for Backup {
 }
 
 struct Fixture {
+    backup: Arc<Backup>,
+    raft: Arc<RaftMetadataRuntime<SledRaftLogStore>>,
     topology: PartitionTopology,
     service: Hc2ClientPlaneService,
     events: mpsc::UnboundedReceiver<Event>,
@@ -152,6 +160,9 @@ struct Fixture {
 }
 impl Fixture {
     async fn new(hold: u64) -> Self {
+        Self::with_mode(true, hold).await
+    }
+    async fn with_mode(paired: bool, hold: u64) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let raft = Arc::new(
             RaftMetadataRuntime::sled_with_config(
@@ -181,6 +192,8 @@ impl Fixture {
         let local = placement.primary;
         let backup = placement.backups[0].clone();
         let transport = Arc::new(Backup {
+            withhold_ack: AtomicBool::new(false),
+            applied: AtomicBool::new(false),
             raft: raft.clone(),
             source: local.node.clone(),
             replica: ValueReplica::open(
@@ -199,7 +212,7 @@ impl Fixture {
             value_plane: Default::default(),
             chrony: None,
         };
-        let ops = Arc::new(IMapOps::new(profile.value_plane.clone()));
+        let ops = Arc::new(IMapOps::new(profile.value_plane));
         ops.record_compatible(&raft.partition_snapshot().unwrap(), vec![backup]);
         let replica = Arc::new(
             ValueReplica::open(
@@ -223,7 +236,7 @@ impl Fixture {
         let backend = Arc::new(ValueBackend {
             raft: raft.clone(),
             raft_transport: sink,
-            value_transport: Some(transport),
+            value_transport: Some(transport.clone()),
             replica,
             read,
         });
@@ -235,20 +248,16 @@ impl Fixture {
         let mut service = Hc2ClientPlaneService::distributed(
             dispatcher,
             "p3",
-            Arc::new(Grid(raft)),
+            Arc::new(Grid(raft.clone())),
             principal,
             routed,
         );
         assert!(service.p3.is_none());
-        let (tx, events) = mpsc::unbounded_channel();
-        service.p3 = Some(Arc::new(Window {
-            sending: AtomicBool::new(false),
-            permit: Semaphore::new(1),
-            events: tx,
-            hold,
-            release: Semaphore::new(0),
-        }));
+        let (window, events) = Window::for_test(paired, hold);
+        service.p3 = Some(Arc::new(window));
         Self {
+            backup: transport,
+            raft,
             service,
             events,
             pki,
@@ -367,6 +376,8 @@ async fn reply(rx: &mut Streaming<ServerEnvelope>, id: u64) -> ResultKind {
         .unwrap()
         .unwrap();
     assert_eq!(frame.correlation_id, id);
+    assert_eq!(frame.generation, HC2_GENERATION);
+    assert_eq!(frame.connection_generation, 7);
     let Some(server_envelope::Message::Invocation(response)) = frame.message else {
         panic!("expected invocation")
     };
@@ -408,6 +419,10 @@ async fn delayed_first_get_distinct_proofs_and_ordered_values_on_one_rpc() {
     };
     assert_ne!(proof_a, proof_b);
     assert_eq!(f.event().await, Event::Ready(5));
+    let mid = f.window().snapshot();
+    assert_eq!(mid.admitted_pairs, 1);
+    assert_eq!(mid.started_followers_before_head_ready, 1);
+    assert_eq!(mid.completed_pairs, 0);
     assert!(f.events.is_empty());
     assert_eq!(f.service.operations().unwrap().inflight(), 2);
     f.window().release.add_permits(1);
@@ -416,6 +431,99 @@ async fn delayed_first_get_distinct_proofs_and_ordered_values_on_one_rpc() {
     assert_eq!(f.event().await, Event::Ready(4));
     assert_eq!(f.event().await, Event::Sent(4));
     assert_eq!(f.event().await, Event::Sent(5));
+    assert_eq!(f.window().snapshot().completed_pairs, 1);
+    drop(tx);
+    assert!(rx.message().await.unwrap().is_none());
+    drop(rx);
+    stop.send(true).unwrap();
+    server.await.unwrap().unwrap();
+    f.idle();
+}
+
+// Hold every proof so the next slot cannot be explained by a fast predecessor.
+async fn sliding_run(count: u64) {
+    let mut f = Fixture::new(0).await;
+    Arc::get_mut(f.service.p3.as_mut().unwrap()).unwrap().hold = None;
+    let (tx, mut rx, stop, server) = f.rpc().await;
+    let b = f.b();
+    for id in 2..2 + count {
+        let key = if id % 2 == 0 {
+            Bytes::from_static(A)
+        } else {
+            b.clone()
+        };
+        tx.send(invoke(id, key, None)).await.unwrap();
+    }
+    let put = 2 + count;
+    tx.send(invoke(put, A, Some(b"after"))).await.unwrap();
+    let mut proofs = std::collections::BTreeSet::new();
+    for id in 2..put {
+        let Event::Proof(actual, proof) = f.event().await else {
+            panic!("missing independent proof for {id}");
+        };
+        assert_eq!(actual, id);
+        assert!(proofs.insert(proof));
+        if id == 2 {
+            continue;
+        }
+        assert_eq!(f.event().await, Event::Deferred(id + 1));
+        // Each held proof retains the outer invocation and the read guard.
+        assert_eq!(f.service.operations().unwrap().inflight(), 4);
+        assert!(f.events.is_empty());
+        f.window().release.add_permits(1);
+        assert_eq!(f.event().await, Event::Ready(id - 1));
+        assert_eq!(f.event().await, Event::Sent(id - 1));
+        assert!(matches!(reply(&mut rx, id - 1).await, ResultKind::Value(v) if !v.found));
+    }
+    f.window().release.add_permits(1);
+    assert_eq!(f.event().await, Event::Ready(put - 1));
+    assert_eq!(f.event().await, Event::Sent(put - 1));
+    assert!(matches!(reply(&mut rx, put - 1).await, ResultKind::Value(v) if !v.found));
+    assert!(matches!(
+        reply(&mut rx, put).await,
+        ResultKind::Mutation(MutationResult { applied: true })
+    ));
+    let counters = f.window().snapshot();
+    assert_eq!(counters.admitted_pairs, count - 1);
+    assert_eq!(counters.completed_pairs, count - 1);
+    assert_eq!(counters.started_followers_before_head_ready, count - 1);
+    assert_eq!(counters.incompatible_followers, 1); // only the PUT
+    tx.send(invoke(put + 1, A, None)).await.unwrap();
+    f.window().release.add_permits(1);
+    value(reply(&mut rx, put + 1).await, b"after");
+    drop(tx);
+    assert!(rx.message().await.unwrap().is_none());
+    drop(rx);
+    stop.send(true).unwrap();
+    server.await.unwrap().unwrap();
+    f.idle();
+}
+
+#[tokio::test]
+async fn sliding_three_gets_then_put() {
+    sliding_run(3).await;
+}
+
+#[tokio::test]
+async fn sliding_four_gets_then_put() {
+    sliding_run(4).await;
+}
+
+#[tokio::test]
+async fn setup_put_2_can_report_unavailable_after_backup_apply() {
+    let f = Fixture::new(0).await;
+    f.backup.withhold_ack.store(true, Ordering::Release);
+    let (tx, mut rx, stop, server) = f.rpc().await;
+    let started = Instant::now();
+    tx.send(invoke(2, A, Some(b"before"))).await.unwrap();
+    denied(&mut rx, 2, StableErrorCode::StableErrorUnavailable).await;
+    assert!(f.backup.applied.load(Ordering::Acquire));
+    assert!(f.events.is_empty());
+    assert_eq!(f.window().snapshot().admitted_pairs, 0);
+    eprintln!(
+        "setup PUT 2: backup applied, ACK withheld, elapsed={:?}",
+        started.elapsed()
+    );
     drop(tx);
     assert!(rx.message().await.unwrap().is_none());
     drop(rx);
@@ -442,6 +550,8 @@ async fn same_key_same_partition_and_put_cannot_overtake() {
         };
         tx.send(second).await.unwrap();
         assert_eq!(f.event().await, Event::Deferred(4));
+        assert_eq!(f.window().snapshot().admitted_pairs, 0);
+        assert_eq!(f.window().snapshot().incompatible_followers, 1);
         tx.send(invoke(5, A, None)).await.unwrap();
         f.window().release.add_permits(1);
         value(reply(&mut rx, 3).await, b"before");
@@ -637,6 +747,53 @@ async fn ready_b_expiring_behind_head_loses_its_value() {
 }
 
 #[tokio::test]
+async fn reply_expiring_while_reserving_output_returns_only_current_error() {
+    let f = Fixture::new(0).await;
+    let (out, mut rx) = OutboundQueue::new(1);
+    out.send(Err(Status::unavailable("occupied")))
+        .await
+        .unwrap();
+    let cx = f.cx(&out);
+    let frame = invoke(2, A, None);
+    let mut candidate = cx.select_get(&frame).unwrap();
+    let deadline = Instant::now() + Duration::from_millis(300);
+    candidate.deadline = deadline;
+    let job = cx.run(frame, candidate, None);
+    tokio::pin!(job);
+    tokio::select! {
+        _=&mut job=>panic!("reserved occupied slot"),
+        _=until_events(&f,2)=>{}
+    }
+    assert!(Instant::now() < deadline);
+    tokio::select! {
+        _=&mut job=>panic!("dropped expired reply"),
+        _=tokio::time::sleep_until(deadline)=>{}
+    }
+    assert!(rx.recv().await.unwrap().frame.is_err());
+    job.await.unwrap();
+    let item = rx.recv().await.unwrap();
+    let frame = item.frame.as_ref().unwrap();
+    assert_eq!(frame.correlation_id, 2);
+    let Some(server_envelope::Message::Invocation(response)) = &frame.message else {
+        panic!("missing response");
+    };
+    assert_eq!(
+        response.meta.as_ref().unwrap().topology_epoch,
+        f.raft.partition_snapshot().unwrap().epoch.value()
+    );
+    assert_eq!(
+        response_error(item),
+        StableErrorCode::StableErrorDeadlineExceeded as i32
+    );
+    assert!(rx.try_recv().is_err());
+    assert_eq!(
+        out.byte_budget.available_permits(),
+        HC2_OUTBOUND_QUEUE_BYTE_BUDGET
+    );
+    f.idle();
+}
+
+#[tokio::test]
 async fn invalid_generation_and_duplicate_live_id_drop_both_positions() {
     for duplicate in [false, true] {
         let f = Fixture::new(2).await;
@@ -759,6 +916,148 @@ async fn default_member_stays_serial_without_test_window() {
     server.await.unwrap().unwrap();
     assert!(f.events.is_empty());
     assert_eq!(f.service.operations().unwrap().inflight(), 0);
+}
+
+#[tokio::test]
+async fn serial_control_waits_for_a_before_dispatching_b_on_one_rpc() {
+    let mut f = Fixture::with_mode(false, 4).await;
+    let (tx, mut rx, stop, server) = f.rpc().await;
+    let b = f.b();
+    for (id, key, val) in [
+        (2, Bytes::from_static(A), b"first".as_slice()),
+        (3, b.clone(), b"second".as_slice()),
+    ] {
+        tx.send(invoke(id, key, Some(val))).await.unwrap();
+        assert!(matches!(reply(&mut rx, id).await, ResultKind::Mutation(_)));
+    }
+    tx.send(invoke(4, A, None)).await.unwrap();
+    assert_eq!(f.event().await, Event::SerialStart(4));
+    let Event::Proof(4, a) = f.event().await else {
+        panic!("no first proof")
+    };
+    tx.send(invoke(5, b, None)).await.unwrap();
+    assert_eq!(f.service.accounting().pending_invocations, 1);
+    f.window().release.add_permits(1);
+    value(reply(&mut rx, 4).await, b"first");
+    value(reply(&mut rx, 5).await, b"second");
+    // The full event order proves serialization independent of network timing.
+    assert_eq!(f.event().await, Event::Ready(4));
+    assert_eq!(f.event().await, Event::Sent(4));
+    assert_eq!(f.event().await, Event::SerialStart(5));
+    let Event::Proof(5, b) = f.event().await else {
+        panic!("no second proof")
+    };
+    assert_ne!(a, b);
+    assert_eq!(f.event().await, Event::Ready(5));
+    assert_eq!(f.event().await, Event::Sent(5));
+    assert_eq!(f.window().snapshot().admitted_pairs, 0);
+    drop(tx);
+    assert!(rx.message().await.unwrap().is_none());
+    drop(rx);
+    stop.send(true).unwrap();
+    server.await.unwrap().unwrap();
+    f.idle();
+}
+
+async fn denied(rx: &mut Streaming<ServerEnvelope>, id: u64, code: StableErrorCode) {
+    let item = tokio::time::timeout(Duration::from_secs(3), rx.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            item.correlation_id,
+            item.generation,
+            item.connection_generation
+        ),
+        (id, HC2_GENERATION, 7)
+    );
+    let Some(server_envelope::Message::Invocation(response)) = item.message else {
+        panic!("missing invocation error");
+    };
+    assert!(response.result.is_none());
+    assert_eq!(response.meta.unwrap().error, code as i32);
+}
+
+#[tokio::test]
+async fn held_pair_rechecks_term_and_epoch_before_reply() {
+    use hydracache_cluster_raft::RaftWireMessage;
+    use raft::prelude::{Message as RaftMessage, MessageType};
+    for term_change in [false, true] {
+        let mut f = Fixture::new(4).await;
+        let (tx, mut rx, stop, server) = f.rpc().await;
+        let b = f.b();
+        for (id, key) in [(2, Bytes::from_static(A)), (3, b.clone())] {
+            tx.send(invoke(id, key, Some(b"stale"))).await.unwrap();
+            assert!(matches!(reply(&mut rx, id).await, ResultKind::Mutation(_)));
+        }
+        tx.send(invoke(4, A, None)).await.unwrap();
+        assert!(matches!(f.event().await, Event::Proof(4, _)));
+        tx.send(invoke(5, b, None)).await.unwrap();
+        assert!(matches!(f.event().await, Event::Proof(5, _)));
+        assert_eq!(f.event().await, Event::Ready(5));
+        let before = f.raft.partition_snapshot().unwrap();
+        if term_change {
+            let mut heartbeat = RaftMessage {
+                from: 2,
+                to: 1,
+                term: before.term + 1,
+                commit: before.commit_index,
+                ..RaftMessage::default()
+            };
+            heartbeat.set_msg_type(MessageType::MsgHeartbeat);
+            f.raft
+                .step(RaftWireMessage::encode(&heartbeat).unwrap())
+                .unwrap();
+            let after = f.raft.partition_snapshot().unwrap();
+            assert_eq!(after.term, before.term + 1);
+            assert_eq!(after.epoch, before.epoch);
+        } else {
+            f.raft
+                .join_member(ClusterCandidate::member("extra"))
+                .await
+                .unwrap();
+            assert_ne!(before.epoch, f.raft.partition_snapshot().unwrap().epoch);
+        }
+        f.window().release.add_permits(1);
+        for id in [4, 5] {
+            denied(&mut rx, id, StableErrorCode::StableErrorUnavailable).await;
+        }
+        // Both replies reached the output queue. Neither returned a value.
+        assert_eq!(f.window().snapshot().completed_pairs, 1);
+        drop(tx);
+        assert!(rx.message().await.unwrap().is_none());
+        drop(rx);
+        stop.send(true).unwrap();
+        server.await.unwrap().unwrap();
+        f.idle();
+    }
+}
+
+#[tokio::test]
+async fn pair_drains_in_order_and_rejects_the_buffered_mutation() {
+    let mut f = Fixture::new(2).await;
+    let (tx, mut rx, stop, server) = f.rpc().await;
+    tx.send(invoke(2, A, None)).await.unwrap();
+    assert!(matches!(f.event().await, Event::Proof(2, _)));
+    tx.send(invoke(3, f.b(), None)).await.unwrap();
+    assert!(matches!(f.event().await, Event::Proof(3, _)));
+    assert_eq!(f.event().await, Event::Ready(3));
+    tx.send(invoke(4, A, Some(b"not applied"))).await.unwrap();
+    assert_eq!(f.event().await, Event::Deferred(4));
+    f.service.operations().unwrap().begin_drain();
+    f.window().release.add_permits(1);
+    for id in [2, 3] {
+        assert!(matches!(reply(&mut rx, id).await, ResultKind::Value(v) if !v.found));
+    }
+    denied(&mut rx, 4, StableErrorCode::StableErrorUnavailable).await;
+    drop(tx);
+    assert!(rx.message().await.unwrap().is_none());
+    drop(rx);
+    stop.send(true).unwrap();
+    server.await.unwrap().unwrap();
+    f.idle();
 }
 
 #[tokio::test]

@@ -17,7 +17,7 @@ use std::time::Duration;
 
 const CHANNEL_TIMEOUT: Duration = Duration::from_secs(2);
 
-pub(super) struct Receipts {
+pub(crate) struct Receipts {
     stream: UnixStream,
     member_pids: [u32; 3],
     lost: Arc<AtomicBool>,
@@ -27,7 +27,7 @@ pub(super) struct Receipts {
 }
 
 impl Receipts {
-    pub(super) fn connect(
+    pub(crate) fn connect(
         socket: &Path,
         run_id: &str,
         registration_sha256: &str,
@@ -81,7 +81,7 @@ impl Receipts {
         Ok(receipts)
     }
 
-    pub(super) fn check(&self) -> Result<(), String> {
+    pub(crate) fn check(&self) -> Result<(), String> {
         if self.lost.load(Ordering::Acquire) {
             return Err("v2_receipt_lost".into());
         }
@@ -115,7 +115,7 @@ impl Receipts {
         self.check()
     }
 
-    pub(super) fn finish(self, clients: &[Hc2Client]) -> Result<(), String> {
+    pub(crate) fn finish(self, clients: &[Hc2Client]) -> Result<(), String> {
         self.barrier(
             json!({"event": "complete", "at_ns": monotonic_ns(), "sdk": sdk_snapshot(clients)}),
         )
@@ -149,7 +149,7 @@ impl Drop for Receipts {
     }
 }
 
-pub(super) fn sdk_snapshot(clients: &[Hc2Client]) -> Vec<Value> {
+pub(crate) fn sdk_snapshot(clients: &[Hc2Client]) -> Vec<Value> {
     clients
         .iter()
         .map(|client| {
@@ -246,6 +246,133 @@ mod tests {
         let (worker, owner) = UnixStream::pair().unwrap();
         owner.set_read_timeout(Some(CHANNEL_TIMEOUT)).unwrap();
         (worker, BufReader::new(owner))
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Boundary2Ack {
+        OnTime,
+        Missing,
+        Late,
+    }
+
+    fn write_boundary2_ack(owner: &mut BufReader<UnixStream>) -> (u64, u64) {
+        let started_ns = monotonic_ns();
+        owner.get_mut().write_all(b"OK\n").unwrap();
+        (started_ns, monotonic_ns())
+    }
+
+    fn check_boundary2_ack(behavior: Boundary2Ack) {
+        const ACK_LIMIT: Duration = Duration::from_secs(2);
+        const CONTROL_DELAY: Duration = Duration::from_millis(250);
+        // Allow for scheduling between releasing the test gate, entering recv_timeout, and recording its return.
+        const RETURN_SLACK: Duration = Duration::from_millis(500);
+        const TEST_LIMIT: Duration = Duration::from_secs(4);
+        assert_eq!(CHANNEL_TIMEOUT, ACK_LIMIT);
+        let timeout_ns = ns(ACK_LIMIT);
+        let (worker, mut owner) = pair();
+        let worker = thread::spawn(move || {
+            Receipts::register(worker, [1, 2, 3], json!({"event": "identity"})).unwrap()
+        });
+        event(&mut owner, "identity");
+        owner.get_mut().write_all(b"OK\n").unwrap();
+        let sink = worker.join().unwrap();
+
+        // Carry a status timestamp whose hypothetical deadline has already expired.
+        let at_ns = monotonic_ns() - timeout_ns - ns(CONTROL_DELAY);
+        thread::scope(|scope| {
+            let sink = &sink;
+            // Let the real socket send complete while preventing entry into recv_timeout.
+            let wait_gate = sink.ack.lock().unwrap();
+            let (done, completion) = mpsc::channel();
+            scope.spawn(move || {
+                let called_ns = monotonic_ns();
+                let result =
+                    sink.status("native-before", 2, "slot2", &json!({"at_ns": at_ns}), &[]);
+                done.send((result, called_ns, monotonic_ns())).unwrap();
+            });
+            let status = event(&mut owner, "status");
+            let received_ns = monotonic_ns();
+            assert_eq!(status["label"], "native-before");
+            assert_eq!(status["slot"], 2);
+            assert_eq!(status["pid"], 3);
+            assert_eq!(status["at_ns"], at_ns);
+            assert_eq!(status["row"]["at_ns"], at_ns);
+            assert_eq!(status["sdk"], json!([]));
+            assert!(matches!(
+                completion.recv_timeout(CONTROL_DELAY),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            // This timestamp bounds the start of the actual wait from below.
+            let wait_not_before_ns = monotonic_ns();
+            drop(wait_gate);
+
+            let mut ack_write_ns = None;
+            if behavior == Boundary2Ack::OnTime {
+                assert!(matches!(
+                    completion.recv_timeout(CONTROL_DELAY),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ));
+                ack_write_ns = Some(write_boundary2_ack(&mut owner));
+            }
+            let (result, called_ns, returned_ns) = completion.recv_timeout(TEST_LIMIT).unwrap();
+            assert!(at_ns + timeout_ns <= called_ns && called_ns <= received_ns);
+            assert!(received_ns + ns(CONTROL_DELAY) <= wait_not_before_ns);
+            let elapsed_ns = returned_ns - wait_not_before_ns;
+            if behavior == Boundary2Ack::OnTime {
+                let (ack_started_ns, _) = ack_write_ns.unwrap();
+                assert!(wait_not_before_ns + ns(CONTROL_DELAY) <= ack_started_ns);
+                assert!(ack_started_ns <= returned_ns && elapsed_ns < timeout_ns);
+                assert_eq!(result, Ok(()));
+                sink.send(json!({"event": "preload_start"})).unwrap();
+                event(&mut owner, "preload_start");
+            } else {
+                assert!(
+                    (timeout_ns..=timeout_ns + ns(RETURN_SLACK)).contains(&elapsed_ns),
+                    "boundary 2 wait bound to return was {elapsed_ns} ns"
+                );
+                assert_eq!(
+                    result,
+                    Err("V2 owner closed or did not acknowledge the barrier".into())
+                );
+                if behavior == Boundary2Ack::Late {
+                    ack_write_ns = Some(write_boundary2_ack(&mut owner));
+                    assert!(returned_ns <= ack_write_ns.unwrap().0);
+                    // Confirm that the real watchdog parsed the late ACK before checking revocation.
+                    sink.ack
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(CHANNEL_TIMEOUT)
+                        .unwrap();
+                }
+                assert_eq!(sink.check(), Err("v2_receipt_lost".into()));
+                assert_eq!(
+                    sink.send(json!({"event": "preload_start"})),
+                    Err("v2_receipt_lost".into())
+                );
+            }
+            println!(
+                "boundary2={behavior:?} at_ns={at_ns} called_ns={called_ns} \
+                 received_ns={received_ns} wait_not_before_ns={wait_not_before_ns} \
+                 returned_ns={returned_ns} elapsed_ns={elapsed_ns} ack_write_ns={ack_write_ns:?}"
+            );
+        });
+        drop(sink);
+        assert_eq!(owner.read_line(&mut String::new()).unwrap(), 0);
+    }
+
+    #[test]
+    fn v43_boundary2_ack_succeeds_after_the_event_deadline() {
+        check_boundary2_ack(Boundary2Ack::OnTime);
+    }
+
+    #[test]
+    fn v43_boundary2_ack_missing_times_out_after_send() {
+        check_boundary2_ack(Boundary2Ack::Missing);
+    }
+
+    #[test]
+    fn v43_boundary2_ack_late_cannot_restore_the_channel() {
+        check_boundary2_ack(Boundary2Ack::Late);
     }
 
     #[test]

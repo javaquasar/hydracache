@@ -361,8 +361,7 @@ async fn run_get<C, Get, Response, Before, Ready>(
     stop: Stop,
     release_end: u64,
     handoff: Arc<Handoff>,
-    id: u64,
-    target: GetTarget,
+    (id, target): (u64, GetTarget),
     get: Arc<Get>,
     before_callback: Arc<Before>,
 ) -> Terminal
@@ -658,8 +657,7 @@ where
                 stop.clone(),
                 end,
                 handoff.clone(),
-                id,
-                target,
+                (id, target),
                 get.clone(),
                 before_callback.clone(),
             ));
@@ -1430,8 +1428,7 @@ mod tests {
             stop.clone(),
             deadline,
             handoff.clone(),
-            0,
-            target,
+            (0, target),
             Arc::new(|_, _, _| async { panic!("SDK after the first stop") }),
             Arc::new(|_| async {}),
         )

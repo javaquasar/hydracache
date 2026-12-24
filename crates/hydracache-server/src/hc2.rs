@@ -47,7 +47,7 @@ use crate::value_plane_subscription::{
 #[path = "hc2_bulk.rs"]
 mod bulk;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "od7-p3"))]
 #[path = "hc2_p3.rs"]
 pub(crate) mod p3;
 
@@ -65,7 +65,9 @@ pub(crate) fn od7_invocation_identity() -> Option<(u64, u64)> {
 pub(crate) fn od7_invocation_stage(stage: &'static str, fields: std::fmt::Arguments<'_>) {
     let _ = OD7_INVOCATION.try_with(|&(generation, correlation)| {
         hydracache_cluster_raft::od7_read_trace::record(
-            stage, None, format_args!("{generation}\t{correlation}\t{fields}"),
+            stage,
+            None,
+            format_args!("{generation}\t{correlation}\t{fields}"),
         );
     });
 }
@@ -73,11 +75,17 @@ pub(crate) fn od7_invocation_stage(stage: &'static str, fields: std::fmt::Argume
 #[cfg(feature = "od7-read-trace")]
 fn od7_response_stage(frame: &Result<ServerEnvelope, Status>, stage: &'static str) {
     if let Ok(envelope) = frame {
-        if matches!(envelope.message, Some(server_envelope::Message::Invocation(_))) {
+        if matches!(
+            envelope.message,
+            Some(server_envelope::Message::Invocation(_))
+        ) {
             hydracache_cluster_raft::od7_read_trace::record(
                 stage,
                 None,
-                format_args!("{}\t{}", envelope.connection_generation, envelope.correlation_id),
+                format_args!(
+                    "{}\t{}",
+                    envelope.connection_generation, envelope.correlation_id
+                ),
             );
         }
     }
@@ -163,7 +171,7 @@ pub struct Hc2ClientPlaneService {
     cluster_id: Arc<str>,
     accounting: Arc<Accounting>,
     member: Option<DistributedMember>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "od7-p3"))]
     pub(crate) p3: Option<Arc<p3::Window>>,
 }
 
@@ -192,7 +200,7 @@ impl Hc2ClientPlaneService {
             cluster_id: Arc::from(cluster_id.into()),
             accounting: Arc::new(Accounting::default()),
             member: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "od7-p3"))]
             p3: None,
         }
     }
@@ -339,7 +347,7 @@ impl Hc2ClientPlaneService {
     /// authorities, certificate material, keys, and values are never exposed.
     pub fn prometheus_metrics(&self) -> String {
         let snapshot = self.accounting();
-        format!(
+        let metrics = format!(
             concat!(
                 "# TYPE hydracache_hc2_connections gauge\n",
                 "hydracache_hc2_connections{{transport=\"grpc_bidirectional\"}} {}\n",
@@ -357,7 +365,14 @@ impl Hc2ClientPlaneService {
             snapshot.active_subscriptions,
             snapshot.active_sessions,
             snapshot.rejected_frames,
-        )
+        );
+        #[cfg(any(test, feature = "od7-p3"))]
+        if let Some(window) = &self.p3 {
+            let mut metrics = metrics;
+            window.prometheus(&mut metrics);
+            return metrics;
+        }
+        metrics
     }
 }
 
@@ -391,11 +406,26 @@ impl OutboundQueue {
     }
 
     async fn send(&self, frame: Result<ServerEnvelope, Status>) -> Result<(), Status> {
-        let byte_permit = match frame.as_ref() {
-            Ok(envelope) => {
-                let charge = envelope
-                    .encoded_len()
-                    .clamp(1, HC2_OUTBOUND_QUEUE_BYTE_BUDGET);
+        let (slot, byte_permit) = self
+            .reserve(frame.as_ref().ok().map(Message::encoded_len))
+            .await?;
+        Self::enqueue(slot, byte_permit, frame);
+        Ok(())
+    }
+
+    async fn reserve(
+        &self,
+        encoded_len: Option<usize>,
+    ) -> Result<
+        (
+            mpsc::Permit<'_, QueuedResponse>,
+            Option<OwnedSemaphorePermit>,
+        ),
+        Status,
+    > {
+        let byte_permit = match encoded_len {
+            Some(size) => {
+                let charge = size.clamp(1, HC2_OUTBOUND_QUEUE_BYTE_BUDGET);
                 let charge =
                     u32::try_from(charge).expect("HC/2 outbound queue byte budget must fit in u32");
                 Some(
@@ -405,14 +435,27 @@ impl OutboundQueue {
                         .map_err(|_| Status::cancelled("HC/2 response stream closed"))?,
                 )
             }
-            Err(_) => None,
+            None => None,
         };
-        let slot = self.sender.reserve().await
+        let slot = self
+            .sender
+            .reserve()
+            .await
             .map_err(|_| Status::cancelled("HC/2 response stream closed"))?;
+        Ok((slot, byte_permit))
+    }
+
+    fn enqueue(
+        slot: mpsc::Permit<'_, QueuedResponse>,
+        byte_permit: Option<OwnedSemaphorePermit>,
+        frame: Result<ServerEnvelope, Status>,
+    ) {
         #[cfg(feature = "od7-read-trace")]
         od7_response_stage(&frame, "hc2_reply_enqueued");
-        slot.send(QueuedResponse { frame, _byte_permit: byte_permit });
-        Ok(())
+        slot.send(QueuedResponse {
+            frame,
+            _byte_permit: byte_permit,
+        });
     }
 }
 
@@ -441,8 +484,10 @@ impl ClientPlaneAlpha for Hc2ClientPlaneService {
         let (outbound, receiver) =
             OutboundQueue::new(self.state.limits().max_streams_per_connection);
         let service = self.clone();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "od7-p3"))]
         let (failure, terminal) = tokio::sync::oneshot::channel();
+        #[cfg(any(test, feature = "od7-p3"))]
+        let paired = self.p3.as_ref().is_some_and(|window| window.paired());
         tokio::spawn(async move {
             let guard = ConnectionGuard::new(Arc::clone(&service.accounting));
             if let Err(status) = serve_connection(&service, &peer_id, &mut inbound, &outbound).await
@@ -453,8 +498,8 @@ impl ClientPlaneAlpha for Hc2ClientPlaneService {
                     None,
                     format_args!("{:?}\t{:?}", status.code(), status.message()),
                 );
-                #[cfg(test)]
-                if service.p3.is_some() {
+                #[cfg(any(test, feature = "od7-p3"))]
+                if paired {
                     // The terminal error has its own slot even if the data queue is full.
                     let _ = failure.send(status);
                     return;
@@ -463,17 +508,17 @@ impl ClientPlaneAlpha for Hc2ClientPlaneService {
             }
             drop(guard);
         });
-        #[cfg(test)]
-        if self.p3.is_some() {
+        #[cfg(any(test, feature = "od7-p3"))]
+        if paired {
             return Ok(Response::new(Box::pin(p3::responses(receiver, terminal))));
         }
-        Ok(Response::new(Box::pin(
-            ReceiverStream::new(receiver).map(|queued| {
+        Ok(Response::new(Box::pin(ReceiverStream::new(receiver).map(
+            |queued| {
                 #[cfg(feature = "od7-read-trace")]
                 od7_response_stage(&queued.frame, "hc2_reply_grpc_poll");
                 queued.frame
-            }),
-        )))
+            },
+        ))))
     }
 }
 
@@ -587,7 +632,7 @@ async fn serve_connection(
         reject(&service.accounting);
         return Err(Status::failed_precondition("unsupported HC/2 generation"));
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "od7-p3"))]
     let mut lookahead = p3::Lookahead::new(
         first.correlation_id,
         handshake.requested.contains(&(Capability::Data as i32)),
@@ -601,8 +646,10 @@ async fn serve_connection(
         hydracache_cluster_raft::od7_read_trace::record(
             "h2_stream_handshake",
             None,
-            format_args!("{}\t{}\t{}", identity.connection_generation, first.correlation_id,
-                identity.protocol_generation),
+            format_args!(
+                "{}\t{}\t{}",
+                identity.connection_generation, first.correlation_id, identity.protocol_generation
+            ),
         );
     }
     outbound
@@ -655,10 +702,15 @@ async fn serve_connection(
                 "invalid HC/2 envelope identity",
             ));
         }
-        #[cfg(test)]
-        let envelope = if let Some(window) = service.p3.as_deref() {
+        #[cfg(any(test, feature = "od7-p3"))]
+        let envelope = if let Some(window) = service.p3.as_deref().filter(|window| window.paired())
+        {
             let stream = p3::Connection {
-                service, peer_id, outbound, identity, window,
+                service,
+                peer_id,
+                outbound,
+                identity,
+                window,
             };
             let plain = subscriptions.is_empty() && clustered.is_empty() && sessions.is_empty();
             match lookahead.process(&stream, inbound, envelope, plain).await? {
@@ -671,6 +723,12 @@ async fn serve_connection(
         };
         match envelope.message {
             Some(client_envelope::Message::Invocation(invocation)) => {
+                #[cfg(test)]
+                let observed_get = matches!(
+                    &invocation.operation,
+                    Some(invocation_request::Operation::Get(_))
+                )
+                .then_some(envelope.correlation_id);
                 let event = service
                     .member
                     .is_none()
@@ -693,6 +751,8 @@ async fn serve_connection(
                         response
                     },
                 );
+                #[cfg(test)]
+                let dispatch = p3::serial_dispatch(service, observed_get, dispatch);
                 let mut response = dispatch.await?;
                 if let Some(meta) = &mut response.meta {
                     meta.topology_epoch = service.topology_epoch();
@@ -710,6 +770,10 @@ async fn serve_connection(
                         server_envelope::Message::Invocation(response),
                     )))
                     .await?;
+                #[cfg(test)]
+                if let Some(id) = observed_get {
+                    p3::serial_sent(service, id);
+                }
                 if let Some((key, value, removed)) = event.filter(|_| mutation_applied) {
                     emit_matching_events(
                         service,
@@ -1137,7 +1201,7 @@ async fn execute_normalized(
         envelope = envelope.with_deadline_ms(deadline_unix_ms);
         tokio::time::Instant::now().checked_add(std::time::Duration::from_millis(remaining_ms))
     };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "od7-p3"))]
     let deadline = p3::clamp_deadline(deadline);
     if let Some(request_identity) = request_identity {
         envelope = envelope.with_idempotency_key(request_identity);

@@ -224,13 +224,30 @@ impl<S: RaftLogStore, V: OwnerReadValues> RaftOwnerReadBackend<S, V> {
         let quorum_started = trace::start();
         let proof = request_read_index(&self.raft, &self.transport, deadline).await?;
         #[cfg(test)]
-        crate::hc2::p3::after_proof(invocation_id.get()).await;
+        crate::hc2::p3::after_proof({
+            #[cfg(feature = "od7-read-trace")]
+            {
+                u128::from_be_bytes(proof.trace_context())
+            }
+            #[cfg(not(feature = "od7-read-trace"))]
+            {
+                u128::from(invocation_id.get())
+            }
+        })
+        .await;
         #[cfg(feature = "od7-read-trace")]
         let context = proof.trace_context();
         #[cfg(feature = "od7-read-trace")]
-        trace::h6::event("owner_proof_received", context, format_args!(
-            "{}\t{}\t{}", invocation.partition.value(), epoch.value(), invocation_id,
-        ));
+        trace::h6::event(
+            "owner_proof_received",
+            context,
+            format_args!(
+                "{}\t{}\t{}",
+                invocation.partition.value(),
+                epoch.value(),
+                invocation_id,
+            ),
+        );
         #[cfg(feature = "od7-read-trace")]
         if crate::imap_od7_lane_probe::active() || trace::ax42_marked() {
             crate::hc2::od7_invocation_stage(
@@ -284,10 +301,21 @@ impl<S: RaftLogStore, V: OwnerReadValues> RaftOwnerReadBackend<S, V> {
                 let progress = lane.prove_prefix(&snapshot);
                 #[cfg(feature = "od7-read-trace")]
                 match &progress {
-                    Ok(progress) => trace::h6::event("value_prefix_finish", context, format_args!(
-                        "ok\t{}\t{}\t{}", progress.epoch.value(), progress.applied_prefix, progress.required_prefix,
-                    )),
-                    Err(_) => trace::h6::event("value_prefix_finish", context, format_args!("unavailable")),
+                    Ok(progress) => trace::h6::event(
+                        "value_prefix_finish",
+                        context,
+                        format_args!(
+                            "ok\t{}\t{}\t{}",
+                            progress.epoch.value(),
+                            progress.applied_prefix,
+                            progress.required_prefix,
+                        ),
+                    ),
+                    Err(_) => trace::h6::event(
+                        "value_prefix_finish",
+                        context,
+                        format_args!("unavailable"),
+                    ),
                 }
                 let progress = progress?;
                 #[cfg(feature = "od7-read-trace")]
@@ -340,7 +368,11 @@ impl<S: RaftLogStore, V: OwnerReadValues> RaftOwnerReadBackend<S, V> {
                         };
                         #[cfg(feature = "od7-read-trace")]
                         {
-                            trace::h6::event("lookup_finish", context, format_args!("{}", result.is_ok()));
+                            trace::h6::event(
+                                "lookup_finish",
+                                context,
+                                format_args!("{}", result.is_ok()),
+                            );
                             lookup_ns = trace::elapsed_ns(lookup_started);
                         }
                         result
@@ -355,7 +387,11 @@ impl<S: RaftLogStore, V: OwnerReadValues> RaftOwnerReadBackend<S, V> {
                 unavailable()
             })?;
         #[cfg(feature = "od7-read-trace")]
-        trace::h6::event("owner_read_finish", context, format_args!("{}", result.is_ok()));
+        trace::h6::event(
+            "owner_read_finish",
+            context,
+            format_args!("{}", result.is_ok()),
+        );
         #[cfg(feature = "od7-read-trace")]
         trace::record(
             "owner_read",
@@ -389,9 +425,19 @@ pub(crate) async fn request_read_index<'a, S: RaftLogStore>(
             context = Some(pending_context);
             if let Some(stamp) = request_started {
                 if let Some((generation, correlation)) = crate::hc2::od7_invocation_identity() {
-                    trace::h6::event_at(stamp, "owner_wait_invocation", pending_context, format_args!("{generation}\t{correlation}"));
+                    trace::h6::event_at(
+                        stamp,
+                        "owner_wait_invocation",
+                        pending_context,
+                        format_args!("{generation}\t{correlation}"),
+                    );
                 } else {
-                    trace::h6::event_at(stamp, "owner_wait_invocation", pending_context, format_args!("-\t-"));
+                    trace::h6::event_at(
+                        stamp,
+                        "owner_wait_invocation",
+                        pending_context,
+                        format_args!("-\t-"),
+                    );
                 }
             }
         }

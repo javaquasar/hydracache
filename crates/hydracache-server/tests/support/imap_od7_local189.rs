@@ -1,6 +1,7 @@
 //! Explicit loopback-only process integration. No release writer.
 use super::super::{ax42_timer::monotonic_ns, background, measurement::run_pair_until};
 use super::*;
+use crate::od7_v3_entry::Workload;
 use serde_json::Value;
 use std::{fs, path::PathBuf, sync::Arc};
 use tokio::time::sleep;
@@ -805,6 +806,7 @@ pub(crate) async fn rv7_first_read(
     members: &crate::od7_grid189::ExternalMembers,
     stop: &AtomicBool,
     timer_cpu: usize,
+    workload: Workload,
 ) -> Result<(), String> {
     let root = env.run_dir.as_path();
     if env.samples != 10_000
@@ -822,6 +824,17 @@ pub(crate) async fn rv7_first_read(
     let run_id = grid["registration_id"]
         .as_str()
         .ok_or("missing V3 run ID")?;
+    #[cfg(feature = "od7-p3")]
+    if let Workload::Fixed {
+        run_id: expected_run_id,
+        member_binary_sha256,
+        ..
+    } = &workload
+    {
+        if run_id != expected_run_id || grid["build_sha256"] != *member_binary_sha256 {
+            return Err("V3 comparison does not match the live member registration".into());
+        }
+    }
     if grid["leader_slot"] != 2
         || grid["term"] != 1
         || grid["quorum_ok"] != true
@@ -900,9 +913,17 @@ pub(crate) async fn rv7_first_read(
         return Err("V3 stopped after idle".into());
     }
     driver.observe_recorded("native-before").await?;
-    let result = host
-        .measure_at_placement(registration, &[128], &driver.placement)
-        .await;
+    let result = match workload {
+        Workload::V3 => {
+            host.measure_at_placement(registration, &[128], &driver.placement)
+                .await
+        }
+        #[cfg(feature = "od7-p3")]
+        Workload::Fixed { paced_samples, .. } => {
+            host.measure_v3_fixed(registration, &driver.placement, paced_samples)
+                .await
+        }
+    };
     let after = driver.observe_recorded("native-after").await;
     result?;
     after?;

@@ -1,12 +1,10 @@
 //! OD-7: pause one operation at a proven boundary, never by guessing a duration.
 use super::*;
+use crate::hc2_test_pki as pki;
 use crate::{serve_hc2_listener, Hc2ClientPlaneService, Hc2ListenerTls, TlsConfig};
 use bytes::Bytes;
 use hydracache_client_hc2::{ClientConfig, GrpcMtlsAdapter, GrpcMtlsConfig, Hc2Client};
 use tokio::sync::oneshot;
-
-#[path = "../tests/support/hc2_pki.rs"]
-mod pki;
 
 type Hook = Box<dyn FnOnce() + Send>;
 
@@ -199,7 +197,18 @@ async fn p1_split_flush_and_independent_get() {
         let writer = s.first.clone();
         let pause = Pause::flush(&f.owner);
         let before = Pause::read(&f.owner.read_hooks.before);
-        let get = move || tokio::spawn(async move { reader.get(key(), None).await });
+        let get = move || {
+            tokio::spawn(async move {
+                let started = Instant::now();
+                let outcome = reader.get(key(), None).await;
+                eprintln!(
+                    "P1 proven_first={proven_first} client_elapsed={:?} err={:?}",
+                    started.elapsed(),
+                    outcome.as_ref().err()
+                );
+                outcome
+            })
+        };
         let put = move || tokio::spawn(async move { writer.put(key(), value(), None, None).await });
         let (get_job, put_job, resume_flush, resume_get) = if proven_first {
             let g = get();
@@ -213,6 +222,7 @@ async fn p1_split_flush_and_independent_get() {
             (g, p, rf, before.entered().await)
         };
         f.transport.hold_ack.store(true, Ordering::Release);
+        let resumed = Instant::now();
         resume_get.send(()).unwrap();
         let waiting = &f.owner.lane(f.partition).unwrap().storage;
         tokio::time::timeout(Duration::from_secs(3), waiting.queued.notified())
@@ -222,6 +232,10 @@ async fn p1_split_flush_and_independent_get() {
         assert_eq!(f.owner.store_lookups(), 0);
         assert_eq!(f.owner.owner_applies(), 0);
         resume_flush.send(()).unwrap();
+        eprintln!(
+            "P1 proven_first={proven_first} resume_to_flush_release={:?}",
+            resumed.elapsed()
+        );
         assert!(get_job.await.unwrap().unwrap().is_none());
         assert_eq!(f.owner.store_lookups(), 1);
         assert_eq!(f.version(), 0);
@@ -235,6 +249,39 @@ async fn p1_split_flush_and_independent_get() {
         );
         s.close().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p1_held_flush_expires_queued_sdk_get_without_lookup() {
+    let s = Sessions::open().await;
+    let f = &s.fixture;
+    let pause = Pause::flush(&f.owner);
+    let writer = s.first.clone();
+    let put = tokio::spawn(async move { writer.put(key(), value(), None, None).await });
+    let resume = pause.entered().await;
+    let waiting = &f.owner.lane(f.partition).unwrap().storage;
+    let reader = s.second.clone();
+    let started = Instant::now();
+    let get = tokio::spawn(async move { reader.get(key(), None).await });
+    tokio::time::timeout(Duration::from_secs(3), waiting.queued.notified())
+        .await
+        .unwrap();
+    // Keep the flush blocked until the same SDK path reports the error.
+    let error = get.await.unwrap().unwrap_err();
+    eprintln!(
+        "P1 held flush elapsed={:?} err={error:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        error.code(),
+        hydracache_client_hc2::ErrorCode::DeadlineExceeded
+    );
+    assert_eq!(f.owner.store_lookups(), 0);
+    assert_eq!(f.owner.owner_applies(), 0);
+    resume.send(()).unwrap();
+    assert!(put.await.unwrap().unwrap().applied);
+    s.assert_copies();
+    s.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

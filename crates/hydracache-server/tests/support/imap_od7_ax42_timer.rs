@@ -82,6 +82,8 @@ pub(super) struct TimerReport {
 pub(super) struct TimerThread {
     tid: i32,
     affinity: Vec<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    affinity_after: Option<Vec<usize>>,
     entered_mono_ns: u64,
     stopped_mono_ns: u64,
     status_before: Option<(u64, u64)>,
@@ -187,6 +189,7 @@ impl AbsolutePacer {
                 let mut proof = TimerThread {
                     tid: gettid().as_raw_nonzero().get(),
                     affinity,
+                    affinity_after: None,
                     entered_mono_ns: monotonic_ns(),
                     stopped_mono_ns: 0,
                     status_before: switches(),
@@ -219,6 +222,16 @@ impl AbsolutePacer {
                 }
                 proof.stopped_mono_ns = monotonic_ns();
                 proof.status_after = switches();
+                if cpu.is_some() {
+                    let mask = sched_getaffinity(None).map_err(|error| error.raw_os_error())?;
+                    let after: Vec<_> = (0..CpuSet::MAX_CPU)
+                        .filter(|&cpu| mask.is_set(cpu))
+                        .collect();
+                    if after != proof.affinity {
+                        complete = false;
+                    }
+                    proof.affinity_after = Some(after);
+                }
                 // Close ticket production but keep the pinned task available at the drain boundary.
                 drop(sender);
                 if let Some(exit) = exit {
@@ -290,7 +303,9 @@ mod tests {
         assert!(std::fs::read_to_string(&task).is_ok());
         let report = pacer.finish();
         assert_eq!(report.producer_terminal, "completed");
-        assert_eq!(report.thread.unwrap().tid as u32, tid);
+        let proof = report.thread.unwrap();
+        assert_eq!(proof.tid as u32, tid);
+        assert_eq!(proof.affinity_after, Some(vec![cpu]));
         // A pre-flight CPU coverage failure drops the armed object before begin.
         drop(AbsolutePacer::prepare_on(cpu).unwrap());
     }

@@ -103,7 +103,7 @@ fn proc_address(text: &str) -> Option<SocketAddr> {
     )))
 }
 
-fn socket_inodes(process: &std::path::Path) -> io::Result<BTreeSet<u64>> {
+pub(super) fn socket_inodes(process: &std::path::Path) -> io::Result<BTreeSet<u64>> {
     let mut inodes = BTreeSet::new();
     for entry in fs::read_dir(process.join("fd"))? {
         let link = match fs::read_link(entry?.path()) {

@@ -15,6 +15,8 @@ description = "Standalone production server daemon for HydraCache."
 # Registered RTT measurement through the cluster TLS listener.
 od7-r9 = []
 od7-read-trace = ["hydracache-cluster-raft/od7-read-trace", "hydracache-client-hc2/od7-stream-trace"]
+# Two-GET window for disposable OD-7 diagnostic members.
+od7-p3 = ["od7-r9", "od7-read-trace"]
 
 [dependencies]
 async-trait.workspace = true
