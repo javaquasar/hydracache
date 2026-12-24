@@ -6386,7 +6386,7 @@ The conclusions of §239–242 look sound for the question they ask. A stopped p
 - **Contract [code].** [latency-budget.json](latency-budget.json), the [runner](../../../../crates/xtask/src/imap_od7_run_075.rs) and the [evaluator](../../../../crates/xtask/src/imap_latency_budget_075.rs) contain no graceful stop, departure or shutdown condition.
 - **Earlier practice [code].** The current AX42 fixture [preloads all 271 partitions](../../../../crates/hydracache-server/tests/support/imap_od7_ax42.rs#L1054), and its member processes are [killed when the test drops them](../../../../crates/hydracache-server/tests/hc2_daemon_process.rs#L182). This review did not re-read the frozen stand sources.
 - **Origin.** The gate grew out of diagnostics: the cleanup caveat in §211.2, the [terminal rule](../../../../scripts/imap/od7-h4-prime/local214/primary214.py#L198) of §214, and Q4 and P6 in this reviewer's own RV6. In §218 the [controller](../../../../scripts/imap/od7-h4-prime/local218/controller218.py#L417) stops on it. Two different things were merged: every issued GET must have a known outcome, which a measurement needs, and members must leave gracefully, which it does not.
-- **Release plan.** 0.75 does require a full-cluster restart with frozen RPO and RTO ([plan](../../../plans/V0_75_EXTENDED_IMAP_SURFACE_PLAN.md#L1946)). That is a separate fault test. No Seal, Reopen, custodian or external witness was found in that plan. Recovery on the same volumes after a forced stop was observed in §151 on an earlier fixture.
+- **Release plan.** 0.75 does require a full-cluster restart with frozen RPO and RTO ([plan](../../../plans/V0_75_EXTENDED_IMAP_SURFACE_PLAN.md#L1973)). That is a separate fault test. No Seal, Reopen, custodian or external witness was found in that plan. Recovery on the same volumes after a forced stop was observed in §151 on an earlier fixture.
 - **Cost.** The managed codec and its tests are about 13,000 lines of Rust. COMPAT gained ten custody rows. Two checks reached ordinary paths: [refusal of managed entries](../../../../crates/hydracache-cluster-raft/src/lib.rs#L2187) in Raft and [the assignment variable](../../../../crates/hydracache-server/src/main.rs#L25) at daemon start. All of it is uncommitted.
 
 #### RV7.4 Recount: p99 with and without a same-owner streak
@@ -6459,7 +6459,7 @@ The owner superseded the previous sequencing after §242. This entry leaves RV7 
 
 | Item | Disposition | Reason and scope |
 |---|---|---|
-| V1 | Agreed | The [budget](latency-budget.json), [runner](../../../../crates/xtask/src/imap_od7_run_075.rs) and [evaluator](../../../../crates/xtask/src/imap_latency_budget_075.rs) have no graceful departure gate. The [full restart test](../../../plans/V0_75_EXTENDED_IMAP_SURFACE_PLAN.md#L1946) remains separate. Retain §§220 and 242 for future use. |
+| V1 | Agreed | The [budget](latency-budget.json), [runner](../../../../crates/xtask/src/imap_od7_run_075.rs) and [evaluator](../../../../crates/xtask/src/imap_latency_budget_075.rs) have no graceful departure gate. The [full restart test](../../../plans/V0_75_EXTENDED_IMAP_SURFACE_PLAN.md#L1973) remains separate. Retain §§220 and 242 for future use. |
 | V2 | Agreed within the owner's boundary | Q4 still refuses unsafe departure for the product and valuable data. Only a disposable synthetic group can record **forced end of a disposable group** after issue is closed, every issued GET has exactly one terminal outcome, none remains outstanding, values match and the raw export has been independently read back and verified. Missing evidence withholds permission. This proves neither graceful departure nor recovery. |
 | V3 | Changed implementation, agreed scope | The [old FirstRead](../../../../crates/hydracache-server/tests/support/imap_od7.rs#L221) includes the old RTT route. [Default fixture creation](../../../../crates/hydracache-server/tests/hc2_daemon_process.rs#L713) does not pin S2/R11 and [Drop](../../../../crates/hydracache-server/tests/hc2_daemon_process.rs#L182) can kill live members on unwind. Prepared the [borrowed measurement body](../../../../crates/hydracache-server/tests/support/imap_od7_local189.rs#L732), [offline reader](../../../../scripts/imap/od7-h4-prime/rv7_preflight.py) and [pre-registration](od7-rv7-p3/V3.md). It is deliberately disconnected from live startup until process ownership is independent of test teardown. A separate owner command is required. |
 | V4 | Agreed for functional work | [P3](../../../../crates/hydracache-server/src/hc2_p3.rs) can overlap the proof and lookup of B while A is held. Preserving output order still lets A delay B. There is no measured speedup. Measure only after V3 and a separate comparison decision. |
@@ -6543,3 +6543,471 @@ The owner authorized local commits after review and tests. The main development 
 All four refusals left the three inert children alive. Separate deletion controls removed a file during the last source or counter check. Both blocked the first signal. Early failures exposed missing nested copy directories and an overly strict test assumption about EOF after cancellation. The corrected cancellation control accepts either EOF or reset only with no further events. The original interrupted §189 attempt 04 remains unchanged. Its selected records represent 80,000 historical GETs and one idle window. The event stream, status additions, metrics, placement and network observations in the simulator were synthetic. Rust socket tests and Python replay exercised their respective sides separately.
 
 **Next.** Follow the [launch plan](od7-h3-fixture-and-h2-process-plan.md#od7-v3-firstread-plan), [hypotheses](od7-hypothesis-verification-plan.md#od7-v3-firstread-hypotheses) and [pipeline](od7-pipeline-status.md#od7-v3-firstread-status). A fresh release build and provenance record, real isolation, CPU availability, storage headroom, election, service counters, two-second barrier acknowledgements and timing overhead still need confirmation under separate admission. The controller checks hashes against the supplied declaration. It cannot certify build provenance or operator permission. The initial storage allowances are estimates, and the 64 MiB reserve still applies on every device. One 128-byte V3 pass cannot establish I5, R10, P3 performance, safe product shutdown or recovery. OD-7 stays open.
+
+<a id="od7-v3-01"></a>
+### V3. One supervised 128-byte owner-read scout on 23 December 2026
+
+**Decision.** Accept the run as diagnostic evidence for selecting the next comparison. The owner authorized one disposable group. There was one start, one idle R9 window, one saturation search and one pass through three cells. No replacement was issued. P3 was absent. Qualification, I5, R10 and OD-7 remain open.
+
+**Preparation.** The ext4 volume initially failed the planned capacity check. With explicit permission, 1,998 Cargo intermediate files with a link count of one from three older builds were removed, freeing 3,089,383,424 bytes. The run started with 4,155,965,440 bytes available. The clean Linux release build used Rust 1.94.0, locked offline dependencies, base `1dd3aeed5` and features `od7-r9,od7-read-trace`. The owner separately authorized source transfer and the test-only R8 patch. Rebuilding with the final affinity sample left the member executable byte-identical. The controller now verifies delayed packet and byte growth inside idle before allowing the first preload, requires a fresh down loopback and saves initial placement immediately. Local checks passed 85 controller tests, 16 network tests and the timer test. The timer test also passed in the release build.
+
+**[Measured]** The native S2 roster elected slot 2 in term 1. R11, one HC/2 connection per slot, E, seed 75007 and the absolute Linux timer were fixed. Reactor TIDs stayed on CPUs 1–3. Both paced timer receipts report CPU 4 at entry and exit. The isolated namespace had a nominal 200 µs round trip, with 99,968 ns configured per direction. All nine measurement windows showed packet and byte growth without drops. The host loopback configuration digest was unchanged. The member 2 log contains one untimed `HC_RAFT_QUORUM_NOT_READY` warning. Its last modification coincides with the worker ready file and precedes publication of command zero by 1.017 s in the archived timestamps. This supports a startup explanation. All twelve boundary observations show quorum and readiness.
+
+**[Measured] Idle R9.** Six preliminary probes and twelve warmups precede 10,002 measured exchanges, 1,667 in each direction across six directed pairs. Median 288.895 µs and p99 328.935 µs at rank 9,902. No failed exchanges. This idle sample cannot supply the release RTT under load.
+
+**[Measured] Calibration.** Each rung completed 10,000 GETs. At 1, 2, 4, 8 and 16 workers the rates were 1,440.670, 2,447.003, 3,479.749, 3,974.800 and 3,984.007 GET/s. The last gain was only 0.232%, below the 5% search threshold. Eight workers supplied the accepted reference rate. This stopping rule is separate from the four-pair A/A test.
+
+| Cell | Offered GET/s | p99 µs | Pre-SDK p99 µs | Peak active | Completed in drain | Prior same-owner request at SDK start | Among slowest 100 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| inflight_1 | closed | 926.293 | 38.879 | 1 | 1 | 0 / 10,000 | 0 |
+| util_50 | 1,987.400243 | 1,654.498 | 88.196 | 6 | 2 | 2,603 / 10,000 | 89 |
+| util_80 | 3,179.840388 | 3,751.586 | 131.933 | 12 | 3 | 5,966 / 10,000 | 100 |
+
+Each cell uses rank 9,900 of 10,000 scheduled-start-to-primary-reply intervals. Pre-SDK ranks use each operation's SDK start minus its scheduled time. All six drain completions are included. Sort by SDK start and ID, expire replies at or before that start and count outstanding calls to the same owner. Every positive overlap included another partition. Among the slowest 100 GETs at 50% and 80%, 74 and 99 respectively had at least two such outstanding calls. Only 82 and 66 immediately followed the same owner in the plan. All 100 slowest requests at 80% went to followers. For each of those 100, more than half of total time elapsed inside the SDK call.
+
+**[Hypothesis]** This pattern prioritizes a comparison with the two-request P3 window. SDK overlap can include client queuing. It cannot establish when a second request became available to the server or how much time ordered emission would retain. A filtered percentile is no estimate of attainable savings. Compare the sequential path and P3 at identical V3 rates and ID order with C1 as a control. Record actual pair admissions, independent proofs and response order. Separate authorization is required for another run.
+
+**[Verified]** The owner recorded 160,046 events. All 80,000 GETs including 50,000 calibration reads completed with correct values. Eight preloads confirmed 2,168 PUTs. No outstanding operations or foreign issues were recorded. The three public trees each contained the same 76 files. V2 authorized forced termination after successful measurement exit and verified export. Three pidfd signals had matching wait status −9. A subsequent process check found no surviving member. This was the forced end of a disposable group, with no product departure or recovery claim.
+
+The [portable result](od7-v3-scout-01.json) records input hashes, rates, ranks and cohort counts. The local archive `target/od7-pipeline-075/v3-scout-01/results-01.tar.gz` has SHA-256 `ca425e3da2f3a731e0f47b5d1fb791e4f9eac3a6f4c5f1e29f28807203199b8c`. Readback verified all 270 manifest entries, and the [offline audit](../../../../scripts/imap/od7-h4-prime/rv7_scout_audit.py) reconstructed the V2 receipt and checked 311 network and space samples. Run it with the extracted directory as its only argument. Independent recount and review agreed. Keys and private volumes were excluded. One pass lacks four A/A pairs, D1, loaded R9 and the second payload size. L, release R, budget, margin and verdict remain null. The historical 877.710 µs reference is inapplicable as a pass criterion.
+
+[Next comparison](od7-h3-fixture-and-h2-process-plan.md#od7-v3-01-plan) · [Hypotheses](od7-hypothesis-verification-plan.md#od7-v3-01-hypotheses) · [Status](od7-pipeline-status.md#od7-v3-01-status).
+
+<a id="od7-p3-local-01"></a>
+### V4. Local preparation of the sequential and P3 comparison, 23 December 2026
+
+**Decision.** Accept the local diagnostic build, functional controls and offline registration. No cluster was started, no live position was issued and no performance conclusion follows. The [V3 scout](#od7-v3-01) remains the sole source of workload inputs. The [local record](od7-p3-local-01.json) pins the working tree inputs, binaries, ranks and proposed position order. A separately authorized series would still require an independent fixed-schedule supervisor.
+
+**Implementation.** The Linux `od7-p3` feature includes the V3 R9 and trace capabilities. The default path is sequential. Explicit `HC_OD7_P3_MODE=sequential` and `p3` use the same binary. The [startup gate](../../../../crates/hydracache-server/src/od7_p3_startup.rs) checks the loopback member profile, private scope, fresh volume, S2 slot, run and R9 registration. The [measurement entry](../../../../crates/hydracache-server/tests/support/od7_v3_entry.rs) checks the mode, position, hashes, fixed workload and non-release flag. The [native fixture](../../../../crates/hydracache-server/tests/support/imap_od7_i5.rs) checks all three plans before preload. No public wire change, shared proof or additional connection is needed.
+
+**[Observed locally] Ordering.** On one authenticated HC/2 Open stream, hold GET A (ID 4) after ReadIndex, before its lane. The sequential control entered dispatch for B (ID 5) only after enqueueing A. With the [two-position window](../../../../crates/hydracache-server/src/hc2_p3.rs), B obtained a distinct ReadIndex context and prepared the second value before releasing A. The client received the correct values in order 4, 5 in both cases. The diagnostic test reads the actual trace contexts. The default build's hook reports invocation IDs only. The hold and event queue are test-only. This demonstrates overlap under controlled conditions on a local voter. It does not show the frequency of overlap on a multi-voter deployment.
+
+**[Observed locally] Refusals.** Changing term or topology epoch after B became ready yielded two ordered unavailable responses with no values. A single applied Raft snapshot now supplies both route validation and response epoch after output reservation. Expiry behind the head or while waiting for capacity suppresses the value. The occupied-output test also checks the epoch, one terminal reply and full byte credit recovery. Other [controls](../../../../crates/hydracache-server/src/hc2_p3_tests.rs) covered same-key and same-partition serialization, a deferred mutation, repeated cancellation of either position, stream loss, invalid generation, duplicate live ID, item and byte limits, stalled output and drain. The two-second timeout bounds enqueue waiting. Transport consumption of a final queued frame remains a separate check.
+
+**[Replayed] Fixed inputs.** [Offline verification](../../../../scripts/imap/od7-h4-prime/rv7_p3.py) checked the original public manifest, three plan hashes, 30,000 IDs, 9,999 C1 transitions and 20,000 paced offsets. The original C1, 50% and 80% p99 values were reproduced at 926,293, 1,654,498 and 3,751,586 ns. Each paced offset is `(id * 2515849547 + d / 2) div d` for d = 5,000 or 8,000. Reordering the floating-point rate calculation shifts IDs 2,500 and 7,500 in the 50% cell one ns early. Two independent copies of a test projection exercised file verification and rejection of altered profiles, missing events and mismatched copies. Those historical rows are never counted as new observations.
+
+| Local evidence | Result |
+|---|---|
+| Locked offline Linux release build on Rust 1.94.0 | One daemon and one measurement binary. The no-spawn planner prepared positions 1 and 3 with distinct identities and identical executable hashes |
+| HC/2, startup and contention filters | 45/45 with the diagnostic feature and 45/45 with defaults, including 14 contention controls per build |
+| Measurement fixture | 10/10 fixed profile, placement, schedule, stop and native controls |
+| Python | Intermediate RV7 discovery 100/100. Final focused P3 suite 17/17 including mock barriers and archived inputs. These suites overlap |
+| Independent review | Astra accepted the local scope after corrections. Sol implemented the daemon, fixture and observation controls |
+
+Retained attempts in `target/od7-pipeline-075/p3-local-01` include a missing import, a mismatched Option arm that also crashed compiler diagnostics and two 44/45 runs. The latter exposed a test directory with broader access than the launch gate permits. The test now creates a private directory and checks rejection of mode 0755. The planner restricts the newly created cluster directory as well. The executable launch restriction remains in force.
+
+**Protocol and stop rules.** Use four repetitions of S S P P, then S P and P S only after 4/4 adjacent A/A pairs within ±5% for every cell of each mode. Each fresh position keeps V3 placement, one connection per slot, controls and idle R9, then C1 and both fixed rates, 10,000 owner GETs each at 128 bytes. No per-arm recalibration. Compare rank 9,900 including drain in each direction separately. Report P/S and pre-SDK delay separately. Use P/S ≤ 1.05 in both C1 comparisons as a proposed diagnostic regression guard. No distribution pooling or budget verdict.
+
+The [observer](../../../../scripts/imap/od7-h4-prime/rv7_observer.py) checks all three mode gauges, starts of B before head readiness, admissions, completions, incompatible followers by reason and unexpected serial fallbacks. Completions count two enqueued responses, including ordered errors. Check terminal outcomes and values independently. Reject unexpected activity outside P3 paced cells, quota or busy fallback, missing evidence, drift or unbalanced counters. Without early B starts in both P arms, the overlap hypothesis remains unresolved. Preserve any failed prefix without replacement.
+
+**Next local boundary.** Bind the fixed stream, mode observations, public inventory including `comparison.json` and two-copy checks to a dedicated V2 profile. Rehearse failure exits and resource limits before requesting live admission. The existing V3 launcher and stop verifier still require a saturation ladder. The offline checks grant no stop rights. Q4, ADR-0024, the 500 ms read cap, 750 ms readiness period, 64 MiB reserve, four-pair gate and latency budget are unchanged. Formal I5, loaded R9, D1, 4 KiB and OD-7 remain open.
+
+[Plan](od7-h3-fixture-and-h2-process-plan.md#od7-p3-local-01-plan) · [Hypotheses](od7-hypothesis-verification-plan.md#od7-p3-local-01-hypotheses) · [Status](od7-pipeline-status.md#od7-p3-local-01-status).
+
+<a id="od7-p3-v2-local-01"></a>
+### V4.1. Fixed-schedule V2 supervision and local stop rehearsal, 23 December 2026
+
+**Decision.** Accept the local supervisor integration for a single fixed position. Both modes completed the controlled export and stop sequence. The final suite passed 112/112 tests with no skips. Four test methods exercised 18 process scenarios. No HydraCache group was started and none of the 20 proposed positions was consumed. [Results, file hashes and scenario outcomes](od7-p3-v2-local-01.json).
+
+**Independent binding.** The [fixed planner](../../../../scripts/imap/od7-h4-prime/rv7_p3.py) passes a separately pinned profile to the [FirstRead owner](../../../../scripts/imap/od7-h4-prime/rv7_v3.py). The owner reconstructs all three commands and checks the private plan, registration, measured executable hashes, member mode and position. Both previously built Linux binaries matched the V4 hashes. Their no-spawn planner accepted positions 1 and 3 and refused ten controls across both modes, covering a different member mode, slot order, same-mode position substitution, changed arguments and missing disposable admission. The V3 CLI retains its ladder and original receipt format.
+
+**[Measured locally] Boundary.** The integration harness used three inert Python children, a separate Python replay process, actual Unix peer credentials, a supervisor-owned issue stream, file copies, hashes and Linux pidfds. It replayed the archived V3 owner-read cells without the calibration prefix. The test re-bound identities and adjusted cumulative SDK counters to remove the omitted work. It substituted commands for the inert processes and supplied synthetic admin, CPU, network and free-space observations. The no-spawn binary checks were separate. These checks do not measure throughput, transport overhead or the incidence of P3 overlap.
+
+**Successful S and P rehearsals.** Each [fixed stream](../../../../scripts/imap/od7-h4-prime/rv7_firstread.py) passed nine barriers and a disconnect check. Each cell covered IDs 0–9,999, including drain, for 30,000 successful GET outcomes. Three preloads contributed 813 PUTs. Per-slot SDK totals were 10,353, 10,236 and 10,224. Outstanding operations and foreign issues were zero. The [verifier](../../../../scripts/imap/od7-h4-prime/rv7_v2_export.py) required exactly 46 public files, including comparison.json, in each of two independent copies. It checked the fixed profile, idle R9, placement, all three plans, timing, values and terminal evidence. Private files were excluded. Each accepted position ended with three pidfd signals to owned test processes and three confirmed exits of −9.
+
+| Outcome before test cleanup | Cases | What was exercised |
+|---|---:|---|
+| Verified forced end | 2 | Sequential and P3, each with a matching registration and both copies |
+| Q4 before any supervisor signal | 14 | Worker exit just after preload acknowledgement, missing final terminal event, changed mode or export, serial fallback, low reserve, external stop, late counter drift, missing or late EOF, stalled process exit, changed manifest, damaged event stream and replaced monitor journal |
+| Q4 after the first confirmed exit | 2 | Copy corruption or an explicit stop between signals. Both remaining processes were alive and received no further supervisor signals |
+
+**Stop semantics.** The [supervisor](../../../../scripts/imap/od7-h4-prime/rv7_supervisor.py) records a verified receipt before the final guard. A `termination_authorized` entry alone does not establish that a signal was sent. The guard checks final counters, original files, copied evidence, monitor identity and contents, reserve and owner records. Checks repeat between signals without querying a terminated member. Every Q4 case set both stop markers and preserved the observed prefix. The harness independently cleaned up remaining inert children after recording their state. The two five-second bounds on EOF after complete and child exit after EOF are local controller choices. The two-second native acknowledgement constraint still needs validation.
+
+**Corrections and replay.** Retained the initial assertion mismatch on a refused build and the 111/112 intermediate run. In the latter the second signal was correctly withheld but the new stop marker was classified as an unexpected file. Checking revocation before inventory and again after readback restored the specific reason. The final run verified the same 17 Python input hashes before and after the suite. Four additional archive rehearsals retained original public data, both copies and owner records under `target/od7-pipeline-075/p3-v2-local-01/readback-01`. Reopening the ZIPs yielded 552 file comparisons. The sole mismatch was the injected replacement of `copy/comparison.json` after the first exit. The two success archives matched throughout. See the [process tests](../../../../scripts/imap/od7-h4-prime/test_rv7_p3_pipeline.py) and [ownership controls](../../../../scripts/imap/od7-h4-prime/test_rv7_p3_owner.py).
+
+**Next.** Bind the sequence of positions to an independently checked prefix, prevent replacements across restarts, and estimate storage and timing headroom before any live admission. Actual deployment, memory limits, transport consumption, sustained overlap, four-pair A/A and P/S remain open. No qualification, budget change, product shutdown or managed recovery claim. The existing read cap, ADR-0024, readiness interval and space reserve remain in force.
+
+[Plan](od7-h3-fixture-and-h2-process-plan.md#od7-p3-v2-local-01-plan) · [Hypotheses](od7-hypothesis-verification-plan.md#od7-p3-v2-local-01-hypotheses) · [Status](od7-pipeline-status.md#od7-p3-v2-local-01-status).
+
+<a id="od7-p3-series-local-01"></a>
+### V4.2. Local control and recovery of the twenty-position P3 series
+
+**Decision, 23 December 2026.** Accepted for local simulation after Astra review and Sol implementation and independent checks. Live positions remain **0/20**. OD-7 is open. The [series controller](../../../../scripts/imap/od7-h4-prime/rv7_p3_series.py) has no live dispatch path. This stage made no changes to the product, V3 command, latency budget, 500 ms read cap, ADR-0024, readiness interval or qualification rules. See the [machine-readable record](od7-p3-series-local-01.json).
+
+**Admission.** An independent digest pins the series identity, two directory identities, two executable paths and hashes, V3 source, three plans, fixed rates, seed and sequence. One caller locks both directories. Every transition uses exclusive creation, a previous-record digest, file and directory fsync and a separate digest in the export root. The controller rereads the prefix, rehashes evidence and checks revocation before dispatch. The private tree stays outside the evidence digest. Its S2 stop marker is checked separately. Two competing Linux processes requested position 1 simultaneously. One issued once, the other failed to take the lock and issued nothing. Reopening identified position 2.
+
+| Last complete transition on controller exit | Permitted action observed on reopening |
+|---|---|
+| `reserved` or `bound` | Preserve the occupied position. No retry, skip, termination signal or automatic promotion. |
+| `returned` | Only `recover()` may finish verification of the same V2 return. Check the original evidence digest before and after readback. A changed owner journal blocked recovery. |
+| `accepted` | Only the next unused position can start. After position 20 the series is closed. |
+| `stopped`, Q4 or invalid evidence | No replacement. Keep the evidence for review. The series controller has no process termination authority. |
+
+**[Model]** The [series tests](../../../../scripts/imap/od7-h4-prime/test_rv7_p3_series.py) reopened the ledger between calls. A separate reader checked 81 records against 81 mirror digests, 20 distinct runs and registrations, two constant build hashes and all 24 adjacent A/A checks. The first 16 positions followed S S P P four times. Each of the 24 checks separately stopped a negative run. Both inclusive limits passed. The S P and P S pairs retained two separate P/S ratios per cell. C1 uses the additional 1.05 diagnostic guard in each direction. A change of sign or missing early start in either P position left the corresponding paced result inconclusive. The ranks in this series are artificial. None counts as an A/A observation or evidence of speedup.
+
+**[Local observations]** A separate no-spawn rehearsal used the two optimized diagnostic files pinned in V4. The native planner created 20 different identities and registration hashes one position at a time. Each set of three commands bound to the independent V2 profile and the S2 parent. No member, measurement or grid was started by the planner. Execution and its receipt reader were simulated in that rehearsal. A process-exit test used `os._exit` at each of the four transitions through acceptance. The model also rejected repeated, missing, reordered or truncated records, changed binaries, reused identities and late revocation.
+
+**[Archive replay]** The [V2 reader](../../../../scripts/imap/od7-h4-prime/rv7_p3_receipt.py) accepted the two prior V4.1 success archives. It checked the owner sequence through three confirmed exits, 46 files in each of three trees, 30,000 terminal IDs per position, values, schedule, counters and ranks. The two Q4 archives lacked a complete forced end and were refused. In an integrated restart test the sequential archive was interrupted after the durable return. Recovery used its historical build identities and real file verifier, then rejected a changed second copy before position 2. Simulated early starts were 0/0 for S and 1/1 for P across the two paced cells. The shared V3 inputs, scripted counters and simulated network prevent any inference about live P3 performance.
+
+**[Capacity]** The [space check](../../../../scripts/imap/od7-h4-prime/rv7_p3_space.py) retains prior evidence. For each remaining position it budgets 2048 MiB for work including the first copy, 512 MiB for export and 1 MiB per root for bookkeeping. Each device also retains 64 MiB. This is a conservative admission estimate. Twenty positions require 51,304 MiB on one device or 41,044 and 10,324 MiB on separate devices. The project volume reported 35,103,617,024 B available against 53,796,143,104 B required, a shortfall of 18,692,526,080 B. Both the local Windows and Linux views refused the project volume. The larger virtual Linux free count cannot establish physical backing capacity. The tests covered exact fit, a one-byte deficit, space lost during preparation and low reserve on recovery. No storage was preallocated. Capacity on the external machine is unknown.
+
+**Review and reproducibility.** Review caught a possible live fallback, an unsealed return, missed private revocation and stale admission after preparation. These paths now fail closed. The post-prepare controls separately injected either stop marker, an occupied export path and a drop to 80 MiB. Each suppressed dispatch. The [worker](../../../../crates/hydracache-server/tests/support/imap_od7_rv7_receipts.rs) begins its two-second ACK wait after sending the event. An earlier reader incorrectly measured that timeout from the event timestamp. The corrected check preserves causal order. A sample ending 2 s + 1 ns after the timestamp was accepted in the replay control and a sample beginning 1 ns before the event was rejected. The actual ACK wait remains unmeasured.
+
+The first full run passed 144 tests while two series files were being revised. The final Linux run passed **145/145** with no skips and identical hashes for 23 Python inputs before and after. Local evidence is under `target/od7-pipeline-075/p3-series-local-01`. The two roots assume trusted local storage. Process exits do not establish power-loss durability or resistance to coordinated rollback of both roots. Next verify the isolated adapter, socket and CPU evidence, memory, timing and physical capacity before requesting any live admission.
+
+[Plan](od7-h3-fixture-and-h2-process-plan.md#od7-p3-series-local-01-plan) · [Hypotheses](od7-hypothesis-verification-plan.md#od7-p3-series-local-01-hypotheses) · [Status](od7-pipeline-status.md#od7-p3-series-local-01-status).
+
+<a id="od7-p3-isolated-local-01"></a>
+### V4.3. Isolated P3 launch adapter, process evidence and ACK timing
+
+**Decision, 24 December 2026.** Accepted for local rehearsal with inert processes after Astra review and independent Sol checks. Live positions remain **0/20**. OD-7 stays open. No external run, qualification, budget or product change. See the [machine-readable record](od7-p3-isolated-local-01.json).
+
+**What ran.** The [single-use adapter](../../../../scripts/imap/od7-h4-prime/rv7_p3_adapter.py) binds the V4.2 series to the native no-spawn planner, S2 roster, R9 registration and V2 owner. It validates the two V4 build digests, holder, mode, namespace, stop markers and the half-open R9 interval. Its spawn method accepts only the expected commands and starts [inert Python peers](../../../../scripts/imap/od7-h4-prime/rv7_p3_peers.py). Each case used a private Linux network namespace with only loopback. The owner retained its pidfds through Q4. A separate test cleanup reaped only the test children after recording their state.
+
+**[Measured locally]** Each of the 27 successful barriers checked a Unix peer, three TCP pairs and nine listening sockets. The [probe](../../../../scripts/imap/od7-h4-prime/rv7_p3_probe.py) checked parentage, start ticks, executable identity, network namespace, thread names, CPU masks and socket ownership. Listener ordinals distinguish admin, cluster and HC/2 roles even within one PID. Member masks were 1, 2 and 3, the timer mask was 4 and the owner used 0, 5, 6 and 7. These are affinity checks. A snapshot cannot exclude shorter changes between barriers.
+
+| Last rehearsal | ACKs | Longest flush-to-OK wait | Largest child VmHWM | Reopen accepted prefix |
+|---|---:|---:|---:|---:|
+| 1 S | 9/9 | 282.94 ms | 72,304 KiB | 57.59 ms |
+| 2 S | 9/9 | 493.10 ms | 72,324 KiB | 98.05 ms |
+| 3 P | 9/9 | 200.46 ms | 72,216 KiB | 142.22 ms |
+
+The slowest barrier was the final pre-load status in all three positions. One process used at most eight descriptors at the observation points. The largest sum of four sampled RSS values was 159,608 KiB and guest MemAvailable stayed at or above 14,610,992 KiB. The local controls used 256 MiB per child for RSS and high-water RSS, 64 descriptors per child and 512 MiB minimum available memory. Those limits cover this test fixture only. Free space in the virtual filesystem exceeded the retained 64 MiB floor. The physical project volume still failed the 51,304 MiB shared-volume estimate for twenty positions. No external disk was checked.
+
+**[Archive replay]** Each success revalidated 30,000 measured GET IDs, 813 preloads and two copies of 46 files against the public originals. All three archived phase streams share V3 timings. P3 counters and network-delay samples are synthetic. The loopback TCP connections carried no HC/2 request traffic. No Raft service or IMap workload ran. Reopening the nine final ZIPs against the independent bound profiles recovered the same three accepted results and evidence digests. Reading each successful receipt took 1.63–1.68 s in that replay. These readings were taken after execution, outside the ACK wait. The six incomplete cases had no complete public export and remained inadmissible.
+
+**[Fault injections]** Timer affinity drift, a foreign TCP connection and a deliberately low peak-memory cap each caused Q4. Two separate revocations after the first child stopped further dispatch at one live pidfd. The fourth position in the ordered S S P P rehearsal deliberately delayed the identity ACK by 2.15 s. The worker timed out before acknowledgement and exited 75. V2 observed the disconnected peer as an active-connection count mismatch. This was an expected refusal with an unacknowledged identity, never an accepted fourth position. No V2 termination signal was sent in any of the six refusals. The [integration tests](../../../../scripts/imap/od7-h4-prime/test_rv7_p3_adapter.py) also rejected a reused adapter, invalid registration bounds and changed ACK, CPU, listener inode, memory or PID evidence.
+
+**[Rust control]** The [receipt tests](../../../../crates/hydracache-server/tests/support/imap_od7_rv7_receipts.rs) exercised the actual status barrier over Unix sockets. A test gate held the ACK receiver after send. Its release gives a lower bound on the start of the two-second receive wait. The final module run returned after 250.80 ms with timely ACK despite an old event timestamp, 2,000.27 ms with missing ACK and 2,003.63 ms in the delayed case. The watchdog saw the late ACK after timeout and admission stayed revoked. The extra 500 ms in the test assertion bounds scheduling and observation of the return. The channel timeout remains 2 s. The inert worker measured flush-to-reply intervals on its own monotonic clock, independently of archived event timestamps.
+
+**Corrections and evidence.** The first isolated smoke check refused a child import in its clean environment. Reordering imports restored the launch. The first regression run passed 154/155. Its reserve control withheld all signals correctly but a closed watch file obscured the original error. A failing regression reproduced that diagnostic. The monitor now records the original failure before closing under the readback lock. Ten controlled two-thread runs verified the exact reserve refusal after a valid sample, with both stop markers. Final Linux checks passed 156/156 regression tests, 8/8 isolated tests and 8/8 Rust receipt tests with no skips in the selected sets. Earlier failures and both isolated runs are retained in `target/od7-pipeline-075/p3-isolated-local-01`.
+
+**Next.** Prepare the separate native admission and connection-only preflight. Confirm physical storage, full service task and socket inventories, real network observations, ACK cost and Q4 retention before any separately authorized load. The four-pair ±5% A/A rule, ADR-0024, 500 ms read cap, 750 ms readiness period and latency budget remain unchanged.
+
+[Plan](od7-h3-fixture-and-h2-process-plan.md#od7-p3-isolated-local-01-plan) · [Hypotheses](od7-hypothesis-verification-plan.md#od7-p3-isolated-local-01-hypotheses) · [Status](od7-pipeline-status.md#od7-p3-isolated-local-01-status).
+
+<a id="od7-p3-native-local-01"></a>
+### V4.4. Native P3 attachment, empty-group evidence and Q4 retention, 24 December 2026
+
+**Decision.** Accept the local connection-only path. Zero of twenty load positions ran. There were no IMap calls, preload, R9 commands or RTT exchanges. Administrative observations and protocol handshakes did run. The [evidence index](od7-p3-native-local-01.json) records all three attempts. No remote run, qualification or performance verdict.
+
+**Scope and admission.** The [native adapter](../../../../scripts/imap/od7-h4-prime/rv7_p3_native.py) starts three real S2 children and the exact ignored [Rust attachment test](../../../../crates/hydracache-server/tests/support/od7_v3_connect_only.rs) in a private loopback-only Linux network namespace. The V3 planner supplies a fresh registration. Fixed profile 3 selects P3 without claiming a position or dispatching the measurement worker. Each passive R9 worker published one ready record. The controller checks the registration interval, owner journal, child identity and stop markers. The [SDK join](../../../../crates/hydracache-server/tests/support/od7_grid189.rs) records handshake attempts and generations and checks empty R11 before and during attachment. The V2 channel uses the SDK process credentials, identity, a bound release file, complete and EOF. Three closed slots, six retired connection inodes, the exact worker exit, empty pages and verified exported bytes precede forced disposal. The loaded-group verifier is unchanged.
+
+| Local attempt | Identity ACK, ms | Complete ACK, ms | Observation |
+| --- | ---: | ---: | --- |
+| 01 | 24.184 | unavailable | Q4 during socket attribution. No automatic member signals |
+| 02 | 22.082 | 7.453 | Three first-attempt connections closed. Proof and journal verified |
+| 03 | 65.377 | 19.716 | Same outcome with 23 pinned input files, physical capacity and loopback samples |
+
+**[Measured]** ACK intervals run from the Rust monotonic event stamp to the return of the owner's send. The native worker independently required its reply within 2 s. The separate release wait has a 20 s limit. Neither interval measures application latency. In 03 the SDK close was observed 24.52 ms after release. Both successful runs returned exit 0 from the exact test and confirmed three member exits with signal 9 through retained pidfds. A forced stop of these empty disposable processes provides no proof of graceful shutdown, data recovery or loaded-group departure.
+
+**Q4 and correction.** Attempt 01 rejected an unattributed socket. Three member pidfds, both stop markers, a zero-signal journal and the original roster survived. While held, each participant owned one Chitchat UDP socket in state 07 at its cluster endpoint. Accounting for these left zero unknown sockets. The original observation stopped before the full process snapshot and complete event. The later inspection is separate evidence. It confirmed SDK exit, absence of the six old HC/2 inodes, zero application counters, no R9 commands and all 271 partitions empty at version zero on all three members. Only after explicit operator approval and a second check of the process identities and empty state did the operator path signal those three pidfds. The owner exited 4. Attempt 01 remains refused. The [probe](../../../../scripts/imap/od7-h4-prime/rv7_p3_native_probe.py) now verifies exactly three UDP endpoints including slot, PID, wildcard peer, state and stable inode. The final adapter waits for all three ready files before launching the SDK. It preserves ownership even if reporting fails and polls each child independently on Q4.
+
+**[Measured] Final local attempt.** The observation covered 48 member threads and three SDK threads at attachment. The registered reactors retained their TIDs, start ticks and CPU masks 1, 2 and 3. Background masks covered 0, 5, 6 and 7. No paced timer was created. Nine TCP listeners and three UDP bindings survived SDK closure. The number of HC/2 pairs went from three to zero, with 36 internal TCP endpoints at each snapshot. Loopback counters at the closing observation showed 732,409 bytes and 1,529 packets per direction since namespace creation, with zero observed errors or drops. These include administrative and cluster traffic. The three member high-water marks reached at most 22,656 KiB, the SDK reached 13,952 KiB. Maximum descriptor counts were 36 and 17 respectively. The observed minimum MemAvailable was 14,899,940 KiB. Local controls used a 512 MiB per-process RSS and high-water ceiling, 512 descriptors and a 512 MiB available-memory floor. These controls do not establish loaded sizing.
+
+**[Capacity projection]** The guest work filesystem and the Windows export have different device IDs. The Ubuntu virtual disk shares the physical system volume with the export. The final admission therefore also charged both roles to that volume. At entry 34,561,867,776 bytes were available. One position including journals and reserve requires 2,626 MiB. Retaining twenty requires 51,304 MiB including the 64 MiB reserve, a shortfall of 19,234,275,328 bytes (17.91 GiB). Guest logical free space cannot fund that deficit.
+
+**Verification and limits.** The optimized locked offline binaries used od7-p3, od7-r9 and od7-read-trace. The local coordinator reread both ELF files and matched the build receipts. The final source list separately binds the native inputs. The historical comparison manifest still denotes the V3 reference. The [adapter controls](../../../../scripts/imap/od7-h4-prime/test_rv7_p3_native.py) and [native probe controls](../../../../scripts/imap/od7-h4-prime/test_rv7_p3_native_probe.py) passed 31/31, previous probe controls 10/10 and Rust connection-only controls 2/2. Missing admission failed as expected. Twelve offline mutations were refused. An external observer verified the final Q4 hold on three inert children through natural exits without signals. Sol independently recounted the first two attempts. Astra reviewed the final scope, including the third attempt and source pins. All five process identities per attempt were absent at final readback. The local bundle under `target/od7-pipeline-075/p3-native-local-01` includes the refusal, readbacks and checks. No TLS private keys are packaged.
+
+**Next, V4.5.** Resolve storage and prepare a separately admitted loaded S path with the fixed schedule, R8 timer, network accounting and full V2 terminal, value, drain and copy checks. Keep live series dispatch closed until resources and authorization are in place. The first S position requires separate approval. The four-pair ±5% A/A rule, latency budget, ADR-0024, 500 ms read cap, 750 ms readiness period and 64 MiB reserve remain unchanged.
+
+[Plan](od7-h3-fixture-and-h2-process-plan.md#od7-p3-native-local-01-plan) · [Hypotheses](od7-hypothesis-verification-plan.md#od7-p3-native-local-01-hypotheses) · [Status](od7-pipeline-status.md#od7-p3-native-local-01-status).
+
+<a id="od7-rv8"></a>
+### RV8. Independent review of V3–V4.4: the scout is confirmed, and the P3 window should change before it is measured
+
+Written on 2026-12-24 by a separate reviewing session, at the release owner's request. It ran no builds, tests or load and changed no code. The new calculations are offline and use the archived V3 requests. Labels: **[measured]**, **[model]**, **[hypothesis]**, **[code]**. Proposals in RV8.7 are not owner decisions. The section numbering stays with the experiment agent.
+
+#### RV8.1 Conclusions
+
+1. The [V3 scout](#od7-v3-01) is sound as a diagnostic. All three p99 values were reproduced from the raw archive.
+2. One GET at a time is close to the provisional reference. The two paced cells are far above it, because GETs queue behind earlier GETs to the same follower.
+3. P3 as coded serves a third queued GET alone. In a steady queue it completes three GETs in two service times, not four.
+4. In the queue model, no window size brings the paced cells down to the reference. P3 needs a second improvement alongside it.
+5. The contract sets the load as a share of saturation measured in the same run. A faster server therefore gets a higher load, and the queue returns. This needs an owner decision.
+6. V4–V4.4 built and rehearsed controllers. P3 has not been measured under load, and 0 of 20 positions ran.
+
+#### RV8.2 V3 recount
+
+Input: `results-01.tar.gz`, SHA-256 `ca425e3da2f3a731e0f47b5d1fb791e4f9eac3a6f4c5f1e29f28807203199b8c`, 10,000 GETs per cell. Time runs from scheduled start to primary reply, with nearest rank 9,900.
+
+| Cell **[measured]** | All, p99 µs | Follower slot 0 | Follower slot 1 | Leader slot 2 | Against 958.47 µs |
+|---|---:|---:|---:|---:|---:|
+| inflight_1 | 926.293 | 984.3 | 985.1 | 588.8 | −3.4% |
+| util_50 | 1,654.498 | 1,727.7 | 1,688.6 | 663.0 | +72.6% |
+| util_80 | 3,751.586 | 4,181.2 | 3,280.2 | 1,079.2 | +291.4% |
+
+The reference is 0.600 + 2 × 328.935 + 300 µs. It combines the old local p99 with the idle R9 of this run, so it is **not a verdict**. L, release R, budget, margin and verdict stay null.
+
+This result matches the first row of RV7.7: paced cells well above the reference, C1 near it. Measuring P3 is the right next step.
+
+#### RV8.3 What the P3 window does with a third GET
+
+**[code]** The window admits A and one follower B. The next frame is refused as `WindowFull` and [stored](../../../../crates/hydracache-server/src/hc2_p3.rs#L645). When the pair ends, the frame is [returned as serial](../../../../crates/hydracache-server/src/hc2_p3.rs#L681), and the stream loop [dispatches it alone](../../../../crates/hydracache-server/src/hc2.rs#L687). No other GET starts until it finishes.
+
+The [§217 design](od7-local-217/P3.md#L34) prescribes that serial path for unsuitable operations, such as a PUT or a GET on the same partition. It does not say what happens to a suitable third GET. The code treats both cases alike. In `hc2_p3_tests.rs` every deferred frame is a mutation or a conflicting GET. No test was found with three or more suitable GETs in a row.
+
+#### RV8.4 What each window could give at the V3 rates
+
+**Method.** For each owner, estimate the overhead outside the serial server as the median idle SDK time minus the median reply spacing in a queue, about 108–116 µs for followers. Infer the service time of every GET from its reply and the previous reply. This reproduces the serial run exactly by construction. Then replay the same arrivals and service times through each window, with replies in request order and no overlap within a partition.
+
+| Server behaviour, all-owner p99 in µs **[model]** | util_50 | util_80 |
+|---|---:|---:|
+| Serial, equal to the measurement | 1,654 | 3,752 |
+| P3 as coded | 1,257 | 1,973 |
+| Pair, deferred GET starts the next pair | 1,119 | 1,611 |
+| Sliding window of 2 | 1,039 | 1,386 |
+| Sliding window of 4 | 1,035 | 1,282 |
+
+The model assumes that overlap does not slow a GET down. If each overlapped GET takes 20% longer, P3 as coded gives 1,390 and 2,263 µs, and a sliding window of 2 gives 1,112 and 1,662 µs. The order of the variants does not change. CPU limits are not modelled.
+
+#### RV8.5 What remains without the queue
+
+**[measured]** GETs that found no earlier unanswered GET to their owner still have p99 of 1,023.1 µs at util_50 (7,397 GETs) and 1,217.3 µs at util_80 (4,034 GETs). This selects a subset and does not predict p99 after a fix. Two candidates are visible:
+
+- **Client side.** The delay before the SDK call has p99 of 38.9 µs in C1, 88.2 µs at util_50 and 131.9 µs at util_80. Part of the paced excess therefore arises before the request leaves the client.
+- **750 ms period.** At util_50, 30 of the 60 slowest such GETs fall in one 100 ms stretch of the period, where 8 would be expected from an even spread. At util_80 there is no single stretch of that kind. **[hypothesis]** Readiness work on the reactor contributes. Moving the leader sampler off the reactor (RV2.11, Q4) has not been tried. The 750 ms period itself would stay.
+
+#### RV8.6 Load defined as a share of saturation
+
+[latency-budget.json](latency-budget.json) requires saturation "measured on the same stand in the same run". V4 rightly keeps the V3 rates for the S/P comparison. A formal I5 would search for saturation again with P3 enabled.
+
+| Server behaviour **[model]** | Accepted saturation, GET/s | util_50, p99 µs | util_80, p99 µs |
+|---|---:|---:|---:|
+| Serial | 4,103 | 1,934 | 3,828 |
+| P3 as coded | 6,044 | 1,884 | 3,142 |
+| Sliding window of 2 | 8,161 | 1,588 | 2,596 |
+| Sliding window of 16 | 20,535 | 1,439 | 1,691 |
+
+This variant redraws service times from the util_80 cell. Its serial ladder stays within 7% of the five measured rates, and its util_50 value at the V3 rate is 13% too high. The larger saturation values ignore CPU and are unlikely to be reached. The direction is what matters: at 80% of its own saturation an ordered stream still queues, however fast it is.
+
+Three options for the owner:
+
+- **Fixed rates.** Record an OD-7 revision with absolute rates, for example the V3 values of 1,987 and 3,180 GET/s. This is the reviewer's preference. It should be decided before P3 is measured, so that it is not fitted to the result.
+- **Keep the share of saturation.** Add an explicit queueing allowance, also as a revision.
+- **Keep the contract unchanged.** Then plan for the latency claim to be withheld if these cells miss.
+
+None of these options makes the paced cells pass by itself. No budget file was changed.
+
+#### RV8.7 Proposals
+
+The agent should answer each item as "agreed", "changed" or "rejected", with a reason, in its next entry.
+
+| ID | Proposal | Limits |
+|---|---|---|
+| X1 | Before any AX42 run of P3, make the window slide: when A leaves, the next suitable GET starts while B is still running. Keep two positions, ordered replies and a separate ReadIndex for each GET. Unsuitable operations keep the serial path | The stored frame has already passed `observe()`, so handling it again as a new head would mark it as stale. Add tests with three and four suitable GETs, and with a PUT after them |
+| X2 | Start with one S position and one P position as a scout, before the 20-position series | One pair shows direction only. It needs a separate owner command |
+| X3 | Raise the paced cells to about 50,000 GETs | See the table below. The ±5% rule over four pairs stays |
+| X4 | Recompute storage from V3. All its files, with three public copies and the event log, total 195,930,798 bytes. Free space on the stand fell by 222,928,896 bytes. The estimate [reserves 2,561 MiB per position](../../../../scripts/imap/od7-h4-prime/rv7_p3_space.py#L12) | Scale by GET count and keep a stated margin and the 64 MiB reserve. The 17.91 GiB shortfall may then disappear |
+| X5 | Prepare the leader sampler change as the second candidate | Separate build and comparison, not mixed with P3 |
+| X6 | Clean the code: formatting, and the two unexplained failures in the consolidation entry. One is `DeadlineExceeded` in the two-thread value plane run, which passed [on repeat](od7-v3-consolidation.json#L265). The other is the unavailable response on setup PUT 2 | The first touches product read code |
+| X7 | Add no further controllers or rehearsals unless the S/P pair cannot run without them | V2 supervision and Q4 stay as they are |
+
+**Sample size for X3 [model].** Two runs with the same order and rate at util_80, service times redrawn independently, 150–400 simulated pairs per row. Real slow periods come in clusters, so actual spread may be larger.
+
+| Server behaviour | GETs per cell | One pair within ±5% | Four of four |
+|---|---:|---:|---:|
+| Serial | 10,000 | 93% | 76% |
+| P3 as coded | 10,000 | 87% | 57% |
+| Sliding window of 2 | 10,000 | 76% | 32% |
+| Sliding window of 2 | 30,000 | 89% | 63% |
+| Sliding window of 2 | 50,000 | 95% | 83% |
+
+With 10,000 GETs the series could stop on noise alone, and the protocol allows no replacement. §175c used 49,152 GETs per Linux arm.
+
+**Formatting [measured].** `rustfmt --check`, edition 2021, reports these differences at `885302834` and at HEAD: `grid_host.rs` 10 and 33, `imap_value_plane.rs` 2 and 12, `imap_owner_read.rs` 0 and 5, `hc2.rs` 7 and 9. CI runs [cargo fmt --check](../../../../.github/workflows/ci.yml#L752) on the whole workspace, so the branch would fail there. The three P3 source files are clean.
+
+**Preservation.** `docs/0.75-od7-latency-budget` and `feature/managed-recovery-seal-reopen` have no upstream branch. The commits of 23 December are therefore not on the remote. Pushing or another copy is the owner's decision.
+
+#### RV8.8 Corrections and limits
+
+- **RV7.4.** The P3 estimate there assumed a sliding window and a fixed rate. Neither the pair behaviour nor a new saturation search was considered.
+- **RV7.4, reading of the streak table.** The agent's objection in the [RV7 response](#od7-rv7-response) is accepted: a filtered rank does not measure what concurrency can recover. RV8.4 replays every request instead. It is still a model.
+- **Limits.** V3 is one pass on one group, at 128 B and 200 µs. The models use its arrivals and service times only. The reviewer's scripts are not in the repository, so the method above should be reimplemented independently before anyone relies on the numbers. V4–V4.4 test results are quoted, not repeated.
+
+The budget, `MAX_READ_WAIT = 500 ms`, ADR-0024, the ±5% rule over four pairs, the 750 ms readiness period and the 64 MiB reserve stay unchanged. Q4, P1, I5, R10 and OD-7 remain open.
+
+<a id="od7-p3-rv8-local-01"></a>
+### V4.5. Response to RV8 and preparation of one S/P scout
+
+**24 December 2026.** [Evidence and fixed inputs](od7-p3-rv8-local-01.json) · [Plan](od7-h3-fixture-and-h2-process-plan.md#od7-p3-rv8-local-01-plan) · [Hypotheses](od7-hypothesis-verification-plan.md#od7-p3-rv8-local-01-hypotheses) · [Status](od7-pipeline-status.md#od7-p3-rv8-local-01-status)
+
+| Item | Decision | Reason and action |
+|---|---|---|
+| X1 | Agreed | The old full window forced a suitable third GET through the serial path. [Lookahead](../../../../crates/hydracache-server/src/hc2_p3.rs) now promotes B on A's departure and rechecks the buffered candidate against B. It keeps two positions, ordered output and one proof per GET. |
+| X2 | Agreed | Use one sequential S then one sliding P before considering a longer campaign. One order can show direction and is exposed to drift. It supplies no A/A pair. |
+| X3 | Agreed | Increase each continuous paced cell to 50,000 GETs. Keep 10,000 for the closed control. The modelled 83% stability in RV8.7 is no guarantee for clustered pauses. |
+| X4 | Agreed | Replace the generic allowance for this fixed comparison with [device budgets](../../../../scripts/imap/od7-h4-prime/rv7_p3_space.py) based on V3 and the new sample counts. Check actual free space after building. |
+| X5 | Agreed for design only | The concentration by phase suggests a test. It cannot identify the sampler as the cause. The [separate candidate](od7-hypothesis-verification-plan.md#od7-p3-rv8-local-01-hypotheses) keeps the cadence and checks leadership before publishing. |
+| X6 | Agreed | Formatting and controlled failures are covered below. Historical attribution remains open. |
+| X7 | Agreed | Reuse [FirstRead and V2](../../../../scripts/imap/od7-h4-prime/rv7_v3.py) with the fixed profile. No new controller, rehearsal or live position. Q4 still retains ownership on incomplete evidence. |
+
+#### Independent recount of RV8.4
+
+**[Measured, archived V3]** The [offline reader](../../../../scripts/imap/od7-h4-prime/rv8_recount.py) checks the pinned tarball, original and public copies, plan hashes, ID and owner joins. Each 10,000-row cell uses rank 9,900 from scheduled start to primary reply. C1 was 926.293 µs. Pre-SDK p99 was 38.879 / 88.196 / 131.933 µs in C1 / util_50 / util_80. The idle-at-SDK subsets contain 7,397 / 4,034 paced rows with p99 1,023.135 / 1,217.337 µs. Selection changes the population. The 958.47 µs reference mixes runs and cannot decide OD-7.
+
+**[Model]** For each cell and owner, estimate a fixed offset from median idle SDK duration minus median busy reply spacing. In reply-clock coordinates the arrival is SDK start plus that offset. Service is observed reply time less the later of that arrival and the previous reply. Serial replay reproduces every ID by construction. Dispatch and replies are ordered within a stream. Same-partition work cannot overlap. The sensitivity case charges 20% extra service to an operation starting with an outstanding predecessor. CPU and changes to client arrivals are outside this model.
+
+| All-owner p99, µs | util_50 | util_80 |
+|---|---:|---:|
+| Serial, measured and reconstructed | 1,654.498 | 3,751.586 |
+| Previous P3 | 1,257.195 | 1,972.882 |
+| Restart with next pair | 1,119.368 | 1,610.071 |
+| Sliding 2 | 1,039.315 | 1,385.125 |
+| Sliding 4 | 1,034.524 | 1,281.539 |
+| Previous P3, overlap cost +20% | 1,390.681 | 2,262.636 |
+| Sliding 2, overlap cost +20% | 1,112.125 | 1,662.088 |
+
+The ordering agrees with RV8.4. At whole microseconds the restart and sliding-2 util_80 estimates and the previous-P3 util_50 sensitivity differ by 1 µs from RV8.4. The original implementation of the review model is unavailable. Use `recount-ordered.json` only. Earlier drafts lost the pending pair state or allowed a later buffered dispatch to precede an earlier one. This is a fixed-rate diagnostic. For RV8.6 retain fresh same-run saturation for I5 and withhold the latency claim if required cells fail.
+
+#### Sliding window and pair protocol
+
+**[Measured locally]** [Three and four GETs followed by PUT](../../../../crates/hydracache-server/src/hc2_p3_tests.rs) both stalled waiting for the third proof on the previous implementation. Both now pass with distinct proofs, ordered IDs, two held reads, a serial mutation and a subsequent read of the written value. Each frame passes `observe()` once. Only fresh frames delayed by capacity or output can be reconsidered. Incompatible, stale and conflicting requests keep their serial path. Four eligible GETs can contribute three adjacent pairs. Completed pairs require both replies. The default service stays sequential.
+
+**[Prepared, 0/2]** Use fresh S and P directories and separate exports. The [existing entry](../../../../crates/hydracache-server/tests/support/od7_v3_entry.rs) and [reader](../../../../scripts/imap/od7-h4-prime/rv7_p3.py) distinguish the two-position profile from the historical 20-position series. Pin the same release binaries and inputs, distinct runs and registrations, S2, R11, Linux R8, seed 75007, 128 B and 200 µs. Each position has one idle R9 window, C1 then util_50 and util_80 at 1,987.4002425789731 and 3,179.840388126357 GET/s, without a ladder. Each paced rank is 49,500. Both readers preserve the archived binary rates. Direct rational conversion moves util_50 IDs 2500 and 7500. Across the extended plans four half-nanosecond ties round below integer half-up. Rust checked all 100,000 offsets and all three hashes using the V3 placement.
+
+P requires the S journal hash and successful independent replay of live S. Reject foreign identity, changed plans, missing or failed IDs, wrong values, nonzero active counts, incomplete copies, changed placement, missed deadlines or lost reserve. Preserve the failed position without replacement. Require zero early starts on S and positive early starts in each paced P cell. Report each P/S ratio, pre-SDK delay and drain separately. No release fields or A/A credit. Separate owner instruction required before execution.
+
+**[Measured storage]** 271 files total 195,930,798 B including three copies of 60,360,104 B. Free space fell from 4,155,965,440 to 3,933,036,544 B. **[Projection]** Remove 97,105,293 B of ladder artifacts, add four more copies of the paced volume of 51,834,549 B, scale the event log from 80,000 to 110,000 operations and retain the whole unexplained gap. This gives 338,207,812 B per position. Allow 512 MiB work, 192 MiB export and 1 MiB per root for journals. Add 64 MiB per device. Shared-device requirements are 1,476 MiB for two positions and 770 MiB for one. The same envelope for twenty would require 14,184 MiB. No stand inventory or build footprint is inferred from this projection.
+
+#### Consolidation failures
+
+**[Measured locally]** The two [original logs](od7-v3-consolidation.json) match their hashes. The P1 test pauses a flush and a GET. The [read deadline](../../../../crates/hydracache-server/src/imap_owner_read.rs) includes proof and lane waiting. [Holding the flush](../../../../crates/hydracache-server/src/imap_lane_contention_tests.rs) through the 500 ms cap produced the same SDK DeadlineExceeded with zero lookups. The resumed PUT completed with both copies. Virtual-time checks cover 19 and 500 ms. Setup PUT 2 precedes paired GETs. Withholding the backup ACK after apply reproduced StableErrorUnavailable at the [two-second write bound](../../../../crates/hydracache-server/src/imap_value_plane.rs), with no P3 pairs. The HC/2 error merges several backend failures. Neither old log identifies the exact stage or wait duration. Six focused repeats of the ordinary paths passed on one and two test threads. Preserve these failures and the new timings.
+
+Ubuntu Rust 1.94.0 workspace formatting passed after formatting 30 files. The Windows workspace invocation hit the command-length limit. Optimized local checks passed for P3 (21), value plane (32), offline fixed plans (3), comparison profiles (2) and Python checks (64). The failed intermediate controls are retained locally. No live scout, qualification, commit or push. Budget, MAX_READ_WAIT, ADR-0024, four A/A pairs within ±5%, readiness at 750 ms and the 64 MiB floor remain unchanged.
+
+<a id="od7-rv8-rate-policy"></a>
+### V4.6. Follow-up to RV8.6 — which saturation should set the offered rate?
+
+**24 December 2026 · Recommendation for owner review.** Adopt a profile-specific reference rate for comparisons. Keep the current OD-7 acceptance rule in 0.75 unless the owner explicitly revises the claim. The [first S/P scout](#od7-p3-rv8-local-01) already answers the equal-demand question for one profile. Its inputs and authorization status are unchanged.
+
+#### Evidence and interpretation
+
+**[Measured, archived V3]** I rechecked the [V3 archive](od7-v3-scout-01.json) against the digest in the [independent recount](od7-p3-rv8-local-01.json). For 128 B owner GET at 200 µs, eight workers completed 10,000 GETs in 2,515,849,547 ns. The accepted rate was 3,974.800485 GET/s. Sixteen workers reached 3,984.006734 GET/s, a gain of only 0.232%. The [ladder](../../../../crates/hydracache-server/tests/support/imap_od7_saturation.rs) retained the previous rung. This is a closed-loop estimate. It does not certify sustainable open-loop goodput at a latency target. The 5% rung threshold and the four-pair A/A tolerance are separate rules.
+
+| V3 point | Offered GET/s | Completed in window + drain | V3 p99, µs [measured] | Sliding 2 p99, µs [model, same arrivals] |
+|---|---:|---:|---:|---:|
+| 50% of V3 | 1,987.400243 | 9,998 + 2 | 1,654.498 | 1,039.315 |
+| 80% of V3 | 3,179.840388 | 9,997 + 3 | 3,751.586 | 1,385.125 |
+
+**[Model, conditional]** RV8.6 uses redrawn service times and estimates 4,103 GET/s for S and 8,161 for P. Its 80% points are 3,282.4 and 6,528.8 GET/s. The reported 3,828 and 2,596 µs therefore describe different demand. With that P estimate, 3,179.84 GET/s would exercise only 39.0% of P capacity. P at its own 80% would receive 2.05 times the V3 offered rate. Conversely, a slower candidate could appear to improve latency simply because its own ladder lowered the offered rate. Report both axes. The two models use different inputs, so their p99 values cannot isolate the cost of changing the denominator. The RV8.6 capacity predictions have no independent live confirmation.
+
+**[Hypothesis]** Residual delay may require another change. The replay still exceeds the mixed-run reference of 958.47 µs. A second fix becomes a decision after matching per-cell D1, admissible R9 and live measurements. The reference cannot establish a miss or identify the sampler as its cause.
+
+#### Decisions on the four proposals
+
+| Proposal | Assessment | Recommended rule |
+|---|---|---|
+| 1. Repeat the baseline ladder with P3 off | Agree with changes | Define S by pinned software and mode. For attribution use the same diagnostic binary in both modes. For a release reference also establish that S represents the supported sequential build. Hold hardware, CPU placement, topology, owner map, RTT, client, storage and data distribution fixed. Key each reference by family and operation mix, payload, route, RTT condition and bulk shape where applicable. Never borrow the read rate for writes or another profile. |
+| 2. Freeze 50% and 80% before P | Agree for comparisons | For a future campaign, preregister the number of independent fresh S ladders, aggregation, rejection and drift rules before looking at P. A starting design is five ladders and the median accepted throughput per profile. Publish all rungs and dispersion. Five is a planning choice, not a precision guarantee. Retain refusals, incomplete ladders and search-limit hits. Stop for review on these outcomes instead of selecting a favourable subset. Pin the rates, exact timer representation, order, seed and evidence digest. Do not revise them after seeing P. Keep C1 closed-loop. |
+| 3. Require no capacity loss | Agree with changes | Measure fresh S and P ladders in balanced order separately from the fixed-rate comparison. Keep the frozen rate even if a later S drifts. Excessive drift invalidates comparability. Report paired P/S capacity ratios, completed goodput, backlog, drain, errors and resource limits. A single observed ratio below or above one is insufficient. For a literal zero-loss claim require a preregistered lower confidence bound of at least one. If the interval spans one, report inconclusive. Determine repeat count from observed ladder variability before the comparison. The A/A rule supplies no capacity margin. |
+| 4. Make candidate-relative latency informational | Reject under the current contract | Publish both candidate-relative points. Removing their gate could hide a high-load regression even when capacity rises. If the owner chooses a fixed-demand promise instead, explicitly name the reference build and rates, retain the independent capacity guard and limit the public claim to those rates. Never label 80% of S as 80% of P. |
+
+#### What the plan and code allow
+
+The [release plan, W11c](../../../plans/V0_75_EXTENDED_IMAP_SURFACE_PLAN.md#L3137) separates fixed-rate latency and saturation for the paired single-member campaign. This supports the comparison design. The [distributed OD-7 decision](../../../plans/V0_75_EXTENDED_IMAP_SURFACE_PLAN.md#L242) points to the [accepted workload](latency-budget.json) and [48-cell matrix](od7-latency-budget.md#L60). The wording specifies the same stand and run. The [I5 implementation](../../../../crates/hydracache-server/tests/support/imap_od7_i5.rs#L55) additionally binds fresh saturation to the current run, seed, size and placement. The [independent reader](../../../../scripts/imap/od7-h4-prime/local188/i5_cells.py#L29) reconstructs the accepted rung. Measuring S in the same campaign does not make it P's ladder.
+
+Changing only the source string would leave contradictory evidence. The [contract validator](../../../../crates/xtask/src/imap_latency_budget_075.rs#L286) checks the load kinds and percentages but only requires nonempty source text. A future revision needs an owner decision, explicit reference identity and validity rules, matching producer and replay checks, distinct labels for the two denominators, and preservation of historical report semantics. Keep the approved per-cell D1 and R9 bindings. Specify the associated rates for those controls before collecting revision evidence.
+
+**Next decision.** Freeze the comparative rule now if desired. The already prepared scout uses the single V3 ladder solely for direction. It cannot retroactively establish a repeated release baseline. If the owner requires a repeated baseline before *any* P observation, collect it under separate authority before the scout. Otherwise keep the scout unchanged and freeze a separate baseline before the later confirmatory campaign. No launch, contract edit, qualification or change to the existing safety and A/A requirements follows from this review.
+
+<a id="od7-p3-sp-preflight"></a>
+### V4.7. Single S/P scout authorization and preflight
+
+**24 December 2026.** The owner approved [V4.6](#od7-rv8-rate-policy) and one S then P at the [V4.5 rates](#od7-p3-rv8-local-01). No new saturation search, substitute position, qualification or A/A credit. [Input hashes and checks](od7-p3-sp-scout-01-preflight.json) · [Plan](od7-h3-fixture-and-h2-process-plan.md#od7-p3-sp-preflight-plan) · [Status](od7-pipeline-status.md#od7-p3-sp-preflight-status).
+
+Independent checks identified three gaps missed by the V4.5 component tests. The [member startup](../../../../crates/hydracache-server/src/od7_p3_startup.rs) accepted only schema 1. It now admits exactly the two schema 2 tuples and checks the historical series separately. The [direct entry](../../../../scripts/imap/od7-h4-prime/rv7_v3.py) uses the same named module as the fixed planner so both launch checks compare the same command class. The [supervisor](../../../../scripts/imap/od7-h4-prime/rv7_supervisor.py) rejected a valid scout receipt at 110,000 operations because it required 30,000. The new regression reproduced that refusal. Derive the exact sum from the independent profile and retain the checks for all 46 files, zero active work and matching terminal counts. No relaxation of Q4.
+
+**[Measured locally]** 1 startup, 21 P3, 2 comparison-profile and 88 Python checks passed, including profile substitutions, both counts and the direct CLI binding. Packaged imports, CLI help and workspace formatting passed. **[Stand inventory]** Before building, 3,930,075,136 bytes were available on ext4 and 26,157,436,928 on the build tmpfs. The login mask excludes isolated cores 1–4. The V3 launch mask 0–7 was confirmed available. Repeat the space check after building. The automatic transfer review requested separate approval for the changed 902-file source package and 16 controller modules. Neither position had started at this boundary.
+
+<a id="od7-p3-sp-results"></a>
+### V4.7. Results of the authorized sequential → sliding-2 scout
+
+**24 December 2026. Accepted for direction only, 2/2 positions.** The owner separately authorized the transfer and build following [preflight](#od7-p3-sp-preflight). The comparison consumed one S and one P, without replacements. [Measurements and hashes](od7-p3-sp-scout-01.json) · [Plan](od7-h3-fixture-and-h2-process-plan.md#od7-p3-sp-results-plan) · [Hypotheses](od7-hypothesis-verification-plan.md#od7-p3-sp-results-hypotheses) · [Status](od7-pipeline-status.md#od7-p3-sp-results-status)
+
+#### Matched demand and primary results
+
+**[Measured]** The same optimized Rust 1.94.0 binaries ran in two fresh disposable groups. The sequential control had P3 disabled at runtime. P used the sliding two-position window. Both used S2, the same R11 map and slot 2 leader, seed 75007, 128 B owner GET, one SDK connection per slot, Linux absolute timing for paced requests and nominal 200 µs emulation. The plans, ordered value digests and paced deadlines matched across positions. C1 followed completion. The V3 paced inputs were 1,987.400243 and 3,179.840388 GET/s. Percentages below are ratios of separate nearest-rank p99s, from scheduled start to primary SDK reply.
+
+| Cell | GETs per position | S p99 µs | P p99 µs | P/S change | Pre-SDK p99 µs S / P | Completions in drain S / P | Early starts S / P |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| C1 | 10,000 | 914.514 | 920.964 | +0.71% | 38.140 / 37.609 | 1 / 1 | 0 / 0 |
+| util_50 | 50,000 | 1,608.598 | 1,031.404 | −35.88% | 88.276 / 86.432 | 1 / 1 | 0 / 11,321 |
+| util_80 | 50,000 | 3,441.367 | 1,558.202 | −54.72% | 102.335 / 87.715 | 6 / 3 | 0 / 22,210 |
+
+For both paced cells P had a lower p99 in all five successive 10,000-ID slices. These are dependent parts of one position. P admitted and completed 11,330 / 24,044 adjacent pairs. Across the two cells 33,531 followers started before the head was ready. Neither limit nor busy fallback occurred. There is no per-ID join from these aggregate counters to a particular slow call.
+
+**[Comparison with earlier evidence]** S p99 was 1.27%, 2.77% and 8.27% below the original V3 C1, util_50 and util_80 respectively. The longer paced cells and separate runs preclude treating V3 as the matched control. [V4.5](#od7-p3-rv8-local-01) predicted 1,039.315 and 1,385.125 µs for sliding two on V3 arrivals. P was close at the lower rate and slower than that model at the higher rate. Neither the old model nor this fixed-rate pair measures P saturation.
+
+#### Rare delays and C1
+
+| Cell | S p99.9 µs | P p99.9 µs | Change | S / P maximum µs |
+|---|---:|---:|---:|---:|
+| C1 | 1,569.473 | 1,775.529 | +13.13% | 2,067.834 / 2,999.608 |
+| util_50 | 2,255.532 | 2,757.562 | +22.26% | 3,417.941 / 5,448.196 |
+| util_80 | 4,631.037 | 3,730.391 | −19.45% | 7,361.495 / 5,150.196 |
+
+**[Measured]** Sol independently reproduced the counts and ranks. In P util_50, eight of the slowest 50 started by schedule within one 5 ms interval around +18.920 s. IDs 37604 and 37605 used distinct partitions on slot 0. Their SDK calls overlapped for 4.872 ms. Each spent less than 74 µs before entering the SDK. No ID was common to the slowest 50 of S and P in this cell.
+
+**[Exploratory]** For each position we selected one 5 ms window on a 1 ms grid modulo 750 ms using monotonic phase origin plus scheduled offset. The fit maximized hits among the slowest 0.1% from all three cells combined. In P the interval [441,446) ms covered 8/10 slowest C1, 49/50 util_50 and 50/50 util_80. Only 338 and 334 of the 50,000 scheduled paced IDs lay in that interval. Hits spanned 16 and 12 distinct paced cycles. S's fitted [321,326) ms covered 6/10, 31/50 and 6/50. Both fits are post hoc. No rows were removed. The phase association suggests a periodic contributor. Direct attribution to readiness requires independent timing or a separate intervention.
+
+**[Measured]** P was slower for 6,863 of 10,000 matched C1 IDs. The median of individual P minus S durations was +21.370 µs. It was positive in every 1,000-ID block. All three slot medians rose even though each slot p99 fell. The pooled p99 is calculated over all IDs. The mean paired difference before SDK was −0.108 µs and inside the SDK call +20.525 µs. C1 never admitted a pair. This broad shift is distinct from the rare phase concentration. One S-first ordering confounds position and mode.
+
+**[Ordering boundary]** Among adjacent requests to the same owner with increasing SDK start timestamps, later IDs had earlier recorded return timestamps in 0 / 1 cases for paced S and 34 / 104 for paced P. The largest P reversal was 21.980 µs. The [fixture](../../../../crates/hydracache-server/tests/support/imap_od7_planned.rs#L183) timestamps the caller after awaiting the SDK. The [server](../../../../crates/hydracache-server/src/hc2_p3.rs#L409) gates the follower send on its predecessor. Correct returned values and the ordered-send tests stand. These caller timestamps cannot prove or refute wire ordering.
+
+#### Admission, preservation and disposition
+
+The four transferred inputs and both executable digests matched. The build occupied temporary storage. The journals used ext4. Free bytes were 3,929,952,256 before S, 3,600,093,184 before P and 3,270,791,168 at the end. S passed local independent replay before P registration. P pinned S's journal and repeated the live-evidence verification. The two idle R9 windows each contained 10,002 exchanges with p99 326.075 / 325.874 µs. The applied emulation was 199.936 µs. Each network check covered four windows and recorded zero drops.
+
+An extra offline assumption that the two private namespace inode numbers would differ failed. The number recurred after S ended. Both launch records specify a fresh network namespace, distinct from the parent, with loopback initially down, no default route and zero starting counters. S monitoring ended before P setup. The within-run identity and network checks passed. The host queue discipline fingerprint stayed unchanged.
+
+Each position has 110,000 successful terminal GETs, zero active and foreign issues, and 46 matching files in the original and each of two copies. V2 authorized each disposable termination after verification. Both workers exited successfully. Both services are inactive and all eight recorded member and worker processes are gone. Q4 did not occur. Both 177-file manifests and archive hashes were checked after transfer. Local root is `target/od7-pipeline-075/p3-sp-scout-01`. The two archives are `S-results.tar.gz` and `P-results.tar.gz`. Astra accepted the evidence for this limited purpose.
+
+**Decision.** Hold the twenty-position campaign. Propose a separately authorized reverse-order P → S check of C1 and the rare tail, with a predeclared phase test. The present two-position profile only accepts S → P. Keep X5 separate. No A/A credit, no fresh saturation, no paired D1 or loaded R9, no qualification or absolute budget verdict. [V4.6](#od7-rv8-rate-policy) stands. OD-7 remains open.
+
+<a id="release-review-evidence"></a>
+### V4.7a. Release consolidation and local checks after the S/P scout, 24 December 2026
+
+[Plan and decisions](../../../plans/V0_75_RELEASE_READINESS.md#release-review-followup) · [Dependency diagram](release-roadmap.md) · [Pipeline](od7-pipeline-status.md#release-review-status) · [Next checks](od7-h3-fixture-and-h2-process-plan.md#release-review-plan) · [Hypotheses](od7-hypothesis-verification-plan.md#release-review-hypotheses)
+
+**Scope.** The owner approved local consolidation, backup, W0 inspection, a review of 47 regression obligations and local M1/M2 reproduction. Sol implemented and checked the reproductions and traced regression assertions. Astra reviewed the code, preservation boundary and failure handling. The base was `1dd3aeed5` with uncommitted changes. The reviewed commits separate formatting (`5ca5f0654`), reproduction tests (`96810a058`), the diagnostic reader and fixtures (`60f5743be`), capability checks (`3f351acd8`) and controller with nine receipts (`4d7210c29`). The earlier [V3](#od7-v3-01) and [S/P](#od7-p3-sp-results) receipts retain their original identities. No benchmark or new daemon campaign was run.
+
+#### Local evidence
+
+| Check | Observation | Boundary |
+|---|---|---|
+| [W0](release-w0-inventory.md) | 40 unique operations and 200 projections. The three provisional xtask checks passed, as did 48 integration checks in xtask and three testkit checks. | A list of target projections cannot establish behavior on all five interfaces. Expanded production support remains disabled. |
+| [Regression mapping](release-regression-coverage.md) | All 47 rows examined. Direct assertions for 26, partial assertions for 19, missing decisive assertions for 2. At least one referenced test ran for 41 rows. Six have no local execution in this pass. | The 54 distinct successful test references include 51 Rust functions and three Java methods. Counts include adjacent controls on the two gaps. No credit for inactive E2E bodies. |
+| Local Rust regression selections | 252 passed across 17 testkit targets (179), server configuration (1), dispatcher and topology (7), value plane and journal (50), stores (13), client conformance (1) and Raft handoff (1). | Controlled models and components only. Repeat groups overlap the focused runs below. |
+| Other Rust checks | Selected server tests 87 default and 88 with all features. Focused P3 21 and fixture validation 9. Client HC/2 19, Raft 69 and xtask 10. Formatting, scoped locked checks and Clippy passed. | The daemon integration binary also compiled. Only the selected local checks ran. An earlier empty filter was discarded. |
+| Java and Python | Java 257 passed with zero skipped and JaCoCo checks met. Final Python supervisor and fixture suite 203 passed. | Java ran locally with loopback. Python exercised fake peers and stop controls. These counts do not measure throughput. |
+
+**Negative controls.** Two stale capability expectations surfaced despite a passing provisional contract check. Rust and Java now cover nine IMap tokens including getLock and five FencedLock tokens. Missing batch projections and duplicates are separately rejected. The six signed corpus files must retain LF. The isolated copy still had CRLF and failed the Rust corpus check. The repeat used files identical to the Git blobs and passed all 17 testkit targets. A space test was moved to one byte below the current 20-position shared bound including the reserve. These corrections preserve the production protocol and the space policy.
+
+**Supervision.** Review exposed a revocation between the stop check and the last evidence read. [Loaded termination](../../../../scripts/imap/od7-h4-prime/rv7_supervisor.py) and [empty termination](../../../../scripts/imap/od7-h4-prime/rv7_p3_native.py) recheck permission after fallible evidence reads immediately before each signal. Forced revocation at slots 0, 1 and 2 leaves exactly 0, 1 and 2 prior signals. This closes the observed interval. A userspace check cannot make a later kernel operation atomic with an independent revocation. Keep Q4 and the existing V2 restriction to fully verified disposable data.
+
+#### M1 and M2
+
+**[Measured locally] [M1](../../../../crates/hydracache-server/src/imap_value_snapshot.rs#L388).** With a real on-disk value journal and a supplied partition prefix, 4,096 one-byte values exported and audited. Row 4,097 remained readable but both operations refused it with `partition exceeds the staged snapshot limits`. In a separate partition image seven 128 KiB values filled with 0xff fit. Eight made the JSON image exceed 4 MiB. Both paths returned `encoded partition exceeds the snapshot limit`. Refusals persisted after reopening. The byte limit depends on encoding and content. These tests establish a gap between accepted journal state and exportability. They do not measure repair duration or prove a cluster-wide record count.
+
+**[Measured locally] [M2](../../../../crates/hydracache-server/src/imap_value_plane_tests.rs#L492).** One key in one partition accumulated 128 retained mutation outcomes. Two submissions of the next identity returned retryable `BackendUnavailable` without changing the certified prefix or apply count. The first conditional still replayed true, the last write replayed, and changed content under an old identity returned a non-retryable conflict. An anonymous write advanced the version to 129. Reopening the disk journal still showed 128 retained identities and the same refusals. The dispatcher used zero backups and retained its in-memory Raft state. No process crash or RF=2 recovery is claimed.
+
+**Disposition.** Keep both failures reproducible until fixes have positive recovery controls. Require bounded export with authenticated state and a verifiable resume point, admission or backpressure before unsafe growth, and clear repair errors. Preserve partition watermarks through tombstone retirement. Bind retirement of deduplication outcomes to a replicated safe boundary, preserve original replies and distinguish capacity exhaustion from unknown expired outcomes under the [retry contract](retry-idempotency.json). The M3 drain timeout at hour 12 is unresolved. A large-history setup failure cannot identify the 30-second drain stage.
+
+#### Replay and preservation
+
+Use Rust 1.94.0 and the lockfile. The following focused commands do not start a daemon.
+
+```text
+cargo test --locked --offline -p hydracache-server --lib -- m1_snapshot_rejects_ m2_retained_identity_capacity_survives_journal_reopen
+cargo test --locked --offline -p hydracache-cluster-testkit --test value_plane_capability_075
+cargo test --locked --offline -p xtask --test imap_contract_075 --test imap_capability_audit_075 --test imap_semantic_audit075
+cargo run --locked --offline -p xtask -- imap-contract-check --release 0.75
+cargo run --locked --offline -p xtask -- imap-capability-audit --release 0.75
+cargo run --locked --offline -p xtask -- imap-semantic-audit --release 0.75
+mvn -B -o -f tests/java-imap-benchmark/pom.xml test
+```
+
+Backup set `od7-release-075-20261224-1416` preserves the branch bundle and 7,062 byte-verified source files in `baseline` and nine selected V3/P3 archives in `scouts`. The two manifest SHA-256 values after NAS readback are `cd4045f1a80101a9a8ec45c4e17d12f055999cbc61382bc17d10bb75beeebc1e` and `43e970f9d44f715bd2e1a199b0d837278eb03581604916593c758413ecf63847`. The final snapshot and validation archive use a separate manifest in `final`. Retain failed logs alongside corrected runs, `regression-associations.tsv` and `reg-java-methods.tsv`. The working snapshot also preserves earlier local history outside the reviewed commits. Ignored build products are outside the source snapshot.
+
+**Decision.** Keep OD-7 open. Treat P → S as a separate proposed order check. X5 needs independent timing or intervention. Hold the 20-position series pending verification of its counting assumptions for a sliding window. In parallel prepare six I5 cells with fresh saturation, admitted per-cell D1, independent idle and loaded R9 controls, and journal evidence. Preserve the four-pair ±5% gate, budget, 500 ms read cap, ADR-0024, readiness at 750 ms and 64 MiB free-space reserve. There is no new A/A, qualification, product fix for M1/M2 or release decision.

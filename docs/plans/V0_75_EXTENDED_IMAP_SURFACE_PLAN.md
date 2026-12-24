@@ -1,5 +1,27 @@
 # HydraCache 0.75.0 Extended IMap Surface Plan
 
+**24 December 2026 · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Readiness and response to the independent review](V0_75_RELEASE_READINESS.md#release-review-followup) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#release-review-status).**
+
+### Execution order after V4.7
+
+The owner approved parallel preparation. The delivery gates below still apply. The local review covers
+[40 reference operations](../testing/imap/0.75/release-w0-inventory.md) and
+[47 named regression obligations](../testing/imap/0.75/release-regression-coverage.md#minimum-named-regression-cases).
+Its source mapping does not certify a release candidate. Keep W0 open and the expanded production capability disabled.
+
+| Track | Work that can proceed | Required decision or evidence |
+|---|---|---|
+| A · Contracts and clients | Separate the W0 release set from reference-only operations. Prepare local W1–W5 semantics, previous-value replay, response bounds, duplicate handling and the existing narrow batch projection. | Record OD-6 and OD-9, including unsupported behavior. Register COMPAT shapes before generation. Run W6–W9 for both SDKs and the facade. The D5 skeleton gates distributed expansion. |
+| B · Recoverability | [M1 and M2 reproduced locally](../testing/imap/0.75/od7-read-refusal-analysis.md#release-review-evidence). Design bounded streaming repair, safe dedup retirement and error mapping. Investigate M3 with staged drain timing and controlled history. | Preserve old outcomes and version watermarks through repair and restart. Demonstrate replica recovery at the selected cardinality and non-resurrection under D6–D8. Agree OD-2 and OD-3 before the dependent gates. |
+| C · Latency | Keep the P → S order check separate from any sampler intervention. Prepare per-cell D1, admissible R9, journal evidence and fresh saturation for the six I5 cells in parallel. | A single S → P scout is diagnostic. Single-host acceptance or an explicitly accepted revision is required at the skeleton. Decide how to account for the client hop before multi-host measurements. Multi-host acceptance is required for W11 and release. |
+| D · Evidence and packaging | Fill the regression gaps, verify the release commands and W11 contract, and plan dependency integration. | Freeze OD-5/10 for the D7 decision. Retain D11–D14 including tenant isolation, namespace reclamation, chaos and RPO/RTO. Resolve OD-8, enforce ten pairs in two blocks for claim cells, and reconcile main before freezing the candidate. |
+
+The previous six-hour diagnostic used temporary storage. The subsequent 24-hour attempt stopped at
+the twelve-hour drain with HTTP 504. Resolve its cause before repeating the long run. Require the
+six-hour qualification and same-candidate 24-hour confirmation on the intended storage with
+under-load owner movement. The separate managed 3 → 0 → 3 design remains deferred. No change to
+ordinary failover requirements, capability scope, protocol generations or the final release decision.
+
 > **At a glance**
 >
 > - **What:** extend the existing Hazelcast-shaped `HydraMap<K,V>` from its narrow, node-local
@@ -273,6 +295,11 @@ distributed backend remains disabled and fail-closed.
   claim.
 
 ## W0. Freeze the compatibility and divergence ledger
+
+**Audit, 24 December.** Compare [the live projection inventory](../testing/imap/0.75/release-w0-inventory.md)
+with the provisional contracts before freezing the public method set. The current SDK manifest
+contains nine IMap and five FencedLock entries. Three batch methods have narrower semantics than
+the proposed W3 contract. Do not equate public method names with proof of every outcome.
 
 **Problem:** the current facade deliberately implements a narrow subset. Adding familiar method
 names without freezing return, expiry, retry, event, and failure semantics would create accidental
@@ -2592,6 +2619,10 @@ pattern with HydraCache's production daemons, packaged clients and test harness.
   remove a ledger segment, drop one acknowledged key, corrupt a digest or omit a required cutover.
 
 **Minimum named regression cases:**
+
+See the [source-to-obligation mapping](../testing/imap/0.75/release-regression-coverage.md#minimum-named-regression-cases).
+The table below remains normative. A differently named test needs matching assertions at the required
+level and a candidate-bound receipt before it can discharge an obligation.
 
 | Test id / function | Primary file | Proof obligation |
 | --- | --- | --- |
