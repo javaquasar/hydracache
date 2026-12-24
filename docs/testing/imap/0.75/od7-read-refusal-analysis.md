@@ -7058,3 +7058,67 @@ cargo test --locked --offline -p hydracache-client-hc2 --all-features --lib
 The archive set `od7-repair-075-20261224-1619` includes the source revision, logs, selected-source hashes, earlier failed controls and the final verification manifest. Use `store1.log`, `joint4.log`, `server4.log`, `sdk4.log` and `trace4.log`. The two focused selections overlap the full library suite. Keep `tomb1.log`, `m2-red.log` and the earlier Clippy refusal as separate history.
 
 **Decision.** Move recovery investigation to M3. Separate history setup from the 12-hour drain and test the time spent under the Raft lock. Do not assign the HTTP 504 to either repaired condition without timing evidence. Keep W0, I5, OD-7 and final release admission open. No new performance run, qualification or external deployment. Budget, ADR-0024, 500 ms read cap, readiness at 750 ms, four A/A pairs within ±5% and the 64 MiB free-space reserve stand.
+
+<a id="m3-evidence"></a>
+### V4.7c. M3 member departure timeout, 24 December 2026
+
+[Execution plan](od7-h3-fixture-and-h2-process-plan.md#m3-plan) · [Hypotheses](od7-hypothesis-verification-plan.md#m3-hypotheses) · [Status](od7-pipeline-status.md#m3-status) · [Readiness](../../../plans/V0_75_RELEASE_READINESS.md#m3-followup)
+
+**Finding.** A diagnostic rule can itself exhaust the 30 s ownership deadline after a successful resume. We reproduced that sequence with an additional source partition and removed the failure by clearing the rule. **The historical 12-hour failure remains open.** Its workload supplied only one explicit new transfer on the affected route. No evidence here identifies a product defect that warrants a timeout increase or a change to the Raft protocol.
+
+#### What the old records establish
+
+- **[Recorded previously]** The [W10i record](../../../plans/V0_75_EXTENDED_IMAP_SURFACE_PLAN.md#L2505) for `ee2dd174b` reports a successful six-hour control with an 8.023 s drain. The longer attempt promoted partition 222 and returned the former owner before the drain. Partition 241 reached chunk 1, three placement observations and retained reads at epoch 8. The controller changed the rule at elapsed 43,206.697 s. The drain began no earlier than 43,200 s. This bounds the offset from POST by about 6.7 s, leaving roughly 23.3 s or more of the nominal deadline. It does not time the actual hold or prove the first successful send. The endpoint returned 504. The last confirmed client epoch was 8. The run stopped before its placement audit, final reconciliation and report.
+- **[Source inspection]** In that revision, `tests/support/imap_hc2_campaign.rs` lines 389–415 and 707–756 set generation 2 to drop chunk 1 and generation 3 to drop chunk 0. The rule matches the route and index across manifests. The no-restart check follows success. See the [fault matcher](../../../../crates/hydracache-server/src/grid_host.rs#L2076). A retry with an unchanged manifest normally retains its cursor. Inspect `imap_value_repair_owner.rs` and `imap_value_snapshot.rs` at the historical revision before attributing a restart.
+- **[Source inspection]** The old `imap_sdk_cohort.rs` lines 93–150 and 307–358 place control, cohort and witness data on slots 1/2. The promoted key also moved to 1/2. The foreground plan selected 1/2 in `imap_packaged_workload.rs`. The new 96 KiB seed on 0/1 requires a copy to 2. A second such seed is a deliberate extension in the new test. A generation 3 hit alone would still require evidence distinguishing a restarted image from another image.
+- **[Limit]** The historical 42-file set with manifest `8d8e9a366840635efb7e67518014ae632788498055aeca905245af76628d1944` was not located among the local files or the backup names checked. The original host was outside scope. Per-stage logs arrived later in `7c0f305da`. The two §68 controls exhausted 40 ReadIndex attempts with zero transfers. That complete pre-transfer stall cannot account for the observed chunk 1. Later quorum delays remain possible.
+
+#### Local evidence
+
+**[Measured]** Offline Rust 1.94.0, unoptimized test profile, three separate loopback processes in WSL, base `1f9c5ed65`. W10h passed the missing-spare test with membership retention and retry, and the managed drain with 438 confirmed operations under load. A separate 60 s W10i process control killed and rejoined the owner, released the interrupted copy, completed drain in 4,723 ms and audited placement at epoch 12. Its ledger reports 356 rounds, 1,040 acknowledgements verified and 10 unknowns. This short control has an outer cutoff five seconds before the end, leaving at most 25 s at halfway. The [dedicated diagnostic](../../../../crates/hydracache-server/tests/support/imap_m3.rs) allows the full 30 s inside a 40 s client deadline.
+
+Each dedicated arm starts fresh, without the prior owner kill, continuous SDK traffic or the two packaged clients. It registers the binaries, seeds one 96 KiB value and a separate survivor partition, then observes the POST, fault hits, rule change and response. With two copies it also seeds a small second source partition and two ranking partitions on 1/2. Fresh ports change placement IDs. Compare event sequences, not speed differences across arms. Success checks both survivor digests, values and normal departure. On timeout the test checks a live departing process and roster membership. It does not certify durability or final data placement on failure.
+
+#### Receiver timing and history
+
+**[Measured, diagnostic copy only]** The standalone `receiver.patch` in the evidence archive measures the interval to acquire the Raft mutex, snapshot construction, and callback execution at [the guarded call](../../../../crates/hydracache-server/src/imap_value_repair_owner.rs#L81). It samples completed guarded operations on the receiver, including validation, installation or sealing. It does not time the storage lane before the call, network, retries or all background use of Raft. The patch was applied only to an isolated build. The final controls use the ordinary daemon. All durations in the table are milliseconds, measured separately. The install column covers the first 96 KiB seed's callback on slot 2.
+
+| Arm | Survivor version | Rule change after POST | Install callback | Ownership | Raft leave | HTTP and elapsed |
+|---|---:|---:|---:|---:|---:|---|
+| timed01 | 1 | 6,723 | 81.694 | 9,935 | 45 | 200 in 9,996 |
+| timed02 | 257 | 6,710 | 79.755 | 10,193 | 33 | 200 in 10,239 |
+| long01 | 9,001 | 6,724 | 81.275 | 10,192 | 75 | 200 in 10,315 |
+| clear01, two images, rule removed | 1 | 6,724 | 81.355 | 10,534 | 34 | 200 in 10,589 |
+| guard01, two images, chunk 0 blocked | 1 | 6,717 | 79.140 | 30,002 incomplete | never entered | 504 in 30,004 |
+
+**[Measured]** In `long01`, 9,000 anonymous PUTs and a final identified PUT on survivor partition 55 took 256,571 ms before the drain. The checkpoint had one row. The departing seed on partition 6 remained at version 1. Its encoded image was 296,047 bytes across five chunks. The receiver reported 83 ns to take the mutex and 3,590 ns to construct the snapshot for install. Across the five instrumented runs in this table, observed slot 2 lock acquisition samples ranged from 77 to 133 ns. Treat nanosecond readings as approximate clock observations. There was no seconds-long wait in these samples. This is a feasibility check, with local background activity including compilation during part of prefill. It cannot establish an effect size or rule out stalls under live traffic.
+
+The older attempts reached versions around 4,100 and 8,944 **before** drain. Versions do not count live rows or retained identities. The old 24-hour foreground partitions were at versions 29,282–36,718 with a separate control ledger of 66,848 acknowledged mutations. The local one-key control neither recreates that history nor identifies M1 or M2 as causal. The old install path also preceded the M1 changes.
+
+**[Measured]** In `guard01/member-0.stages.log`, the first image activated at line 42. A new partition started at cursor 0 at line 43 and hit generation 3 at line 44. Ownership failed at line 161. One recorded fault hit identifies the rule, while 21 primary-wave error lines sample repeated refusals. The [one-second reporting limit](../../../../crates/hydracache-server/src/grid_host.rs#L3715) prevents using this count as a total. In `clear01` the two activations are at lines 42 and 46. This distinguishes a second legitimate start from replay of the first image.
+
+#### Acceptance checks on the final fixture
+
+**[Measured]** The first prefill (`base01`) failed before POST because the anonymous seed had no retained outcome for the checkpoint. The fixture now issues an epoch-scoped identity for each final seed. The W10i digest requirement is unchanged. Review strengthened the checks for the exact participant set after 504, ordered progression at a fixed epoch after release, and actual activation of the second image after clearing the rule. A timeout must reach the deadline, retain the cursor through retries, show repeated refusals and show no further staging, installation or activation of the blocked partition before ownership failure.
+
+**[Build provenance]** The shared Cargo target reused the instrumented daemon `857c2ee2b4e5` for the intermediate series 02 and 03. Their registrations and raw traces remain separate. Series 03 passed all five cases on the reviewed fixture, including 91 subsequent cursor-0 attempts on the second image in `guard03` and 119 cursor-1 attempts in `held03`. We rebuilt both affected crates from the original archive after verifying the sources, including checkout line endings. The resulting server SHA-256 `aa1ac236e476126f634ffe73a10b697c4cae9c2db720e392e4416dc3c3f3411b` matches the original W10i server. Series 04 uses that binary with the same reviewed test source. Formatting and targeted Clippy with warnings denied passed.
+
+| Original daemon, final fixture | Rule change after POST (ms) | Ownership (ms) | Raft leave (ms) | HTTP | POST to headers (ms) |
+|---|---:|---:|---:|---:|---:|
+| base04, no injection | — | 3911 | 58 | 200 | 3988 |
+| rel04, one image, switch to chunk 0 | 6700 | 9891 | 11 | 200 | 9919 |
+| guard04, second image blocked | 6720 | 30002 | never entered | 504 | 30004 |
+| clear04, two images, clear rule | 6710 | 9757 | 35 | 200 | 9819 |
+| held04, keep chunk 1 blocked | — | 30001 | never entered | 504 | 30003 |
+
+#### Reproduction and follow-up
+
+Use a fresh absolute evidence directory for each row and set `HYDRACACHE_RUN_DAEMON_PROCESS_E2E=1`. Run the following in a local Linux environment with a locked dependency cache.
+
+```text
+cargo test --locked --offline -p hydracache-server --test hc2_daemon_process -- imap_m3::imap_m3_drain_diagnostic --exact --ignored --nocapture
+```
+
+All fixture variables use the `HYDRACACHE_M3_` prefix. Set `DIR` and select `HOLD=0`, `6700` or `timeout`. With 6700, use `SECOND_COPY=1` and either `EXPECT_SECOND_TIMEOUT=1` or `CLEAR_ON_RELEASE=1` for the two-image contrast. For a single image set `SECOND_COPY=0`, `EXPECT_SECOND_TIMEOUT=0` and `CLEAR_ON_RELEASE=0`. Set `HISTORY=9000` for the longer survivor setup. Timing instrumentation is optional and separate. The archive `od7-m3-075-20261224-1643` retains registration, process logs, fixture hashes, the scoped timing patch, failed setup, the 60 s ledger, replay code and derived tables. Run `python -B replay.py` from its extracted checks directory. The outer manifest covers the raw logs used for offsets and lock samples. Per-arm manifests cover the timeline and selected stages. Exclude ephemeral test credentials and database directories.
+
+**Decision.** Seek the original generation 3 evidence before another long attempt. Use a passive per-image cursor check on the clean path and retain the route-wide fault as a negative control. Test a single seeded transfer with ongoing survivor writes, then the original multi-partition footprint, owner loss and packaged clients. Capture skipped waves, candidate probes, receiver admission, install, seal, activation and the handoff against the unchanged deadline. Preserve the 30 s drain, 500 ms read cap, ADR-0024, 750 ms readiness period, four A/A pairs within ±5%, latency budget and 64 MiB free-space reserve. M3, D6–D8, long qualification, I5 and OD-7 remain open.
