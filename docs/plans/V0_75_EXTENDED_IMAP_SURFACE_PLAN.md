@@ -1,6 +1,6 @@
 # HydraCache 0.75.0 Extended IMap Surface Plan
 
-**24 December 2026 · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Readiness and response to the independent review](V0_75_RELEASE_READINESS.md#release-review-followup) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#release-review-status).**
+**24 December 2026 · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Readiness and response to the independent review](V0_75_RELEASE_READINESS.md#repair-followup) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#repair-status).**
 
 ### Execution order after V4.7
 
@@ -12,9 +12,9 @@ Its source mapping does not certify a release candidate. Keep W0 open and the ex
 | Track | Work that can proceed | Required decision or evidence |
 |---|---|---|
 | A · Contracts and clients | Separate the W0 release set from reference-only operations. Prepare local W1–W5 semantics, previous-value replay, response bounds, duplicate handling and the existing narrow batch projection. | Record OD-6 and OD-9, including unsupported behavior. Register COMPAT shapes before generation. Run W6–W9 for both SDKs and the facade. The D5 skeleton gates distributed expansion. |
-| B · Recoverability | [M1 and M2 reproduced locally](../testing/imap/0.75/od7-read-refusal-analysis.md#release-review-evidence). Design bounded streaming repair, safe dedup retirement and error mapping. Investigate M3 with staged drain timing and controlled history. | Preserve old outcomes and version watermarks through repair and restart. Demonstrate replica recovery at the selected cardinality and non-resurrection under D6–D8. Agree OD-2 and OD-3 before the dependent gates. |
+| B · Recoverability | [M1 and M2 local fixes](../testing/imap/0.75/od7-read-refusal-analysis.md#repair-evidence) cover both former image limits and a 129th distinct identity with 128 full replies retained. Check transfer duration, tenant quotas and homogeneous deployment. Investigate M3 with staged drain timing and controlled history. | Preserve retained outcomes, expired identity fences and version watermarks through repair and restart. Demonstrate replica recovery at the selected cardinality and non-resurrection under D6–D8. Agree OD-2 and OD-3 before the dependent gates. |
 | C · Latency | Keep the P → S order check separate from any sampler intervention. Prepare per-cell D1, admissible R9, journal evidence and fresh saturation for the six I5 cells in parallel. | A single S → P scout is diagnostic. Single-host acceptance or an explicitly accepted revision is required at the skeleton. Decide how to account for the client hop before multi-host measurements. Multi-host acceptance is required for W11 and release. |
-| D · Evidence and packaging | Fill the regression gaps, verify the release commands and W11 contract, and plan dependency integration. | Freeze OD-5/10 for the D7 decision. Retain D11–D14 including tenant isolation, namespace reclamation, chaos and RPO/RTO. Resolve OD-8, enforce ten pairs in two blocks for claim cells, and reconcile main before freezing the candidate. |
+| D · Evidence and packaging | Both missing regressions now run locally. Complete the 19 partial scenarios, verify the release commands and W11 contract, and plan dependency integration. | Freeze OD-5/10 for the D7 decision. Retain D11–D14 including tenant isolation, namespace reclamation, chaos and RPO/RTO. Resolve OD-8, enforce ten pairs in two blocks for claim cells, and reconcile main before freezing the candidate. |
 
 The previous six-hour diagnostic used temporary storage. The subsequent 24-hour attempt stopped at
 the twelve-hour drain with HTTP 504. Resolve its cause before repeating the long run. Require the
@@ -1161,7 +1161,7 @@ process traces and digests are in `development/w10d-d88cf27d117a0bccd653a35db177
 under the AX42 [qualification workspace](../testing/imap/0.75/remote-linux-qualification.md).
 
 Production expiry still needs the [OD-2 time provider and target-host admission](#od-2-validation-of-bounded-chrony-samples).
-The shared record-format migration, common embedded decision table, repair and promotion across
+[Offline v1 migration](../COMPAT.md#075-staged-persistence-and-handoff) now covers legacy values and tombstones. General expiry, common embedded decisions, repair and promotion across
 different members, all-replica proof for tombstone reclamation, and the release cost and event
 gates remain open.
 
@@ -1423,7 +1423,7 @@ index and receipt in one batch. Raft then replaces exactly one synchronous backu
 the epoch while checking the owner, backup slot, replacement generation and current prefix.
 The normal write path still checks the replacement's prefix before local apply.
 
-The staged limits are one outgoing and one incoming transfer per member, a 4 MiB encoded image
+Before [V4.7b](../testing/imap/0.75/od7-read-refusal-analysis.md#repair-evidence), the staged path limited one transfer per direction to a 4 MiB encoded image
 and 4096 persisted value rows. GET could use the certified prefix during this first transfer.
 New writes were refused while it held the writer permit. The checkpoint left the OD-3
 recovery targets open.

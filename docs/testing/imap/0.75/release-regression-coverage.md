@@ -2,11 +2,11 @@
 
 <a id="minimum-named-regression-cases"></a>
 
-Проверены 47 обязательств из [Minimum named regression cases](../../../plans/V0_75_EXTENDED_IMAP_SURFACE_PLAN.md#L2621). Версия разбора — ветка `docs/0.75-od7-latency-budget`, HEAD `1dd3aeed58385017f45b8fcf375403a8c7e41a70` и текущие файлы рабочей копии. Сопоставление учитывает фактические утверждения в тестах и условия, при которых выполняется тело сценария. В локальном прогоне 24.12.2026 найдены успешные результаты 54 связанных функций, из них 51 в Rust и 3 в Java. [Протокол и ограничения](od7-read-refusal-analysis.md#release-review-evidence).
+Сверены 47 обязательств из [общего плана](../../../plans/V0_75_EXTENDED_IMAP_SURFACE_PLAN.md#L2621). [Исходный аудит](od7-read-refusal-analysis.md#release-review-evidence) на базе 1dd3aeed5 связал 54 локально пройденные функции с 41 строкой. [V4.7b](od7-read-refusal-analysis.md#repair-evidence) добавил два прямых теста в уже представленных строках. Здесь сохранена история исполнения по разным версиям, без зачёта на едином кандидате.
 
-Действующий [test-registry.json](test-registry.json) имеет статус `provisional`. Его префиксы привязывают ID из контрактных файлов к путям и сигнатурам. [Проверка реестра](../../../../crates/xtask/src/imap_contract.rs#L873) проверяет эти привязки и наличие сигнатур. Из 47 имён плана два найдены дословно среди функций проверок Rust и Java. Из них реестр указывает `isolated_old_owner_cannot_serve_reads` через префикс `imap075::isolated_owner::read_barrier`. Для `bounded_authority_model_explores_without_invariant_failure` отдельной записи нет. Ни один ID плана дословно не начинается с префикса реестра. Указанные в таблицах префиксы относятся к смежным контрактным проверкам.
+Действующий [test-registry.json](test-registry.json) имеет статус `provisional`. Его префиксы привязывают ID из контрактных файлов к путям и сигнатурам. [Проверка реестра](../../../../crates/xtask/src/imap_contract.rs#L873) проверяет эти привязки и наличие сигнатур. Из 47 имён плана четыре найдены дословно среди функций проверок Rust и Java. Две новые функции ещё не зарегистрированы. Из прежних функций реестр указывает `isolated_old_owner_cannot_serve_reads` через префикс `imap075::isolated_owner::read_barrier`. Для `bounded_authority_model_explores_without_invariant_failure` отдельной записи нет. Ни один ID плана дословно не начинается с префикса реестра. Указанные в таблицах префиксы относятся к смежным контрактным проверкам.
 
-**Покрыт** означает, что исходник содержит прямые утверждения на нужном уровне. **Частично** означает, что проверена лишь часть условия либо уровень фикстуры ниже требуемого. **Пробел** означает, что проверка определяющего действия не найдена. Уровни — модель с управляемым состоянием, компонент с рабочим кодом в одном процессе, процессная проверка с дочерним процессом теста или серверными процессами. Для краткости ссылки ведут к началу функций, где видны настройки и утверждения. Столбец «Локально» показывает число ссылок на выполненные тесты из числа ссылок в строке. Знаменатель может включать проверку конфигурации, код допуска и процессные сценарии. Даже 1/1 у строки с пробелом подтверждает только смежное поведение.
+**Покрыт** означает, что исходник содержит прямые утверждения на нужном уровне. **Частично** означает, что проверена лишь часть условия либо уровень фикстуры ниже требуемого. **Пробел** означает, что проверка определяющего действия не найдена. Уровни — модель с управляемым состоянием, компонент с рабочим кодом в одном процессе, процессная проверка с дочерним процессом теста или серверными процессами. Для краткости ссылки ведут к началу функций, где видны настройки и утверждения. Столбец «Локально» показывает число ссылок на выполненные тесты из числа ссылок в строке. Знаменатель может включать проверку конфигурации, код допуска и процессные сценарии.
 
 ### Локальный бэкенд, ключи и маршрутизация
 
@@ -25,7 +25,7 @@
 | Точный ID из плана | Покрытие и фактическая проверка | Граница покрытия | Локально |
 | --- | --- | --- | ---: |
 | `record_watermark_and_dedup_apply_atomically` | Частично. [installed_owner_batch_survives_crash_only_as_pending_until_certified][crash-batch] завершает дочерний тестовый процесс после install, с flush и без него, затем сверяет старое значение, pending и новое сертифицированное значение. [cancelled_post_ack_put_reopens_pending_on_both_disks_and_replays_once][reopen-dedup] переоткрывает журналы обеих ролей, сверяет точный префикс и 0 повторных применений после replay. | Тест аварийного выхода использует `identity: None`. Нужен единый crash-сценарий с проверкой записи, watermark и durable dedup-исхода. | 2/2 |
-| `partition_version_recovers_past_tombstone_high_water` | Пробел. [live_write_requires_backup_and_recovery_never_reads_uncertified_value][live-write] перезапускает владельца перед записью tombstone версии 3. [durable_replicated_values_tombstone_persisted_blocks_resurrection_after_restart][store-tombstone] проверяет сохранение tombstone старого durable store и отказ устаревшей записи. | Нужен сценарий tombstone → перезапуск владельца → новая мутация с версией строго выше восстановленного partition high-water. | 1/2 |
+| `partition_version_recovers_past_tombstone_high_water` | Покрыт. [Два перезапуска][high-water] восстанавливают оба журнала. После удаления версии 2 старый PUT не воскрешает ключ, новая запись получает 3. Повтор удаления не меняет 3. | Один процесс и один голосующий Raft. Смежные проверки [владельца][live-write] и [устаревшей записи][store-tombstone]. | 2/3 |
 | `same_version_different_checksum_is_corruption` | Частично. Компонент журнала. [historical_record_is_checked_after_next_apply][history-checksum] повреждает checksum существующей строки и требует ошибку чтения. [root_mismatch_blocks_install_even_when_chunk_checksum_passes][snapshot-root] проверяет несоответствие полного снимка. | Проверить приём второй валидно закодированной записи с той же версией и отличающимся содержимым, явную ошибку corruption и неизменность состояния. | 2/2 |
 | `response_waits_for_required_backup_ack` | Покрыт. Компонент сервера. [blocked_replica_holds_response_and_cancel_releases_the_owner_lane][blocked-ack] держит transport перед apply и проверяет незавершённый запрос и префикс 0. [live_write_requires_backup_and_recovery_never_reads_uncertified_value][live-write] в трёх процессах проверяет отказ SET при сбое доставки на backup и сохранение последнего certified prefix. | Модельное покрытие переходов есть в `imap075::mutation::`. Таймауты процесса зависят от режима E2E. | 1/2 |
 | `transport_receipt_is_not_replica_apply_ack` | Частично. [bad_replica_ack_cannot_certify_a_flushed_record][bad-ack] подменяет подтверждение transport-компонента и проверяет отказ сертификации. [forged_replica_or_ack_never_becomes_a_proved_client_success][forged-ack] отдельно проверяет ошибочные сообщения и отсутствие `backup_proved`. | Нет прямой проверки payload/transport receipt без replica apply с явным наблюдением обеих стадий. Смежный префикс `imap075::member_envelope::`. | 2/2 |
@@ -53,7 +53,7 @@
 
 | Точный ID из плана | Покрытие и фактическая проверка | Граница покрытия | Локально |
 | --- | --- | --- | ---: |
-| `v1_record_migrates_to_v2_idempotently` | Пробел. [legacy_rows_are_eternal_and_future_or_modified_deadlines_fail_closed][legacy-row] проверяет чтение вручную записанных legacy и V2 форматов, включая различие в TTL. | Нужна проверка перехода одной и той же физической записи V1 → V2, повторного запуска миграции и сравнения байтов, версии и TTL. | 1/1 |
+| `v1_record_migrates_to_v2_idempotently` | Покрыт. [Повторная миграция HCDV][migration] того же ключа и tombstone, фиксированные байты V1 и V2, повторное открытие и новая запись в V2. | Явный перенос исходных бессрочных значений. [Контроль TTL][legacy-row] относится к отдельному журналу W10d. | 2/2 |
 | `future_record_version_refuses_startup` | Частично. [legacy_rows_are_eternal_and_future_or_modified_deadlines_fail_closed][legacy-row] требует ошибку на чтении строки формата 3 даже с согласованным digest. [durable_value_store_unknown_future_format_refuses_to_open][future-store] проверяет отказ открытия старого типа durable store. | Нет отдельного сценария, где демон с текущим IMap value journal открывается на копии с будущей версией записи и отказывается становиться ready. | 2/2 |
 | `transfer_resumes_from_last_verified_chunk` | Покрыт. [reopened_journal_resumes_verified_chunks_and_installs_only_certified_data][resume-journal] переоткрывает журнал получателя и проверяет продолжение. [w10f_resumes_snapshot_and_restores_writes_with_old_owner_stopped][resume-process] наблюдает потерю chunk 1, проверяет `resumed_from = 1` и повтор ремонта с 0 новых чанков. | Компонентный и процессный сценарии. В реестре `imap075::online_transfer::` ведёт к отдельному сценарию snapshot + live delta в testkit. | 1/2 |
 | `target_never_serves_before_cutover_commit` | Покрыт. [Компонентный transfer][transfer] прямо проверяет запрет выдачи до cutover. [Сценарий W10f][resume-process] требует `UNAVAILABLE` от target при неполном repair и доступность чтения после promotion на сертифицированном префиксе. | Процессная часть покрывает сценарий перевода repaired replica во владельца. | 1/2 |
@@ -89,9 +89,9 @@
 
 ### Итог и недостающие кейсы
 
-Из 47 обязательств по исходникам покрыты 26, частично покрыты 19, для 2 обнаружен пробел. Все 47 имеют отдельную строку. По 41 строке запущена хотя бы одна связанная локальная проверка. В остальных шести строках необходимы отдельные процессные сценарии. Зачёта всех 47 на едином кандидате нет.
+У 28 требований найдены прямые проверки, у 19 частичные. Строк без соответствующих тестов больше нет. В шести строках остались только процессные проверки вне текущих локальных запусков. Зачёта всех 47 на едином кандидате нет.
 
-Для двух строк со статусом **Пробел** нужны отдельные проверки. Первая должна доказать рост версии после рестарта уже записанного tombstone. Вторая должна проверить идемпотентную миграцию существующей V1 записи в V2.
+Обе прежние недостающие проверки пройдены локально. Для миграции требуется функция Cargo `durable-value-store`. Тест версии раздела переоткрывает дисковый журнал реплики и хранилище Raft в одном процессе.
 
 Оставшиеся частичные соответствия перечислены с конкретными условиями в таблицах. Для итогового релизного gate требуется связать один процессный журнал операций с доказательством линеаризуемости и сверкой сертифицированных образов. При закрытии частичных кейсов важно указывать исходный ID плана, активированный тест, конфигурацию и артефакт запуска.
 
@@ -110,14 +110,14 @@
 [forwarded]: ../../../../crates/hydracache-server/src/imap_value_plane_tests.rs#L133
 [w10e]: ../../../../crates/hydracache-server/tests/support/imap_replicated_read_process.rs#L1613
 [second-hop]: ../../../../crates/hydracache-cluster-testkit/tests/distributed_value_plane_075.rs#L630
-[crash-batch]: ../../../../crates/hydracache-server/src/imap_value_journal.rs#L1003
+[crash-batch]: ../../../../crates/hydracache-server/src/imap_value_journal.rs#L1380
 [reopen-dedup]: ../../../../crates/hydracache-server/src/imap_lane_contention_tests.rs#L904
 [live-write]: ../../../../crates/hydracache-server/tests/support/imap_replicated_read_process.rs#L1843
 [store-tombstone]: ../../../../crates/hydracache/tests/durable_replicated_values.rs#L131
-[history-checksum]: ../../../../crates/hydracache-server/src/imap_value_journal.rs#L942
-[snapshot-root]: ../../../../crates/hydracache-server/src/imap_value_snapshot.rs#L728
-[blocked-ack]: ../../../../crates/hydracache-server/src/imap_value_plane_tests.rs#L792
-[bad-ack]: ../../../../crates/hydracache-server/src/imap_value_plane_tests.rs#L610
+[history-checksum]: ../../../../crates/hydracache-server/src/imap_value_journal.rs#L1319
+[snapshot-root]: ../../../../crates/hydracache-server/src/imap_value_snapshot.rs#L1343
+[blocked-ack]: ../../../../crates/hydracache-server/src/imap_value_plane_tests.rs#L812
+[bad-ack]: ../../../../crates/hydracache-server/src/imap_value_plane_tests.rs#L630
 [forged-ack]: ../../../../crates/hydracache-cluster-testkit/tests/value_plane_cluster_runtime_075.rs#L261
 [duplicate-ack]: ../../../../crates/hydracache-cluster-testkit/tests/value_plane_ack_075.rs#L73
 [unique-ack]: ../../../../crates/hydracache-cluster-testkit/tests/value_plane_ack_075.rs#L50
@@ -131,12 +131,12 @@
 [plain-cfg]: ../../../../crates/hydracache-server/tests/hc2_daemon_process.rs#L44
 [plain-recovery]: ../../../../crates/hydracache-server/tests/support/imap_od7_lane_plain.rs#L708
 [promotion]: ../../../../crates/hydracache-server/src/imap_value_plane_tests.rs#L213
-[ttl]: ../../../../crates/hydracache-server/src/imap_value_plane_tests.rs#L851
+[ttl]: ../../../../crates/hydracache-server/src/imap_value_plane_tests.rs#L871
 [expiry-model]: ../../../../crates/hydracache-cluster-testkit/tests/distributed_value_plane_075.rs#L149
 [ttl-process]: ../../../../crates/hydracache-server/tests/support/imap_replicated_read_process.rs#L1926
-[legacy-row]: ../../../../crates/hydracache-server/src/imap_value_journal.rs#L1088
+[legacy-row]: ../../../../crates/hydracache-server/src/imap_value_journal.rs#L1465
 [future-store]: ../../../../crates/hydracache/tests/durable_value_store.rs#L52
-[resume-journal]: ../../../../crates/hydracache-server/src/imap_value_snapshot.rs#L584
+[resume-journal]: ../../../../crates/hydracache-server/src/imap_value_snapshot.rs#L1199
 [resume-process]: ../../../../crates/hydracache-server/tests/support/imap_replicated_read_process.rs#L1339
 [transfer]: ../../../../crates/hydracache-cluster-testkit/tests/value_plane_transfer_075.rs#L42
 [wave]: ../../../../crates/hydracache-server/tests/support/imap_replicated_read_process.rs#L948
@@ -169,3 +169,5 @@
 [history-campaign]: ../../../../crates/xtask/src/imap_cluster_campaign_075.rs#L56
 [history-test]: ../../../../crates/hydracache-cluster-testkit/tests/value_plane_cluster_chaos_075.rs#L88
 [process-receipt]: ../../../../crates/xtask/src/imap_distributed_run_075.rs#L439
+[high-water]: ../../../../crates/hydracache-server/src/imap_partition_recovery_tests.rs#L19
+[migration]: ../../../../crates/hydracache/tests/replicated_value_record_compat.rs#L44

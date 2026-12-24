@@ -7011,3 +7011,50 @@ mvn -B -o -f tests/java-imap-benchmark/pom.xml test
 Backup set `od7-release-075-20261224-1416` preserves the branch bundle and 7,062 byte-verified source files in `baseline` and nine selected V3/P3 archives in `scouts`. The two manifest SHA-256 values after NAS readback are `cd4045f1a80101a9a8ec45c4e17d12f055999cbc61382bc17d10bb75beeebc1e` and `43e970f9d44f715bd2e1a199b0d837278eb03581604916593c758413ecf63847`. The final snapshot and validation archive use a separate manifest in `final`. Retain failed logs alongside corrected runs, `regression-associations.tsv` and `reg-java-methods.tsv`. The working snapshot also preserves earlier local history outside the reviewed commits. Ignored build products are outside the source snapshot.
 
 **Decision.** Keep OD-7 open. Treat P → S as a separate proposed order check. X5 needs independent timing or intervention. Hold the 20-position series pending verification of its counting assumptions for a sliding window. In parallel prepare six I5 cells with fresh saturation, admitted per-cell D1, independent idle and loaded R9 controls, and journal evidence. Preserve the four-pair ±5% gate, budget, 500 ms read cap, ADR-0024, readiness at 750 ms and 64 MiB free-space reserve. There is no new A/A, qualification, product fix for M1/M2 or release decision.
+
+<a id="repair-evidence"></a>
+### V4.7b. Bounded repair, replay protection and two missing regressions, 24 December 2026
+
+[Readiness §10](../../../plans/V0_75_RELEASE_READINESS.md#repair-followup) · [Pipeline](od7-pipeline-status.md#repair-status) · [Plan](od7-h3-fixture-and-h2-process-plan.md#repair-plan) · [Hypotheses](od7-hypothesis-verification-plan.md#repair-hypotheses) · [Regression map](release-regression-coverage.md) · [Persistence register](../../../COMPAT.md#staged-member-journal-and-snapshot-capacity-075)
+
+**Scope.** The owner authorized local repairs and review on top of `be1c532c3`. Sol implemented the image and identity changes. Astra reviewed the contracts and failure paths. The coordinating session implemented both missing regression cases, ran local checks and corrected a stale-epoch batch retry exposed by review. Historical scout results and the V4.7a failing boundaries remain separate evidence.
+
+#### M1. Exportability of certified state
+
+**[Code]** [Capture](../../../../crates/hydracache-server/src/imap_value_delta.rs) now persists 64 KiB chunks before publishing the manifest. [Audit and transfer](../../../../crates/hydracache-server/src/imap_value_snapshot.rs) stream the canonical JSON in key order. The receiver verifies the root, scope, order and records before replacing the inactive copy. It flushes an unreadable metadata marker before replacing rows, flushes the rows, then publishes metadata, capacity accounting and the install receipt together. Incomplete installs can resume without making a partial copy readable. [Admission](../../../../crates/hydracache-server/src/imap_value_journal.rs) accounts for the projected encoded image before apply. A known capacity refusal uses terminal quota detail `snapshot_capacity_exhausted`.
+
+**[Measured locally]** Both former failures passed. One test moved 4,097 one-byte values with 130 identities. Another used eight 128 KiB values of 0xff and exceeded 4 MiB encoded. Both compared against the prior JSON layout, reopened the source and resumed a partially staged target. Missing chunks and a rejected final key preserved the previous image. Reopening after install preserved the audit. The 130-ID case also applied a delta, sealed the new prefix and refused the retired ID. A separate injected failure after a row write left the partition fenced on reopen until a successful reinstall.
+
+**[Limit]** The new bounds are 256 MiB encoded per transfer, 4 MiB metadata and 1 MiB per row. The total-limit rejection used controlled accounting. No 256 MiB physical transfer or disk-space claim follows. Installation still holds the applied Raft snapshot lock during synchronous work. Measure that time, staging storage, cleanup and receiver availability before setting OD-3 limits. A mixed old/new transfer is outside this evidence.
+
+#### M2. Expired outcomes and client certainty
+
+**[Measured locally]** The [owner test](../../../../crates/hydracache-server/src/imap_value_plane_tests.rs) replayed the first conditional at version 128, then admitted a 129th distinct ID. The full window holds 128 replies. Retiring a reply requires certified progress. A wrong certificate cannot retire it. A repeated retired ID, even with changed content, is fenced without reapplication. A retained replay still returns the recorded reply and a retained conflicting request fails. An anonymous write advanced the version to 130. The RF=2 fixture compared both journals before and after reopening the owner. Its backup and Raft remained in process.
+
+**[Code and controls]** Preserve exact identity markers when the full outcome expires. Earlier scoped markers can be reclaimed after certified epoch progress. An old missing scoped identity remains ineligible. Opaque markers cannot be forgotten safely. At the hard bound of 4,096 entries per partition, including markers, a fresh identity without reclaimable space receives `idempotency_capacity_exhausted` before apply. A known expired outcome returns `outcome_unknown_dedup_expired`. This is a bounded partition policy. Tenant-wide accounting under [resource bounds](resource-bounds.json) remains open.
+
+**[Review correction]** Before the final change, [bulk response projection](../../../../crates/hydracache-server/src/hc2_bulk.rs) turned a missing stale-epoch outcome into `OutcomeUnknown / ReconnectIdempotent` when the parent had an ID. The negative control failed with exactly that pair. The fix keeps `OutcomeUnknown / Never` for both local and serialized owner results. Generic transport uncertainty keeps its prior policy. The [Rust SDK](../../../../crates/hydracache-client-hc2/src/client.rs) exposes only the three specific terminal details for their matching codes and retry directives. No live SDK interoperability or rolling upgrade was exercised.
+
+#### Missing regression cases
+
+- **[Measured locally]** [partition_version_recovers_past_tombstone_high_water](../../../../crates/hydracache-server/src/imap_partition_recovery_tests.rs#L19) closes and reopens the Raft and value stores twice. A replay of PUT 1 cannot resurrect the key after tombstone 2. A new PUT receives version 3 and replay of the deletion leaves version 3 and its bytes intact. This is a one-voter component test. A preliminary metadata-export-only reconstruction returned a pre-apply refusal. The cause of that separate path remains unresolved.
+- **[Measured locally]** [v1_record_migrates_to_v2_idempotently](../../../../crates/hydracache/tests/replicated_value_record_compat.rs#L44) uses the [explicit shared store migration](../../../../crates/hydracache/src/grid/durable_store.rs) in `54a819283`. It checks fixed V1 and V2 bytes, tombstone state, repeat conversion count zero, reopen and subsequent V2 writes. Companion tests reject corrupted and future rows without rewriting the store and resume an interrupted conversion. Default open remains V1. Only test volumes were migrated. Legacy values are eternal. No new expiry or historical caller identity can be inferred from them.
+
+The 47-row mapping now has 28 direct and 19 partial source matches. The two new tests exercise existing rows with previous adjacent coverage. Six process-only rows still need separate activation. No candidate-wide credit follows.
+
+#### Reproduction and disposition
+
+Run from the repository root with Rust 1.94.0 and the lockfile. The focused filters must select nonzero tests.
+
+```text
+cargo test --locked --offline -p hydracache --features durable-value-store,durable-values --test replicated_value_record_compat --test durable_replicated_values --test durable_value_store --test durable_scrub --test durable_inspect --test durable_maintenance --test persistence_recovery
+cargo test --locked --offline -p hydracache-server --lib -- m1_ m2_ partition_version_recovers partial_snapshot_install snapshot_capacity imap_value_journal::snapshot
+cargo test --locked --offline -p hydracache-server --lib -- --test-threads=3
+cargo test --locked --offline -p hydracache-client-hc2 --all-features --lib
+```
+
+**[Measured locally]** All 33 storage tests, 207 server library tests and 20 all-feature HC/2 SDK tests passed. Both default and all-feature focused runs passed 17/17 each. Formatting, all-target all-feature checks and Clippy with warnings denied passed for the server and HC/2 SDK. The store library and migration test also passed scoped Clippy.
+
+The archive set `od7-repair-075-20261224-1619` includes the source revision, logs, selected-source hashes, earlier failed controls and the final verification manifest. Use `store1.log`, `joint4.log`, `server4.log`, `sdk4.log` and `trace4.log`. The two focused selections overlap the full library suite. Keep `tomb1.log`, `m2-red.log` and the earlier Clippy refusal as separate history.
+
+**Decision.** Move recovery investigation to M3. Separate history setup from the 12-hour drain and test the time spent under the Raft lock. Do not assign the HTTP 504 to either repaired condition without timing evidence. Keep W0, I5, OD-7 and final release admission open. No new performance run, qualification or external deployment. Budget, ADR-0024, 500 ms read cap, readiness at 750 ms, four A/A pairs within ±5% and the 64 MiB free-space reserve stand.
