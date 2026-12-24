@@ -6,6 +6,27 @@ they are persisted or transmitted across processes.
 
 ## Versioned Artifacts
 
+### 0.75 staged persistence and handoff
+
+The shared store has an explicit, offline migration path. Default `DurableValueStore::open`
+and the legacy replicated-record checksum remain at generation 1. Only a caller that has
+backed up the volume and excluded legacy writers should invoke `migrate_to_v2` and then
+`open_v2`. The latter requires a completed generation 2 marker. Neither opener upgrades
+records. A separate transient marker `HCMIG012` blocks both openers during the rewrite.
+Validate all input before conversion, flush the transient marker before any replacement,
+rewrite one key at a time, flush all converted rows and finally publish marker 2.
+Repeat the migration after interruption. Restore the backup for rollback.
+
+The little-endian HCDV row retains the length prefix, magic, key, partition, version,
+epoch, state, GC horizon and legacy sealed-record checksum. Row version 2 follows the
+magic. Append a zero metadata tag (eternal value or legacy tombstone with unspecified
+cause) and SHA-256 over the payload from the magic through that tag. Reject other tags,
+versions, invalid lengths and checksum failures. This staged subset cannot represent a
+new TTL or fabricate a historical request identity. The independent W10d journal retains
+its own expiry and reply records. Shared-store activation remains opt-in.
+
+### Existing artifacts
+
 The opt-in W10d journal and replica apply payload use staged format `2` for an absolute expiry
 and recorded conditional outcomes. The W10d reader accepts the earlier W10c journal rows as
 eternal records, verifies new rows including their expiry, and refuses future format numbers.
@@ -27,7 +48,7 @@ compatibility admission are tracked separately.
 | `node-identity.json` member identity file | `1` | `hydracache-server` member startup | Readers accept format `1` only. The file records `cluster`, stable `node_id`, and derived `raft_node_id` so a member keeps the same raft identity across address changes. A configured `node_id` must match the persisted identity once the file exists. | Unknown future identity formats, cluster mismatches, configured-id conflicts, and node-id/raft-id mismatches refuse member startup before opening the networked grid. |
 | `ReplicatedValueRecord` durable format | `1` | `hydracache` durable-values feature | Readers accept format `1`; records carry partition, version, epoch, and value/tombstone state. | Unknown future formats must refuse startup before serving replicated values. |
 | `ChecksummedReplicatedValueRecord` durable envelope | `1` | `hydracache` scrubber/checksum helpers | Readers accept envelope format `1`; the envelope stores a deterministic checksum over `ReplicatedValueRecord` payload fields. Scrubbers verify before serving and may repair from valid peer copies. | Checksum mismatch is reported; unrepairable corruption is not served. Unknown future envelope formats fail closed. |
-| `DurableValueStore` on-disk value-store format | `1` | `hydracache` `durable-value-store` feature | Readers accept store format `1` only. Records are length-prefixed binary envelopes containing the cache key, `ReplicatedValueRecord`, tombstone/value state, and checksum metadata. The value engine is separate from the raft log engine. | Store open refuses unknown future formats. Corrupt or mismatched records fail loud and are not served. |
+| `DurableValueStore` on-disk value-store format | `1` | `hydracache` `durable-value-store` feature | Default open accepts store format `1` only. Explicit open_v2 accepts completed migration to `2` as specified above. Records are length-prefixed binary envelopes containing the cache key, `ReplicatedValueRecord`, tombstone/value state, and checksum metadata. The value engine is separate from the raft log engine. | Store open refuses unknown future formats. Corrupt or mismatched records fail loud and are not served. |
 | `DurabilitySnapshotManifest` format | `1` | `hydracache` durability write path | Readers accept manifest format `1` only. The manifest records namespace, snapshot scheduler time, interval, and the covered `(partition, version, epoch)` watermark with a deterministic checksum. | Unknown future manifest formats or checksum mismatches fail loud before recovery trusts the snapshot watermark. |
 | `ClusterCheckpointManifest` format | `1` | `hydracache` checkpoint coordinator | Readers accept manifest format `1` only. The manifest records a cluster-wide checkpoint id, authority epoch, per-partition barrier watermarks, per-node `DurabilitySnapshotManifest` evidence, and a deterministic checksum. | Partial/torn cuts, stale partition watermarks, checksum mismatches, older-than-authority checkpoints, and unknown future formats fail loud before recovery or rescale trusts the cut. |
 | CRDT value encoding | `1` | `hydracache` active-active CRDT helpers | The 0.45 serde shape for `GCounter`, `PnCounter`, `OrSet`, `LwwRegister`, and OR-set tags is the registered CRDT value encoding version `1`. Durable or replicated adapters must keep this shape stable or introduce a new explicit version before emitting a changed encoding. | Unknown future CRDT value encodings must fail closed before merge/apply so stale readers do not converge on different metadata. |

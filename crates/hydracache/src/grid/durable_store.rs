@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use std::convert::TryInto;
 use std::path::Path;
 
@@ -10,6 +11,8 @@ use crate::grid::{EffectiveReplicationMap, ReplicatedSlot, TombstoneTracker};
 
 /// On-disk value-store format version registered in `docs/COMPAT.md`.
 pub const DURABLE_VALUE_FORMAT_VERSION: u32 = 1;
+const V2: u32 = 2;
+const MIGRATING: &[u8] = b"HCMIG012";
 
 const FORMAT_KEY: &[u8] = b"hydracache:durable-value-store:format";
 const RECORD_PREFIX: &[u8] = b"record:";
@@ -25,6 +28,7 @@ const NONE_EPOCH: u64 = u64::MAX;
 #[derive(Debug)]
 pub struct DurableValueStore {
     db: sled::Db,
+    format: u32,
     max_total_bytes: u64,
     budget_used_bytes: u64,
     rejected_total: u64,
@@ -68,9 +72,75 @@ impl DurableValueStore {
     ) -> Result<Self, ValueStoreError> {
         let db = sled::open(path).map_err(sled_error)?;
         validate_or_initialize_format(&db)?;
-        let budget_used_bytes = scan_total_bytes(&db)?;
+        Self::validated(db, DURABLE_VALUE_FORMAT_VERSION, max_total_bytes)
+    }
+
+    /// Open an explicitly migrated volume, refusing legacy or interrupted stores.
+    pub fn open_v2(path: impl AsRef<Path>, max_total_bytes: u64) -> Result<Self, ValueStoreError> {
+        let db = sled::open(path).map_err(sled_error)?;
+        if db.get(FORMAT_KEY).map_err(sled_error)?.as_deref() != Some(&V2.to_le_bytes()[..]) {
+            return Err(ValueStoreError::new(
+                "durable store migration incomplete or unsupported",
+            ));
+        }
+        Self::validated(db, V2, max_total_bytes)
+    }
+
+    /// Upgrade an offline store in place. Back up the volume before calling.
+    /// A failed rewrite may be resumed by calling this method again. Returns the
+    /// number of rows converted by this call. No ordinary opener accepts a mix.
+    pub fn migrate_to_v2(path: impl AsRef<Path>) -> Result<usize, ValueStoreError> {
+        let db = sled::open(path).map_err(sled_error)?;
+        let marker = db
+            .get(FORMAT_KEY)
+            .map_err(sled_error)?
+            .ok_or_else(|| ValueStoreError::new("missing durable format marker"))?;
+        if marker.as_ref() == V2.to_le_bytes() {
+            scan_total_bytes(&db, V2)?;
+            return Ok(0);
+        }
+        let resume = marker.as_ref() == MIGRATING;
+        if !resume && marker.as_ref() != DURABLE_VALUE_FORMAT_VERSION.to_le_bytes() {
+            return Err(ValueStoreError::new("unsupported durable migration source"));
+        }
+        // Validate the entire input before changing even the format marker.
+        // The exclusively opened database is never exposed during migration.
+        for item in db.scan_prefix(RECORD_PREFIX) {
+            let (key, bytes) = item.map_err(sled_error)?;
+            let key = stored_key_to_cache_key(&key)?;
+            if !(resume && is_v2(&bytes)) {
+                let record = decode_record(&key, &bytes, DURABLE_VALUE_FORMAT_VERSION)?;
+                encode_record(&key, &record, V2)?;
+            } else {
+                decode_record(&key, &bytes, V2)?;
+            }
+        }
+        db.insert(FORMAT_KEY, MIGRATING).map_err(sled_error)?;
+        db.flush().map_err(sled_error)?;
+        let mut count = 0;
+        for item in db.scan_prefix(RECORD_PREFIX) {
+            let (key, bytes) = item.map_err(sled_error)?;
+            if !is_v2(&bytes) {
+                let name = stored_key_to_cache_key(&key)?;
+                let record = decode_record(&name, &bytes, DURABLE_VALUE_FORMAT_VERSION)?;
+                db.insert(key, encode_record(&name, &record, V2)?)
+                    .map_err(sled_error)?;
+                count += 1;
+            }
+        }
+        db.flush().map_err(sled_error)?;
+        scan_total_bytes(&db, V2)?;
+        db.insert(FORMAT_KEY, V2.to_le_bytes().as_slice())
+            .map_err(sled_error)?;
+        db.flush().map_err(sled_error)?;
+        Ok(count)
+    }
+
+    fn validated(db: sled::Db, format: u32, max_total_bytes: u64) -> Result<Self, ValueStoreError> {
+        let budget_used_bytes = scan_total_bytes(&db, format)?;
         Ok(Self {
             db,
+            format,
             max_total_bytes: max_total_bytes.max(1),
             budget_used_bytes,
             rejected_total: 0,
@@ -84,7 +154,7 @@ impl DurableValueStore {
 
     /// Return total retained value bytes.
     pub fn total_bytes(&self) -> Result<u64, ValueStoreError> {
-        scan_total_bytes(&self.db)
+        scan_total_bytes(&self.db, self.format)
     }
 
     /// Return how many writes were rejected by the byte budget.
@@ -168,10 +238,11 @@ impl DurableValueStore {
     }
 
     pub(crate) fn decode_raw_record(
+        &self,
         key: &str,
         bytes: &[u8],
     ) -> Result<ReplicatedValueRecord, ValueStoreError> {
-        decode_record(key, bytes)
+        decode_record(key, bytes, self.format)
     }
 
     /// Reclaim repair-confirmed tombstones in a bounded maintenance cycle.
@@ -223,7 +294,7 @@ impl DurableValueStore {
         for item in self.db.scan_prefix(RECORD_PREFIX) {
             let (key, value) = item.map_err(sled_error)?;
             let key = stored_key_to_cache_key(key.as_ref())?;
-            let record = decode_record(&key, value.as_ref())?;
+            let record = decode_record(&key, value.as_ref(), self.format)?;
             records.push((key, record));
         }
         Ok(records)
@@ -253,7 +324,7 @@ impl ReplicatedValueStore for DurableValueStore {
             .unwrap_or(record);
         let merged_bytes = merged.approx_bytes();
         self.db
-            .insert(record_key(&key), encode_record(&key, &merged)?)
+            .insert(record_key(&key), encode_record(&key, &merged, self.format)?)
             .map_err(sled_error)?;
         self.budget_used_bytes = self
             .budget_used_bytes
@@ -266,7 +337,7 @@ impl ReplicatedValueStore for DurableValueStore {
         self.db
             .get(record_key(key))
             .map_err(sled_error)?
-            .map(|bytes| decode_record(key, bytes.as_ref()))
+            .map(|bytes| decode_record(key, bytes.as_ref(), self.format))
             .transpose()
     }
 
@@ -299,13 +370,13 @@ impl ReplicatedValueStore for DurableValueStore {
 
     fn remove(&mut self, key: &str) -> Result<(), ValueStoreError> {
         if let Some(bytes) = self.db.remove(record_key(key)).map_err(sled_error)? {
-            match decode_record(key, bytes.as_ref()) {
+            match decode_record(key, bytes.as_ref(), self.format) {
                 Ok(record) => {
                     self.budget_used_bytes =
                         self.budget_used_bytes.saturating_sub(record.approx_bytes());
                 }
                 Err(_) => {
-                    self.budget_used_bytes = scan_total_bytes(&self.db)?;
+                    self.budget_used_bytes = scan_total_bytes(&self.db, self.format)?;
                 }
             }
         }
@@ -326,12 +397,12 @@ impl ReplicatedValueStore for DurableValueStore {
     }
 }
 
-fn scan_total_bytes(db: &sled::Db) -> Result<u64, ValueStoreError> {
+fn scan_total_bytes(db: &sled::Db, format: u32) -> Result<u64, ValueStoreError> {
     let mut total = 0_u64;
     for item in db.scan_prefix(RECORD_PREFIX) {
         let (key, value) = item.map_err(sled_error)?;
         let key = stored_key_to_cache_key(key.as_ref())?;
-        let record = decode_record(&key, value.as_ref())?;
+        let record = decode_record(&key, value.as_ref(), format)?;
         total = total.saturating_add(record.approx_bytes());
     }
     Ok(total)
@@ -359,11 +430,19 @@ fn validate_or_initialize_format(db: &sled::Db) -> Result<(), ValueStoreError> {
     }
 }
 
-fn encode_record(key: &str, record: &ReplicatedValueRecord) -> Result<Vec<u8>, ValueStoreError> {
+fn is_v2(bytes: &[u8]) -> bool {
+    bytes.get(8..12) == Some(&V2.to_le_bytes()[..])
+}
+
+fn encode_record(
+    key: &str,
+    record: &ReplicatedValueRecord,
+    format: u32,
+) -> Result<Vec<u8>, ValueStoreError> {
     let envelope = ChecksummedReplicatedValueRecord::seal(record.clone());
     let mut payload = Vec::new();
     payload.extend_from_slice(MAGIC);
-    payload.extend_from_slice(&DURABLE_VALUE_FORMAT_VERSION.to_le_bytes());
+    payload.extend_from_slice(&format.to_le_bytes());
     write_bytes(&mut payload, key.as_bytes())?;
     payload.extend_from_slice(&record.partition.value().to_le_bytes());
     payload.extend_from_slice(&record.version.to_le_bytes());
@@ -390,6 +469,11 @@ fn encode_record(key: &str, record: &ReplicatedValueRecord) -> Result<Vec<u8>, V
     }
     payload.extend_from_slice(&envelope.checksum_format.to_le_bytes());
     payload.extend_from_slice(&envelope.checksum.to_le_bytes());
+    if format == V2 {
+        payload.push(0); // No expiry or attributed tombstone cause in a legacy row.
+        let digest = Sha256::digest(&payload);
+        payload.extend_from_slice(&digest);
+    }
 
     let payload_len = u32::try_from(payload.len())
         .map_err(|_| ValueStoreError::new("durable value record payload too large"))?;
@@ -402,6 +486,7 @@ fn encode_record(key: &str, record: &ReplicatedValueRecord) -> Result<Vec<u8>, V
 fn decode_record(
     expected_key: &str,
     bytes: &[u8],
+    expected_format: u32,
 ) -> Result<ReplicatedValueRecord, ValueStoreError> {
     let mut cursor = Cursor::new(bytes);
     let payload_len = cursor.u32()? as usize;
@@ -417,7 +502,7 @@ fn decode_record(
         )));
     }
     let format = cursor.u32()?;
-    if format != DURABLE_VALUE_FORMAT_VERSION {
+    if format != expected_format {
         return Err(ValueStoreError::new(format!(
             "unsupported durable value record format {format} for key '{expected_key}'"
         )));
@@ -456,6 +541,15 @@ fn decode_record(
     };
     let checksum_format = cursor.u32()?;
     let checksum = cursor.u64()?;
+    if format == V2 {
+        if cursor.u8()? != 0 {
+            return Err(ValueStoreError::new("unsupported durable v2 metadata"));
+        }
+        let digest = cursor.fixed::<32>()?;
+        if digest != <[u8; 32]>::from(Sha256::digest(&bytes[4..bytes.len() - 32])) {
+            return Err(ValueStoreError::new("durable v2 checksum mismatch"));
+        }
+    }
     if !cursor.is_empty() {
         return Err(ValueStoreError::new(format!(
             "trailing durable value record bytes for key '{expected_key}'"

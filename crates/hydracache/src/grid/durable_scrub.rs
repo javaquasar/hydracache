@@ -135,7 +135,7 @@ impl DurableScrubber {
             let key = raw.key;
             checked_keys.push(key.clone());
             last_key = Some(key.clone());
-            if let Err(error) = DurableValueStore::decode_raw_record(&key, &raw.bytes) {
+            if let Err(error) = store.decode_raw_record(&key, &raw.bytes) {
                 corruptions.push(DurableScrubCorruption {
                     key,
                     error: error.to_string(),
