@@ -489,6 +489,124 @@ async fn zero_one_two_backup_profiles_commit_and_replay_one_version() {
 }
 
 #[tokio::test]
+async fn m2_retained_identity_capacity_survives_journal_reopen() {
+    let seed = Fixture::new(0).await;
+    let directory = tempfile::tempdir().unwrap();
+    let open = || {
+        let owner = ValueReplica::open(
+            directory.path(),
+            seed.owner.local.clone(),
+            scope(),
+            seed.owner.replication,
+        )
+        .unwrap();
+        Fixture::assemble(
+            seed.transport.raft.clone(),
+            Arc::new(owner),
+            Vec::new(),
+            seed.partition,
+            seed.clock.clone(),
+        )
+    };
+    let fixture = open();
+    let (ns, key) = parts();
+    let first = ClientRequest::ConditionalPut {
+        ns: ns.clone(),
+        key: key.clone(),
+        value: b"first".to_vec(),
+        ttl_ms: None,
+        condition: ConditionalPutCondition::IfAbsent,
+    };
+    assert_eq!(
+        fixture.command(first.clone(), Some("id-0")).await.unwrap(),
+        ClientResponse::ConditionalStored { stored: true }
+    );
+    for id in 1..128 {
+        assert_eq!(
+            fixture.put(b"latest", &format!("id-{id}")).await.unwrap(),
+            ClientResponse::Stored
+        );
+    }
+    assert_idempotency_capacity(&fixture, &first, 128, b"latest").await;
+
+    let anonymous = ClientRequest::Put {
+        ns,
+        key,
+        value: b"anonymous".to_vec(),
+        ttl_ms: None,
+        dimensions: Vec::new(),
+    };
+    assert_eq!(
+        fixture.command(anonymous, None).await.unwrap(),
+        ClientResponse::Stored
+    );
+    assert_eq!(fixture.version(), 129);
+    drop(fixture);
+
+    let fixture = open();
+    assert_idempotency_capacity(&fixture, &first, 129, b"anonymous").await;
+}
+
+async fn assert_idempotency_capacity(
+    fixture: &Fixture,
+    first: &ClientRequest,
+    version: u64,
+    value: &[u8],
+) {
+    let snapshot = fixture.transport.raft.partition_snapshot().unwrap();
+    let prefix = snapshot.value_prefixes[&fixture.partition];
+    assert_eq!(prefix.version, version);
+    let journal = &fixture.owner.journal;
+    let (_, rows, retained) = journal
+        .audit_image(prefix, |key| {
+            fixture
+                .owner
+                .scope
+                .admits_storage_key(key, fixture.partition)
+        })
+        .unwrap();
+    assert_eq!((rows, retained), (1, 128));
+
+    let applies = fixture.owner.owner_applies();
+    for _ in 0..2 {
+        assert_eq!(
+            fixture.put(b"overflow", "id-128").await,
+            Err(ClientErrorEnvelope::new(
+                ClientErrorCode::BackendUnavailable,
+                true,
+                "mutation refused before apply",
+            ))
+        );
+    }
+    // Re-evaluating the first conditional put would now return stored: false.
+    assert_eq!(
+        fixture.command(first.clone(), Some("id-0")).await.unwrap(),
+        ClientResponse::ConditionalStored { stored: true }
+    );
+    assert_eq!(
+        fixture.put(b"latest", "id-127").await.unwrap(),
+        ClientResponse::Stored
+    );
+    assert_eq!(
+        fixture.put(b"conflict", "id-0").await,
+        Err(ClientErrorEnvelope::new(
+            ClientErrorCode::Conflict,
+            false,
+            "mutation identity conflict",
+        ))
+    );
+    let latest = fixture.transport.raft.partition_snapshot().unwrap();
+    assert_eq!(latest.value_prefixes[&fixture.partition], prefix);
+    assert_eq!(fixture.owner.owner_applies(), applies);
+    assert_eq!(
+        fixture.get().await.unwrap(),
+        ClientResponse::Value {
+            value: Some(value.to_vec())
+        }
+    );
+}
+
+#[tokio::test]
 async fn bad_replica_ack_cannot_certify_a_flushed_record() {
     let fixture = Fixture::new(1).await;
     fixture.transport.corrupt_ack.store(true, Ordering::Release);

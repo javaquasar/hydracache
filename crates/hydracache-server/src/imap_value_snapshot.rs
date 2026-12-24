@@ -385,6 +385,79 @@ mod tests {
     use std::time::SystemTime;
 
     #[test]
+    fn m1_snapshot_rejects_the_4097th_committed_row() {
+        assert_snapshot_limit(4096, b"v", "partition exceeds the staged snapshot limits");
+    }
+
+    #[test]
+    fn m1_snapshot_rejects_over_four_mib_before_the_row_limit() {
+        // JSON encodes each 255 byte as four bytes including its delimiter.
+        // Seven values fit, while eight exceed 4 MiB once record metadata is included.
+        let value = vec![255; 128 * 1024];
+        assert_snapshot_limit(7, &value, "encoded partition exceeds the snapshot limit");
+    }
+
+    fn assert_snapshot_limit(rows_that_fit: usize, value: &[u8], refusal: &str) {
+        let directory = tempfile::tempdir().unwrap();
+        let journal = ValueJournal::open(directory.path()).unwrap();
+        let mut prior = None;
+        for row in 1..=rows_that_fit {
+            prior = Some(write_row(
+                &journal,
+                prior,
+                &format!("row-{row:04}"),
+                Some(value.to_vec()),
+                None,
+                false,
+            ));
+        }
+        let prior = prior.unwrap();
+        let partition = prior.partition;
+        let exported = journal.export_image(partition, Some(prior)).unwrap();
+        assert!(exported.len() <= 4 * 1024 * 1024);
+        assert_eq!(
+            journal.audit_image(prior, |_| true).unwrap(),
+            (bytes_digest(&exported), rows_that_fit, 0)
+        );
+
+        let extra_key = format!("row-{:04}", rows_that_fit + 1);
+        let extra = write_row(
+            &journal,
+            Some(prior),
+            &extra_key,
+            Some(value.to_vec()),
+            None,
+            false,
+        );
+        assert_eq!(extra.version, (rows_that_fit + 1) as u64);
+
+        let check_refusal = |journal: &ValueJournal| {
+            let meta = journal.load(partition).unwrap();
+            assert_eq!(meta.coverage_and_retained_count(Some(extra)), (true, 0));
+            let stored = journal
+                .read_entry(partition, &extra_key, &meta, Some(extra))
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.value(), Some(value));
+            assert_eq!(stored.record.version, extra.version);
+
+            let expected = format!("W10f replica repair: {refusal}");
+            for error in [
+                journal.export_image(partition, Some(extra)).unwrap_err(),
+                journal.audit_image(extra, |_| true).unwrap_err(),
+            ] {
+                assert!(
+                    matches!(&error, CacheError::Backend(message) if message == &expected),
+                    "unexpected snapshot refusal: {error:?}"
+                );
+            }
+        };
+        check_refusal(&journal);
+        drop(journal);
+        check_refusal(&ValueJournal::open(directory.path()).unwrap());
+    }
+
+    #[test]
     fn replica_audit_rejects_corruption_in_an_older_row() {
         let journal = ValueJournal::temporary();
         let first = write(
@@ -436,6 +509,17 @@ mod tests {
         value: Option<Vec<u8>>,
         deadline: Option<u64>,
     ) -> PartitionValuePrefix {
+        write_row(journal, required, key, value, deadline, true)
+    }
+
+    fn write_row(
+        journal: &ValueJournal,
+        required: Option<PartitionValuePrefix>,
+        key: &str,
+        value: Option<Vec<u8>>,
+        deadline: Option<u64>,
+        retain_identity: bool,
+    ) -> PartitionValuePrefix {
         let epoch = ClusterEpoch::new(2);
         let record = next_record(PartitionId::new(7), epoch, required, value).unwrap();
         let mutation = Mutation {
@@ -443,8 +527,8 @@ mod tests {
             backups: vec![member("old")],
             previous: required.map_or([0; 32], |prefix| prefix.digest),
             key: key.into(),
-            identity: Some(format!("request-{}", record.version)),
-            decision: Some(CachedDecision {
+            identity: retain_identity.then(|| format!("request-{}", record.version)),
+            decision: retain_identity.then_some(CachedDecision {
                 request: [0; 32],
                 response: ClientResponse::CasApplied {
                     new_version: record.version,
