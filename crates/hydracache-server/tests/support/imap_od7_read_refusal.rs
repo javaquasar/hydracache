@@ -218,7 +218,8 @@ pub(super) async fn run(dir: &Path) {
                     ObservationWindow::measure(
                         guard,
                         concurrency,
-                        rows.iter().map(|s| (s.sequence, s.started_ns, s.finished_ns)),
+                        rows.iter()
+                            .map(|s| (s.sequence, s.started_ns, s.finished_ns)),
                     )
                 }),
                 payload_bytes,
@@ -248,7 +249,10 @@ pub(super) async fn run(dir: &Path) {
         .all(|row| !matches!(row.outcome, Outcome::Missing | Outcome::WrongValue)));
 }
 
-pub(super) async fn leaders(http: &reqwest::Client, cluster: &MemberCluster) -> Vec<Option<Leader>> {
+pub(super) async fn leaders(
+    http: &reqwest::Client,
+    cluster: &MemberCluster,
+) -> Vec<Option<Leader>> {
     let mut leaders = Vec::new();
     for address in &cluster.spec.addresses[6..9] {
         let status: Overview = http
@@ -343,17 +347,30 @@ pub(super) async fn run_paced(dir: &Path) {
             minimum_owned_partitions: 8,
             ..Default::default()
         },
-    ).await;
+    )
+    .await;
     let pool = od7_owned_keys(&cluster, SEED);
     let http = reqwest::Client::new();
-    let leader = agreed_leader(&leaders(&http, &cluster).await).unwrap().clone();
-    let leader_slot = cluster.spec.names.iter().position(|name| *name == leader.node_id).unwrap();
+    let leader = agreed_leader(&leaders(&http, &cluster).await)
+        .unwrap()
+        .clone();
+    let leader_slot = cluster
+        .spec
+        .names
+        .iter()
+        .position(|name| *name == leader.node_id)
+        .unwrap();
     let owner = (leader_slot + 1) % pool.len();
     let keys = Arc::new(pool[owner].point.clone());
     let value = Bytes::from_static(&[0x5a; 128]);
     for key in keys.iter() {
-        assert!(cluster.clients[owner].put(key.clone(), value.clone(), None, None)
-            .await.unwrap().applied);
+        assert!(
+            cluster.clients[owner]
+                .put(key.clone(), value.clone(), None, None)
+                .await
+                .unwrap()
+                .applied
+        );
     }
     let mut cells = Vec::new();
     let mut generation = 1_u64 << 32;
@@ -364,11 +381,15 @@ pub(super) async fn run_paced(dir: &Path) {
                 let mut clients = Vec::new();
                 for _ in 0..streams {
                     generation += 1;
-                    clients.push((generation, connect_w10i_generation(
-                        &cluster.adapters[owner], "w10i", generation,
-                    ).await));
+                    clients.push((
+                        generation,
+                        connect_w10i_generation(&cluster.adapters[owner], "w10i", generation).await,
+                    ));
                 }
-                assert_eq!(agreed_leader(&leaders(&http, &cluster).await), Some(&leader));
+                assert_eq!(
+                    agreed_leader(&leaders(&http, &cluster).await),
+                    Some(&leader)
+                );
                 let admitted = Arc::new(tokio::sync::Semaphore::new(PACED_CAP));
                 let origin = Instant::now() + Duration::from_millis(10);
                 let mut workers = JoinSet::new();
@@ -378,7 +399,8 @@ pub(super) async fn run_paced(dir: &Path) {
                     let woke = Instant::now();
                     let permit = Arc::clone(&admitted).acquire_owned().await.unwrap();
                     let admitted_at = Instant::now();
-                    let (stream_generation, client) = clients[paced_slot(sequence, streams)].clone();
+                    let (stream_generation, client) =
+                        clients[paced_slot(sequence, streams)].clone();
                     let key = keys[sequence % keys.len()].clone();
                     let value = value.clone();
                     workers.spawn(async move {
@@ -409,9 +431,19 @@ pub(super) async fn run_paced(dir: &Path) {
                 }
                 assert_eq!(rows.len(), samples);
                 rows.sort_unstable_by_key(|sample| sample.scheduled_ns);
-                assert_eq!(agreed_leader(&leaders(&http, &cluster).await), Some(&leader));
+                assert_eq!(
+                    agreed_leader(&leaders(&http, &cluster).await),
+                    Some(&leader)
+                );
                 println!("OD-7 paced repeat={repeat} rate={nominal_rate} streams={streams} samples={samples}");
-                cells.push(PacedCell {repeat, nominal_rate, streams, owner, leader: leader.clone(), samples: rows});
+                cells.push(PacedCell {
+                    repeat,
+                    nominal_rate,
+                    streams,
+                    owner,
+                    leader: leader.clone(),
+                    samples: rows,
+                });
             }
         }
     }
@@ -419,12 +451,20 @@ pub(super) async fn run_paced(dir: &Path) {
     let mut writer = BufWriter::new(output);
     serde_json::to_writer(&mut writer, &cells).unwrap();
     writer.flush().unwrap();
-    assert!(cells.iter().flat_map(|cell| &cell.samples)
+    assert!(cells
+        .iter()
+        .flat_map(|cell| &cell.samples)
         .all(|sample| matches!(sample.outcome, Outcome::Confirmed | Outcome::Refused { .. })));
 }
 
 #[test]
 fn paced_schedule_balances_the_same_slots_across_streams() {
-    assert_eq!((0..8).map(|n| paced_slot(n, 1)).collect::<Vec<_>>(), vec![0; 8]);
-    assert_eq!((0..8).map(|n| paced_slot(n, 4)).collect::<Vec<_>>(), [0, 1, 2, 3, 0, 1, 2, 3]);
+    assert_eq!(
+        (0..8).map(|n| paced_slot(n, 1)).collect::<Vec<_>>(),
+        vec![0; 8]
+    );
+    assert_eq!(
+        (0..8).map(|n| paced_slot(n, 4)).collect::<Vec<_>>(),
+        [0, 1, 2, 3, 0, 1, 2, 3]
+    );
 }

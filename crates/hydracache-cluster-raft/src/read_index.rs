@@ -124,10 +124,17 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
         #[cfg(feature = "od7-read-trace")]
         let is_leader = state.raw_node.raft.state == StateRole::Leader;
         #[cfg(feature = "od7-read-trace")]
-        trace::h6::event("raft_read_begin", context, format_args!(
-            "{}\t{}\t{}\t{}",
-            state.raw_node.raft.id, authority.leader, authority.term, authority.epoch.value(),
-        ));
+        trace::h6::event(
+            "raft_read_begin",
+            context,
+            format_args!(
+                "{}\t{}\t{}\t{}",
+                state.raw_node.raft.id,
+                authority.leader,
+                authority.term,
+                authority.epoch.value(),
+            ),
+        );
         state.raw_node.read_index(context.to_vec());
         #[cfg(feature = "od7-read-trace")]
         let ready_started = trace::start();
@@ -175,7 +182,11 @@ impl<'a, S: RaftLogStore> RaftReadIndexRequest<'a, S> {
         trace::h6::event("proof_wait_start", self.context, format_args!(""));
         let index = (&mut self.completed).await;
         #[cfg(feature = "od7-read-trace")]
-        trace::h6::event("proof_wait_resumed", self.context, format_args!("{}", index.is_ok()));
+        trace::h6::event(
+            "proof_wait_resumed",
+            self.context,
+            format_args!("{}", index.is_ok()),
+        );
         let index = index.map_err(|_| RaftReadIndexError::Unavailable)?;
         Ok(RaftReadIndexProof {
             runtime: self.runtime,
@@ -527,9 +538,16 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
                     let delivered = pending.completed.send(index);
                     #[cfg(feature = "od7-read-trace")]
                     if let Some(stamp) = release {
-                        trace::h6::event_at(stamp, "proof_release", context, format_args!(
-                            "{}\t{index}\t{applied}\t{}", pending.authority.term, delivered.is_ok(),
-                        ));
+                        trace::h6::event_at(
+                            stamp,
+                            "proof_release",
+                            context,
+                            format_args!(
+                                "{}\t{index}\t{applied}\t{}",
+                                pending.authority.term,
+                                delivered.is_ok(),
+                            ),
+                        );
                     }
                     let _ = delivered;
                 }

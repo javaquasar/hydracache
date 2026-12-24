@@ -606,13 +606,27 @@ pub(super) async fn observe_certified_pair(
     min_version: u64,
 ) -> Option<ReplicaCheckpoint> {
     let (primary, backup) = tokio::join!(
-        observe_latest_partition(http, spec.addresses[6 + usize::from(slots[0])], slots[0], partition),
-        observe_latest_partition(http, spec.addresses[6 + usize::from(slots[1])], slots[1], partition),
+        observe_latest_partition(
+            http,
+            spec.addresses[6 + usize::from(slots[0])],
+            slots[0],
+            partition
+        ),
+        observe_latest_partition(
+            http,
+            spec.addresses[6 + usize::from(slots[1])],
+            slots[1],
+            partition
+        ),
     );
     let placement = [primary?, backup?];
     let [primary, backup] = &placement;
-    if !(primary.primary && backup.backup && primary.healthy && backup.healthy
-        && primary.epoch == backup.epoch && primary.certified_version >= min_version
+    if !(primary.primary
+        && backup.backup
+        && primary.healthy
+        && backup.healthy
+        && primary.epoch == backup.epoch
+        && primary.certified_version >= min_version
         && primary.certified_version == backup.certified_version)
     {
         return None;
@@ -837,10 +851,18 @@ fn held_copy_reconciles_independent_samples_at_one_epoch() {
     held.observe(sample(2, 8)).unwrap();
     assert!(held.complete().is_none());
     assert!(held.observe(sample(1, 9)).is_err());
-    assert!(held.observe(CopyObservation { primary: true, ..sample(2, 8) }).is_err());
+    assert!(held
+        .observe(CopyObservation {
+            primary: true,
+            ..sample(2, 8)
+        })
+        .is_err());
     held.observe(sample(1, 8)).unwrap();
     let result = held.complete().unwrap();
-    assert_eq!(result.map(|item| (item.member_slot, item.epoch)), [(0, 8), (1, 8), (2, 8)]);
+    assert_eq!(
+        result.map(|item| (item.member_slot, item.epoch)),
+        [(0, 8), (1, 8), (2, 8)]
+    );
 }
 
 async fn observe_copies(
@@ -926,16 +948,14 @@ async fn observe_latest_partition(
     let backup = row["local_backup"].as_bool()?;
     let certified_version = row["certified_version"].as_u64()?;
     let epoch = body["observation_epoch"].as_u64()?;
-    (body["complete"] == true && row["id"] == partition).then_some(
-        CopyObservation {
-            member_slot,
-            epoch,
-            certified_version,
-            primary,
-            backup,
-            healthy: row["state"] == "healthy",
-        },
-    )
+    (body["complete"] == true && row["id"] == partition).then_some(CopyObservation {
+        member_slot,
+        epoch,
+        certified_version,
+        primary,
+        backup,
+        healthy: row["state"] == "healthy",
+    })
 }
 
 fn acknowledged(

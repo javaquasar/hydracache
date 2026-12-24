@@ -189,9 +189,10 @@ impl IMapChronyConfig {
         if !cfg!(target_os = "linux")
             || !self.chronyc.is_absolute()
             || self.references.is_empty()
-            || self.references.iter().any(|ip| {
-                ip.is_loopback() || ip.is_unspecified() || ip.is_multicast()
-            })
+            || self
+                .references
+                .iter()
+                .any(|ip| ip.is_loopback() || ip.is_unspecified() || ip.is_multicast())
             || policy.maximum_uncertainty_ms == 0
             || policy.maximum_reference_age_ms == 0
             || policy.maximum_acquisition_ms == 0

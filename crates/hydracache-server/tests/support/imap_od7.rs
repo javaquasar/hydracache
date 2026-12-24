@@ -49,7 +49,11 @@ mod ax42_timer;
 #[path = "imap_od7_i5.rs"]
 pub(super) mod i5;
 
-#[cfg(all(target_os = "linux", feature = "od7-r9", not(feature = "od7-read-trace")))]
+#[cfg(all(
+    target_os = "linux",
+    feature = "od7-r9",
+    not(feature = "od7-read-trace")
+))]
 #[path = "imap_od7_p1.rs"]
 pub(super) mod p1;
 

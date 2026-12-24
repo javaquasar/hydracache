@@ -920,7 +920,8 @@ impl RedisRespServer {
     /// Panics for a dispatcher-only listener. Use `local_state` if either
     /// kind of listener can be supplied.
     pub fn state(&self) -> Arc<ClientSurfaceState> {
-        self.local_state().expect("RESP listener has no local client state")
+        self.local_state()
+            .expect("RESP listener has no local client state")
     }
 
     /// Return the local state if the listener was constructed with one.

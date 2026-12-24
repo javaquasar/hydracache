@@ -194,8 +194,7 @@ pub(super) fn serve(
     base_routes: Router,
     mut shutdown: watch::Receiver<bool>,
     handle: axum_server::Handle<SocketAddr>,
-    #[cfg(target_os = "linux")]
-    first_pending: Option<tokio::sync::oneshot::Sender<Option<String>>>,
+    #[cfg(target_os = "linux")] first_pending: Option<tokio::sync::oneshot::Sender<Option<String>>>,
 ) -> io::Result<JoinHandle<io::Result<()>>> {
     if listener.local_addr()? != endpoint.inner.local().address {
         return Err(io::Error::new(

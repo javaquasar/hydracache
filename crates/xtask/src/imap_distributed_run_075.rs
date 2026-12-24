@@ -344,28 +344,57 @@ pub fn run(args: Vec<String>, mode: Mode) -> RunResult<()> {
     Ok(())
 }
 
-fn worker_command(root: &Path, directory: &Path, source: &str, opts: &Options, scenario: &str) -> Command {
+fn worker_command(
+    root: &Path,
+    directory: &Path,
+    source: &str,
+    opts: &Options,
+    scenario: &str,
+) -> Command {
     let mut cargo = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     cargo
         .current_dir(root)
         .args([
-            "test", "--locked", "--offline", "--release", "-p", "hydracache-server",
-            "--test", "hc2_daemon_process", "--", "--exact", scenario, "--nocapture",
+            "test",
+            "--locked",
+            "--offline",
+            "--release",
+            "-p",
+            "hydracache-server",
+            "--test",
+            "hc2_daemon_process",
+            "--",
+            "--exact",
+            scenario,
+            "--nocapture",
         ])
         .env("HYDRACACHE_RUN_DAEMON_PROCESS_E2E", "1")
         .env("HYDRACACHE_W10I_RUN_DIR", directory)
         .env("HYDRACACHE_W10I_SOURCE_SHA", source)
         .env("HYDRACACHE_W10I_DURATION_SECONDS", opts.seconds.to_string())
-        .env("HYDRACACHE_W10I_LIVE_DRAIN", if opts.live_drain { "1" } else { "0" })
-        .env("HYDRACACHE_W10I_INTERRUPT_COPY", if opts.interrupt_copy { "1" } else { "0" });
+        .env(
+            "HYDRACACHE_W10I_LIVE_DRAIN",
+            if opts.live_drain { "1" } else { "0" },
+        )
+        .env(
+            "HYDRACACHE_W10I_INTERRUPT_COPY",
+            if opts.interrupt_copy { "1" } else { "0" },
+        );
     cargo
 }
 
 fn run_worker(mut cargo: Command, directory: &Path) -> RunResult<()> {
     let log = new_file(&directory.join("cargo.log"))?;
-    let status = cargo.stdout(Stdio::from(log.try_clone()?)).stderr(Stdio::from(log)).status()?;
+    let status = cargo
+        .stdout(Stdio::from(log.try_clone()?))
+        .stderr(Stdio::from(log))
+        .status()?;
     if !status.success() {
-        return Err(format!("W10i diagnostic failed; see {}", directory.join("cargo.log").display()).into());
+        return Err(format!(
+            "W10i diagnostic failed; see {}",
+            directory.join("cargo.log").display()
+        )
+        .into());
     }
     Ok(())
 }
@@ -932,8 +961,15 @@ mod tests {
             ("24h", Mode::Confirmation, true),
         ] {
             let mut command = args(&[
-                "--release", "0.75", "--duration", duration, "--diagnostic",
-                "--sdk-profile", "sdk.json", "--output", "new",
+                "--release",
+                "0.75",
+                "--duration",
+                duration,
+                "--diagnostic",
+                "--sdk-profile",
+                "sdk.json",
+                "--output",
+                "new",
             ]);
             if parent {
                 command.extend(args(&["--qualification", "parent"]));
@@ -941,15 +977,28 @@ mod tests {
             let options = parse(command.clone(), mode).unwrap();
             assert_eq!(options.sdk_profile.as_deref(), Some(Path::new("sdk.json")));
             assert!(options.live_drain && options.interrupt_copy);
-            let worker = worker_command(Path::new("."), Path::new("out"), "sha", &options, "sdk-test");
+            let worker = worker_command(
+                Path::new("."),
+                Path::new("out"),
+                "sha",
+                &options,
+                "sdk-test",
+            );
             let values: Vec<_> = worker.get_args().collect();
             assert!(values.contains(&std::ffi::OsStr::new("sdk-test")));
             command.retain(|arg| arg != "--diagnostic");
             assert!(parse(command, mode).is_err());
         }
         let short = args(&[
-            "--release", "0.75", "--duration", "45s", "--diagnostic", "--sdk-profile",
-            "sdk.json", "--output", "new",
+            "--release",
+            "0.75",
+            "--duration",
+            "45s",
+            "--diagnostic",
+            "--sdk-profile",
+            "sdk.json",
+            "--output",
+            "new",
         ]);
         assert!(parse(short, Mode::Qualification).is_err());
     }

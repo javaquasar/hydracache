@@ -311,7 +311,8 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
     ) -> BatchExecution {
         let execute = || self.execute_proven(&call.tenant, &item.envelope, deadline, call.epoch);
         let mut result = execute().await;
-        if read && Instant::now() < deadline && result.as_ref().is_err_and(|error| error.retryable) {
+        if read && Instant::now() < deadline && result.as_ref().is_err_and(|error| error.retryable)
+        {
             result = execute().await;
         }
         match result {
@@ -321,7 +322,9 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
                 state: BatchState::Confirmed,
             },
             Err(error)
-                if !read && error.code == ClientErrorCode::BackendUnavailable && !error.retryable =>
+                if !read
+                    && error.code == ClientErrorCode::BackendUnavailable
+                    && !error.retryable =>
             {
                 BatchExecution::unknown()
             }
@@ -335,7 +338,9 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
         envelope: &ClientRequestEnvelope,
     ) -> Result<PartitionId, ClientErrorEnvelope> {
         envelope.validate_protocol()?;
-        let (namespace, key) = self.operation_key(&envelope.request).ok_or_else(unsupported)?;
+        let (namespace, key) = self
+            .operation_key(&envelope.request)
+            .ok_or_else(unsupported)?;
         if !matches!(envelope.request, ClientRequest::Get { .. })
             && !WriteOp::request(&envelope.request)
                 .is_some_and(|(_, _, op)| op.fits(self.max_value_bytes.min(MAX_VALUE_BYTES)))

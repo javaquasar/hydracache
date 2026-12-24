@@ -194,7 +194,8 @@ impl ClientSurfaceDispatcher {
         if !self.admit(identity, &envelope) {
             return unauthorized_response(envelope);
         }
-        self.dispatch_admitted_request(identity, envelope, deadline).await
+        self.dispatch_admitted_request(identity, envelope, deadline)
+            .await
     }
 
     /// Local-only synchronous compatibility entry point; asynchronous modes refuse before effects.
@@ -435,7 +436,8 @@ impl ClientSurfaceDispatcher {
                 )))
             }
             ClientWireMessage::Request(envelope) => Ok(ClientWireMessage::Response(
-                self.dispatch_admitted_request(identity, envelope, None).await,
+                self.dispatch_admitted_request(identity, envelope, None)
+                    .await,
             )),
             ClientWireMessage::Response(_)
             | ClientWireMessage::Invalidation(_)

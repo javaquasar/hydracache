@@ -382,7 +382,10 @@ impl RttEndpoint {
         shutdown: watch::Receiver<bool>,
     ) -> io::Result<tokio::task::JoinHandle<io::Result<()>>> {
         self.serve_with_handle(
-            listener, base_routes, shutdown, axum_server::Handle::new(),
+            listener,
+            base_routes,
+            shutdown,
+            axum_server::Handle::new(),
             #[cfg(target_os = "linux")]
             None,
         )
@@ -394,11 +397,16 @@ impl RttEndpoint {
         base_routes: Router,
         shutdown: watch::Receiver<bool>,
         handle: axum_server::Handle<SocketAddr>,
-        #[cfg(target_os = "linux")]
-        first_pending: Option<tokio::sync::oneshot::Sender<Option<String>>>,
+        #[cfg(target_os = "linux")] first_pending: Option<
+            tokio::sync::oneshot::Sender<Option<String>>,
+        >,
     ) -> io::Result<tokio::task::JoinHandle<io::Result<()>>> {
         tls::serve(
-            self, listener, base_routes, shutdown, handle,
+            self,
+            listener,
+            base_routes,
+            shutdown,
+            handle,
             #[cfg(target_os = "linux")]
             first_pending,
         )

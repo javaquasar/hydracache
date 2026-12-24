@@ -2627,7 +2627,12 @@ where
                 let raft = &self.raw_node.raft;
                 use od7_read_trace::h6;
                 h6::ready_messages(stamp, "ready_message", ready.messages(), raft.term);
-                h6::ready_messages(stamp, "ready_persisted_message", ready.persisted_messages(), raft.term);
+                h6::ready_messages(
+                    stamp,
+                    "ready_persisted_message",
+                    ready.persisted_messages(),
+                    raft.term,
+                );
                 h6::ready_read_states(stamp, ready.read_states(), raft.id, raft.term);
             }
 
@@ -2663,16 +2668,32 @@ where
                     for entry in ready.entries().iter().filter(|entry| {
                         entry.get_entry_type() == EntryType::EntryNormal && !entry.data.is_empty()
                     }) {
-                        if let Ok(RaftMetadataCommandEnvelope { command: RaftMetadataCommand::CommitValuePrefix(prefix), .. }) =
-                            decode_envelope(entry.data.as_ref())
+                        if let Ok(RaftMetadataCommandEnvelope {
+                            command: RaftMetadataCommand::CommitValuePrefix(prefix),
+                            ..
+                        }) = decode_envelope(entry.data.as_ref())
                         {
-                            od7_read_trace::record("h2_raft_append", None, format_args!(
-                                "{}\t{}\t{}\t{}\t{:02x?}\t{}\t{}",
-                                self.raw_node.raft.id, prefix.partition.value(), prefix.epoch.value(),
-                                prefix.version, prefix.digest, entry.term, entry.index,
-                            ));
+                            od7_read_trace::record(
+                                "h2_raft_append",
+                                None,
+                                format_args!(
+                                    "{}\t{}\t{}\t{}\t{:02x?}\t{}\t{}",
+                                    self.raw_node.raft.id,
+                                    prefix.partition.value(),
+                                    prefix.epoch.value(),
+                                    prefix.version,
+                                    prefix.digest,
+                                    entry.term,
+                                    entry.index,
+                                ),
+                            );
                             if entry.index > self.raw_node.raft.raft_log.committed {
-                                od7_read_trace::exit_at_prefix("h2_exit_uncommitted", prefix, entry.term, entry.index);
+                                od7_read_trace::exit_at_prefix(
+                                    "h2_exit_uncommitted",
+                                    prefix,
+                                    entry.term,
+                                    entry.index,
+                                );
                             }
                         }
                     }
@@ -2700,7 +2721,12 @@ where
             self.apply_committed_entries(light_ready.take_committed_entries())?;
             #[cfg(feature = "od7-read-trace")]
             if let Some(stamp) = od7_read_trace::h6::now() {
-                od7_read_trace::h6::ready_messages(stamp, "light_ready_message", light_ready.messages(), self.raw_node.raft.term);
+                od7_read_trace::h6::ready_messages(
+                    stamp,
+                    "light_ready_message",
+                    light_ready.messages(),
+                    self.raw_node.raft.term,
+                );
             }
             outbound.extend(light_ready.take_messages());
             store
@@ -2746,16 +2772,29 @@ where
                         };
                         #[cfg(feature = "od7-read-trace")]
                         let trace = |stage, prefix: hydracache::PartitionValuePrefix| {
-                            od7_read_trace::record(stage, None, format_args!(
-                                "{}\t{}\t{}\t{:02x?}\t{}\t{}",
-                                prefix.partition.value(), prefix.epoch.value(), prefix.version,
-                                prefix.digest, entry.term, entry.index,
-                            ));
+                            od7_read_trace::record(
+                                stage,
+                                None,
+                                format_args!(
+                                    "{}\t{}\t{}\t{:02x?}\t{}\t{}",
+                                    prefix.partition.value(),
+                                    prefix.epoch.value(),
+                                    prefix.version,
+                                    prefix.digest,
+                                    entry.term,
+                                    entry.index,
+                                ),
+                            );
                         };
                         #[cfg(feature = "od7-read-trace")]
                         if let Some(prefix) = prefix {
                             trace("h2_commit_entry", prefix);
-                            od7_read_trace::exit_at_prefix("h2_exit_committed", prefix, entry.term, entry.index);
+                            od7_read_trace::exit_at_prefix(
+                                "h2_exit_committed",
+                                prefix,
+                                entry.term,
+                                entry.index,
+                            );
                         }
                         materialize_committed_command(&self.cluster, &envelope.command)?;
                         apply_partition_metadata(

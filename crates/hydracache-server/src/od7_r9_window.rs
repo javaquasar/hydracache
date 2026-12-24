@@ -84,7 +84,11 @@ impl Stop {
 pub fn publish_local_stop(path: &std::path::Path) -> std::io::Result<bool> {
     use std::{fs, io};
 
-    match fs::OpenOptions::new().create_new(true).write(true).open(path) {
+    match fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)
+    {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
         Err(error) => Err(error),

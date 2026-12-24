@@ -198,9 +198,9 @@ impl<'a> Window<'a> {
             .collect();
         fixed_owners::save(
             path,
-            &self
-                .stamp
-                .attach(json!({"window": window, "planned": count, "passed": passed, "slots": slots})),
+            &self.stamp.attach(
+                json!({"window": window, "planned": count, "passed": passed, "slots": slots}),
+            ),
         )?;
         passed
             .then_some(())

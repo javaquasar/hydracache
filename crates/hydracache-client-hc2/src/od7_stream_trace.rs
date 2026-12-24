@@ -29,9 +29,18 @@ pub(crate) fn record(generation: u64, correlation: u64, stage: &'static str) {
         ))
     });
     if let Some(writer) = writer {
-        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        write_stage(&mut *writer.lock().unwrap(), timestamp, generation, correlation, stage)
-            .expect("write OD-7 HC/2 client trace");
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        write_stage(
+            &mut *writer.lock().unwrap(),
+            timestamp,
+            generation,
+            correlation,
+            stage,
+        )
+        .expect("write OD-7 HC/2 client trace");
     }
 }
 

@@ -622,26 +622,39 @@ pub fn od7_read_closed_journal(
     let journal = ValueJournal::open(scratch_path)?;
     let partition = required.partition;
     let meta = journal.load(partition)?;
-    let (image_sha256, rows, retained) = journal.audit_image(required, |key| {
-        scope.admits_storage_key(key, partition)
-    })?;
+    let (image_sha256, rows, retained) =
+        journal.audit_image(required, |key| scope.admits_storage_key(key, partition))?;
     let mut effects = Vec::new();
     for identity in identities {
         let Some((decision, prefix)) = meta.retained_proven(Some(required), identity) else {
             continue;
         };
         let prefix = prefix.ok_or_else(|| storage_error("retained decision has no certificate"))?;
-        let event = journal.certified_event(partition, prefix.version, required, true)?
-            .flatten().ok_or_else(|| storage_error("certified PUT effect is absent"))?;
-        let key = scope.decode_storage_key(&event.key, partition)
+        let event = journal
+            .certified_event(partition, prefix.version, required, true)?
+            .flatten()
+            .ok_or_else(|| storage_error("certified PUT effect is absent"))?;
+        let key = scope
+            .decode_storage_key(&event.key, partition)
             .ok_or_else(|| storage_error("certified effect has an invalid key"))?;
-        let value = event.value.ok_or_else(|| storage_error("certified PUT value is absent"))?;
-        let digest = |bytes: &[u8]| Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-        effects.push(json!({"wire_id": identity, "prefix": prefix, "request_sha256": decision.request,
-            "key": digest(&key), "value": digest(&value)}));
+        let value = event
+            .value
+            .ok_or_else(|| storage_error("certified PUT value is absent"))?;
+        let digest = |bytes: &[u8]| {
+            Sha256::digest(bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        effects.push(
+            json!({"wire_id": identity, "prefix": prefix, "request_sha256": decision.request,
+            "key": digest(&key), "value": digest(&value)}),
+        );
     }
     if effects.len() != retained {
-        return Err(storage_error("unexplained retained decision in the fixture journal"));
+        return Err(storage_error(
+            "unexplained retained decision in the fixture journal",
+        ));
     }
     Ok(json!({"prefix": required, "image_sha256": image_sha256, "rows": rows, "effects": effects}))
 }

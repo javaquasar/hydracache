@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::io::{BufWriter, Write};
 
 use super::*;
-use crate::imap_od7_read_refusal::{Leader, agreed_leader, leaders};
-use crate::{MemberCluster, connect_w10i};
+use crate::imap_od7_read_refusal::{agreed_leader, leaders, Leader};
+use crate::{connect_w10i, MemberCluster};
 
 const RATES: [u8; 3] = [50, 65, 80];
 const BLOCK_SAMPLES: usize = 1_024;

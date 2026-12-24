@@ -118,9 +118,14 @@ pub(crate) fn build_member(config: &ServerConfig) -> Result<MemberServices, Serv
 }
 
 pub(crate) fn s2_requested() -> bool {
-    ["HC_OD7_S2_DIR", "HC_OD7_S2_ID", "HC_OD7_S2_SLOT", "HC_OD7_S2_PARENT"]
-        .into_iter()
-        .any(|key| env::var_os(key).is_some())
+    [
+        "HC_OD7_S2_DIR",
+        "HC_OD7_S2_ID",
+        "HC_OD7_S2_SLOT",
+        "HC_OD7_S2_PARENT",
+    ]
+    .into_iter()
+    .any(|key| env::var_os(key).is_some())
 }
 
 fn build_inprocess_member(config: &ServerConfig) -> Result<MemberServices, ServerConfigError> {
@@ -226,10 +231,13 @@ async fn networked_member_stack(config: &ServerConfig) -> CacheResult<NetworkedM
     let node_id = identity.node_id;
     let raft_node_id = identity.raft_node_id;
     #[cfg(all(feature = "od7-read-trace", target_os = "linux"))]
-    hydracache_cluster_raft::od7_read_trace::h6::install_clock(|| {
-        let time = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
-        (time.tv_sec as u64) * 1_000_000_000 + (time.tv_nsec as u64)
-    }, raft_node_id);
+    hydracache_cluster_raft::od7_read_trace::h6::install_clock(
+        || {
+            let time = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+            (time.tv_sec as u64) * 1_000_000_000 + (time.tv_nsec as u64)
+        },
+        raft_node_id,
+    );
     let topology = raft_topology(config, node_id.clone(), raft_node_id)?;
     let raft_log_dir = storage_dir.join(RAFT_LOG_DIR);
     fs::create_dir_all(&raft_log_dir).map_err(|error| {
@@ -250,14 +258,21 @@ async fn networked_member_stack(config: &ServerConfig) -> CacheResult<NetworkedM
             || !config.cluster_addr.ip().is_loopback()
             || config.cluster_advertise_endpoint() != config.cluster_addr.to_string()
             || topology.peers.values().any(|peer| {
-                !peer.endpoint.parse::<SocketAddr>().is_ok_and(|address| address.ip().is_loopback())
+                !peer
+                    .endpoint
+                    .parse::<SocketAddr>()
+                    .is_ok_and(|address| address.ip().is_loopback())
             })
         {
-            return Err(crate::od7_s2::refuse("S2 requires three loopback bootstrap voters"));
+            return Err(crate::od7_s2::refuse(
+                "S2 requires three loopback bootstrap voters",
+            ));
         }
         #[cfg(feature = "od7-read-trace")]
         if local_189.is_some() {
-            return Err(crate::od7_s2::refuse("S2 cannot be combined with the historical startup barrier"));
+            return Err(crate::od7_s2::refuse(
+                "S2 cannot be combined with the historical startup barrier",
+            ));
         }
         gate.check_campaign_slot(raft_node_id == topology.bootstrap_raft_node_id)?;
     }
@@ -380,7 +395,8 @@ async fn networked_member_stack(config: &ServerConfig) -> CacheResult<NetworkedM
     #[cfg(all(feature = "od7-r9", target_os = "linux"))]
     let s2_deadline = s2.as_ref().map(|_| crate::od7_s2::deadline());
     #[cfg(all(feature = "od7-r9", target_os = "linux"))]
-    let (first_pending, wait_pending) = s2.as_ref().map(|_| tokio::sync::oneshot::channel()).unzip();
+    let (first_pending, wait_pending) =
+        s2.as_ref().map(|_| tokio::sync::oneshot::channel()).unzip();
     spawn_cluster_transport(
         config,
         node_id.clone(),
@@ -406,7 +422,9 @@ async fn networked_member_stack(config: &ServerConfig) -> CacheResult<NetworkedM
     .await?;
     #[cfg(all(feature = "od7-r9", target_os = "linux"))]
     let s2_roster = match (s2.as_mut(), wait_pending, s2_deadline) {
-        (Some(gate), Some(pending), Some(deadline)) => Some(gate.before_tick(pending, deadline).await?),
+        (Some(gate), Some(pending), Some(deadline)) => {
+            Some(gate.before_tick(pending, deadline).await?)
+        }
         _ => None,
     };
     #[cfg(all(feature = "od7-r9", target_os = "linux"))]
@@ -418,9 +436,9 @@ async fn networked_member_stack(config: &ServerConfig) -> CacheResult<NetworkedM
     }
     #[cfg(all(feature = "od7-r9", target_os = "linux"))]
     if let Some(release) = release_tick {
-        release
-            .send(())
-            .map_err(|_| CacheError::Backend("OD7 grid drive ended before startup release".to_owned()))?;
+        release.send(()).map_err(|_| {
+            CacheError::Backend("OD7 grid drive ended before startup release".to_owned())
+        })?;
     }
     match start_mode {
         ResolvedClusterStartMode::Bootstrap if use_network_sink => {
@@ -454,7 +472,9 @@ async fn networked_member_stack(config: &ServerConfig) -> CacheResult<NetworkedM
             wait_for_raft_leader(&raft).await?;
             #[cfg(all(feature = "od7-r9", target_os = "linux"))]
             if s2.is_some() && raft.leader_id() != Some(topology.bootstrap_raft_node_id) {
-                return Err(crate::od7_s2::refuse("the observed leader differs from S2 slot 2"));
+                return Err(crate::od7_s2::refuse(
+                    "the observed leader differs from S2 slot 2",
+                ));
             }
         }
         ResolvedClusterStartMode::Join => {
@@ -770,7 +790,9 @@ impl Local189Startup {
         }
         let wait = async {
             if listen.listening().await != Some(address) {
-                return Err(Self::error("local R9 listener did not report its registered address"));
+                return Err(Self::error(
+                    "local R9 listener did not report its registered address",
+                ));
             }
             let directory = self.root.join("listeners");
             fs::create_dir_all(&directory).map_err(Self::error)?;
@@ -839,7 +861,8 @@ async fn spawn_cluster_transport(
     handles: ClusterTransportHandles,
     auth: ClusterRouteAuth,
     mut shutdown: watch::Receiver<bool>,
-    #[cfg(all(feature = "od7-r9", feature = "od7-read-trace", target_os = "linux"))] local_189: Option<&Local189Startup>,
+    #[cfg(all(feature = "od7-r9", feature = "od7-read-trace", target_os = "linux"))]
+    local_189: Option<&Local189Startup>,
 ) -> CacheResult<()> {
     #[cfg(all(feature = "od7-r9", target_os = "linux"))]
     let first_pending = handles.first_pending;
@@ -895,11 +918,16 @@ async fn spawn_cluster_transport(
         let _server = endpoint
             .clone()
             .serve_with_handle(
-                listener, routes, shutdown.clone(), listen.clone(),
+                listener,
+                routes,
+                shutdown.clone(),
+                listen.clone(),
                 #[cfg(target_os = "linux")]
                 first_pending,
             )
-            .map_err(|error| CacheError::Backend(format!("failed to start R9 TLS cluster listener: {error}")))?;
+            .map_err(|error| {
+                CacheError::Backend(format!("failed to start R9 TLS cluster listener: {error}"))
+            })?;
         #[cfg(all(feature = "od7-read-trace", target_os = "linux"))]
         if let Some(gate) = local_189 {
             gate.wait_for_roster(&endpoint, listen, _server, config.cluster_addr)
@@ -1085,10 +1113,13 @@ struct GridDriveHandles {
 mod ax42_grid_thread;
 
 fn spawn_grid_drive(
-    #[cfg(all(feature = "od7-r9", target_os = "linux"))]
-    wait_tick: Option<tokio::sync::oneshot::Receiver<()>>,
-    #[cfg(all(feature = "od7-r9", target_os = "linux"))]
-    report_grid: Option<(crate::od7_s2::Gate, tokio::sync::oneshot::Sender<CacheResult<()>>)>,
+    #[cfg(all(feature = "od7-r9", target_os = "linux"))] wait_tick: Option<
+        tokio::sync::oneshot::Receiver<()>,
+    >,
+    #[cfg(all(feature = "od7-r9", target_os = "linux"))] report_grid: Option<(
+        crate::od7_s2::Gate,
+        tokio::sync::oneshot::Sender<CacheResult<()>>,
+    )>,
     handles: GridDriveHandles,
     discovery: Arc<ChitchatDiscovery>,
     mut shutdown: watch::Receiver<bool>,
@@ -1556,7 +1587,8 @@ fn spawn_read_transport_worker(
         }
         while let Some(result) = sends.join_next().await {
             if let Err(error) = result {
-                diagnostics.record_send_failure(format!("Raft ReadIndex delivery task failed: {error}"));
+                diagnostics
+                    .record_send_failure(format!("Raft ReadIndex delivery task failed: {error}"));
             }
         }
         let _ = completed.send(());
@@ -2046,7 +2078,10 @@ impl TestRaftOutboundFaultController {
         let Some(rule) = document.rules.iter().find(|rule| rule.to == to.as_str()) else {
             return Ok(());
         };
-        if matches!(rule.action, TestRaftOutboundFaultAction::ValueApplyAckDrop { .. }) {
+        if matches!(
+            rule.action,
+            TestRaftOutboundFaultAction::ValueApplyAckDrop { .. }
+        ) {
             return Ok(());
         }
         if rule.action == TestRaftOutboundFaultAction::ValueDrop && !is_value {
@@ -2110,7 +2145,9 @@ impl TestRaftOutboundFaultController {
                 && rule.action == TestRaftOutboundFaultAction::ValueApplyAckDrop { version }
         }) {
             self.record_hit(document.generation, rule);
-            return Err(CacheError::Backend("test fault discarded a backup apply acknowledgement".into()));
+            return Err(CacheError::Backend(
+                "test fault discarded a backup apply acknowledgement".into(),
+            ));
         }
         Ok(())
     }
@@ -2349,7 +2386,8 @@ impl HttpRaftMessageSink {
 
     async fn send_http(&self, message: RaftWireMessage, is_snapshot: bool) -> CacheResult<()> {
         #[cfg(feature = "od7-read-trace")]
-        let observed = hydracache_cluster_raft::od7_read_trace::h6::TransportMessage::from_wire(&message);
+        let observed =
+            hydracache_cluster_raft::od7_read_trace::h6::TransportMessage::from_wire(&message);
         let peer = self
             .peers
             .read()
@@ -2398,14 +2436,19 @@ impl HttpRaftMessageSink {
             .await;
         #[cfg(feature = "od7-read-trace")]
         if let Some(message) = &observed {
-            message.mark_result("http_send_return", response.as_ref().is_ok_and(|response| response.status().is_success()));
+            message.mark_result(
+                "http_send_return",
+                response
+                    .as_ref()
+                    .is_ok_and(|response| response.status().is_success()),
+            );
         }
         let response = response.map_err(|error| {
-                CacheError::Backend(format!(
-                    "failed to send raft message to {} at {}: {error}",
-                    peer.node_id, peer.endpoint
-                ))
-            })?;
+            CacheError::Backend(format!(
+                "failed to send raft message to {} at {}: {error}",
+                peer.node_id, peer.endpoint
+            ))
+        })?;
         if !response.status().is_success() {
             return Err(CacheError::Backend(format!(
                 "raft peer {} rejected message with {}",
@@ -3118,7 +3161,11 @@ impl MemberReadHost {
                 ._runtime
                 .as_ref()
                 .expect("member owns a runtime")
-                .spawn(clock.clone().run(config.clone(), self.0.shutdown.subscribe()));
+                .spawn(
+                    clock
+                        .clone()
+                        .run(config.clone(), self.0.shutdown.subscribe()),
+                );
             crate::imap_value_plane::ReplicaClock {
                 authority: clock,
                 maximum_uncertainty_ms: config.policy.maximum_uncertainty_ms,
@@ -3153,14 +3200,16 @@ impl MemberReadHost {
         }
         #[cfg(feature = "od7-read-trace")]
         if crate::imap_value_plane::od7_lane_extension::enabled() {
-            self.0._runtime.as_ref().expect("member diagnostics runtime").spawn(
-                crate::imap_value_plane::od7_lane_extension::run(
+            self.0
+                ._runtime
+                .as_ref()
+                .expect("member diagnostics runtime")
+                .spawn(crate::imap_value_plane::od7_lane_extension::run(
                     Self(self.0.clone()),
                     backend.clone(),
                     self.0.node_id.to_string(),
                     self.0.shutdown.subscribe(),
-                ),
-            );
+                ));
         }
         self.start_value_health_sampler(backend, operations);
         Ok(crate::Hc2ClientPlaneService::distributed(
@@ -3177,37 +3226,68 @@ impl MemberReadHost {
         use crate::imap_od7_lane_probe::{self as probe, AuthorityAction};
         let host = Self(self.0.clone());
         let mut shutdown = self.0.shutdown.subscribe();
-        self.0._runtime.as_ref().expect("member diagnostics runtime").spawn(async move {
-            probe::publish("voters.json", &host.0.raft.voter_ids().expect("admitted voters"));
-            probe::publish("member.json", &serde_json::json!({"node_id": host.0.node_id,
-                "raft_node": host.0.raft_node_id, "generation": host.0.generation}));
-            loop {
-                tokio::select! {
-                    _ = shutdown.changed() => break,
-                    _ = tokio::time::sleep(Duration::from_millis(1)) => {}
-                }
-                let Some(action) = probe::authority_action() else { continue };
-                let result = match action {
-                    AuthorityAction::Transfer { target } => {
-                        let target = raft_node_id(&ClusterNodeId::from(target));
-                        match host.0.raft.transfer_leadership(target) {
-                            Ok(messages) => send_raft_messages_with_diagnostics(&host.0._message_sink, messages, None).await
+        self.0
+            ._runtime
+            .as_ref()
+            .expect("member diagnostics runtime")
+            .spawn(async move {
+                probe::publish(
+                    "voters.json",
+                    &host.0.raft.voter_ids().expect("admitted voters"),
+                );
+                probe::publish(
+                    "member.json",
+                    &serde_json::json!({"node_id": host.0.node_id,
+                "raft_node": host.0.raft_node_id, "generation": host.0.generation}),
+                );
+                loop {
+                    tokio::select! {
+                        _ = shutdown.changed() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+                    }
+                    let Some(action) = probe::authority_action() else {
+                        continue;
+                    };
+                    let result = match action {
+                        AuthorityAction::Transfer { target } => {
+                            let target = raft_node_id(&ClusterNodeId::from(target));
+                            match host.0.raft.transfer_leadership(target) {
+                                Ok(messages) => send_raft_messages_with_diagnostics(
+                                    &host.0._message_sink,
+                                    messages,
+                                    None,
+                                )
+                                .await
                                 .map(|()| serde_json::Value::Null),
-                            Err(error) => Err(error),
+                                Err(error) => Err(error),
+                            }
                         }
-                    }
-                    AuthorityAction::Promote { partition, backup } => {
-                        let snapshot = host.partition_snapshot().expect("current applied membership");
-                        let member = snapshot.members.iter().find(|member| member.node_id.as_str() == backup)
-                            .expect("test backup belongs to the roster");
-                        host.promote_partition(hydracache::PartitionId::new(partition), vec![crate::imap_topology::PartitionMember {
-                            node: member.node_id.clone(), generation: member.generation,
-                        }]).await.map(|promotion| serde_json::to_value(promotion).unwrap())
-                    }
-                };
-                probe::publish("authority-result.json", &result.map_err(|error| error.to_string()));
-            }
-        });
+                        AuthorityAction::Promote { partition, backup } => {
+                            let snapshot = host
+                                .partition_snapshot()
+                                .expect("current applied membership");
+                            let member = snapshot
+                                .members
+                                .iter()
+                                .find(|member| member.node_id.as_str() == backup)
+                                .expect("test backup belongs to the roster");
+                            host.promote_partition(
+                                hydracache::PartitionId::new(partition),
+                                vec![crate::imap_topology::PartitionMember {
+                                    node: member.node_id.clone(),
+                                    generation: member.generation,
+                                }],
+                            )
+                            .await
+                            .map(|promotion| serde_json::to_value(promotion).unwrap())
+                        }
+                    };
+                    probe::publish(
+                        "authority-result.json",
+                        &result.map_err(|error| error.to_string()),
+                    );
+                }
+            });
     }
 
     fn start_value_health_sampler(
@@ -3236,13 +3316,21 @@ impl MemberReadHost {
                     let observation = match backend.raft.partition_snapshot() {
                         None => HealthObservation::unavailable(Reason::TopologyUnavailable, 0),
                         Some(snapshot) if snapshot.applied_index != snapshot.commit_index => {
-                            backend.replica.operational_observation(snapshot, &BTreeSet::new())
+                            backend
+                                .replica
+                                .operational_observation(snapshot, &BTreeSet::new())
                         }
                         Some(snapshot) => {
                             let epoch = snapshot.epoch.value();
-                            backend.observe_operational_health().await.unwrap_or_else(||
-                                HealthObservation::unavailable(Reason::TopologyUnavailable, epoch)
-                            )
+                            backend
+                                .observe_operational_health()
+                                .await
+                                .unwrap_or_else(|| {
+                                    HealthObservation::unavailable(
+                                        Reason::TopologyUnavailable,
+                                        epoch,
+                                    )
+                                })
                         }
                     };
                     #[cfg(feature = "od7-read-trace")]
@@ -4445,12 +4533,23 @@ impl ClusterMessageHandler for RaftClusterMessageHandler {
                     ),
                     ReplicaMessage::Repair(request) => {
                         #[cfg(feature = "od7-read-trace")]
-                        let observation = crate::imap_value_plane::od7_lane_extension::install_observation(
-                            &snapshot, &message.from, &request,
+                        let observation =
+                            crate::imap_value_plane::od7_lane_extension::install_observation(
+                                &snapshot,
+                                &message.from,
+                                &request,
+                            );
+                        let outcome = replica.receive_repair(
+                            &self.raft,
+                            &message.from,
+                            message.term,
+                            request,
                         );
-                        let outcome = replica.receive_repair(&self.raft, &message.from, message.term, request);
                         #[cfg(feature = "od7-read-trace")]
-                        crate::imap_value_plane::od7_lane_extension::report_install(observation, &outcome);
+                        crate::imap_value_plane::od7_lane_extension::report_install(
+                            observation,
+                            &outcome,
+                        );
                         serde_json::to_value(outcome?)
                     }
                     ReplicaMessage::Ready(request) => serde_json::to_value(
@@ -4473,11 +4572,16 @@ impl ClusterMessageHandler for RaftClusterMessageHandler {
         };
         let authority_observation = wire_message.authority_observation()?;
         #[cfg(feature = "od7-read-trace")]
-        if let Some(message) = hydracache_cluster_raft::od7_read_trace::h6::TransportMessage::from_wire(&wire_message) {
+        if let Some(message) =
+            hydracache_cluster_raft::od7_read_trace::h6::TransportMessage::from_wire(&wire_message)
+        {
             message.mark("http_envelope_received");
         }
         #[cfg(feature = "od7-read-trace")]
-        if matches!(authority_observation, Some(RaftAuthorityObservation::LeaderCommit { .. })) {
+        if matches!(
+            authority_observation,
+            Some(RaftAuthorityObservation::LeaderCommit { .. })
+        ) {
             crate::imap_od7_lane_probe::before_commit_delivery(&wire_message).await?;
         }
         if matches!(
@@ -4505,7 +4609,8 @@ impl ClusterMessageHandler for RaftClusterMessageHandler {
             wire_message,
             || {
                 self.read_transport.try_reserve().map_err(|error| {
-                    let reason = format!("Raft ReadIndex transport queue cannot admit a batch: {error}");
+                    let reason =
+                        format!("Raft ReadIndex transport queue cannot admit a batch: {error}");
                     self.drive_diagnostics.record_send_failure(reason.clone());
                     CacheError::Backend(reason)
                 })
@@ -4638,11 +4743,17 @@ mod tests {
                 TestRaftOutboundFaultAction::ValueApplyAckDrop { version: 7 },
             )],
         );
-        let faults = TestRaftOutboundFaultController::new(path, &ClusterNodeId::from("node-a")).unwrap();
+        let faults =
+            TestRaftOutboundFaultController::new(path, &ClusterNodeId::from("node-a")).unwrap();
         assert!(faults.apply(&destination, false).await.is_ok());
-        assert!(faults.apply_for_route(&destination, false, true, None).await.is_ok());
+        assert!(faults
+            .apply_for_route(&destination, false, true, None)
+            .await
+            .is_ok());
         assert!(faults.after_value_apply_ack(&destination, 6).is_ok());
-        assert!(faults.after_value_apply_ack(&ClusterNodeId::from("node-c"), 7).is_ok());
+        assert!(faults
+            .after_value_apply_ack(&ClusterNodeId::from("node-c"), 7)
+            .is_ok());
         assert!(faults.after_value_apply_ack(&destination, 7).is_err());
     }
 
@@ -5755,7 +5866,10 @@ mod tests {
             }
         }
 
-        fn leader_handler(&self, message_sink: Arc<dyn RaftMessageSink>) -> RaftClusterMessageHandler {
+        fn leader_handler(
+            &self,
+            message_sink: Arc<dyn RaftMessageSink>,
+        ) -> RaftClusterMessageHandler {
             let mut handler = test_raft_handler(
                 (2..=3)
                     .map(|id| {
@@ -5847,9 +5961,12 @@ mod tests {
             let handler = handler.clone();
             async move { handler.handle(ClusterRoute::RaftAppend, ack).await }
         });
-        tokio::time::timeout(Duration::from_millis(100), sink.first_send_started.notified())
-            .await
-            .expect("the first reply must be in flight");
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            sink.first_send_started.notified(),
+        )
+        .await
+        .expect("the first reply must be in flight");
         let second_proof = tokio::time::timeout(Duration::from_millis(100), second.complete())
             .await
             .expect("the second read must complete before the first reply is released")
@@ -5975,11 +6092,8 @@ mod tests {
         let diagnostics = Arc::new(GridDriveDiagnostics::default());
         let (shutdown, stop) = watch::channel(false);
         let sink = Arc::new(InMemoryRaftMessageSink::default());
-        let (queue, mut worker) = spawn_read_transport_worker(
-            sink.clone(),
-            diagnostics.clone(),
-            stop,
-        );
+        let (queue, mut worker) =
+            spawn_read_transport_worker(sink.clone(), diagnostics.clone(), stop);
         worker.finish(Duration::ZERO, &diagnostics);
         assert!((&mut worker.task).await.unwrap_err().is_cancelled());
         assert!(queue.is_closed());
@@ -6080,7 +6194,8 @@ mod tests {
             )
             .await
             .unwrap();
-        let [reply]: [RaftWireMessage; 1] = queued_at_leader.try_recv().unwrap().try_into().unwrap();
+        let [reply]: [RaftWireMessage; 1] =
+            queued_at_leader.try_recv().unwrap().try_into().unwrap();
         assert!(owner.step(reply).unwrap().is_empty());
         tokio::time::timeout(Duration::from_millis(100), pending.complete())
             .await

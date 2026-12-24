@@ -8,10 +8,10 @@ mod client;
 mod grpc;
 mod grpc_quickack;
 #[cfg(feature = "od7-stream-trace")]
-mod od7_stream_trace;
-#[cfg(feature = "od7-stream-trace")]
 #[doc(hidden)]
 pub mod od7_pair;
+#[cfg(feature = "od7-stream-trace")]
+mod od7_stream_trace;
 mod reconnect;
 mod types;
 
