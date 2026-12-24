@@ -37,6 +37,8 @@ use hc2_pki::{pki, write_pki, TestPki};
 mod imap_chrony_process;
 #[path = "support/imap_hc2_campaign.rs"]
 mod imap_hc2_campaign;
+#[path = "support/imap_m3.rs"]
+mod imap_m3;
 #[path = "support/imap_od3.rs"]
 mod imap_od3;
 #[path = "support/imap_od7.rs"]
