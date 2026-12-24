@@ -1,0 +1,58 @@
+{
+  "section": "V4.7",
+  "stage": "preflight only",
+  "authorization": "one S followed by one P after successful S replay",
+  "positions_at_preflight": 0,
+  "release_eligible": false,
+  "base": "1dd3aeed58385017f45b8fcf375403a8c7e41a70",
+  "reference": "V4.6 approved, V3 rates for this diagnostic only",
+  "inputs": {
+    "Cargo.lock": "8e1ab3040ad2a3da10514520f851490ab2636ade8b0feb7ce4b7d52a774ad153",
+    "control.tar.gz": "7530189237cbd05dd8ac2fa2e0eb701783f3b570a1b1df98e3a3379b006af886",
+    "flags.json": "02c22910451a42c65b281632115a54674e05c18e1a0d143b694527bc07aee891",
+    "source.tar.gz": "d269260433dffb7b217b8453c44bb7bddbd7a2280ad2390e3c839f90105f0c24"
+  },
+  "source_files": 902,
+  "changed_or_added_sources": 41,
+  "control_modules": 16,
+  "total_input_bytes": 3415701,
+  "free_ext4_before_build": 3930075136,
+  "free_tmpfs_before_build": 26157436928,
+  "shared_floor_mib": [
+    1476,
+    770
+  ],
+  "reserve_mib": 64,
+  "local": {
+    "startup": 1,
+    "p3": 21,
+    "profiles": 2,
+    "python": 88,
+    "fmt": "passed",
+    "cli": "imports and help passed",
+    "red": "old owner rejected valid 110000 count"
+  },
+  "scope_files_sha256": {
+    "crates/hydracache-server/src/od7_p3_startup.rs": "5ef0bb0dcf40be9630f8fbad8b61b63ec6f153c6c2e4203f76a09dc8e07df1ed",
+    "scripts/imap/od7-h4-prime/rv7_v3.py": "4368aafbba21e4c8e75486801b775c0ffd38bb8f973cd8e604926646fffa59dc",
+    "scripts/imap/od7-h4-prime/rv7_supervisor.py": "22c780ed62fdbafd8412b405dbccfffe24e4f423ae6799596cdf1de010fa6154",
+    "scripts/imap/od7-h4-prime/test_rv7_p3_owner.py": "7786f91ae74a937eac67a6c51a791dbbe5fb870216632cf10cfab5bfdee65c47"
+  },
+  "evidence_sha256": {
+    "controller-lock.json": "518b3cd71fe3e79310a1ced37c297204f11e4c820fbab1c02f904088791fcf91",
+    "inputs.json": "87d25f473ce5a89fe6c47bdd11a6eda53f36a13fda733d957451804dc74d0e8a",
+    "owner-final.log": "6d34099475d44844533abaf4d0de6635b82137ad9bf3b970bf8dfb0536f4b4d7",
+    "package-cli.log": "02c686d874189d490a6b20a5d9c46f2798fb27fbb8c74a3868a9a333d74addbf",
+    "package-import.log": "805c5cbf67254dde2a7488b4fbc65b438828dd57fdbb10c51b9fbab9d8b95abd",
+    "pre-fix-count.log": "7c1e3a5ff270215c2659812920dfeb70568538ee7f4323987979fdcf877aed7c",
+    "preflight-01.log": "bb64538ed3f4f5be5c44c541c37b4732b28b58bc3bef43b9482d172d8c04093c",
+    "preflight-02.log": "c866989f34a82450e60615ceff73f87fe2a2413efc3de8fc77a8c4fb71ed4458",
+    "preflight-03.log": "635982e863fd68c9956485b4326384a5e2d19b5a14840ee6d3864aa7dcbf2e17",
+    "preflight-04.log": "e60eff5b684d9d88a3f43c6c8438c637945333d0d12350e2a4b95e3b5c478209",
+    "profile-final.log": "ce7d664368f9993e5638c7a7c16f693ca78c1abbb72e52dc266b74ddc4dd811f",
+    "rust-p3.log": "2a691365752eda2dab73357c938ca69cc36f7d4a433fde080808d113933e919e",
+    "rust-startup.log": "f42b93e7bf5c0d316c507aa966a99ea9105375aedefd73d894fa46e57ce7fd03",
+    "source-lock.json": "45346a852062f446e6a122bb7f4e59ea694af86f819b7af627e843e6f92f5047",
+    "workspace-fmt.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  }
+}

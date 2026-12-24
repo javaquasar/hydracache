@@ -8,7 +8,7 @@ import socket
 import stat
 import struct
 
-from rv7_v2_export import Observation, Phase, RESERVE, inventory, required_paths
+from rv7_v2_export import Observation, Phase, RESERVE, check_comparison, inventory, required_paths
 from read_grid import need, read, unique, uint
 from i5_common import LEVELS, LOADS, MIN_SAMPLES, PARTITIONS, same_fields
 
@@ -25,6 +25,7 @@ class StreamPhase:
     terminal: dict = field(default_factory=dict)
     closed: int = 0
     drained: int = 0
+    count: int = MIN_SAMPLES
 
     def event(self, row, at):
         kind = row["event"]
@@ -36,7 +37,7 @@ class StreamPhase:
             return
         need(self.last, "operation before preload completed")
         if kind == "issued":
-            need(not self.closed and len(self.issued) < MIN_SAMPLES
+            need(not self.closed and len(self.issued) < self.count
                  and uint(row["id"], "issued ID") == len(self.issued), "unexpected GET admission")
             self.issued.append(at)
         elif kind == "terminal":
@@ -45,7 +46,7 @@ class StreamPhase:
                  and row["outcome"] == "ok", "missing, duplicate or failed GET")
             self.terminal[ident] = at
         elif kind == "closed":
-            need(not self.closed and len(self.issued) == MIN_SAMPLES, "invalid admission close")
+            need(not self.closed and len(self.issued) == self.count, "invalid admission close")
             self.closed = at
         elif kind == "drained":
             need(self.closed and uint(row["active"], "active") == 0
@@ -62,7 +63,8 @@ class StreamPhase:
         width = clock["bridge_after_ns"] - clock["bridge_before_ns"]
         need(0 <= width <= 1_000_000, "invalid clock bridge")
         if self.label in LOADS[1:]:
-            same_fields(raw["timer"]["thread"], {"affinity": [timer_cpu]}, "R8 placement")
+            same_fields(raw["timer"]["thread"], {"affinity": [timer_cpu], "affinity_after": [timer_cpu]},
+                        "R8 placement")
         for row, issued in zip(raw["ledger"]["attempts"], self.issued, strict=True):
             ident = row["id"]
             need(base + row["released_ns"] - width <= issued
@@ -77,7 +79,10 @@ class StreamPhase:
 class FirstReadStream:
     """One authenticated connection, one ordered schedule, no replay from phase files."""
 
-    def __init__(self, run_id, registration, pids, grid):
+    schedules = tuple(LADDER[:n] + LOADS for n in range(2, len(LADDER) + 1))
+
+    def __init__(self, run_id, registration, pids, grid, *, comparison=None):
+        self.comparison = comparison
         self.run_id = run_id
         self.registration = registration
         self.pids = tuple(pids)
@@ -113,9 +118,10 @@ class FirstReadStream:
             if kind == "preload_start":
                 need(not self.phases or self.phases[-1].drained, "overlapping phases")
                 labels = tuple(p.label for p in self.phases) + (row["phase"],)
-                need(any((LADDER[:n] + LOADS)[:len(labels)] == labels
-                         for n in range(2, len(LADDER) + 1)), "unexpected ladder or cell order")
-                self.phases.append(StreamPhase(row["phase"], at))
+                need(any(s[:len(labels)] == labels for s in self.schedules),
+                     "unexpected ladder or cell order")
+                from rv7_p3 import count_for
+                self.phases.append(StreamPhase(row["phase"], at, count=count_for(row["phase"], self.comparison)))
             else:
                 need(self.phases, "missing preload")
                 self.phases[-1].event(row, at)
@@ -149,6 +155,7 @@ def receive(channel, pid, stream, raw, barrier, check):
         except socket.timeout:
             continue
         if not block:
+            check()  # A deadline or revocation may have arrived during recv().
             need(not pending and stream.complete, "truncated measurement stream")
             raw.flush()
             os.fsync(raw.fileno())
@@ -169,42 +176,52 @@ def receive(channel, pid, stream, raw, barrier, check):
 
 
 def write_new(path, value):
-    with path.open("x", encoding="utf-8") as out:
+    with path.open("x", encoding="utf-8", newline="\n") as out:
         json.dump(value, out, allow_nan=False, separators=(",", ":"))
         out.write("\n")
         out.flush()
         os.fsync(out.fileno())
 
 
-def public_files(root, labels):
+def public_files(root, labels, *, comparison=None):
     """Exclude the entire private tree. Reject any unclassified public output."""
-    names = required_paths(labels)
+    names = required_paths(labels, comparison=comparison)
     found = set()
+    directories = set()
     for path in root.iterdir():
         if path.name == "private":
             continue
         need(not path.is_symlink(), "linked raw entry")
         if path.is_dir():
             need(path.name in {"commands", "results", "listeners", "i5-native"}, "extra directory")
+            directories.add(path.name)
             for item in path.rglob("*"):
                 need(not item.is_symlink(), "linked public input")
-                if not item.is_dir():
-                    found.add(item.relative_to(root).as_posix())
+                relative = item.relative_to(root).as_posix()
+                if item.is_dir():
+                    directories.add(relative)
+                else:
+                    found.add(relative)
         else:
             found.add(path.name)
     need(names == found, "incomplete or unexpected raw output")
+    if comparison is not None:
+        expected = {p.as_posix() for name in names for p in Path(name).parents if p != Path(".")}
+        need(directories == expected, "unexpected comparison directories")
     return sorted(names)
 
 
-def original_inventory(root, labels):
+def original_inventory(root, labels, *, comparison=None):
     rows = []
-    for name in public_files(root, labels):
+    for name in public_files(root, labels, comparison=comparison):
         path = root / name
         meta = path.lstat()
         need(stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1, "invalid input file")
         with path.open("rb") as src:
             need(os.path.samestat(meta, os.fstat(src.fileno())), "changed original")
             rows.append((name, meta.st_size, hashlib.file_digest(src, "sha256").hexdigest()))
+    if comparison is not None:
+        check_comparison(root, read(root / "grid.json"), comparison)
     return tuple(rows)
 
 
@@ -234,16 +251,16 @@ def copy_public(source, dest, names, guard):
             os.close(fd)
 
 
-def publish(root, owner_dir, export, stream, guard):
+def publish(root, owner_dir, export, stream, guard, *, comparison=None):
     need(stream.complete, "cannot export an incomplete stream")
     labels = [phase.label for phase in stream.phases]
-    manifest = original_inventory(root, labels)
+    manifest = original_inventory(root, labels, comparison=comparison)
     names = [name for name, _, _ in manifest]
     write_new(owner_dir / "public-manifest.json", manifest)
     source = owner_dir / "public"
     copy_public(root, source, names, guard)
     need(inventory(source) == manifest, "incomplete public inventory")
     copy_public(source, export, names, guard)
-    need(original_inventory(root, labels) == manifest, "source changed during copy")
+    need(original_inventory(root, labels, comparison=comparison) == manifest, "source changed during copy")
     guard()
     return source, manifest

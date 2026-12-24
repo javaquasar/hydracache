@@ -1,0 +1,250 @@
+{
+  "scope": "V4.2 local P3 series control only",
+  "date": "2026-12-23",
+  "base": "1dd3aeed58385017f45b8fcf375403a8c7e41a70",
+  "working_tree": "uncommitted, diagnostic Python and documentation",
+  "real_positions": 0,
+  "release_eligible": false,
+  "local_artifacts": "target/od7-pipeline-075/p3-series-local-01",
+  "input_manifest_sha256": "df5876c1ebad6855ed94b06999fbe99c117f750c92928daa1db0bf7e89319ff8",
+  "source_files_sha256": {
+    "scripts/imap/od7-h4-prime/rv7_firstread.py": "9fcf4aeba532c019ee3e441fc31d01d7bff86820394cf3d9fd90f820afa69d19",
+    "scripts/imap/od7-h4-prime/rv7_observer.py": "1d367148a81c8ac4e9e3a21ebe2a61d1d3b78ad9256c995b95bd1f294daa6602",
+    "scripts/imap/od7-h4-prime/rv7_p3.py": "2fccba08d7f9c344f2192c85f028d43b2a21aba000eee37cc5cacae76af50f6c",
+    "scripts/imap/od7-h4-prime/rv7_p3_receipt.py": "a56145c3fc3d0e58b140bb57eb6cdeba2fe2fd212565087bc7ac8fcbbb41f0d9",
+    "scripts/imap/od7-h4-prime/rv7_p3_series.py": "1b042a9e3da0e260cc94488502a582ae534a03c2a7b89ef4e0dd227a18beb668",
+    "scripts/imap/od7-h4-prime/rv7_p3_space.py": "ce30ccf7be8a93b83ba3cc0e73b2ff0c287af8b9b2d516c1d1bcc9835f1dac39",
+    "scripts/imap/od7-h4-prime/rv7_preflight.py": "6dab885f61903005cb1ec8c61ed1b91cc19aa03bff4cedd251262517e100b406",
+    "scripts/imap/od7-h4-prime/rv7_scout_audit.py": "dba71ff1d70099194fa597aa05c139d431facb520a56a1e9d36d42ccad11c790",
+    "scripts/imap/od7-h4-prime/rv7_supervisor.py": "6a558a89960cd491fc5dba0a5415beb2b4f32615bad003c44f7ae516e0e6a68d",
+    "scripts/imap/od7-h4-prime/rv7_v2_export.py": "aa43bb5b16b1c43d2d5f22a091aac236f47093efa6bcbf8e4e5b7a1d96096296",
+    "scripts/imap/od7-h4-prime/rv7_v3.py": "9cd30130aa0b8af856a65743370d14ce915e965cf6dbf866e797bc816548d373",
+    "scripts/imap/od7-h4-prime/test_rv7_firstread.py": "793797e6e3762dd27bcfd9ecdfeec741135e9857e01560670dabc052b2ae32e9",
+    "scripts/imap/od7-h4-prime/test_rv7_observer.py": "bdddc005a0259faa8926a6ce4b5f5698d934d1b948317918859d03cdc97723df",
+    "scripts/imap/od7-h4-prime/test_rv7_p3.py": "f87b3a4dac1a5bcfa48e23170a3b0af16e8e7dda6a8b2dd7fc803910f029b761",
+    "scripts/imap/od7-h4-prime/test_rv7_p3_observer.py": "952e79a531f2c7b044191632e7f91eb0874667c88c8091f86fb1edb135ee0f32",
+    "scripts/imap/od7-h4-prime/test_rv7_p3_owner.py": "71de9ce754efd5a80a18e76756d85bd023bfce705f11af08ac59d9041351fccb",
+    "scripts/imap/od7-h4-prime/test_rv7_p3_pipeline.py": "f4f8bb39a33b929831abae62bc76f7b48145bebdd76440b76c1104bb4a62fe5b",
+    "scripts/imap/od7-h4-prime/test_rv7_p3_receipt.py": "3b9520bd960ffc55a058eaa0fdd2225f8d671c676f0abb69504ca5a38ff45a42",
+    "scripts/imap/od7-h4-prime/test_rv7_p3_series.py": "8332cd1cc8e1f2bd582e40b7151c77e9d6a352cdeebf6a4f60aa486cd15e0e9c",
+    "scripts/imap/od7-h4-prime/test_rv7_p3_space.py": "fa70f83977744d8695c09556c80b0bb458bc2e64391acf01f5ea4a149c39611f",
+    "scripts/imap/od7-h4-prime/test_rv7_supervisor.py": "f61d6b1ff1f83f1e762e45eae151fcb70943024bb36ee75e601b3a78571fb0c4",
+    "scripts/imap/od7-h4-prime/test_rv7_v2_export.py": "839685dbec4dc3b0f38c020559bdca7965aca12930818f56c9c6686d63c36344",
+    "scripts/imap/od7-h4-prime/test_rv7_v2_integration.py": "90c0a3271d58eaed94f764d136ecee11355ce7327ed2a2a2a06adc403ec7c517"
+  },
+  "local_files_sha256": {
+    "full-01-sources.json": "96853dd83c3bfd2f6383f20d0acd39b59fab13b3973da41ad9b61578b0c4cb8e",
+    "full-02-sources.json": "aa1ae40c9cecd1ddcfb2545c5dfa96680a1f590147c252baaf062764dd3fb45e",
+    "independent-replay.json": "acb419c44f94d284e5cf0499eada23059f0e80cd5aaa40fa2139ee62515b1f7e",
+    "linux-space.json": "4cd7198cb335078b28604daaa18397f2a770dccfd1eb02d8a83b295398dca55e",
+    "native-plans.json": "a7ead8d7839eaa5e1fe17c61433dd5b21fa68401c1790331ba9d7327b5bd18bc",
+    "series-02-sources.json": "aa1ae40c9cecd1ddcfb2545c5dfa96680a1f590147c252baaf062764dd3fb45e",
+    "windows-space.json": "e6dcee720a170bb02f617e950f39de83e7c041f8d58255dc889ec0ae6cc8633d"
+  },
+  "preliminary": [
+    {
+      "name": "series-01",
+      "passed": 16,
+      "skipped": 0,
+      "seconds": 11.822,
+      "log_sha256": "f502a491346feb51c89548e37cf920cc091fae372f15af97d8e094a8d16b17d6"
+    },
+    {
+      "name": "full-01",
+      "passed": 144,
+      "skipped": 0,
+      "seconds": 209.464,
+      "log_sha256": "c1a3c0553df56cb00060f64ff600422971e6a868583832701d2ab2600f6f3eb2"
+    },
+    {
+      "name": "series-02",
+      "passed": 18,
+      "skipped": 0,
+      "seconds": 17.149,
+      "log_sha256": "b60c2d9f034f87e2ae9b59d585c8ce28f3e6ae15b18ffe15cf9f8daf27e6e506"
+    }
+  ],
+  "preliminary_note": "Two series files changed during full-01. Use full-02 for the fixed source set.",
+  "final_suite": {
+    "name": "full-02",
+    "passed": 145,
+    "skipped": 0,
+    "seconds": 248.72,
+    "log_sha256": "8f214bb273029675ca7ef416430f35e3db8b6beb857cc593ed164e82378a2ac4"
+  },
+  "controller_tests": 18,
+  "receipt_tests": 8,
+  "space_tests": 7,
+  "offline_ledger_replay": {
+    "series-02": {
+      "model": true,
+      "unique_dispatches": 20,
+      "pairs_per_mode_cell": {
+        "sequential-inflight_1": 4,
+        "sequential-util_50": 4,
+        "sequential-util_80": 4,
+        "p3-inflight_1": 4,
+        "p3-util_50": 4,
+        "p3-util_80": 4
+      },
+      "mirrors_checked": 81,
+      "chain_tip": "37a1f52fd4a62685359622b9ee2e92d3c20b04573be86527113b740163cb4c20",
+      "archive_recovery_terminal": 30000,
+      "archive_recovery_manifest": "0c5190f58abbb516391a45d72cd3753e0133832dee9f91452e4c85e275d98726"
+    },
+    "full-02": {
+      "model": true,
+      "unique_dispatches": 20,
+      "pairs_per_mode_cell": {
+        "sequential-inflight_1": 4,
+        "sequential-util_50": 4,
+        "sequential-util_80": 4,
+        "p3-inflight_1": 4,
+        "p3-util_50": 4,
+        "p3-util_80": 4
+      },
+      "mirrors_checked": 81,
+      "chain_tip": "abb47f5a25674f421f971bbef1d9039a624c9a63cf13bffbea44d9e73f940279",
+      "archive_recovery_terminal": 30000,
+      "archive_recovery_manifest": "0c5190f58abbb516391a45d72cd3753e0133832dee9f91452e4c85e275d98726"
+    }
+  },
+  "archive_and_lock_checks": {
+    "competing_processes": {
+      "simulated": true,
+      "results": [
+        [
+          "locked",
+          [],
+          0
+        ],
+        [
+          "accepted",
+          [
+            1
+          ],
+          1
+        ]
+      ],
+      "next_position": 2
+    },
+    "sequential-accepted": {
+      "zip_sha256": "7972f55cd76ecb3597d73904365b0fe31b72de4490212618e20a675870791fab",
+      "accepted": true,
+      "early_starts": {
+        "util_50": 0,
+        "util_80": 0
+      },
+      "manifest_sha256": "0c5190f58abbb516391a45d72cd3753e0133832dee9f91452e4c85e275d98726",
+      "terminal": 30000
+    },
+    "p3-accepted": {
+      "zip_sha256": "ad12e9c8c57c1b1eecb8bdae20cd8b09987d5067b4277807bccd30313bcd6971",
+      "accepted": true,
+      "early_starts": {
+        "util_50": 1,
+        "util_80": 1
+      },
+      "manifest_sha256": "fc3cb62bc06a169544d7c9aff77292f5375829809d40166ee218cd2f18d6190a",
+      "terminal": 30000
+    },
+    "p3-watch": {
+      "zip_sha256": "f5739233b3ec0c5403105db68a2db145aaa4405400a1c544e6173546167533d3",
+      "accepted": false,
+      "reason": "missing full V2 forced end"
+    },
+    "p3-second-copy": {
+      "zip_sha256": "b6121fce4d1d286a7df0e9996c7e627c0d35ffe1e6a34c587ffa9c59ce5f257a",
+      "accepted": false,
+      "reason": "missing full V2 forced end"
+    }
+  },
+  "native_planner": {
+    "builds": {
+      "member_binary_sha256": "2115705cdfd54b738344d4f2a375f8cb3594cccf27a430859dc919be92bf1ccc",
+      "measurement_binary_sha256": "91d1abcf9eecbc0278a8ae73d31d13436aa72fd552627ef5b914cf7fa4d299b1"
+    },
+    "no_spawn": true,
+    "positions": 20,
+    "unique_registrations": 20,
+    "simulated_outcomes": true,
+    "simulated_receipt_reader": true
+  },
+  "capacity": {
+    "assumption": "Retain all prior evidence. 2048 MiB work plus 512 MiB export plus 1 MiB per root and position, 64 MiB per device.",
+    "shared_MiB": 51304,
+    "separate_MiB": [
+      41044,
+      10324
+    ],
+    "project_volume": {
+      "remaining": 20,
+      "sufficient": false,
+      "volumes": [
+        {
+          "device": 7660657241340444303,
+          "roles": [
+            "work",
+            "export"
+          ],
+          "reserve_bytes": 67108864,
+          "required_bytes": 53796143104,
+          "free_bytes": 35103617024,
+          "shortfall_bytes": 18692526080
+        }
+      ],
+      "work_bytes_per_position": 2147483648,
+      "export_bytes_per_position": 536870912,
+      "journal_bytes_per_position_per_root": 1048576,
+      "sample_local": "2026-12-23T23:10:01.180125"
+    },
+    "linux_views": {
+      "linux_temp": {
+        "remaining": 20,
+        "sufficient": true,
+        "volumes": [
+          {
+            "device": 2128,
+            "roles": [
+              "work",
+              "export"
+            ],
+            "reserve_bytes": 67108864,
+            "required_bytes": 53796143104,
+            "free_bytes": 729386684416,
+            "shortfall_bytes": 0
+          }
+        ],
+        "work_bytes_per_position": 2147483648,
+        "export_bytes_per_position": 536870912,
+        "journal_bytes_per_position_per_root": 1048576
+      },
+      "repository": {
+        "remaining": 20,
+        "sufficient": false,
+        "volumes": [
+          {
+            "device": 97,
+            "roles": [
+              "work",
+              "export"
+            ],
+            "reserve_bytes": 67108864,
+            "required_bytes": 53796143104,
+            "free_bytes": 35106865152,
+            "shortfall_bytes": 18689277952
+          }
+        ],
+        "work_bytes_per_position": 2147483648,
+        "export_bytes_per_position": 536870912,
+        "journal_bytes_per_position_per_root": 1048576
+      }
+    }
+  },
+  "limitations": [
+    "No live series or performance claim",
+    "Local ledger assumes trusted roots and no coordinated rollback",
+    "Inert process archives use synthetic counters and historical build identities",
+    "Real isolation, sockets, CPU, peak memory, physical backing space and ACK wait timing require separate validation"
+  ]
+}

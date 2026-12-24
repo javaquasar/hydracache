@@ -1,0 +1,374 @@
+{
+  "date_utc": "2026-12-23",
+  "scope": "One owner-authorized disposable V3 scout, 128 B only. P3 off. No replacement or qualification.",
+  "commit_base": "1dd3aeed58385017f45b8fcf375403a8c7e41a70",
+  "inputs_sha256": {
+    "source.tar.gz": "0106b037b52977f69d83f11008904fa94aedd27901d78276f29730b9ce92b913",
+    "Cargo.lock": "8e1ab3040ad2a3da10514520f851490ab2636ade8b0feb7ce4b7d52a774ad153",
+    "flags.json": "f3be7e0dd8e3a3a7368e6bc47a3b439cdfe778c3ee6399a9a1bae329bb0c7852",
+    "r8.patch": "1d707f9d544f08eab5d52863f51ee7adcfd03da06ac07eb3fdf57490f09e60e0",
+    "control-v2.tar.gz": "660816655206266eb8daafe91219cc68fa27849e89df376da677c8f8afd390f4"
+  },
+  "build_receipt_sha256": "24a8ffb46406e059259bb46c682a4e39157c6f340602fef825a6d61a57779b54",
+  "measurement_sha256": "b3d644f6da9be6c417ff7007cbe3a8a3e8144d7e96631694c3dfb1e25e4865dd",
+  "member_sha256": "2951cc236bdc27422cc5c7bb8b183ac0169383fe941d46858fc287aa4f181664",
+  "member_unchanged_after_fixture_patch": true,
+  "registration_sha256": "fcc3adc6f4561dcae8ed657bbf3a9ab6a1cc941f973443dd5b3ec1d0e570f0c1",
+  "raw_archive": "target/od7-pipeline-075/v3-scout-01/results-01.tar.gz",
+  "archive_sha256": "ca425e3da2f3a731e0f47b5d1fb791e4f9eac3a6f4c5f1e29f28807203199b8c",
+  "archive_bytes": 27334135,
+  "archive_manifest_sha256": "431c142946df1440438e0a4e2b4fd12324febf8d11465aaf853674bad8668e9b",
+  "public_bytes": 60360104,
+  "local_checks": {
+    "controller": 85,
+    "network": 16,
+    "timer": 1
+  },
+  "release_timer_check": 1,
+  "log_sha256": {
+    "local-02.log": "dc31d9b17565c3199b14f10100839856abfc588d63d44a451bfcf06308c04c82",
+    "netns-01.log": "e1ab522d78702ca75771e6435152a9b8df1bb8156f6859cbf3334195dfe42d44",
+    "timer-01.log": "0f530b770d08099550b153b2d4f1a08d91156e75e7e1dd3aa4e405ea598ece97",
+    "r8-build-01.log": "43495fc262739b88e0ed762beb87c9afb0778605cb06ac84460b0f9b8e31bd0d",
+    "monitor-07.log": "5c50d8d327a91efc07fda964fc08836144a7931be33817c7317f103ca7a7e183",
+    "recount-checked.json": "02d85462f2cbfef5e1a21d1845d7d225ac113a8a8d22beb7b497e7da6a7e80ca",
+    "sol-recount.json": "3cd26645c0d100fd7017f8d4b74dcf593071f58be636b7f315a7d38e47d539d0"
+  },
+  "cleanup": {
+    "cargo_intermediate_files": 1998,
+    "free_before": 1066627072,
+    "free_after": 4156010496,
+    "delta_bytes": 3089383424
+  },
+  "network": {
+    "nominal_rtt_ns": 200000,
+    "configured_rtt_ns": 199936,
+    "drops": 0,
+    "window_packets": [
+      31109,
+      110343,
+      105606,
+      111303,
+      106704,
+      106070,
+      104647,
+      106452,
+      111260
+    ],
+    "host_qdisc_unchanged": true
+  },
+  "status_snapshots": 12,
+  "startup_warning_log_mtime_before_command_s": 1.0169806,
+  "calibration_gets": 50000,
+  "cell_gets": 30000,
+  "preload_puts": 2168,
+  "mode": "S2 / R11 / E / R8",
+  "seed": 75007,
+  "time_unit": "ns",
+  "p99": "Nearest rank per cell from scheduled start to primary reply. Slowest 100 exclude rank 9900.",
+  "overlap": "Earlier SDK start, tie by ID, same owner and reply strictly later than this SDK start. All observed overlaps include a different partition.",
+  "archive_files": 270,
+  "public_files": 76,
+  "events": 160046,
+  "issued": 80000,
+  "terminal": 80000,
+  "active": 0,
+  "foreign": 0,
+  "verified_windows": 9,
+  "watch_samples": 311,
+  "min_sampled_free": 3933036544,
+  "manifest_sha256": "df5876c1ebad6855ed94b06999fbe99c117f750c92928daa1db0bf7e89319ff8",
+  "reactor_placement_equal": true,
+  "termination": "forced end of a disposable group",
+  "idle": {
+    "n": 10002,
+    "run": 3,
+    "loaded": false,
+    "start_ns": 6762804196473005,
+    "first_ns": 6762806697430292,
+    "last_ns": 6762831700033175,
+    "first_bounds_ns": [
+      6762806697430252,
+      6762806697430332
+    ],
+    "last_bounds_ns": [
+      6762831700033135,
+      6762831700033215
+    ],
+    "p50_ns": 288895,
+    "p99_ns": 328935,
+    "rank": 9902,
+    "by_direction_ns": [
+      351463,
+      319935,
+      331324,
+      315284,
+      340374,
+      320225
+    ],
+    "direction_rank": 1651,
+    "direction_counts": [
+      1667,
+      1667,
+      1667,
+      1667,
+      1667,
+      1667
+    ]
+  },
+  "ladder": {
+    "rungs": [
+      {
+        "workers": 1,
+        "elapsed_ns": 6941215661,
+        "n": 10000,
+        "decision": "continue",
+        "ops_per_sec": {
+          "numerator": 10000000000000,
+          "denominator": 6941215661,
+          "approx": 1440.669831969942
+        }
+      },
+      {
+        "workers": 2,
+        "elapsed_ns": 4086631495,
+        "n": 10000,
+        "decision": "continue",
+        "ops_per_sec": {
+          "numerator": 2000000000000,
+          "denominator": 817326299,
+          "approx": 2447.003115459521
+        }
+      },
+      {
+        "workers": 4,
+        "elapsed_ns": 2873770660,
+        "n": 10000,
+        "decision": "continue",
+        "ops_per_sec": {
+          "numerator": 500000000000,
+          "denominator": 143688533,
+          "approx": 3479.7487980477886
+        }
+      },
+      {
+        "workers": 8,
+        "elapsed_ns": 2515849547,
+        "n": 10000,
+        "decision": "continue",
+        "ops_per_sec": {
+          "numerator": 10000000000000,
+          "denominator": 2515849547,
+          "approx": 3974.8004851579467
+        }
+      },
+      {
+        "workers": 16,
+        "elapsed_ns": 2510035918,
+        "n": 10000,
+        "decision": "below_gain",
+        "ops_per_sec": {
+          "numerator": 5000000000000,
+          "denominator": 1255017959,
+          "approx": 3984.0067340422816
+        }
+      }
+    ],
+    "workers": 8,
+    "ops_per_sec": {
+      "numerator": 10000000000000,
+      "denominator": 2515849547,
+      "approx": 3974.8004851579467
+    },
+    "search_limit_reached": false,
+    "absolute_end_ns": 6762858312136752
+  },
+  "cells": {
+    "inflight_1": {
+      "planned": 10000,
+      "released": 10000,
+      "admitted": 10000,
+      "terminal": 10000,
+      "successful": 10000,
+      "release_window_ns": 7007852717,
+      "drained_elapsed_ns": 7008602623,
+      "completed_in_release_window": 9999,
+      "completed_in_drain": 1,
+      "terminal_ops_per_sec": {
+        "numerator": 10000000000000,
+        "denominator": 7008602623,
+        "approx": 1426.817946159936
+      },
+      "in_window_completion_ops_per_sec": {
+        "numerator": 9999000000000,
+        "denominator": 7007852717,
+        "approx": 1426.8279320060374
+      },
+      "rank": 9900,
+      "p99_ns": 926293,
+      "release_lag_p99_ns": 21939,
+      "release_lag_max_ns": 69579,
+      "release_to_sdk_p99_ns": 20029,
+      "peak_active": 1,
+      "active_at_release_window_end": 1,
+      "linux_absolute_wake_observed": false,
+      "clock_start_ns": 6762859395528071,
+      "offered_ops_per_sec": null
+    },
+    "util_50": {
+      "planned": 10000,
+      "released": 10000,
+      "admitted": 10000,
+      "terminal": 10000,
+      "successful": 10000,
+      "release_window_ns": 5031263220,
+      "drained_elapsed_ns": 5032418820,
+      "completed_in_release_window": 9998,
+      "completed_in_drain": 2,
+      "terminal_ops_per_sec": {
+        "numerator": 500000000000,
+        "denominator": 251620941,
+        "approx": 1987.1160087585874
+      },
+      "in_window_completion_ops_per_sec": {
+        "numerator": 499900000000,
+        "denominator": 251563161,
+        "approx": 1987.1749027672618
+      },
+      "rank": 9900,
+      "p99_ns": 1654498,
+      "release_lag_p99_ns": 67996,
+      "release_lag_max_ns": 543027,
+      "release_to_sdk_p99_ns": 25790,
+      "peak_active": 6,
+      "active_at_release_window_end": 2,
+      "linux_absolute_wake_observed": true,
+      "clock_start_ns": 6762867561470907,
+      "offered_ops_per_sec": {
+        "numerator": 5000000000000,
+        "denominator": 2515849547,
+        "approx": 1987.4002425789733
+      }
+    },
+    "util_80": {
+      "planned": 10000,
+      "released": 10000,
+      "admitted": 10000,
+      "terminal": 10000,
+      "successful": 10000,
+      "release_window_ns": 3144566155,
+      "drained_elapsed_ns": 3145716635,
+      "completed_in_release_window": 9997,
+      "completed_in_drain": 3,
+      "terminal_ops_per_sec": {
+        "numerator": 2000000000000,
+        "denominator": 629143327,
+        "approx": 3178.9258729593107
+      },
+      "in_window_completion_ops_per_sec": {
+        "numerator": 1999400000000,
+        "denominator": 628913231,
+        "approx": 3179.134897227182
+      },
+      "rank": 9900,
+      "p99_ns": 3751586,
+      "release_lag_p99_ns": 82261,
+      "release_lag_max_ns": 841104,
+      "release_to_sdk_p99_ns": 60749,
+      "peak_active": 12,
+      "active_at_release_window_end": 3,
+      "linux_absolute_wake_observed": true,
+      "clock_start_ns": 6762873769928473,
+      "offered_ops_per_sec": {
+        "numerator": 8000000000000,
+        "denominator": 2515849547,
+        "approx": 3179.840388126357
+      }
+    }
+  },
+  "cohorts": {
+    "inflight_1": {
+      "n": 10000,
+      "overlap": 0,
+      "cross_partition": 0,
+      "pre_sdk_p99_ns": 38879,
+      "with_overlap_p99_ns": null,
+      "without_overlap_p99_ns": 926293,
+      "slowest_100_other_partition": 0,
+      "slowest_100_same_previous_owner": 32,
+      "slowest_100_by_slot": [
+        51,
+        48,
+        1
+      ],
+      "slowest_100_depth": {
+        "0": 100
+      },
+      "slowest_100_prior_same_slot": 0,
+      "slowest_100_sdk_majority": 100,
+      "slowest_100_max_before_sdk_ns": 114048,
+      "slowest_100_min_total_ns": 929264,
+      "ties_at_p99": 1
+    },
+    "util_50": {
+      "n": 10000,
+      "overlap": 2603,
+      "cross_partition": 2603,
+      "pre_sdk_p99_ns": 88196,
+      "with_overlap_p99_ns": 1819664,
+      "without_overlap_p99_ns": 1023135,
+      "slowest_100_other_partition": 89,
+      "slowest_100_same_previous_owner": 82,
+      "slowest_100_by_slot": [
+        59,
+        39,
+        2
+      ],
+      "slowest_100_depth": {
+        "0": 11,
+        "1": 15,
+        "2": 74
+      },
+      "slowest_100_prior_same_slot": 89,
+      "slowest_100_sdk_majority": 100,
+      "slowest_100_max_before_sdk_ns": 109944,
+      "slowest_100_min_total_ns": 1654755,
+      "ties_at_p99": 1
+    },
+    "util_80": {
+      "n": 10000,
+      "overlap": 5966,
+      "cross_partition": 5966,
+      "pre_sdk_p99_ns": 131933,
+      "with_overlap_p99_ns": 4072785,
+      "without_overlap_p99_ns": 1217337,
+      "slowest_100_other_partition": 100,
+      "slowest_100_same_previous_owner": 66,
+      "slowest_100_by_slot": [
+        81,
+        19,
+        0
+      ],
+      "slowest_100_depth": {
+        "1": 1,
+        "2": 5,
+        "3": 7,
+        "4": 26,
+        "5": 45,
+        "6": 10,
+        "7": 6
+      },
+      "slowest_100_prior_same_slot": 100,
+      "slowest_100_sdk_majority": 100,
+      "slowest_100_max_before_sdk_ns": 260924,
+      "slowest_100_min_total_ns": 3757099,
+      "ties_at_p99": 1
+    }
+  },
+  "release_eligible": false,
+  "L": null,
+  "R_release": null,
+  "budget": null,
+  "margin": null,
+  "verdict": null
+}

@@ -1,0 +1,313 @@
+{
+  "section": "V4.5 / RV8",
+  "date": "2026-12-24",
+  "base": "1dd3aeed58385017f45b8fcf375403a8c7e41a70",
+  "scope": "offline checks and unit tests only",
+  "release_eligible": false,
+  "stand_contacted": false,
+  "positions_executed": 0,
+  "decisions": {
+    "X1": "agreed",
+    "X2": "agreed",
+    "X3": "agreed",
+    "X4": "agreed",
+    "X5": "agreed, design only",
+    "X6": "agreed",
+    "X7": "agreed"
+  },
+  "preparation": {
+    "authorized": false,
+    "order": [
+      "sequential",
+      "p3"
+    ],
+    "schema_version": 2,
+    "scope_for_future_admission": "disposable-p3-scout",
+    "rust": "1.94.0",
+    "build_profile": "release",
+    "features": [
+      "od7-p3",
+      "od7-r9",
+      "od7-read-trace"
+    ],
+    "seed": 75007,
+    "payload_bytes": 128,
+    "rtt_us": 200,
+    "idle_r9_windows_per_position": 1,
+    "source_manifest_sha256": "df5876c1ebad6855ed94b06999fbe99c117f750c92928daa1db0bf7e89319ff8",
+    "cells": [
+      "inflight_1",
+      "util_50",
+      "util_80"
+    ],
+    "counts": [
+      10000,
+      50000,
+      50000
+    ],
+    "p99_ranks": [
+      9900,
+      49500,
+      49500
+    ],
+    "plans": {
+      "inflight_1": "a5f46af7f5c2d1e0e4ed71441d870dc836d624e1b0a482fce0f220b7b9758de6",
+      "util_50": "74454e8338660583def808e7cfba311130c004dd4a65f165a09b0afcb5ed5f19",
+      "util_80": "a212e92ab3abc7ba1d8a3843bd983d2aacb1953ff48b26aa91f4abfef3d5afb7"
+    },
+    "binary64_ops_per_second": [
+      null,
+      1987.4002425789731,
+      3179.840388126357
+    ],
+    "rates_rational": [
+      [
+        5000000000000,
+        2515849547
+      ],
+      [
+        8000000000000,
+        2515849547
+      ]
+    ],
+    "half_ns_ties_below_integer_half_up": {
+      "util_50": [
+        17500,
+        22500
+      ],
+      "util_80": [
+        28000,
+        36000
+      ]
+    },
+    "required_pins": [
+      "sources_sha256",
+      "flags_sha256",
+      "cargo_lock_sha256",
+      "measurement_binary_sha256",
+      "member_binary_sha256",
+      "s_journal_sha256 before P"
+    ],
+    "shared_mib": {
+      "pair": 1476,
+      "one": 770,
+      "twenty_hypothetical": 14184
+    },
+    "per_position_mib": {
+      "work": 512,
+      "export": 192,
+      "journal_each_root": 1
+    },
+    "reserve_per_device_mib": 64,
+    "direction_only": true,
+    "aa_credit": 0
+  },
+  "archive_recount": {
+    "archive_sha256": "ca425e3da2f3a731e0f47b5d1fb791e4f9eac3a6f4c5f1e29f28807203199b8c",
+    "clock": "ns",
+    "storage": {
+      "files_bytes": 195930798,
+      "one_export_bytes": 60360104,
+      "ladder_bytes": 97105293,
+      "paced_bytes": 51834549,
+      "files": 271,
+      "claim_free": 4155965440,
+      "first_free": 4155842560,
+      "last_free": 3933036544,
+      "consumed": 222928896,
+      "peak_consumed": 222928896,
+      "events": 13456033,
+      "projection": 338207812
+    },
+    "cells": {
+      "inflight_1": {
+        "n": 10000,
+        "p99": 926293,
+        "pre_sdk": 38879,
+        "idle_n": 10000,
+        "idle_p99": 926293,
+        "slot_p99": [
+          984253,
+          985143,
+          588790
+        ],
+        "overhead": [
+          0,
+          0,
+          0
+        ]
+      },
+      "util_50": {
+        "n": 10000,
+        "p99": 1654498,
+        "pre_sdk": 88196,
+        "idle_n": 7397,
+        "idle_p99": 1023135,
+        "slot_p99": [
+          1727676,
+          1688561,
+          663021
+        ],
+        "overhead": [
+          108408,
+          108418,
+          12860
+        ],
+        "model": {
+          "serial_100": 1654498,
+          "old_100": 1257195.0,
+          "pairs_100": 1119368.0,
+          "slide2_100": 1039315,
+          "slide4_100": 1034524,
+          "serial_120": 1654498,
+          "old_120": 1390680.8000001907,
+          "pairs_120": 1256625.5999999046,
+          "slide2_120": 1112125.3999999762,
+          "slide4_120": 1102306.6000000238
+        },
+        "plan50k": "74454e8338660583def808e7cfba311130c004dd4a65f165a09b0afcb5ed5f19"
+      },
+      "util_80": {
+        "n": 10000,
+        "p99": 3751586,
+        "pre_sdk": 131933,
+        "idle_n": 4034,
+        "idle_p99": 1217337,
+        "slot_p99": [
+          4181217,
+          3280228,
+          1079234
+        ],
+        "overhead": [
+          115038,
+          112248,
+          126137.5
+        ],
+        "model": {
+          "serial_100": 3751586,
+          "old_100": 1972882.0,
+          "pairs_100": 1610071.0,
+          "slide2_100": 1385125.0,
+          "slide4_100": 1281539,
+          "serial_120": 3751586,
+          "old_120": 2262636.0,
+          "pairs_120": 1860086,
+          "slide2_120": 1662088,
+          "slide4_120": 1409851.3999999762
+        },
+        "plan50k": "a212e92ab3abc7ba1d8a3843bd983d2aacb1953ff48b26aa91f4abfef3d5afb7"
+      }
+    }
+  },
+  "accepted_model_file": "recount-ordered.json",
+  "model_notes": "Nanoseconds. Includes all IDs. Suffix 120 charges 20 percent extra at overlap. Other recount files are superseded drafts.",
+  "formatter": {
+    "workspace": "cargo +1.94.0 fmt --all -- --check",
+    "ubuntu_exit": 0,
+    "windows": "command line too long",
+    "files": 30
+  },
+  "controls": {
+    "rust_tests_by_log_including_repeats": {
+      "read-03": 32,
+      "window-03": 21,
+      "fixed-01": 3,
+      "profile-01": 2,
+      "controlled-01": 2,
+      "focused-1": 3,
+      "focused-2": 3,
+      "focused-3": 3,
+      "focused-4": 3,
+      "focused-5": 3,
+      "focused-6": 3
+    },
+    "python_04": 64,
+    "original_failure_logs": {
+      "02-read-read.log": "8e6c4bb8534eefdb07d01566587eb522943702237604c12fe34b1acaabb2f985",
+      "06-p3-trace.log": "9a2743930e3495d02aca96bb7281c4758e964cd68d35f9a5757f033d08938d6f"
+    },
+    "historical_causes": "unresolved",
+    "initial_failures": [
+      "window-before: incorrect invocation count in test",
+      "window-before-02: third proof timeout on old code",
+      "python-03: direct rational-to-float rate lost archived rounding"
+    ]
+  },
+  "source_files_sha256": {
+    "crates/hydracache/src/grid/mod.rs": "1e45a9e0feaa39435ddbd77f26cc66c5b18a4306ea5716f2cd874f716ff45fb8",
+    "crates/hydracache-client-hc2/src/client.rs": "a0ea3f9583e13b5514ddb19df82acb4dd4d7c33d0885ac1d48280bdbcae7ecd1",
+    "crates/hydracache-client-hc2/src/lib.rs": "82aca079dfa77f69cffb321dbc40074c2109cbf98e1b63f1236959b6708a5229",
+    "crates/hydracache-client-hc2/src/od7_stream_trace.rs": "edb86aff069789cfa953a3352d04ab8239a1578264b5d683c2c9a5c31017f955",
+    "crates/hydracache-client-transport-axum/src/backend.rs": "36ad50302391fa82bb43ee897cb47b8a903299b34f233216caddbf56c1307607",
+    "crates/hydracache-cluster-raft/src/lib.rs": "fd0aee4509b60285c5d07d1eb1f4087b2f3d3b98066c2a5b7764668fe73870c9",
+    "crates/hydracache-cluster-raft/src/read_index.rs": "8e4ff023eb44bf91d976b7adfb4a4b86d204f57924b1e03a49f65d047c9f699d",
+    "crates/hydracache-redis-compat/src/lib.rs": "451985ecead883798edc529f8e82ef380bb27f389aa2f3142702ed83846cdf52",
+    "crates/hydracache-server/src/config.rs": "a3f63c0ab138ce03be74f8edb9f914b9947435a4cfc0fceef522a12a9913c862",
+    "crates/hydracache-server/src/grid_host.rs": "2c6fd1b17dbc6f823a7bb275e78ae66c8527ff9117b63804fa2a7bac191a7c04",
+    "crates/hydracache-server/src/hc2.rs": "560252fd14d314892e932978cf3810eb6b4b35830ee4ff3ffdfeb9b33f4cdf6f",
+    "crates/hydracache-server/src/hc2_p3.rs": "4ca687c09216025c45812ef5e0a003aa355584c42e25df2781127292bf608f88",
+    "crates/hydracache-server/src/hc2_p3_tests.rs": "edf4bd4c83f8e984875935f23a47da292178b01eb474c62be5910de1c6531850",
+    "crates/hydracache-server/src/imap_hc2_bulk_route.rs": "210ddc4eadcb87702cfdb1ee7a27f78ef1ae45108fb8082400a8d872cf4cb6e4",
+    "crates/hydracache-server/src/imap_hc2_route.rs": "7dd5d5d0f9a9e0756739e424a0599bc8b3773185c168e87bde56ab993cb541aa",
+    "crates/hydracache-server/src/imap_lane_contention_tests.rs": "d0b57c5b771bd186f8692f945158826e778c440470db663469d49e7b8bce5d71",
+    "crates/hydracache-server/src/imap_owner_read.rs": "30234d86c8e5d2d7db828e9a78019bcef50e4e924cf01c53166f94b3ddcc9351",
+    "crates/hydracache-server/src/imap_value_journal.rs": "28a5291efcd69ca1c69dc72d9fdd8d97517cd7c6eed52844bc3dcdce6ac74b0f",
+    "crates/hydracache-server/src/imap_value_plane.rs": "b0ef104c30f73459c02276a0821a2953f1b37d3564e9e77a6a4f7c062ca72fd9",
+    "crates/hydracache-server/src/lib.rs": "7e1a90b5c01f14c06eea71f3261aaf0b510e583755197cc27e92d0bb07d867a5",
+    "crates/hydracache-server/src/od7_r9_window.rs": "516c0b74128b890a21014af8985794f46c08d577d9017321554fc97ee7b6fbcb",
+    "crates/hydracache-server/src/od7_rtt/tls.rs": "a4e9ea5ee3f75d86eb09018c20a326a6eca628b7c0b5e9c9e08bd38685d8d536",
+    "crates/hydracache-server/src/od7_rtt.rs": "31c24db42d633490bc2b1a60b4cfb213de0eee5fb275bd3ae12db562e3d4406e",
+    "crates/hydracache-server/tests/hc2_daemon_process.rs": "bea5324ff33e74caf8c1fcd6ab062bd71ed3df646d58e00a088f26446891e504",
+    "crates/hydracache-server/tests/support/imap_hc2_campaign.rs": "efaf06309386918e454bf714092fc793b09b340c09c6b947cdce32179df59cff",
+    "crates/hydracache-server/tests/support/imap_od7.rs": "cfda578caecd19ea9fd8dbe8f1aae1f0eb60eb21faba5a7883e5fd0e6c0c84ef",
+    "crates/hydracache-server/tests/support/imap_od7_ack_receipt.rs": "1f38fc9676eb82ec65f0d58744751b9e1849ffd077afd646d85b4c7fb23aa6ca",
+    "crates/hydracache-server/tests/support/imap_od7_i5.rs": "03b19b815e54d9bf93ecd4f746ed9117ef6da5d30676dab637b4eb363ac85db8",
+    "crates/hydracache-server/tests/support/imap_od7_local189.rs": "758a456c9692559c51bbd1c99269de8aacbe2e3e383bf11e2dd5a5cd7edcf76e",
+    "crates/hydracache-server/tests/support/imap_od7_owner_queue.rs": "f4a0bfa074bdf6c4f0376895c3d4e01d985cf24b0bed9726d343240aa2c591db",
+    "crates/hydracache-server/tests/support/imap_od7_read_refusal.rs": "4cc7fa4b6e999af92d9578ebe0f5e37763a2d24e6741fb0389ccf07c925e7ce2",
+    "crates/hydracache-server/tests/support/od7_v3_entry.rs": "3f31350396282f3dc8dafd4e31c30e9a1f7d48a82bbaff4ae78ae43a5f3d7364",
+    "crates/xtask/src/imap_distributed_run_075.rs": "a58db1360132edd91316631f79cd1730e4632c3c0cf3fcd7047796fc7c3a13c9",
+    "scripts/imap/od7-h4-prime/rv7_firstread.py": "4efdc9632bba96f210e3309769aaadbe7bbb2a2be0cd629d45839ee68fb52086",
+    "scripts/imap/od7-h4-prime/rv7_observer.py": "ed8a0c0722472543177b3091df299671ee2337845f4d87a532e1fec5a6adf893",
+    "scripts/imap/od7-h4-prime/rv7_p3.py": "9e0447173a8d96f0efb653051cddcc82a272903b43861c43450340220e666ce1",
+    "scripts/imap/od7-h4-prime/rv7_p3_native.py": "3c06a71d29be315a727bf8400e5e8f2b90148272e202fda43a431c56c020280a",
+    "scripts/imap/od7-h4-prime/rv7_p3_receipt.py": "ff49320fe5a40261e452ad41d3e233c6f1ddab2832dd1eaf0ccb47196172ebe6",
+    "scripts/imap/od7-h4-prime/rv7_p3_space.py": "5a345f27306670302d74e3bdf7f1f1e384751d1fa8a5539ce35ea3c6fc7da7cc",
+    "scripts/imap/od7-h4-prime/rv7_v2_export.py": "3ede45dc5ab319df30631a23e3603a8d112c3542a7374204fd33b18665118bd0",
+    "scripts/imap/od7-h4-prime/rv7_v3.py": "b03e5d4e59a7a87bb223d13eab300b50ca4700851b4bd4ff7f5870b37ff06a8d",
+    "scripts/imap/od7-h4-prime/rv8_recount.py": "d314c2b82f9a84e2aa9d4509dfaf281aa85f4210692186dbd2a98a9b83beb658",
+    "scripts/imap/od7-h4-prime/test_rv7_p3.py": "31b4a4a3f2622a6603c18c57e48098fba6cc22375552f7b5f479e8307b2bddfc",
+    "scripts/imap/od7-h4-prime/test_rv7_p3_space.py": "dbdec591d7f98c96bc65f56836103f5dc5758bd8f7592015d594cc68b7feaecb"
+  },
+  "evidence_sha256": {
+    "controlled-01.log": "54b2b97f314ed1cf5523eb59f5041b1c60528713b8548dc37fcf066c2df0e36f",
+    "fixed-01.log": "8274d6125e09f13f410cd7bb4e7303328ba4cd37d1b967ae26e0946b089af409",
+    "fmt-03.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "fmt-before.log": "a3c64adc493a218a5a8332dfc60b9e9fd0cf455d8215931a5888f9bc84a29c70",
+    "fmt-final.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "fmt-ubuntu-after.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "fmt-ubuntu-before.log": "41278c7b902e7cc01245675c6d00ef82b591433557652e39442cf7ce7bac7510",
+    "focused-1.log": "ca27d5bf77af5a4453e2fd917e81cb7753703d6efea2748ffb060a4da8d4bfdc",
+    "focused-2.log": "8e1a06c2dd20afc1527a0aa7340b713b4ad937559ba956f77d7a77d29d8c1fed",
+    "focused-3.log": "24340586084f6d5855f8ef3fad0971c5295e3e7afc3c5fed55668a56beefc5f0",
+    "focused-4.log": "704a9a356e73ca7756db66584cd6649f9b3ad420dba60ff73217d368d7c0464b",
+    "focused-5.log": "b39cbd9f7b8dd5acb4024275bb39c795f3b9b55746bfcc532481a59315747386",
+    "focused-6.log": "c61a858d92ea114bfd01ffd9fd36843c99ffa52c1c511c208b5fa11e9e25f4e7",
+    "format-original.json": "036a08b95ca1525c47c1b9f1b23989e4407a829bb576633f98787420dd98fd85",
+    "profile-01.log": "5a72a47b2d22cfa2b4631c174c0929e4610bdb6561f37e552a0f061a3dd93f59",
+    "python-01.log": "8164d169a8c5805e94e43cc2fbf1c4a89b12c3f744b5f034b50bd1a510a17cd2",
+    "python-02.log": "94a7645fecf5130e82c5872d7b9201faa6c7e882410960ec0f73c0ea6981beec",
+    "python-03.log": "47753172d50022e2769d86fe91a0042210836e96ee266dacf93f63e13e72400a",
+    "python-04.log": "fc6c8d40ea6a64a2e55737b1a24433b69b69e96a63c6aa66a118b93e27a85942",
+    "read-02.log": "8048560211732d0ae3921083205eefe0ebfe5966d806041ca77212941c4d0561",
+    "read-03.log": "fc3311a09f1ec5d685a70e7befa9ecb42f0f86e312481045ee48461716a4a4ee",
+    "recount-01.json": "e8bb1034f2d35928ed4b862781624de72d9524ed76c3e46d4c7f4847e473e130",
+    "recount-final.json": "b50c6e0d0b13ead0d3bed85b57c9ae7360a8def5e5a31026048647b954be8241",
+    "recount-ordered.json": "3db1d09757c4db9d382dc1115c7f0141035ab803d8c97071b05056f3d99c4b9a",
+    "window-02.log": "29e133463add60595fd1a8ad97724f9069a4771606c5c91e5c05b2ce416afbf3",
+    "window-03.log": "a446f7c1185cc208be189fc40ea629888c474a5bdd4f5eed2d2522f4f7a745ed",
+    "window-after-01.log": "7108697a9c5181dbf596c1e3080d275a892af7c652d2cfaf16973fa0fc1df3c7",
+    "window-before-02.log": "60fd744b637f93772a4c29fcfd1be80c64e90971020347ef4fe0262379e52a2b",
+    "window-before.log": "8f18153dd7dd055d3ed9bac6883feaad59c8096f437bedc6af388717c57e0569"
+  }
+}

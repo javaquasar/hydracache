@@ -1,0 +1,303 @@
+{
+  "scope": "V4 local functional checks and proposed diagnostic protocol only",
+  "date": "2026-12-23",
+  "base": "1dd3aeed58385017f45b8fcf375403a8c7e41a70",
+  "working_tree": "uncommitted, selected file hashes below",
+  "source_files_sha256": {
+    "Cargo.lock": "6bec4cf48b84e0c91d99b7d37ba897f5b25ed19098add7dd1567e4dbdd145ff6",
+    "crates/hydracache-server/Cargo.toml": "2d02b50abc6b5d49095063cff7f3a56cdaffbcc5f13152e621d28ee6f2ff2cc2",
+    "crates/hydracache-server/src/lib.rs": "a6deb30b1d64315ffb67ced9bd3d66334f4b02fe46610f0ee6a59bdec7e44285",
+    "crates/hydracache-server/src/bootstrap.rs": "ea4d8fffcd917b0ab0f1bd0de0abc2d834e6de1cf5c45d56b8f0bd53dc1dc32f",
+    "crates/hydracache-server/src/hc2.rs": "cbd18b7fb55dac2a4509c13c879a830a1c33d712301077d5dfa060825b12033e",
+    "crates/hydracache-server/src/hc2_p3.rs": "9210f2f394ca726546b502a809540311a4c740554ace52af94574ef2fd9f50ce",
+    "crates/hydracache-server/src/hc2_p3_tests.rs": "ece3a491454c5dd33e9598d3fd27153623df6d6b4b0d9b15de950d9edf0bec73",
+    "crates/hydracache-server/src/imap_hc2_route.rs": "4256682561d9aed4c6e2f8b648bce9f0c7e06da37db49b827c100562f60d81de",
+    "crates/hydracache-server/src/imap_owner_read.rs": "4316548d4a57b40c0727b4920a96f7e1d52dc62adb6de7aaeddffb7fc4bea4e6",
+    "crates/hydracache-server/src/od7_p3_startup.rs": "2f4ccaa65dda0195469aef9cfa1ef4144f8f061f2a275e0ace6b8d4bfca775dd",
+    "crates/hydracache-server/tests/support/imap_od7_ax42_timer.rs": "35fa12e3905951be583c557ba7495a34699bd06dae1e57141cf0b9038fbeb6db",
+    "crates/hydracache-server/tests/support/imap_od7_i5.rs": "96b38247e12366ccc50650e2c746d03992fe8f17af7494dc41d829a2b1ac3496",
+    "crates/hydracache-server/tests/support/imap_od7_local189.rs": "7c3ec8764fb26b8c70e03d289e8b75397556c20a7a74bc96f5043da67ce554b8",
+    "crates/hydracache-server/tests/support/od7_v3_entry.rs": "e621fea644f6dd07914f4e3b6cb43c7be155d1f63c40dea54882ac2f5c043ae8",
+    "scripts/imap/od7-h4-prime/rv7_firstread.py": "314c8eb2c0b4030d0ee86cabd9e4562c77b4b800b6e8b95794819b558c5f9e80",
+    "scripts/imap/od7-h4-prime/rv7_observer.py": "1d367148a81c8ac4e9e3a21ebe2a61d1d3b78ad9256c995b95bd1f294daa6602",
+    "scripts/imap/od7-h4-prime/rv7_v3.py": "b5ed9c89eec434d713afa1c38a59812a4c6114483ca2fd572d6c3cab674de170",
+    "scripts/imap/od7-h4-prime/rv7_p3.py": "3505f767d895fd7811e484816a9851e94089eb59205b609bbcdd4769dd987da9",
+    "scripts/imap/od7-h4-prime/test_rv7_p3.py": "f87b3a4dac1a5bcfa48e23170a3b0af16e8e7dda6a8b2dd7fc803910f029b761",
+    "scripts/imap/od7-h4-prime/test_rv7_p3_observer.py": "952e79a531f2c7b044191632e7f91eb0874667c88c8091f86fb1edb135ee0f32"
+  },
+  "local_artifacts": "target/od7-pipeline-075/p3-local-01",
+  "build": {
+    "rust": "1.94.0",
+    "target": "Linux x86_64 WSL",
+    "profile": "release",
+    "features": [
+      "od7-p3"
+    ],
+    "implies": [
+      "od7-r9",
+      "od7-read-trace"
+    ],
+    "commands": [
+      "cargo +1.94.0 build --release --locked --offline -p hydracache-server --features od7-p3 --bin hydracache-server",
+      "cargo +1.94.0 test --locked --offline --release -p hydracache-server --features od7-p3 --lib -- hc2:: od7_p3_startup:: contention:: --test-threads=1",
+      "cargo +1.94.0 test --locked --offline --release -p hydracache-server --lib -- hc2:: od7_p3_startup:: contention:: --test-threads=1",
+      "cargo +1.94.0 test --locked --offline --release -p hydracache-server --features od7-p3 --test hc2_daemon_process -- v3_comparison_ v3_fixed_ v3_file_stop_ i5_native_ --test-threads=1"
+    ],
+    "member_binary_sha256": "2115705cdfd54b738344d4f2a375f8cb3594cccf27a430859dc919be92bf1ccc",
+    "measurement_binary_sha256": "91d1abcf9eecbc0278a8ae73d31d13436aa72fd552627ef5b914cf7fa4d299b1"
+  },
+  "controls": {
+    "hc2-06": {
+      "passed": 45,
+      "failed": 0,
+      "sha256": "1d2b5e91bb509222cc8250e7665fe3c690fe6e4915fc001677f548c12acef665",
+      "stage": "local acceptance"
+    },
+    "default-hc2-01": {
+      "passed": 45,
+      "failed": 0,
+      "sha256": "f3e3441cec8b3d1d5a7844a9d767bac07074eecda78729c779ba58ccd7d7621c",
+      "stage": "local acceptance"
+    },
+    "fixture-02": {
+      "passed": 10,
+      "failed": 0,
+      "sha256": "4520d3a59e149888234ffd75a6b2f03e94da0a04fff9274254cb9d5fdda85315",
+      "stage": "local acceptance"
+    },
+    "py-01": {
+      "passed": 100,
+      "failed": 0,
+      "sha256": "7115390ff2c3a2bee72b0d69a5c1801df89bc36226d1077546c133d5511c3057",
+      "stage": "intermediate discovery"
+    },
+    "py-p3-02": {
+      "passed": 17,
+      "failed": 0,
+      "sha256": "6857629407066523d0ac5d82ec26715342dd681f07c74c9a4173287bba14aea1",
+      "stage": "local acceptance"
+    }
+  },
+  "early_attempts": {
+    "hc2-01": "missing Future import",
+    "hc2-02": "Option pattern mismatch and compiler diagnostic crash",
+    "hc2-03": "28 passed before final hardening",
+    "hc2-04": "44/45, nonprivate test root refused",
+    "hc2-05": "44/45 same refusal before explicit test mode 0700",
+    "fixture-01": "5 passed",
+    "py-p3-01": "16 passed before final controls"
+  },
+  "preparation": {
+    "positions": [
+      1,
+      3
+    ],
+    "identities_distinct": true,
+    "member_commands_each": 3,
+    "spawned_members": 0,
+    "sha256": "6ce2d4ecdf4a706580f2e41a964d568e5ecfad75d27a02a7fe38dd5847654129"
+  },
+  "archive_only": {
+    "public_manifest_sha256": "df5876c1ebad6855ed94b06999fbe99c117f750c92928daa1db0bf7e89319ff8",
+    "summary_sha256": "6714c8d275e1fd0036a0807317be0307bcf323abd709b07dfc13cd11c496d85a",
+    "plan_sha256": {
+      "inflight_1": "a5f46af7f5c2d1e0e4ed71441d870dc836d624e1b0a482fce0f220b7b9758de6",
+      "util_50": "9568831147c927fc58e555f94bb32b3137842059d9428ed76ccfc3ffc5bcdf8a",
+      "util_80": "7a1ca05597f217eaae6d9f42e861c88dc831ac15a5e1715074863623a6b91bc3"
+    },
+    "checked_ids": 30000,
+    "paced_offsets": 20000,
+    "closed_transitions": 9999,
+    "rows": {
+      "inflight_1": {
+        "planned": 10000,
+        "released": 10000,
+        "admitted": 10000,
+        "terminal": 10000,
+        "successful": 10000,
+        "release_window_ns": 7007852717,
+        "drained_elapsed_ns": 7008602623,
+        "completed_in_release_window": 9999,
+        "completed_in_drain": 1,
+        "terminal_ops_per_sec": {
+          "numerator": 10000000000000,
+          "denominator": 7008602623,
+          "approx": 1426.817946159936
+        },
+        "in_window_completion_ops_per_sec": {
+          "numerator": 9999000000000,
+          "denominator": 7007852717,
+          "approx": 1426.8279320060374
+        },
+        "rank": 9900,
+        "p99_ns": 926293,
+        "release_lag_p99_ns": 21939,
+        "release_lag_max_ns": 69579,
+        "release_to_sdk_p99_ns": 20029,
+        "peak_active": 1,
+        "active_at_release_window_end": 1,
+        "linux_absolute_wake_observed": false,
+        "clock_start_ns": 6762859395528071,
+        "offered_ops_per_sec": null,
+        "pre_sdk_p99_ns": 38879
+      },
+      "util_50": {
+        "planned": 10000,
+        "released": 10000,
+        "admitted": 10000,
+        "terminal": 10000,
+        "successful": 10000,
+        "release_window_ns": 5031263220,
+        "drained_elapsed_ns": 5032418820,
+        "completed_in_release_window": 9998,
+        "completed_in_drain": 2,
+        "terminal_ops_per_sec": {
+          "numerator": 500000000000,
+          "denominator": 251620941,
+          "approx": 1987.1160087585874
+        },
+        "in_window_completion_ops_per_sec": {
+          "numerator": 499900000000,
+          "denominator": 251563161,
+          "approx": 1987.1749027672618
+        },
+        "rank": 9900,
+        "p99_ns": 1654498,
+        "release_lag_p99_ns": 67996,
+        "release_lag_max_ns": 543027,
+        "release_to_sdk_p99_ns": 25790,
+        "peak_active": 6,
+        "active_at_release_window_end": 2,
+        "linux_absolute_wake_observed": true,
+        "clock_start_ns": 6762867561470907,
+        "offered_ops_per_sec": {
+          "numerator": 5000000000000,
+          "denominator": 2515849547,
+          "approx": 1987.4002425789733
+        },
+        "pre_sdk_p99_ns": 88196
+      },
+      "util_80": {
+        "planned": 10000,
+        "released": 10000,
+        "admitted": 10000,
+        "terminal": 10000,
+        "successful": 10000,
+        "release_window_ns": 3144566155,
+        "drained_elapsed_ns": 3145716635,
+        "completed_in_release_window": 9997,
+        "completed_in_drain": 3,
+        "terminal_ops_per_sec": {
+          "numerator": 2000000000000,
+          "denominator": 629143327,
+          "approx": 3178.9258729593107
+        },
+        "in_window_completion_ops_per_sec": {
+          "numerator": 1999400000000,
+          "denominator": 628913231,
+          "approx": 3179.134897227182
+        },
+        "rank": 9900,
+        "p99_ns": 3751586,
+        "release_lag_p99_ns": 82261,
+        "release_lag_max_ns": 841104,
+        "release_to_sdk_p99_ns": 60749,
+        "peak_active": 12,
+        "active_at_release_window_end": 3,
+        "linux_absolute_wake_observed": true,
+        "clock_start_ns": 6762873769928473,
+        "offered_ops_per_sec": {
+          "numerator": 8000000000000,
+          "denominator": 2515849547,
+          "approx": 3179.840388126357
+        },
+        "pre_sdk_p99_ns": 131933
+      }
+    }
+  },
+  "protocol": {
+    "order": [
+      "sequential",
+      "sequential",
+      "p3",
+      "p3",
+      "sequential",
+      "sequential",
+      "p3",
+      "p3",
+      "sequential",
+      "sequential",
+      "p3",
+      "p3",
+      "sequential",
+      "sequential",
+      "p3",
+      "p3",
+      "sequential",
+      "p3",
+      "p3",
+      "sequential"
+    ],
+    "AA_pairs_per_mode": 4,
+    "AA_rule": "20 * abs(second_ns - first_ns) <= first_ns for each cell and pair",
+    "crossed_positions": [
+      [
+        17,
+        18
+      ],
+      [
+        19,
+        20
+      ]
+    ],
+    "direction": "p3 / sequential per traversal per cell",
+    "c1_diagnostic_guard": "<= 1.05 in both traversals",
+    "sample_rank": 9900,
+    "phases": [
+      "inflight_1",
+      "util_50",
+      "util_80"
+    ],
+    "samples_per_cell": 10000,
+    "owner_payload_bytes": 128,
+    "seed": 75007,
+    "rate_fractions_ops_per_second": {
+      "util_50": [
+        5000000000000,
+        2515849547
+      ],
+      "util_80": [
+        8000000000000,
+        2515849547
+      ]
+    },
+    "nominal_rtt_us": 200,
+    "saturation_search": false,
+    "slots": 3,
+    "connections_per_slot": 1,
+    "window": 2,
+    "profiles": [
+      "S2",
+      "R11",
+      "E",
+      "R8"
+    ],
+    "idle_R9_per_position": 1,
+    "minimum_free_bytes": 67108864,
+    "max_read_wait_ms": 500,
+    "readiness_ms": 750
+  },
+  "live_positions": 0,
+  "live_authorized": false,
+  "stop_authorized": false,
+  "release_eligible": false,
+  "AA_observed": null,
+  "p3_effect": null,
+  "budget": null,
+  "verdict": null,
+  "open": [
+    "Bind the fixed schedule and comparison.json to a dedicated supervised V2 controller and rehearse all failure exits",
+    "Verify target build identity, memory, final transport consumption and resources before separate admission",
+    "Formal I5 remains separate"
+  ]
+}

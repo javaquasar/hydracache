@@ -9,7 +9,7 @@ import sys
 import tempfile
 from threading import Event
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import rv7_supervisor as supervision
 
@@ -20,6 +20,83 @@ MANIFEST = (("fixture.json", 10, supervision.sha256(b"1234567890").hexdigest()),
 MANIFEST_SHA256 = supervision.manifest_digest(MANIFEST)
 MEMBER = [sys.executable, "-c", "import time; time.sleep(120)"]
 MEASUREMENT = [sys.executable, "-c", "pass"]
+
+
+class SupervisorRevocationTests(unittest.TestCase):
+    def test_stop_during_presignal_io_withholds_current_and_remaining_signals(self):
+        for operation in ("trees", "journal"):
+            for slot in range(3):
+                with self.subTest(operation=operation, slot=slot), tempfile.TemporaryDirectory() as scratch:
+                    self.check_late_stop(Path(scratch), operation, slot)
+
+    def check_late_stop(self, root, operation, slot):
+        source, exported = root / "source", root / "export"
+        for tree in (source, exported):
+            tree.mkdir()
+            (tree / "fixture.json").write_bytes(b"1234567890")
+        journal = root / "supervisor.jsonl"
+        stop = root / "stop"
+        owner = supervision.Supervisor(run_id=RUN, registration_sha256=REGISTRATION,
+                                       disposable_synthetic=True, journal=journal)
+        owner._state = "measurement_complete"
+        sigkill = getattr(signal, "SIGKILL", 9)
+        for index in range(3):
+            process = Mock(pid=100 + index)
+            process.poll.return_value = None
+            process.wait.return_value = -sigkill
+            pidfd = Mock(closed=False)
+            pidfd.fileno.return_value = 200 + index
+            owner._members.append(supervision._Member(process, pidfd))
+
+        checks = 0
+
+        def require_enabled():
+            if stop.exists():
+                raise ValueError("stop requested")
+
+        def guard():
+            nonlocal checks
+            require_enabled()
+            checks += 1
+
+        def revoke_during(current):
+            if current == operation and checks == slot + 1:
+                stop.touch()
+
+        file_state = supervision._file_state
+
+        def walk(*trees):
+            sealed = file_state(*trees)
+            revoke_during("trees")
+            return sealed
+
+        require_journal = owner._require_journal
+
+        def read_journal():
+            require_journal()
+            revoke_during("journal")
+
+        with journal.open("x+b", buffering=0) as owner._journal, \
+                patch.object(owner, "_verified_export", return_value={"manifest": MANIFEST}), \
+                patch.object(supervision, "_file_state", side_effect=walk), \
+                patch.object(owner, "_require_journal", side_effect=read_journal), \
+                patch.object(signal, "SIGKILL", sigkill, create=True), \
+                patch.object(signal, "pidfd_send_signal", create=True) as sender:
+            report = owner.finish(source, exported, object(), guard=guard, between_signals=guard,
+                                  check_revocation=require_enabled)
+
+        self.assertTrue(stop.is_file())
+        expected_signals = [call(200 + index, sigkill) for index in range(slot)]
+        self.assertEqual((sender.call_args_list, report["outcome"]), (expected_signals, supervision.Q4))
+        self.assertIn("stop requested", report["reason"])
+        self.assertEqual([row["slot"] for row in report["termination"]], list(range(slot)))
+        events = [json.loads(row) for row in journal.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([e["slot"] for e in events if e["event"] == "member_termination"],
+                         list(range(slot)))
+        self.assertEqual(events[-1]["event"], "q4")
+        for member in owner._members[slot:]:
+            member.process.wait.assert_not_called()
+            member.pidfd.close.assert_not_called()
 
 
 @unittest.skipUnless(hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"),

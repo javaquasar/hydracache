@@ -63,6 +63,10 @@ def simulate_worker():
     root = Path(os.environ["OD7_RV7_V3_ROOT"])
     pids = tuple(map(int, os.environ["OD7_RV7_V3_MEMBER_PIDS"].split(",")))
     project(root, pids=pids)
+    # Historical inputs predate the terminal R8 sample. Only the simulator supplies it.
+    for label in first.LOADS[1:]:
+        edit(root / f"i5-native/128-{label}/phase.json",
+             lambda row: row["measurement"]["timer"]["thread"].update(affinity_after=[7]))
     registration = read(root / "grid.json")["registration_sha256"]
     for seq in range(3):
         edit(root / f"commands/{seq}.json", lambda data: data.update(registration_sha256=registration))
@@ -160,6 +164,18 @@ class StreamTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "reserve"):
                 watch.reserve()
 
+    def test_reserve_loss_survives_monitor_close_before_log_verification(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            watch = v3.Watch(base, base / "out", {}, 2**63)
+            # The last guard may enter verify_log after a successful check and
+            # after the monitor has already closed the file on the next sample.
+            with patch.object(watch, "reserve", side_effect=ValueError("reserve below 64 MiB")):
+                watch._monitor()
+            self.assertTrue(watch._log.closed)
+            with self.assertRaisesRegex(ValueError, "reserve below 64 MiB"):
+                watch.verify_log()
+
     def test_prelaunch_space_includes_both_copies(self):
         with patch.object(os, "statvfs", create=True) as statfs:
             statfs.return_value.f_frsize = 1
@@ -167,6 +183,15 @@ class StreamTests(unittest.TestCase):
                 statfs.return_value.f_bavail = available
                 with self.assertRaisesRegex(ValueError, "allowance"):
                     v3.capacity(Path("."), Path("out"))
+
+    def test_missing_or_changed_final_timer_mask(self):
+        phase = first.StreamPhase(first.LOADS[1], 1)
+        clock = dict(start_mono_ns=1, bridge_before_ns=0, bridge_after_ns=1)
+        for thread in (dict(affinity=[4]), dict(affinity=[4], affinity_after=[3])):
+            fixture = dict(measurement=dict(clock=clock, timer=dict(thread=thread)))
+            with patch.object(first, "read", return_value=fixture), self.assertRaisesRegex(
+                    ValueError, "affinity_after"):
+                phase.reconcile(Path("."), 4)
 
     def test_external_stop_revokes_both_workers(self):
         with tempfile.TemporaryDirectory() as d:
@@ -258,10 +283,15 @@ class PipelineTests(unittest.TestCase):
                     raise OSError("copy interrupted")
                 original(src, target, names, guard)
 
+            def verify_network(setup, samples, windows, ports):
+                if fault == "flat":
+                    raise ValueError("no delayed packet and byte growth")
+                return {"windows": len(windows)}
+
             try:
                 with patch.object(v3, "worker", worker), patch.object(v3, "TIMER", 7), \
                         patch.object(v3, "grid_threads", return_value=[]), \
-                        patch.object(v3, "owned_endpoints"), patch.object(v3.netns, "verify", return_value={}), \
+                        patch.object(v3, "owned_endpoints"), patch.object(v3.netns, "verify", verify_network), \
                         patch.object(counters.Observer, "_sample", sample), patch.object(first, "copy_public", copy), \
                         patch.object(signal, "pidfd_send_signal", wraps=signal.pidfd_send_signal) as sender:
                     result = v3.execute(root, plan, launch, dest, MockWatch(), owner)
@@ -285,20 +315,23 @@ class PipelineTests(unittest.TestCase):
                         self.assertEqual(sender.call_count, 0)
                         self.assertTrue(all(m.process.poll() is None for m in owner._members))
                         self.assertTrue((root / "stop").exists())
-                        if fault == "idle":
+                        self.assertTrue((base / "placement-before.json").is_file())
+                        if fault in ("idle", "flat"):
                             self.assertNotIn(b"preload_start", (base / "events.jsonl").read_bytes())
                         if fault == "late":
                             def direct(name):
                                 return read(base / name)["samples"][0]["slots"][0]["imap"]["direct_total"]
                             self.assertEqual(direct("final-counters.json"), direct("disconnected.json") + 1)
                         self.assertIn({"crash": "truncated", "copy": "copy interrupted",
-                                       "idle": "clock", "late": "slot 0 IMap"}[fault], result["reason"])
+                                       "flat": "no delayed packet", "idle": "clock",
+                                       "late": "slot 0 IMap"}[fault], result["reason"])
                     else:
                         self.assertEqual(result["outcome"], "forced end of a disposable group", diagnostic)
                         self.assertEqual(sender.call_count, 3)
                         self.assertEqual(len(first.inventory(dest)), 76)
                         self.assertFalse((dest / "private").exists())
                         self.assertEqual(len(read(base / "barriers.json")), 19)
+                        self.assertEqual(read(base / "idle-network.json")["windows"], 1)
                         self.assertEqual(read(base / "disconnected.json")["event"], "disconnected")
             finally:
                 for m in owner._members:
@@ -321,6 +354,9 @@ class PipelineTests(unittest.TestCase):
 
     def test_bad_idle_before_preload(self):
         self.run_scenario("idle")
+
+    def test_idle_without_network_growth_refuses_preload(self):
+        self.run_scenario("flat")
 
     def test_foreign_issue_after_disconnect(self):
         self.run_scenario("late")

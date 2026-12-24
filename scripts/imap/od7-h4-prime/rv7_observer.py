@@ -11,6 +11,13 @@ from read_grid import need, read, uint, unique
 
 
 IMAP_FIELDS = ("direct_total", "proxy_total", "stale_owner_total", "backpressure_total")
+P3_PREFIX = "hydracache_hc2_od7_p3_"
+P3_FIELDS = ("enabled", "admitted_pairs_total", "started_followers_before_head_ready_total",
+             "completed_pairs_total", "incompatible_followers_total", "serial_limit_total", "serial_busy_total")
+P3_REASON_FIELD = "incompatible_followers_by_reason_total"
+P3_REASONS = ("correlation", "window_full", "head_reply", "operation", "ineligible_get",
+              "same_partition", "different_authority")
+P3_METRIC = re.compile(r'^([a-z0-9_]+)(?:\{reason="([a-z_]+)"\})?[ \t]+([0-9]{1,20})[ \t]*$')
 CLIENT_FIELDS = ("accepted_total", "active_connections", "closed_total", "rejected_total", "pending_invocations")
 SDK_FIELDS = ("submitted", "completed", "failed", "cancelled", "late", "pending")
 CLIENT_PATH = "/management/v1/clients"
@@ -60,6 +67,50 @@ def _imap_counters(body):
     return counters
 
 
+def _p3_counters(body):
+    counters = {}
+    reasons = {}
+    for line in body.splitlines():
+        if not line.lstrip().startswith(P3_PREFIX):
+            continue
+        metric = P3_METRIC.fullmatch(line.removeprefix(P3_PREFIX))
+        need(metric is not None, "invalid P3 metric")
+        field, reason, value = metric.groups()
+        if field == P3_REASON_FIELD:
+            need(reason in P3_REASONS and reason not in reasons, "invalid or duplicate P3 reason")
+            reasons[reason] = uint(int(value), f"invalid P3 reason {reason}")
+        else:
+            need(reason is None and field in P3_FIELDS and field not in counters,
+                 "unknown, labelled or duplicate P3 counter")
+            counters[field] = uint(int(value), f"invalid P3 {field}")
+    need(counters.keys() == set(P3_FIELDS), "missing P3 metrics")
+    need(reasons.keys() == set(P3_REASONS), "missing P3 reasons")
+    counters[P3_REASON_FIELD] = reasons
+    return counters
+
+
+def _check_p3(current, previous, mode, eligible_gets, slot, *, sliding=False):
+    prefix = f"slot {slot} P3"
+    need(current["enabled"] == int(mode == "p3"), f"{prefix}: wrong enabled gauge")
+    deltas = {key: current[key] - previous.get(key, 0) for key in P3_FIELDS if key != "enabled"}
+    for field, delta in deltas.items():
+        need(delta >= 0, f"{prefix}: counter decreased ({field})")
+    reasons = current[P3_REASON_FIELD]
+    prior_reasons = previous.get(P3_REASON_FIELD, {})
+    for reason in P3_REASONS:
+        need(reasons[reason] >= prior_reasons.get(reason, 0), f"{prefix}: counter decreased ({reason})")
+    need(sum(reasons.values()) == current["incompatible_followers_total"], f"{prefix}: reason totals disagree")
+    admitted = deltas["admitted_pairs_total"]
+    need(deltas["started_followers_before_head_ready_total"] <= admitted == deltas["completed_pairs_total"],
+         f"{prefix}: unbalanced pair counters")
+    maximum = max(0, eligible_gets - 1) if sliding else eligible_gets // 2
+    need(admitted <= maximum, f"{prefix}: pairs exceed the eligible GET count")
+    if not eligible_gets:
+        need(not any(deltas.values()), f"{prefix}: P3 activity outside a paced P3 cell")
+    need(current["serial_limit_total"] == current["serial_busy_total"] == 0,
+         f"{prefix}: unexpected serial fallback")
+
+
 def _counters(data, fields, source):
     need(isinstance(data, dict), f"invalid {source} counters")
     return {field: uint(data.get(field), f"invalid {source} {field}") for field in fields}
@@ -87,7 +138,12 @@ def _lifecycle(body):
 
 
 class Observer:
-    def __init__(self, root, grid):
+    def __init__(self, root, grid, *, mode=None, comparison=None):
+        self._comparison = comparison
+        need(mode in (None, "sequential", "p3"), "invalid V3 comparison mode")
+        self._mode = mode
+        self._schedules = SCHEDULES if mode is None else (LOADS,)
+        self._p3 = [{}, {}, {}]
         self._root = Path(root)
         members = grid["members"]
         need(len(members) == 3, "missing admin members")
@@ -123,7 +179,9 @@ class Observer:
         same_fields(plan, {"route": "owner", "family": "read", "phase": phase, "payload_bytes": 128}, "I5 plan")
         same_fields(plan["placement"], {"primary": self._primary}, "I5 plan placement")
         rows = plan["slots"]
-        need(isinstance(rows, list) and len(rows) == MIN_SAMPLES, "incorrect I5 GET count")
+        from rv7_p3 import count_for
+        count = count_for(phase, self._comparison) if self._comparison else MIN_SAMPLES
+        need(isinstance(rows, list) and len(rows) == count, "incorrect I5 GET count")
         gets = [0, 0, 0]
         partitions = set()
         for ident, row in enumerate(rows):
@@ -146,14 +204,17 @@ class Observer:
             row = {"slot": slot}
             sample["slots"].append(row)
             try:
-                row["imap"] = _imap_counters(_http_get(port, "/metrics", {}))
+                metrics = _http_get(port, "/metrics", {})
+                row["imap"] = _imap_counters(metrics)
+                if self._mode is not None:
+                    row["p3"] = _p3_counters(metrics)
                 row["clients"] = _lifecycle(_http_get(port, CLIENT_PATH, READ_HEADERS))
             except ValueError as error:
                 raise ValueError(f"slot {slot}: {error}") from None
         sample["finished_mono_ns"] = time.monotonic_ns()
         return sample["slots"]
 
-    def _observe(self, record, closing):
+    def _observe(self, record, closing, eligible_gets=ZERO):
         deadline = time.monotonic() + CLOSE_TIMEOUT
         prior_closed = set()
         while True:
@@ -161,6 +222,10 @@ class Observer:
             for slot, row in enumerate(self._sample(record)):
                 same_fields(row["imap"], dict(zip(IMAP_FIELDS, (self._expected[slot], 0, 0, 0))),
                             f"slot {slot} IMap")
+                if self._mode is not None:
+                    _check_p3(row["p3"], self._p3[slot], self._mode, eligible_gets[slot], slot,
+                              sliding=bool(self._comparison and self._comparison["schema_version"] == 2))
+                    self._p3[slot] = row["p3"]
                 clients = row["clients"]
                 if closing and clients["hc2"] == CLOSED:
                     closed.add(slot)
@@ -197,7 +262,7 @@ class Observer:
         elif kind == "preload_end" and self._state == "preload_end":
             phase = event["phase"]
             phases = self._phases + (phase,)
-            need(any(schedule[:len(phases)] == phases for schedule in SCHEDULES), "invalid I5 phase order")
+            need(any(schedule[:len(phases)] == phases for schedule in self._schedules), "invalid I5 phase order")
             same_fields(event, {"confirmed": PARTITIONS}, "preload boundary")
             record["phase"] = phase
             delta, self._pending_gets = self._plan(phase)
@@ -208,7 +273,7 @@ class Observer:
             record["phase"] = self._phases[-1]
             delta = self._pending_gets
             self._pending_gets = None
-            self._state = "complete" if self._phases in SCHEDULES else "preload_end"
+            self._state = "complete" if self._phases in self._schedules else "preload_end"
         elif kind == "complete" and self._state == "complete":
             self._state = "disconnected"
         elif kind == "disconnected" and self._state == "disconnected":
@@ -222,7 +287,8 @@ class Observer:
             sdk = event.get("sdk")
             need(isinstance(sdk, list) and len(sdk) == 3, "missing slot SDK counters")
             record["sdk"] = [_counters(row, SDK_FIELDS, "SDK") for row in sdk]
-        self._observe(record, kind == "disconnected")
+        p3_drained = self._mode == "p3" and kind == "drained" and record["phase"] in LOADS[1:]
+        self._observe(record, kind == "disconnected", delta if p3_drained else ZERO)
         for slot, row in enumerate(record.get("sdk", ())):
             total = self._expected[slot]
             same_fields(row, dict(zip(SDK_FIELDS, (total, total, 0, 0, 0, 0))), f"slot {slot} SDK")

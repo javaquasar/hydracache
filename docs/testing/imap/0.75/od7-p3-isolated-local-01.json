@@ -1,0 +1,499 @@
+{
+  "scope": "V4.3 inert P3 adapter, isolated Linux namespace, archived data only",
+  "date": "2026-12-24",
+  "base": "1dd3aeed58385017f45b8fcf375403a8c7e41a70",
+  "working_tree": "uncommitted, diagnostic Python, Rust test module and documentation",
+  "live_positions": 0,
+  "release_eligible": false,
+  "local_artifacts": "target/od7-pipeline-075/p3-isolated-local-01",
+  "source_files_sha256": {
+    "scripts/imap/od7-h4-prime/rv7_firstread.py": "9fcf4aeba532c019ee3e441fc31d01d7bff86820394cf3d9fd90f820afa69d19",
+    "scripts/imap/od7-h4-prime/rv7_observer.py": "1d367148a81c8ac4e9e3a21ebe2a61d1d3b78ad9256c995b95bd1f294daa6602",
+    "scripts/imap/od7-h4-prime/rv7_p3.py": "8eb9b6b3608975b42133f1a2a0f150cbf29835a001e6801afe9f913df54001b6",
+    "scripts/imap/od7-h4-prime/rv7_p3_adapter.py": "989ded21a154c73d878404c3931394e0578d99fd5559efe4be14e64f251e9d34",
+    "scripts/imap/od7-h4-prime/rv7_p3_peers.py": "0bb37e8b39b4b21c4e4a33c5602eaf17ad2e369e9116cf41f76e9f187a880fda",
+    "scripts/imap/od7-h4-prime/rv7_p3_probe.py": "c79fc97be9b889a89b14364a639cd18c6644a4d2d25113f3504be6f4e3b60084",
+    "scripts/imap/od7-h4-prime/rv7_p3_receipt.py": "9c259481884e4b78e9ad0a1fe6f17428f526f8a09242ce5b064f01e1454021fe",
+    "scripts/imap/od7-h4-prime/rv7_p3_series.py": "1b042a9e3da0e260cc94488502a582ae534a03c2a7b89ef4e0dd227a18beb668",
+    "scripts/imap/od7-h4-prime/rv7_p3_space.py": "ce30ccf7be8a93b83ba3cc0e73b2ff0c287af8b9b2d516c1d1bcc9835f1dac39",
+    "scripts/imap/od7-h4-prime/rv7_preflight.py": "6dab885f61903005cb1ec8c61ed1b91cc19aa03bff4cedd251262517e100b406",
+    "scripts/imap/od7-h4-prime/rv7_scout_audit.py": "dba71ff1d70099194fa597aa05c139d431facb520a56a1e9d36d42ccad11c790",
+    "scripts/imap/od7-h4-prime/rv7_supervisor.py": "6a558a89960cd491fc5dba0a5415beb2b4f32615bad003c44f7ae516e0e6a68d",
+    "scripts/imap/od7-h4-prime/rv7_v2_export.py": "aa43bb5b16b1c43d2d5f22a091aac236f47093efa6bcbf8e4e5b7a1d96096296",
+    "scripts/imap/od7-h4-prime/rv7_v3.py": "76d0fbd4186beae013bd8c36dd8398b7fc5b571c1410f7647e8d200df90ab4a2",
+    "scripts/imap/od7-h4-prime/test_rv7_firstread.py": "2b7c7fa27df62d9f3d8fdb9a4abd055c7a754ba531e084469d3830fa4e092d48",
+    "scripts/imap/od7-h4-prime/test_rv7_observer.py": "bdddc005a0259faa8926a6ce4b5f5698d934d1b948317918859d03cdc97723df",
+    "scripts/imap/od7-h4-prime/test_rv7_p3.py": "f87b3a4dac1a5bcfa48e23170a3b0af16e8e7dda6a8b2dd7fc803910f029b761",
+    "scripts/imap/od7-h4-prime/test_rv7_p3_adapter.py": "560e1406fe5242fbca8b3bdf9235f4a5bbcf6703b853f841ac42c5c5c22fb12e",
+    "scripts/imap/od7-h4-prime/test_rv7_p3_observer.py": "952e79a531f2c7b044191632e7f91eb0874667c88c8091f86fb1edb135ee0f32",
+    "scripts/imap/od7-h4-prime/test_rv7_p3_owner.py": "71de9ce754efd5a80a18e76756d85bd023bfce705f11af08ac59d9041351fccb",
+    "scripts/imap/od7-h4-prime/test_rv7_p3_pipeline.py": "eee90c8ed4667ac2a547265fcf54aea38fab8b1d56bedd45971ad10a6127476c",
+    "scripts/imap/od7-h4-prime/test_rv7_p3_probe.py": "00b0e1d3fc10f01f1a9eb365ee395e2fecb3c85a07729e1539be9491f7054df7",
+    "scripts/imap/od7-h4-prime/test_rv7_p3_receipt.py": "3b9520bd960ffc55a058eaa0fdd2225f8d671c676f0abb69504ca5a38ff45a42",
+    "scripts/imap/od7-h4-prime/test_rv7_p3_series.py": "8332cd1cc8e1f2bd582e40b7151c77e9d6a352cdeebf6a4f60aa486cd15e0e9c",
+    "scripts/imap/od7-h4-prime/test_rv7_p3_space.py": "fa70f83977744d8695c09556c80b0bb458bc2e64391acf01f5ea4a149c39611f",
+    "scripts/imap/od7-h4-prime/test_rv7_supervisor.py": "f61d6b1ff1f83f1e762e45eae151fcb70943024bb36ee75e601b3a78571fb0c4",
+    "scripts/imap/od7-h4-prime/test_rv7_v2_export.py": "839685dbec4dc3b0f38c020559bdca7965aca12930818f56c9c6686d63c36344",
+    "scripts/imap/od7-h4-prime/test_rv7_v2_integration.py": "90c0a3271d58eaed94f764d136ecee11355ce7327ed2a2a2a06adc403ec7c517",
+    "crates/hydracache-server/tests/support/imap_od7_rv7_receipts.rs": "d2a4371b79feaadf65e25b19ccb827bedb7936b1f461c8ad28c0436ead92f9bb"
+  },
+  "v42_parent_sha256": "3d5603d9de606cb5bc19992225043e9a35815c6b9c44eeb36f8ab44cf869c409",
+  "input_manifest_sha256": "df5876c1ebad6855ed94b06999fbe99c117f750c92928daa1db0bf7e89319ff8",
+  "planner_binaries": {
+    "member_binary_sha256": "2115705cdfd54b738344d4f2a375f8cb3594cccf27a430859dc919be92bf1ccc",
+    "measurement_binary_sha256": "91d1abcf9eecbc0278a8ae73d31d13436aa72fd552627ef5b914cf7fa4d299b1"
+  },
+  "python": {
+    "isolated": {
+      "passed": 8,
+      "skipped": 0,
+      "seconds": 96.636,
+      "log_sha256": "475b9f778cc737c28364abce64e0f18472ee26a349c55e8df5e3fbdff48a0c68"
+    },
+    "regression": {
+      "passed": 156,
+      "skipped": 0,
+      "seconds": 215.61,
+      "log_sha256": "0824addce560c1bda48e78daa8784b17c56d427ebe047e6e5d1ed7521c3838e4"
+    }
+  },
+  "rust": {
+    "filter": "rv7_receipts::tests::",
+    "runs": {
+      "ack-01": {
+        "passed": 3,
+        "filtered": 167,
+        "elapsed_from_gate_ns": {
+          "Late": 2000514449,
+          "Missing": 2000377263,
+          "OnTime": 250704973
+        },
+        "log_sha256": "fbe6e2beb5bacb253ffde8edcf39706f84e237d95cbb561d6a00153cecdbc160"
+      },
+      "ack-02": {
+        "passed": 3,
+        "filtered": 167,
+        "elapsed_from_gate_ns": {
+          "Late": 2000566896,
+          "Missing": 2000318350,
+          "OnTime": 250347190
+        },
+        "log_sha256": "17eefb0cdb190020e6bcaeac12a2a6fb8abce9bd78941b26cafc3f8548072e2d"
+      },
+      "ack-03": {
+        "passed": 8,
+        "filtered": 162,
+        "elapsed_from_gate_ns": {
+          "Late": 2003634196,
+          "Missing": 2000265329,
+          "OnTime": 250804505
+        },
+        "log_sha256": "0c0f4bb50c40b2527ebaf401126e2fc5e32af44ba726652fa8f46956a76867c4"
+      }
+    },
+    "unit": "ns from release of test gate to return, lower time bound on wait origin",
+    "timeout_ns": 2000000000
+  },
+  "smoke": {
+    "first": "Missing i5_common in clean child environment. V2 refused.",
+    "second": "Reordered imports. One simulated position accepted."
+  },
+  "evidence": {
+    "test_cpu_drift/p01/position.zip": {
+      "children": [
+        null,
+        null,
+        null
+      ],
+      "elapsed_ns": 6947810903,
+      "fault": "cpu",
+      "open_pidfds": 3,
+      "outcome": "q4_departure_unproved",
+      "position": 1,
+      "reason": "measurement supervision failed: process CPU affinity differs",
+      "release_eligible": false,
+      "signals": 0,
+      "simulated": true,
+      "snapshots": 1,
+      "zip_size": 4296280,
+      "zip_sha256": "f7839b87287db22673886a53637e3fd2cb9d685a2c7e0314cb538b16c49dd669"
+    },
+    "test_foreign_socket/p01/position.zip": {
+      "children": [
+        null,
+        null,
+        null
+      ],
+      "elapsed_ns": 7000336210,
+      "fault": "extra",
+      "open_pidfds": 3,
+      "outcome": "q4_departure_unproved",
+      "position": 1,
+      "reason": "measurement supervision failed: foreign, extra or non-established TCP socket",
+      "release_eligible": false,
+      "signals": 0,
+      "simulated": true,
+      "snapshots": 1,
+      "zip_size": 4296254,
+      "zip_sha256": "b22337a75b23ce9b94fc57aabd6758400a2b6889e71e50e30ce717f1b1644524"
+    },
+    "test_memory_limit/p01/position.zip": {
+      "children": [
+        null,
+        null,
+        null
+      ],
+      "elapsed_ns": 6881620497,
+      "fault": "memory",
+      "open_pidfds": 3,
+      "outcome": "q4_departure_unproved",
+      "position": 1,
+      "reason": "measurement supervision failed: process peak RSS above limit",
+      "release_eligible": false,
+      "signals": 0,
+      "simulated": true,
+      "snapshots": 0,
+      "zip_size": 4295307,
+      "zip_sha256": "0409b7545b49af111c2ad36d9d665e4cc101e0bc495721fbe6063cccd6740551"
+    },
+    "test_order_and_late_ack/p01/position.zip": {
+      "children": [
+        -9,
+        -9,
+        -9
+      ],
+      "elapsed_ns": 11750992923,
+      "fault": "",
+      "open_pidfds": 0,
+      "outcome": "forced end of a disposable group",
+      "position": 1,
+      "prefix": 1,
+      "reason": null,
+      "release_eligible": false,
+      "reopen_ns": 57591695,
+      "signals": 3,
+      "simulated": true,
+      "snapshots": 9,
+      "zip_size": 13549830,
+      "zip_sha256": "ce8c6f0b0c6a30fddaee5cc4fc72b077bbc09b64394eccd6a3b67cdb90fc0b98",
+      "mode": "sequential",
+      "acks_ns": [
+        70099626,
+        282940528,
+        36686536,
+        12745302,
+        38745049,
+        12347133,
+        33243083,
+        11368037,
+        9271325
+      ],
+      "modeled_get_ids": 30000,
+      "max_ack_ns": 282940528,
+      "slowest_barrier": "status",
+      "max_probe_ns": 7550449,
+      "peak_kib_per_child": 72304,
+      "peak_kib_by_role": {
+        "timer": 72304,
+        "member0": 29508,
+        "member1": 29524,
+        "member2": 29248
+      },
+      "max_fds": 8,
+      "min_available_memory_kib": 14684020,
+      "min_guest_free_bytes": 729230704640,
+      "max_sum_rss_kib": 159608,
+      "sample_count": 23,
+      "max_watch_gap_ns": 297719517
+    },
+    "test_order_and_late_ack/p02/position.zip": {
+      "children": [
+        -9,
+        -9,
+        -9
+      ],
+      "elapsed_ns": 12232416769,
+      "fault": "",
+      "open_pidfds": 0,
+      "outcome": "forced end of a disposable group",
+      "position": 2,
+      "prefix": 2,
+      "reason": null,
+      "release_eligible": false,
+      "reopen_ns": 98045606,
+      "signals": 3,
+      "simulated": true,
+      "snapshots": 9,
+      "zip_size": 13550110,
+      "zip_sha256": "6c5d9d26425deb1af095c39bc87a6a443b8dc371b64cdc71602b030d1140127c",
+      "mode": "sequential",
+      "acks_ns": [
+        41755074,
+        493098406,
+        31364992,
+        10472631,
+        31523561,
+        12876939,
+        34108390,
+        10363181,
+        7911101
+      ],
+      "modeled_get_ids": 30000,
+      "max_ack_ns": 493098406,
+      "slowest_barrier": "status",
+      "max_probe_ns": 6175996,
+      "peak_kib_per_child": 72324,
+      "peak_kib_by_role": {
+        "timer": 72324,
+        "member0": 29460,
+        "member1": 29328,
+        "member2": 29232
+      },
+      "max_fds": 8,
+      "min_available_memory_kib": 14610992,
+      "min_guest_free_bytes": 729109270528,
+      "max_sum_rss_kib": 159368,
+      "sample_count": 25,
+      "max_watch_gap_ns": 270869331
+    },
+    "test_order_and_late_ack/p03/position.zip": {
+      "children": [
+        -9,
+        -9,
+        -9
+      ],
+      "elapsed_ns": 11919246017,
+      "fault": "",
+      "open_pidfds": 0,
+      "outcome": "forced end of a disposable group",
+      "position": 3,
+      "prefix": 3,
+      "reason": null,
+      "release_eligible": false,
+      "reopen_ns": 142223070,
+      "signals": 3,
+      "simulated": true,
+      "snapshots": 9,
+      "zip_size": 13550017,
+      "zip_sha256": "26a1022ce03f5f81d374d7d46a2691fb280c7539d8c228d708ee5e4d0e23cca0",
+      "mode": "p3",
+      "acks_ns": [
+        29230146,
+        200458329,
+        30294453,
+        10378985,
+        32294210,
+        11732483,
+        29445962,
+        11323752,
+        7073347
+      ],
+      "modeled_get_ids": 30000,
+      "max_ack_ns": 200458329,
+      "slowest_barrier": "status",
+      "max_probe_ns": 4528799,
+      "peak_kib_per_child": 72216,
+      "peak_kib_by_role": {
+        "timer": 72216,
+        "member0": 29304,
+        "member1": 29444,
+        "member2": 29340
+      },
+      "max_fds": 8,
+      "min_available_memory_kib": 14627464,
+      "min_guest_free_bytes": 729000615936,
+      "max_sum_rss_kib": 159372,
+      "sample_count": 21,
+      "max_watch_gap_ns": 284179550
+    },
+    "test_order_and_late_ack/p04/position.zip": {
+      "children": [
+        null,
+        null,
+        null
+      ],
+      "elapsed_ns": 9028447614,
+      "fault": "ack",
+      "open_pidfds": 3,
+      "outcome": "q4_departure_unproved",
+      "position": 4,
+      "reason": "measurement supervision failed: slot 0 HC/2: active_connections mismatch",
+      "release_eligible": false,
+      "signals": 0,
+      "simulated": true,
+      "snapshots": 1,
+      "zip_size": 4295976,
+      "zip_sha256": "1a99934ce890583d736ffa7d5e1c0a33c0f1332070ee1bca29d200db718cde1f"
+    },
+    "test_revoked_after_first_spawn/p01/position.zip": {
+      "children": [
+        null
+      ],
+      "elapsed_ns": 4917578123,
+      "fault": "stop",
+      "open_pidfds": 1,
+      "outcome": "q4_departure_unproved",
+      "position": 1,
+      "reason": "member start failed: V2 stop marker",
+      "release_eligible": false,
+      "signals": 0,
+      "simulated": true,
+      "snapshots": 0,
+      "zip_size": 2342,
+      "zip_sha256": "c9b807393f4085fe1a9a162d9d206d1224072cd01df071b061d2caa8181817f3"
+    },
+    "test_s2_revoked_after_first_spawn/p01/position.zip": {
+      "children": [
+        null
+      ],
+      "elapsed_ns": 4652487509,
+      "fault": "private/s2/stop",
+      "open_pidfds": 1,
+      "outcome": "q4_departure_unproved",
+      "position": 1,
+      "reason": "member start failed: V2 stop marker",
+      "release_eligible": false,
+      "signals": 0,
+      "simulated": true,
+      "snapshots": 0,
+      "zip_size": 2337,
+      "zip_sha256": "ed431e7ebb20e418d9c02cb6ac549ac6d39f40144b4b1fcf43b1538944e6fc0f"
+    }
+  },
+  "archive_replay": {
+    "checks": {
+      "test_cpu_drift/p01/position.zip": {
+        "accepted": false,
+        "refusal": "redirected or missing position directory",
+        "files": 59,
+        "bytes_uncompressed": 27982637,
+        "archive_sha256": "f7839b87287db22673886a53637e3fd2cb9d685a2c7e0314cb538b16c49dd669"
+      },
+      "test_foreign_socket/p01/position.zip": {
+        "accepted": false,
+        "refusal": "redirected or missing position directory",
+        "files": 59,
+        "bytes_uncompressed": 27982441,
+        "archive_sha256": "b22337a75b23ce9b94fc57aabd6758400a2b6889e71e50e30ce717f1b1644524"
+      },
+      "test_memory_limit/p01/position.zip": {
+        "accepted": false,
+        "refusal": "redirected or missing position directory",
+        "files": 59,
+        "bytes_uncompressed": 27975041,
+        "archive_sha256": "0409b7545b49af111c2ad36d9d665e4cc101e0bc495721fbe6063cccd6740551"
+      },
+      "test_order_and_late_ack/p01/position.zip": {
+        "accepted": true,
+        "verified_get_ids": 30000,
+        "recheck_ns": 1675759713,
+        "seal_ns": 47099667,
+        "seal": "05b6df595a6bdc5aeddc80f0cc7289c2de2eedbef3dc9edc72eda6609b53d8d6",
+        "files": 158,
+        "bytes_uncompressed": 88870922,
+        "archive_sha256": "ce8c6f0b0c6a30fddaee5cc4fc72b077bbc09b64394eccd6a3b67cdb90fc0b98"
+      },
+      "test_order_and_late_ack/p02/position.zip": {
+        "accepted": true,
+        "verified_get_ids": 30000,
+        "recheck_ns": 1666444890,
+        "seal_ns": 51225690,
+        "seal": "d4aebda5f949492df925bb8921e00985f92d42f7256a6c4a7087cfc93d21d65e",
+        "files": 158,
+        "bytes_uncompressed": 88871346,
+        "archive_sha256": "6c5d9d26425deb1af095c39bc87a6a443b8dc371b64cdc71602b030d1140127c"
+      },
+      "test_order_and_late_ack/p03/position.zip": {
+        "accepted": true,
+        "verified_get_ids": 30000,
+        "recheck_ns": 1631891664,
+        "seal_ns": 66855315,
+        "seal": "8f144d09c4d0442a5f2dd06aa531e984ae294c3c603d12e76c9327c7039b6c9b",
+        "files": 158,
+        "bytes_uncompressed": 88870450,
+        "archive_sha256": "26a1022ce03f5f81d374d7d46a2691fb280c7539d8c228d708ee5e4d0e23cca0"
+      },
+      "test_order_and_late_ack/p04/position.zip": {
+        "accepted": false,
+        "refusal": "redirected or missing position directory",
+        "files": 59,
+        "bytes_uncompressed": 27979403,
+        "archive_sha256": "1a99934ce890583d736ffa7d5e1c0a33c0f1332070ee1bca29d200db718cde1f"
+      },
+      "test_revoked_after_first_spawn/p01/position.zip": {
+        "accepted": false,
+        "refusal": "redirected or missing position directory",
+        "files": 8,
+        "bytes_uncompressed": 2470,
+        "archive_sha256": "c9b807393f4085fe1a9a162d9d206d1224072cd01df071b061d2caa8181817f3"
+      },
+      "test_s2_revoked_after_first_spawn/p01/position.zip": {
+        "accepted": false,
+        "refusal": "redirected or missing position directory",
+        "files": 8,
+        "bytes_uncompressed": 2470,
+        "archive_sha256": "ed431e7ebb20e418d9c02cb6ac549ac6d39f40144b4b1fcf43b1538944e6fc0f"
+      }
+    },
+    "reader_peak_rss_kib": 99436
+  },
+  "project_volume": {
+    "remaining": 20,
+    "sufficient": false,
+    "volumes": [
+      {
+        "device": 7660657241340444303,
+        "roles": [
+          "work",
+          "export"
+        ],
+        "reserve_bytes": 67108864,
+        "required_bytes": 53796143104,
+        "free_bytes": 34953981952,
+        "shortfall_bytes": 18842161152
+      }
+    ],
+    "work_bytes_per_position": 2147483648,
+    "export_bytes_per_position": 536870912,
+    "journal_bytes_per_position_per_root": 1048576
+  },
+  "bounds": {
+    "child_rss_kib": 262144,
+    "child_hwm_kib": 262144,
+    "max_fds": 64,
+    "min_available_memory_kib": 524288,
+    "ack_ns_exclusive": 2000000000,
+    "scope": "inert test children only, at barriers"
+  },
+  "limitations": [
+    "Archived GET outcomes and scripted admin counts",
+    "TCP endpoints carry no HC/2 request traffic",
+    "No live netem, Raft, IMap, I5 or service sizing",
+    "No comparison of archived operation timestamps with current ACK times",
+    "No live admission"
+  ],
+  "monitor": {
+    "first": "154/155. Q4 with zero signals, monitor closure masked reserve cause.",
+    "red_sha256": "14c2b3fe25f5c176547afa82c8b2321993e8184bb6e85c0f917fb012aba7e5e1",
+    "green": {
+      "passed": 1,
+      "skipped": 0,
+      "seconds": 0.008,
+      "log_sha256": "e48d3537ef4b12a494eb7e5f4d6614c84ded2024400dc14e993e3ef6dd614d04"
+    },
+    "threaded_passes": 10,
+    "threaded_sha256": "3207a8fee476bc7f96305f3fc39eeefdec031b3211f703bb5bd5ab76933a6ce3"
+  },
+  "earlier_rehearsal": {
+    "suite": {
+      "passed": 8,
+      "skipped": 0,
+      "seconds": 107.521,
+      "log_sha256": "8f2a0cdc737d65a9e41ea6060395df2940cda178dd0e9afad997a2abeb0b1e0a"
+    },
+    "replay": "ef655d36d0c72654ccf6032d8c0373a79b5e6a76f3484d8b407161f86a1d193b",
+    "regression_log": "570292e6d979893382ce7dd3b291d74da7a94d8cee891e821456814a1a72acde",
+    "source_digest": "dbb7c2aa24d478203fbcf0f0b583b08145cc099b9bdc3d67f599456e601884b7"
+  },
+  "source_digest": "c532ad45826e97ab313a87de1c6eb49f1d471e551db7288b19ecb3c579eba50c"
+}

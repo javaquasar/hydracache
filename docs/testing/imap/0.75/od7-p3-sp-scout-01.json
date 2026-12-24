@@ -1,0 +1,1708 @@
+{
+  "section": "V4.7 / results",
+  "date": "2026-12-24",
+  "stage": "accepted diagnostic S then P only",
+  "owner_approved": true,
+  "positions": 2,
+  "replacements": 0,
+  "qualification": false,
+  "release_eligible": false,
+  "aa_credit": 0,
+  "closure": "open",
+  "series_20": "held",
+  "commit_base": "1dd3aeed58385017f45b8fcf375403a8c7e41a70",
+  "inputs": {
+    "Cargo.lock": "8e1ab3040ad2a3da10514520f851490ab2636ade8b0feb7ce4b7d52a774ad153",
+    "control.tar.gz": "7530189237cbd05dd8ac2fa2e0eb701783f3b570a1b1df98e3a3379b006af886",
+    "flags.json": "02c22910451a42c65b281632115a54674e05c18e1a0d143b694527bc07aee891",
+    "source.tar.gz": "d269260433dffb7b217b8453c44bb7bddbd7a2280ad2390e3c839f90105f0c24"
+  },
+  "preregistration": "V4.5 fixed V3 rates. V4.6 was accepted before this scout. Single preliminary ladder only.",
+  "run_parameters": {
+    "seed": 75007,
+    "payload_bytes": 128,
+    "clock": "Linux absolute for paced cells",
+    "S2": true,
+    "R11": true,
+    "network_nominal_us": 200,
+    "counts": [
+      10000,
+      50000,
+      50000
+    ],
+    "rates": [
+      null,
+      1987.4002425789731,
+      3179.840388126357
+    ],
+    "plans": {
+      "inflight_1": "a5f46af7f5c2d1e0e4ed71441d870dc836d624e1b0a482fce0f220b7b9758de6",
+      "util_50": "74454e8338660583def808e7cfba311130c004dd4a65f165a09b0afcb5ed5f19",
+      "util_80": "a212e92ab3abc7ba1d8a3843bd983d2aacb1953ff48b26aa91f4abfef3d5afb7"
+    },
+    "versions": [
+      2,
+      2
+    ],
+    "features": [
+      "od7-p3",
+      "od7-r9",
+      "od7-read-trace"
+    ]
+  },
+  "positions_by_mode": {
+    "S": {
+      "profile": {
+        "measurement_binary_sha256": "baf37dfcfcf8f04dd18bd54a4d8e342cdc492f9a4338a0d1c2050468b8f5d313",
+        "member_binary_sha256": "add88daf13a75085fc27c81180f89831c70c2e301b83f37cf6a7d8f98e1e812e",
+        "mode": "sequential",
+        "payload_bytes": 128,
+        "position": 1,
+        "rates": {
+          "util_50": [
+            5000000000000,
+            2515849547
+          ],
+          "util_80": [
+            8000000000000,
+            2515849547
+          ]
+        },
+        "registration_sha256": "1c61236410b0fadb0f175d814d0a49ccd824734a9c9da065a5407894e03daad9",
+        "release_eligible": false,
+        "run_id": "03e60432fc21e8d4116f2af5fb52395d",
+        "samples": 50000,
+        "schema_version": 2,
+        "seed": 75007,
+        "source_manifest_sha256": "df5876c1ebad6855ed94b06999fbe99c117f750c92928daa1db0bf7e89319ff8"
+      },
+      "registration_sha256": "38cfc21462f6438770a39fe12c285e311509351cbeca6235adbf2070a9b0a992",
+      "archive": {
+        "files": 177,
+        "bytes": 48510078,
+        "sha256": "a2b68c98c03b400512029edcfbafaf7c8571825d846577043e4707acc5615029",
+        "manifest": "e942ad38ed5419938277346606767fad0d2aba7ffef77cde20518a8d60692afc",
+        "owner": "3a3bdffae3e0d82bb51b60507bfc4181a6a7d542bbc4d221c8f6925d319bcde2",
+        "free": 3600109568
+      },
+      "public_files_per_copy": 46,
+      "independent_copies": 3,
+      "public_manifest_sha256": "46e3d199de04d045d5812a94ead4d4cacd8ba0424d10b0075e8ca86b355cb886",
+      "free_before_bytes": 3929952256,
+      "reserve_min_bytes": 3604418560,
+      "active": 0,
+      "foreign": 0,
+      "forced_end": true,
+      "totals": {
+        "planned": 110000,
+        "issued": 110000,
+        "terminal": 110000,
+        "successful": 110000,
+        "completed_in_release_window": 109992,
+        "completed_in_drain": 8,
+        "early_starts": 0
+      },
+      "idle_r9": {
+        "n": 10002,
+        "loaded": false,
+        "rank": 9902,
+        "p50_ns": 291205,
+        "p99_ns": 326075
+      },
+      "cells": {
+        "inflight_1": {
+          "planned": 10000,
+          "issued": 10000,
+          "terminal": 10000,
+          "successful": 10000,
+          "p99_rank": 9900,
+          "p99_ns": 914514,
+          "pre_sdk_p99_ns": 38140,
+          "release_window_ns": 6944887292,
+          "drained_elapsed_ns": 6945678498,
+          "drain_ns": 791206,
+          "completed_in_release_window": 9999,
+          "completed_in_drain": 1,
+          "early_starts": 0,
+          "early_starts_by_slot": [
+            0,
+            0,
+            0
+          ],
+          "sdk_completed": 10000,
+          "peak_active": 1,
+          "release_lag_p99_ns": 23459,
+          "by_id": {
+            "all": {
+              "n": 10000,
+              "p50_ns": 761896,
+              "p99_ns": 914514,
+              "p999_ns": 1569473,
+              "max_ns": 2067834,
+              "pre_sdk_p99_ns": 38140,
+              "sdk_p99_ns": 885865,
+              "release_p99_ns": 23459
+            },
+            "fingerprint": "8371126729d8708b3d531d06011748c06f7a5d234a80f53fee0f983e14ef47e1",
+            "slots": [
+              {
+                "n": 3360,
+                "p50_ns": 785016,
+                "p99_ns": 984953,
+                "p999_ns": 1610572,
+                "max_ns": 2067834,
+                "pre_sdk_p99_ns": 39209,
+                "sdk_p99_ns": 958383,
+                "release_p99_ns": 23300
+              },
+              {
+                "n": 3322,
+                "p50_ns": 785656,
+                "p99_ns": 941273,
+                "p999_ns": 1583413,
+                "max_ns": 1821088,
+                "pre_sdk_p99_ns": 38600,
+                "sdk_p99_ns": 919204,
+                "release_p99_ns": 23509
+              },
+              {
+                "n": 3318,
+                "p50_ns": 488461,
+                "p99_ns": 600589,
+                "p999_ns": 1148400,
+                "max_ns": 1613422,
+                "pre_sdk_p99_ns": 37129,
+                "sdk_p99_ns": 562931,
+                "release_p99_ns": 23420
+              }
+            ],
+            "sdk_overlap": {
+              "n": 0,
+              "p50_ns": null,
+              "p99_ns": null,
+              "p999_ns": null,
+              "max_ns": null,
+              "pre_sdk_p99_ns": null,
+              "sdk_p99_ns": null,
+              "release_p99_ns": null
+            },
+            "idle_at_sdk": {
+              "n": 10000,
+              "p50_ns": 761896,
+              "p99_ns": 914514,
+              "p999_ns": 1569473,
+              "max_ns": 2067834,
+              "pre_sdk_p99_ns": 38140,
+              "sdk_p99_ns": 885865,
+              "release_p99_ns": 23459
+            },
+            "streaks": {
+              "1": {
+                "n": 6681,
+                "p50_ns": 763356,
+                "p99_ns": 914514,
+                "p999_ns": 1587773,
+                "max_ns": 1821088,
+                "pre_sdk_p99_ns": 37529,
+                "sdk_p99_ns": 886605,
+                "release_p99_ns": 23359
+              },
+              "2": {
+                "n": 1991,
+                "p50_ns": 758996,
+                "p99_ns": 924673,
+                "p999_ns": 1537203,
+                "max_ns": 2067834,
+                "pre_sdk_p99_ns": 39939,
+                "sdk_p99_ns": 898674,
+                "release_p99_ns": 23519
+              },
+              "3": {
+                "n": 922,
+                "p50_ns": 753387,
+                "p99_ns": 904614,
+                "p999_ns": 1699160,
+                "max_ns": 1699160,
+                "pre_sdk_p99_ns": 40560,
+                "sdk_p99_ns": 870955,
+                "release_p99_ns": 23470
+              },
+              "4": {
+                "n": 406,
+                "p50_ns": 771257,
+                "p99_ns": 882844,
+                "p999_ns": 1418155,
+                "max_ns": 1418155,
+                "pre_sdk_p99_ns": 41040,
+                "sdk_p99_ns": 856025,
+                "release_p99_ns": 23969
+              }
+            },
+            "slowest_one_percent": {
+              "n": 100,
+              "owner_overlap": 0,
+              "pre_sdk_majority": 0,
+              "slot_counts": [
+                52,
+                43,
+                5
+              ]
+            },
+            "blocks_10k_p99_ns": [
+              914514
+            ]
+          },
+          "adjacent_pairs": {
+            "ties": 0,
+            "strict": 0,
+            "max_ns": 0,
+            "intersects_slowest_1pct": 0
+          }
+        },
+        "util_50": {
+          "planned": 50000,
+          "issued": 50000,
+          "terminal": 50000,
+          "successful": 50000,
+          "p99_rank": 49500,
+          "p99_ns": 1608598,
+          "pre_sdk_p99_ns": 88276,
+          "release_window_ns": 25158057315,
+          "drained_elapsed_ns": 25158806312,
+          "drain_ns": 748997,
+          "completed_in_release_window": 49999,
+          "completed_in_drain": 1,
+          "early_starts": 0,
+          "early_starts_by_slot": [
+            0,
+            0,
+            0
+          ],
+          "sdk_completed": 50000,
+          "peak_active": 6,
+          "release_lag_p99_ns": 68673,
+          "by_id": {
+            "all": {
+              "n": 50000,
+              "p50_ns": 828837,
+              "p99_ns": 1608598,
+              "p999_ns": 2255532,
+              "max_ns": 3417941,
+              "pre_sdk_p99_ns": 88276,
+              "sdk_p99_ns": 1538763,
+              "release_p99_ns": 68673
+            },
+            "fingerprint": "9cfaef76a872cb43d2c82485644ccfbc87636fb55d19a748886e2b20bb7ca136",
+            "slots": [
+              {
+                "n": 16795,
+                "p50_ns": 883390,
+                "p99_ns": 1758217,
+                "p999_ns": 2488077,
+                "max_ns": 3141801,
+                "pre_sdk_p99_ns": 87514,
+                "sdk_p99_ns": 1684041,
+                "release_p99_ns": 67840
+              },
+              {
+                "n": 16604,
+                "p50_ns": 863714,
+                "p99_ns": 1570177,
+                "p999_ns": 2081358,
+                "max_ns": 3417941,
+                "pre_sdk_p99_ns": 87967,
+                "sdk_p99_ns": 1498874,
+                "release_p99_ns": 69219
+              },
+              {
+                "n": 16601,
+                "p50_ns": 513648,
+                "p99_ns": 645719,
+                "p999_ns": 1445820,
+                "max_ns": 2235505,
+                "pre_sdk_p99_ns": 90143,
+                "sdk_p99_ns": 569290,
+                "release_p99_ns": 68908
+              }
+            ],
+            "sdk_overlap": {
+              "n": 12921,
+              "p50_ns": 1059624,
+              "p99_ns": 1820756,
+              "p999_ns": 2584140,
+              "max_ns": 3417941,
+              "pre_sdk_p99_ns": 91076,
+              "sdk_p99_ns": 1756879,
+              "release_p99_ns": 67820
+            },
+            "idle_at_sdk": {
+              "n": 37079,
+              "p50_ns": 801513,
+              "p99_ns": 1010706,
+              "p999_ns": 1758217,
+              "max_ns": 2881358,
+              "pre_sdk_p99_ns": 87417,
+              "sdk_p99_ns": 938334,
+              "release_p99_ns": 69026
+            },
+            "streaks": {
+              "1": {
+                "n": 33395,
+                "p50_ns": 815765,
+                "p99_ns": 1200793,
+                "p999_ns": 2127190,
+                "max_ns": 2915735,
+                "pre_sdk_p99_ns": 88324,
+                "sdk_p99_ns": 1127470,
+                "release_p99_ns": 68585
+              },
+              "2": {
+                "n": 9960,
+                "p50_ns": 987859,
+                "p99_ns": 1326170,
+                "p999_ns": 2276746,
+                "max_ns": 3201633,
+                "pre_sdk_p99_ns": 91076,
+                "sdk_p99_ns": 1258758,
+                "release_p99_ns": 70161
+              },
+              "3": {
+                "n": 4613,
+                "p50_ns": 1158436,
+                "p99_ns": 1534679,
+                "p999_ns": 2577369,
+                "max_ns": 3417941,
+                "pre_sdk_p99_ns": 82821,
+                "sdk_p99_ns": 1463115,
+                "release_p99_ns": 65512
+              },
+              "4": {
+                "n": 2032,
+                "p50_ns": 1422984,
+                "p99_ns": 1914323,
+                "p999_ns": 2220163,
+                "max_ns": 2409831,
+                "pre_sdk_p99_ns": 95385,
+                "sdk_p99_ns": 1852498,
+                "release_p99_ns": 68950
+              }
+            },
+            "slowest_one_percent": {
+              "n": 500,
+              "owner_overlap": 454,
+              "pre_sdk_majority": 0,
+              "slot_counts": [
+                373,
+                121,
+                6
+              ]
+            },
+            "blocks_10k_p99_ns": [
+              1597884,
+              1571568,
+              1596495,
+              1662636,
+              1632955
+            ]
+          },
+          "adjacent_pairs": {
+            "ties": 0,
+            "strict": 0,
+            "max_ns": 0,
+            "intersects_slowest_1pct": 0
+          }
+        },
+        "util_80": {
+          "planned": 50000,
+          "issued": 50000,
+          "terminal": 50000,
+          "successful": 50000,
+          "p99_rank": 49500,
+          "p99_ns": 3441367,
+          "pre_sdk_p99_ns": 102335,
+          "release_window_ns": 15723817109,
+          "drained_elapsed_ns": 15725793924,
+          "drain_ns": 1976815,
+          "completed_in_release_window": 49994,
+          "completed_in_drain": 6,
+          "early_starts": 0,
+          "early_starts_by_slot": [
+            0,
+            0,
+            0
+          ],
+          "sdk_completed": 50000,
+          "peak_active": 13,
+          "release_lag_p99_ns": 70300,
+          "by_id": {
+            "all": {
+              "n": 50000,
+              "p50_ns": 900871,
+              "p99_ns": 3441367,
+              "p999_ns": 4631037,
+              "max_ns": 7361495,
+              "pre_sdk_p99_ns": 102335,
+              "sdk_p99_ns": 3372461,
+              "release_p99_ns": 70300
+            },
+            "fingerprint": "947e17105b7a7e267ade8ff8bb169663aa5988a60031d8ddad7651074ed211dd",
+            "slots": [
+              {
+                "n": 16795,
+                "p50_ns": 1304450,
+                "p99_ns": 3767759,
+                "p999_ns": 4791910,
+                "max_ns": 6115353,
+                "pre_sdk_p99_ns": 104967,
+                "sdk_p99_ns": 3698306,
+                "release_p99_ns": 70300
+              },
+              {
+                "n": 16604,
+                "p50_ns": 1134415,
+                "p99_ns": 2899010,
+                "p999_ns": 5390650,
+                "max_ns": 7361495,
+                "pre_sdk_p99_ns": 97893,
+                "sdk_p99_ns": 2827861,
+                "release_p99_ns": 70323
+              },
+              {
+                "n": 16601,
+                "p50_ns": 562571,
+                "p99_ns": 923021,
+                "p999_ns": 1668830,
+                "max_ns": 2587638,
+                "pre_sdk_p99_ns": 103843,
+                "sdk_p99_ns": 846305,
+                "release_p99_ns": 70193
+              }
+            ],
+            "sdk_overlap": {
+              "n": 29229,
+              "p50_ns": 1298672,
+              "p99_ns": 3658596,
+              "p999_ns": 4984842,
+              "max_ns": 7361495,
+              "pre_sdk_p99_ns": 105509,
+              "sdk_p99_ns": 3589058,
+              "release_p99_ns": 70878
+            },
+            "idle_at_sdk": {
+              "n": 20771,
+              "p50_ns": 615966,
+              "p99_ns": 1116945,
+              "p999_ns": 1991174,
+              "max_ns": 5018593,
+              "pre_sdk_p99_ns": 97041,
+              "sdk_p99_ns": 1042282,
+              "release_p99_ns": 69499
+            },
+            "streaks": {
+              "1": {
+                "n": 33395,
+                "p50_ns": 871929,
+                "p99_ns": 2817022,
+                "p999_ns": 4049417,
+                "max_ns": 7229804,
+                "pre_sdk_p99_ns": 103658,
+                "sdk_p99_ns": 2745592,
+                "release_p99_ns": 70675
+              },
+              "2": {
+                "n": 9960,
+                "p50_ns": 1239056,
+                "p99_ns": 3247095,
+                "p999_ns": 4577758,
+                "max_ns": 6815641,
+                "pre_sdk_p99_ns": 102954,
+                "sdk_p99_ns": 3178284,
+                "release_p99_ns": 69621
+              },
+              "3": {
+                "n": 4613,
+                "p50_ns": 1624442,
+                "p99_ns": 3829336,
+                "p999_ns": 5167814,
+                "max_ns": 7361495,
+                "pre_sdk_p99_ns": 97412,
+                "sdk_p99_ns": 3761884,
+                "release_p99_ns": 69379
+              },
+              "4": {
+                "n": 2032,
+                "p50_ns": 2493761,
+                "p99_ns": 4432056,
+                "p999_ns": 5718722,
+                "max_ns": 6115353,
+                "pre_sdk_p99_ns": 92562,
+                "sdk_p99_ns": 4362704,
+                "release_p99_ns": 67873
+              }
+            },
+            "slowest_one_percent": {
+              "n": 500,
+              "owner_overlap": 499,
+              "pre_sdk_majority": 0,
+              "slot_counts": [
+                440,
+                60,
+                0
+              ]
+            },
+            "blocks_10k_p99_ns": [
+              3456997,
+              3432569,
+              3455255,
+              3499087,
+              3370353
+            ]
+          },
+          "adjacent_pairs": {
+            "ties": 0,
+            "strict": 1,
+            "max_ns": 4530,
+            "intersects_slowest_1pct": 0
+          }
+        }
+      },
+      "p3_counters": {
+        "inflight_1": {
+          "admitted_pairs_total": 0,
+          "completed_pairs_total": 0,
+          "started_followers_before_head_ready_total": 0,
+          "serial_limit_total": 0,
+          "serial_busy_total": 0,
+          "incompatible_followers_total": 0
+        },
+        "util_50": {
+          "admitted_pairs_total": 0,
+          "completed_pairs_total": 0,
+          "started_followers_before_head_ready_total": 0,
+          "serial_limit_total": 0,
+          "serial_busy_total": 0,
+          "incompatible_followers_total": 0
+        },
+        "util_80": {
+          "admitted_pairs_total": 0,
+          "completed_pairs_total": 0,
+          "started_followers_before_head_ready_total": 0,
+          "serial_limit_total": 0,
+          "serial_busy_total": 0,
+          "incompatible_followers_total": 0
+        }
+      },
+      "network": {
+        "nominal_rtt_ns": 200000,
+        "effective_rtt_ns": 199936,
+        "drops": 0,
+        "samples": 336
+      },
+      "max_counter_sample_ns": 3402501
+    },
+    "P": {
+      "profile": {
+        "measurement_binary_sha256": "baf37dfcfcf8f04dd18bd54a4d8e342cdc492f9a4338a0d1c2050468b8f5d313",
+        "member_binary_sha256": "add88daf13a75085fc27c81180f89831c70c2e301b83f37cf6a7d8f98e1e812e",
+        "mode": "p3",
+        "payload_bytes": 128,
+        "position": 2,
+        "rates": {
+          "util_50": [
+            5000000000000,
+            2515849547
+          ],
+          "util_80": [
+            8000000000000,
+            2515849547
+          ]
+        },
+        "registration_sha256": "c588995ee08b0c9ab642b26004e80e6ef4ed6ed2777e5ca202d0b9ce1d8372f4",
+        "release_eligible": false,
+        "run_id": "83d1480fc7e3141e39ec931233f5b4dc",
+        "samples": 50000,
+        "schema_version": 2,
+        "seed": 75007,
+        "source_manifest_sha256": "df5876c1ebad6855ed94b06999fbe99c117f750c92928daa1db0bf7e89319ff8"
+      },
+      "registration_sha256": "20b757409e2e0d473e9789273a3a909f008bf918dd7f2c86eea01a2cad6435b5",
+      "archive": {
+        "files": 177,
+        "bytes": 48494155,
+        "sha256": "64a508147183d7fb94d80f77117d65e89c0f2288313574f67ea1fd69cf78cad8",
+        "manifest": "56684f96445d1f212e33f318a41e190f13d1d4476e3e6741f2d18905fbdf563a",
+        "owner": "ddb0c2852fd134bef7abedad9f9e839b1cb03c6299891a1a740c403edc7b32e4",
+        "free": 3270795264
+      },
+      "public_files_per_copy": 46,
+      "independent_copies": 3,
+      "public_manifest_sha256": "7e31bab5fed3d01b3331677ca8fc2e2e9d246df5f52b8d5e7daaad5162e8047a",
+      "free_before_bytes": 3600093184,
+      "reserve_min_bytes": 3270877184,
+      "active": 0,
+      "foreign": 0,
+      "forced_end": true,
+      "totals": {
+        "planned": 110000,
+        "issued": 110000,
+        "terminal": 110000,
+        "successful": 110000,
+        "completed_in_release_window": 109995,
+        "completed_in_drain": 5,
+        "early_starts": 33531
+      },
+      "idle_r9": {
+        "n": 10002,
+        "loaded": false,
+        "rank": 9902,
+        "p50_ns": 290315,
+        "p99_ns": 325874
+      },
+      "cells": {
+        "inflight_1": {
+          "planned": 10000,
+          "issued": 10000,
+          "terminal": 10000,
+          "successful": 10000,
+          "p99_rank": 9900,
+          "p99_ns": 920964,
+          "pre_sdk_p99_ns": 37609,
+          "release_window_ns": 7148356881,
+          "drained_elapsed_ns": 7149111308,
+          "drain_ns": 754427,
+          "completed_in_release_window": 9999,
+          "completed_in_drain": 1,
+          "early_starts": 0,
+          "early_starts_by_slot": [
+            0,
+            0,
+            0
+          ],
+          "sdk_completed": 10000,
+          "peak_active": 1,
+          "release_lag_p99_ns": 23930,
+          "by_id": {
+            "all": {
+              "n": 10000,
+              "p50_ns": 779536,
+              "p99_ns": 920964,
+              "p999_ns": 1775529,
+              "max_ns": 2999608,
+              "pre_sdk_p99_ns": 37609,
+              "sdk_p99_ns": 891065,
+              "release_p99_ns": 23930
+            },
+            "fingerprint": "8371126729d8708b3d531d06011748c06f7a5d234a80f53fee0f983e14ef47e1",
+            "slots": [
+              {
+                "n": 3360,
+                "p50_ns": 805216,
+                "p99_ns": 959333,
+                "p999_ns": 1909667,
+                "max_ns": 2179502,
+                "pre_sdk_p99_ns": 37249,
+                "sdk_p99_ns": 919484,
+                "release_p99_ns": 23999
+              },
+              {
+                "n": 3322,
+                "p50_ns": 807896,
+                "p99_ns": 937894,
+                "p999_ns": 1781558,
+                "max_ns": 2999608,
+                "pre_sdk_p99_ns": 37419,
+                "sdk_p99_ns": 913384,
+                "release_p99_ns": 23760
+              },
+              {
+                "n": 3318,
+                "p50_ns": 511512,
+                "p99_ns": 590350,
+                "p999_ns": 837555,
+                "max_ns": 1853398,
+                "pre_sdk_p99_ns": 38489,
+                "sdk_p99_ns": 559200,
+                "release_p99_ns": 24180
+              }
+            ],
+            "sdk_overlap": {
+              "n": 0,
+              "p50_ns": null,
+              "p99_ns": null,
+              "p999_ns": null,
+              "max_ns": null,
+              "pre_sdk_p99_ns": null,
+              "sdk_p99_ns": null,
+              "release_p99_ns": null
+            },
+            "idle_at_sdk": {
+              "n": 10000,
+              "p50_ns": 779536,
+              "p99_ns": 920964,
+              "p999_ns": 1775529,
+              "max_ns": 2999608,
+              "pre_sdk_p99_ns": 37609,
+              "sdk_p99_ns": 891065,
+              "release_p99_ns": 23930
+            },
+            "streaks": {
+              "1": {
+                "n": 6681,
+                "p50_ns": 781986,
+                "p99_ns": 918104,
+                "p999_ns": 1909667,
+                "max_ns": 2999608,
+                "pre_sdk_p99_ns": 37840,
+                "sdk_p99_ns": 886775,
+                "release_p99_ns": 24180
+              },
+              "2": {
+                "n": 1991,
+                "p50_ns": 772997,
+                "p99_ns": 919484,
+                "p999_ns": 1485364,
+                "max_ns": 1775529,
+                "pre_sdk_p99_ns": 38260,
+                "sdk_p99_ns": 902615,
+                "release_p99_ns": 23659
+              },
+              "3": {
+                "n": 922,
+                "p50_ns": 768577,
+                "p99_ns": 939374,
+                "p999_ns": 1828298,
+                "max_ns": 1828298,
+                "pre_sdk_p99_ns": 36569,
+                "sdk_p99_ns": 912624,
+                "release_p99_ns": 23460
+              },
+              "4": {
+                "n": 406,
+                "p50_ns": 791006,
+                "p99_ns": 899005,
+                "p999_ns": 959333,
+                "max_ns": 959333,
+                "pre_sdk_p99_ns": 37039,
+                "sdk_p99_ns": 875885,
+                "release_p99_ns": 23259
+              }
+            },
+            "slowest_one_percent": {
+              "n": 100,
+              "owner_overlap": 0,
+              "pre_sdk_majority": 0,
+              "slot_counts": [
+                52,
+                45,
+                3
+              ]
+            },
+            "blocks_10k_p99_ns": [
+              920964
+            ]
+          },
+          "adjacent_pairs": {
+            "ties": 0,
+            "strict": 0,
+            "max_ns": 0,
+            "intersects_slowest_1pct": 0
+          }
+        },
+        "util_50": {
+          "planned": 50000,
+          "issued": 50000,
+          "terminal": 50000,
+          "successful": 50000,
+          "p99_rank": 49500,
+          "p99_ns": 1031404,
+          "pre_sdk_p99_ns": 86432,
+          "release_window_ns": 25158058713,
+          "drained_elapsed_ns": 25158825450,
+          "drain_ns": 766737,
+          "completed_in_release_window": 49999,
+          "completed_in_drain": 1,
+          "early_starts": 11321,
+          "early_starts_by_slot": [
+            6483,
+            4823,
+            15
+          ],
+          "sdk_completed": 50000,
+          "peak_active": 9,
+          "release_lag_p99_ns": 68398,
+          "by_id": {
+            "all": {
+              "n": 50000,
+              "p50_ns": 823587,
+              "p99_ns": 1031404,
+              "p999_ns": 2757562,
+              "max_ns": 5448196,
+              "pre_sdk_p99_ns": 86432,
+              "sdk_p99_ns": 956444,
+              "release_p99_ns": 68398
+            },
+            "fingerprint": "9cfaef76a872cb43d2c82485644ccfbc87636fb55d19a748886e2b20bb7ca136",
+            "slots": [
+              {
+                "n": 16795,
+                "p50_ns": 838909,
+                "p99_ns": 1105220,
+                "p999_ns": 3291681,
+                "max_ns": 5448196,
+                "pre_sdk_p99_ns": 86413,
+                "sdk_p99_ns": 1031132,
+                "release_p99_ns": 68059
+              },
+              {
+                "n": 16604,
+                "p50_ns": 841805,
+                "p99_ns": 1114156,
+                "p999_ns": 2960606,
+                "max_ns": 4235634,
+                "pre_sdk_p99_ns": 86883,
+                "sdk_p99_ns": 1045622,
+                "release_p99_ns": 68575
+              },
+              {
+                "n": 16601,
+                "p50_ns": 536807,
+                "p99_ns": 643576,
+                "p999_ns": 1788862,
+                "max_ns": 3294496,
+                "pre_sdk_p99_ns": 85908,
+                "sdk_p99_ns": 570490,
+                "release_p99_ns": 68450
+              }
+            ],
+            "sdk_overlap": {
+              "n": 11953,
+              "p50_ns": 836334,
+              "p99_ns": 1552465,
+              "p999_ns": 3687783,
+              "max_ns": 5448196,
+              "pre_sdk_p99_ns": 85684,
+              "sdk_p99_ns": 1475845,
+              "release_p99_ns": 64573
+            },
+            "idle_at_sdk": {
+              "n": 38047,
+              "p50_ns": 816443,
+              "p99_ns": 989516,
+              "p999_ns": 2094812,
+              "max_ns": 4235634,
+              "pre_sdk_p99_ns": 86772,
+              "sdk_p99_ns": 916054,
+              "release_p99_ns": 69417
+            },
+            "streaks": {
+              "1": {
+                "n": 33395,
+                "p50_ns": 824311,
+                "p99_ns": 1033842,
+                "p999_ns": 2752797,
+                "max_ns": 5448196,
+                "pre_sdk_p99_ns": 86772,
+                "sdk_p99_ns": 958703,
+                "release_p99_ns": 68412
+              },
+              "2": {
+                "n": 9960,
+                "p50_ns": 823752,
+                "p99_ns": 1027035,
+                "p999_ns": 2965975,
+                "max_ns": 5153763,
+                "pre_sdk_p99_ns": 86432,
+                "sdk_p99_ns": 956893,
+                "release_p99_ns": 68763
+              },
+              "3": {
+                "n": 4613,
+                "p50_ns": 815132,
+                "p99_ns": 1019806,
+                "p999_ns": 2663208,
+                "max_ns": 3219432,
+                "pre_sdk_p99_ns": 84857,
+                "sdk_p99_ns": 955613,
+                "release_p99_ns": 68709
+              },
+              "4": {
+                "n": 2032,
+                "p50_ns": 827455,
+                "p99_ns": 1023273,
+                "p999_ns": 1576372,
+                "max_ns": 2094812,
+                "pre_sdk_p99_ns": 86545,
+                "sdk_p99_ns": 942243,
+                "release_p99_ns": 66123
+              }
+            },
+            "slowest_one_percent": {
+              "n": 500,
+              "owner_overlap": 230,
+              "pre_sdk_majority": 2,
+              "slot_counts": [
+                229,
+                234,
+                37
+              ]
+            },
+            "blocks_10k_p99_ns": [
+              1045321,
+              1024021,
+              1027787,
+              1062125,
+              1001554
+            ]
+          },
+          "adjacent_pairs": {
+            "ties": 0,
+            "strict": 34,
+            "max_ns": 21980,
+            "intersects_slowest_1pct": 34
+          }
+        },
+        "util_80": {
+          "planned": 50000,
+          "issued": 50000,
+          "terminal": 50000,
+          "successful": 50000,
+          "p99_rank": 49500,
+          "p99_ns": 1558202,
+          "pre_sdk_p99_ns": 87715,
+          "release_window_ns": 15723810795,
+          "drained_elapsed_ns": 15724610221,
+          "drain_ns": 799426,
+          "completed_in_release_window": 49997,
+          "completed_in_drain": 3,
+          "early_starts": 22210,
+          "early_starts_by_slot": [
+            9293,
+            8494,
+            4423
+          ],
+          "sdk_completed": 50000,
+          "peak_active": 12,
+          "release_lag_p99_ns": 67439,
+          "by_id": {
+            "all": {
+              "n": 50000,
+              "p50_ns": 874960,
+              "p99_ns": 1558202,
+              "p999_ns": 3730391,
+              "max_ns": 5150196,
+              "pre_sdk_p99_ns": 87715,
+              "sdk_p99_ns": 1486374,
+              "release_p99_ns": 67439
+            },
+            "fingerprint": "947e17105b7a7e267ade8ff8bb169663aa5988a60031d8ddad7651074ed211dd",
+            "slots": [
+              {
+                "n": 16795,
+                "p50_ns": 906948,
+                "p99_ns": 1840779,
+                "p999_ns": 4036799,
+                "max_ns": 5150196,
+                "pre_sdk_p99_ns": 88370,
+                "sdk_p99_ns": 1761639,
+                "release_p99_ns": 67542
+              },
+              {
+                "n": 16604,
+                "p50_ns": 903124,
+                "p99_ns": 1598852,
+                "p999_ns": 4066746,
+                "max_ns": 4573886,
+                "pre_sdk_p99_ns": 88111,
+                "sdk_p99_ns": 1526393,
+                "release_p99_ns": 67318
+              },
+              {
+                "n": 16601,
+                "p50_ns": 561247,
+                "p99_ns": 893798,
+                "p999_ns": 1682672,
+                "max_ns": 2412906,
+                "pre_sdk_p99_ns": 86717,
+                "sdk_p99_ns": 817246,
+                "release_p99_ns": 67383
+              }
+            ],
+            "sdk_overlap": {
+              "n": 24763,
+              "p50_ns": 900081,
+              "p99_ns": 1906906,
+              "p999_ns": 4218633,
+              "max_ns": 5150196,
+              "pre_sdk_p99_ns": 88094,
+              "sdk_p99_ns": 1840898,
+              "release_p99_ns": 67489
+            },
+            "idle_at_sdk": {
+              "n": 25237,
+              "p50_ns": 849643,
+              "p99_ns": 1216532,
+              "p999_ns": 2089913,
+              "max_ns": 4257946,
+              "pre_sdk_p99_ns": 87215,
+              "sdk_p99_ns": 1144910,
+              "release_p99_ns": 67351
+            },
+            "streaks": {
+              "1": {
+                "n": 33395,
+                "p50_ns": 867241,
+                "p99_ns": 1471363,
+                "p999_ns": 3256815,
+                "max_ns": 4653979,
+                "pre_sdk_p99_ns": 88153,
+                "sdk_p99_ns": 1395146,
+                "release_p99_ns": 67351
+              },
+              "2": {
+                "n": 9960,
+                "p50_ns": 878587,
+                "p99_ns": 1642966,
+                "p999_ns": 3670435,
+                "max_ns": 4852069,
+                "pre_sdk_p99_ns": 85890,
+                "sdk_p99_ns": 1575913,
+                "release_p99_ns": 66819
+              },
+              "3": {
+                "n": 4613,
+                "p50_ns": 937123,
+                "p99_ns": 1874609,
+                "p999_ns": 4491845,
+                "max_ns": 5150196,
+                "pre_sdk_p99_ns": 85081,
+                "sdk_p99_ns": 1801938,
+                "release_p99_ns": 67099
+              },
+              "4": {
+                "n": 2032,
+                "p50_ns": 1006883,
+                "p99_ns": 2275638,
+                "p999_ns": 4460894,
+                "max_ns": 4665217,
+                "pre_sdk_p99_ns": 94103,
+                "sdk_p99_ns": 2207821,
+                "release_p99_ns": 69943
+              }
+            },
+            "slowest_one_percent": {
+              "n": 500,
+              "owner_overlap": 410,
+              "pre_sdk_majority": 0,
+              "slot_counts": [
+                294,
+                181,
+                25
+              ]
+            },
+            "blocks_10k_p99_ns": [
+              1620504,
+              1551206,
+              1556411,
+              1553009,
+              1493279
+            ]
+          },
+          "adjacent_pairs": {
+            "ties": 0,
+            "strict": 104,
+            "max_ns": 17960,
+            "intersects_slowest_1pct": 65
+          }
+        }
+      },
+      "p3_counters": {
+        "inflight_1": {
+          "admitted_pairs_total": 0,
+          "completed_pairs_total": 0,
+          "started_followers_before_head_ready_total": 0,
+          "serial_limit_total": 0,
+          "serial_busy_total": 0,
+          "incompatible_followers_total": 0
+        },
+        "util_50": {
+          "admitted_pairs_total": 11330,
+          "completed_pairs_total": 11330,
+          "started_followers_before_head_ready_total": 11321,
+          "serial_limit_total": 0,
+          "serial_busy_total": 0,
+          "incompatible_followers_total": 0
+        },
+        "util_80": {
+          "admitted_pairs_total": 24044,
+          "completed_pairs_total": 24044,
+          "started_followers_before_head_ready_total": 22210,
+          "serial_limit_total": 0,
+          "serial_busy_total": 0,
+          "incompatible_followers_total": 0
+        }
+      },
+      "network": {
+        "nominal_rtt_ns": 200000,
+        "effective_rtt_ns": 199936,
+        "drops": 0,
+        "samples": 337
+      },
+      "max_counter_sample_ns": 3366882
+    }
+  },
+  "direction": {
+    "p3_over_sequential": {
+      "inflight_1": [
+        920964,
+        914514
+      ],
+      "util_50": [
+        1031404,
+        1608598
+      ],
+      "util_80": [
+        1558202,
+        3441367
+      ]
+    },
+    "direction_only": true,
+    "release_eligible": false
+  },
+  "sol_contrast": {
+    "p3_over_sequential_p99": {
+      "inflight_1": 1.0070529264724215,
+      "util_50": 0.6411819485042254,
+      "util_80": 0.452785767981154
+    },
+    "p99_change_percent": {
+      "inflight_1": 0.7052926472421506,
+      "util_50": -35.88180514957746,
+      "util_80": -54.7214232018846
+    },
+    "sequential_has_no_early_starts": true,
+    "p3_has_early_starts_in_both_paced_cells": true
+  },
+  "temporal_selection": "Post hoc. In each position choose a common 5 ms window on a 1 ms grid modulo 750 ms maximizing hits among the slowest 0.1% of each cell pooled, using monotonic origin plus scheduled offset. No exclusion or causal attribution.",
+  "periodicity": {
+    "S": {
+      "fitted_start_ms": 321,
+      "jointly_fitted": {
+        "n": 43,
+        "cycles": 32,
+        "slot_n": [
+          35,
+          7,
+          1
+        ]
+      },
+      "cells": {
+        "inflight_1": {
+          "top_n": 10,
+          "best_start_ms": 320,
+          "cell_fit": {
+            "n": 6,
+            "cycles": 6,
+            "slot_n": [
+              3,
+              2,
+              1
+            ]
+          },
+          "joint_fit": {
+            "n": 6,
+            "cycles": 6,
+            "slot_n": [
+              3,
+              2,
+              1
+            ]
+          },
+          "all_in_window": {
+            "n": 57,
+            "cycles": 10,
+            "slot_n": [
+              21,
+              15,
+              21
+            ]
+          },
+          "top_1pct_in_window": {
+            "n": 11,
+            "cycles": 10,
+            "slot_n": [
+              6,
+              2,
+              3
+            ]
+          },
+          "window_441": {
+            "n": 0,
+            "cycles": 0,
+            "slot_n": [
+              0,
+              0,
+              0
+            ]
+          },
+          "pre_sdk_max_top_ns": 63779
+        },
+        "util_50": {
+          "top_n": 50,
+          "best_start_ms": 321,
+          "cell_fit": {
+            "n": 31,
+            "cycles": 22,
+            "slot_n": [
+              27,
+              4,
+              0
+            ]
+          },
+          "joint_fit": {
+            "n": 31,
+            "cycles": 22,
+            "slot_n": [
+              27,
+              4,
+              0
+            ]
+          },
+          "all_in_window": {
+            "n": 337,
+            "cycles": 34,
+            "slot_n": [
+              107,
+              117,
+              113
+            ]
+          },
+          "top_1pct_in_window": {
+            "n": 80,
+            "cycles": 31,
+            "slot_n": [
+              68,
+              8,
+              4
+            ]
+          },
+          "window_441": {
+            "n": 0,
+            "cycles": 0,
+            "slot_n": [
+              0,
+              0,
+              0
+            ]
+          },
+          "pre_sdk_max_top_ns": 86742
+        },
+        "util_80": {
+          "top_n": 50,
+          "best_start_ms": 373,
+          "cell_fit": {
+            "n": 13,
+            "cycles": 4,
+            "slot_n": [
+              13,
+              0,
+              0
+            ]
+          },
+          "joint_fit": {
+            "n": 6,
+            "cycles": 4,
+            "slot_n": [
+              5,
+              1,
+              0
+            ]
+          },
+          "all_in_window": {
+            "n": 333,
+            "cycles": 21,
+            "slot_n": [
+              112,
+              121,
+              100
+            ]
+          },
+          "top_1pct_in_window": {
+            "n": 36,
+            "cycles": 9,
+            "slot_n": [
+              24,
+              12,
+              0
+            ]
+          },
+          "window_441": {
+            "n": 0,
+            "cycles": 0,
+            "slot_n": [
+              0,
+              0,
+              0
+            ]
+          },
+          "pre_sdk_max_top_ns": 124364
+        }
+      }
+    },
+    "P": {
+      "fitted_start_ms": 441,
+      "jointly_fitted": {
+        "n": 107,
+        "cycles": 36,
+        "slot_n": [
+          42,
+          62,
+          3
+        ]
+      },
+      "cells": {
+        "inflight_1": {
+          "top_n": 10,
+          "best_start_ms": 438,
+          "cell_fit": {
+            "n": 8,
+            "cycles": 8,
+            "slot_n": [
+              3,
+              4,
+              1
+            ]
+          },
+          "joint_fit": {
+            "n": 8,
+            "cycles": 8,
+            "slot_n": [
+              3,
+              4,
+              1
+            ]
+          },
+          "all_in_window": {
+            "n": 46,
+            "cycles": 10,
+            "slot_n": [
+              15,
+              15,
+              16
+            ]
+          },
+          "top_1pct_in_window": {
+            "n": 18,
+            "cycles": 10,
+            "slot_n": [
+              8,
+              7,
+              3
+            ]
+          },
+          "window_441": {
+            "n": 8,
+            "cycles": 8,
+            "slot_n": [
+              3,
+              4,
+              1
+            ]
+          },
+          "pre_sdk_max_top_ns": 40370
+        },
+        "util_50": {
+          "top_n": 50,
+          "best_start_ms": 441,
+          "cell_fit": {
+            "n": 49,
+            "cycles": 16,
+            "slot_n": [
+              20,
+              27,
+              2
+            ]
+          },
+          "joint_fit": {
+            "n": 49,
+            "cycles": 16,
+            "slot_n": [
+              20,
+              27,
+              2
+            ]
+          },
+          "all_in_window": {
+            "n": 338,
+            "cycles": 34,
+            "slot_n": [
+              104,
+              142,
+              92
+            ]
+          },
+          "top_1pct_in_window": {
+            "n": 236,
+            "cycles": 34,
+            "slot_n": [
+              84,
+              119,
+              33
+            ]
+          },
+          "window_441": {
+            "n": 49,
+            "cycles": 16,
+            "slot_n": [
+              20,
+              27,
+              2
+            ]
+          },
+          "pre_sdk_max_top_ns": 109134
+        },
+        "util_80": {
+          "top_n": 50,
+          "best_start_ms": 440,
+          "cell_fit": {
+            "n": 50,
+            "cycles": 12,
+            "slot_n": [
+              19,
+              31,
+              0
+            ]
+          },
+          "joint_fit": {
+            "n": 50,
+            "cycles": 12,
+            "slot_n": [
+              19,
+              31,
+              0
+            ]
+          },
+          "all_in_window": {
+            "n": 334,
+            "cycles": 21,
+            "slot_n": [
+              115,
+              119,
+              100
+            ]
+          },
+          "top_1pct_in_window": {
+            "n": 217,
+            "cycles": 21,
+            "slot_n": [
+              86,
+              108,
+              23
+            ]
+          },
+          "window_441": {
+            "n": 50,
+            "cycles": 12,
+            "slot_n": [
+              19,
+              31,
+              0
+            ]
+          },
+          "pre_sdk_max_top_ns": 90188
+        }
+      }
+    },
+    "c1_matched": {
+      "all": {
+        "n": 10000,
+        "p_slower": 6863,
+        "median_id_delta_ns": 21370.0,
+        "mean_pre_sdk_delta_ns": -108.3653,
+        "mean_sdk_delta_ns": 20525.2113
+      },
+      "blocks": [
+        {
+          "n": 1000,
+          "p_slower": 668,
+          "median_id_delta_ns": 20054.5,
+          "mean_pre_sdk_delta_ns": -60.548,
+          "mean_sdk_delta_ns": 16186.355
+        },
+        {
+          "n": 1000,
+          "p_slower": 677,
+          "median_id_delta_ns": 19740.0,
+          "mean_pre_sdk_delta_ns": -142.486,
+          "mean_sdk_delta_ns": 17449.16
+        },
+        {
+          "n": 1000,
+          "p_slower": 680,
+          "median_id_delta_ns": 20859.5,
+          "mean_pre_sdk_delta_ns": 187.588,
+          "mean_sdk_delta_ns": 20931.544
+        },
+        {
+          "n": 1000,
+          "p_slower": 711,
+          "median_id_delta_ns": 23689.5,
+          "mean_pre_sdk_delta_ns": 300.943,
+          "mean_sdk_delta_ns": 22204.07
+        },
+        {
+          "n": 1000,
+          "p_slower": 654,
+          "median_id_delta_ns": 18129.5,
+          "mean_pre_sdk_delta_ns": -300.165,
+          "mean_sdk_delta_ns": 18151.293
+        },
+        {
+          "n": 1000,
+          "p_slower": 690,
+          "median_id_delta_ns": 23859.5,
+          "mean_pre_sdk_delta_ns": 322.072,
+          "mean_sdk_delta_ns": 24431.759
+        },
+        {
+          "n": 1000,
+          "p_slower": 703,
+          "median_id_delta_ns": 24775.0,
+          "mean_pre_sdk_delta_ns": -291.729,
+          "mean_sdk_delta_ns": 22374.593
+        },
+        {
+          "n": 1000,
+          "p_slower": 685,
+          "median_id_delta_ns": 19159.5,
+          "mean_pre_sdk_delta_ns": -654.101,
+          "mean_sdk_delta_ns": 18997.662
+        },
+        {
+          "n": 1000,
+          "p_slower": 670,
+          "median_id_delta_ns": 17139.5,
+          "mean_pre_sdk_delta_ns": -13.467,
+          "mean_sdk_delta_ns": 17900.738
+        },
+        {
+          "n": 1000,
+          "p_slower": 725,
+          "median_id_delta_ns": 25548.5,
+          "mean_pre_sdk_delta_ns": -431.76,
+          "mean_sdk_delta_ns": 26624.939
+        }
+      ],
+      "by_slot": [
+        {
+          "n": 3360,
+          "p_slower": 2197,
+          "median_id_delta_ns": 19189.0,
+          "mean_pre_sdk_delta_ns": -47.180059523809526,
+          "mean_sdk_delta_ns": 17785.392261904763
+        },
+        {
+          "n": 3322,
+          "p_slower": 2257,
+          "median_id_delta_ns": 21779.5,
+          "mean_pre_sdk_delta_ns": -130.88380493678508,
+          "mean_sdk_delta_ns": 21079.338350391332
+        },
+        {
+          "n": 3318,
+          "p_slower": 2409,
+          "median_id_delta_ns": 22989.5,
+          "mean_pre_sdk_delta_ns": -147.77938517179024,
+          "mean_sdk_delta_ns": 22744.916515973477
+        }
+      ]
+    }
+  },
+  "sdk_order_note": "Adjacent IDs within an owner with inverted SDK completion timestamps after await. No evidence of wire order from these times alone.",
+  "budget": null,
+  "verdict": null,
+  "loaded_r9": null,
+  "paired_D1": null,
+  "free_ext4_end_bytes": 3270791168,
+  "build": {
+    "receipt_sha256": "dc0b64165713877bb90da51536299d8120807d163034b9551591bf7b52975f63",
+    "rust": "1.94.0",
+    "measurement": "baf37dfcfcf8f04dd18bd54a4d8e342cdc492f9a4338a0d1c2050468b8f5d313",
+    "member": "add88daf13a75085fc27c81180f89831c70c2e301b83f37cf6a7d8f98e1e812e"
+  },
+  "network_identity_review": {
+    "same_numeric_private_inode": true,
+    "empty_initial_counters_both": true,
+    "loopback_initially_down_both": true,
+    "distinct_from_parent_both": true,
+    "unshare_net_both": true,
+    "gap_s_watch_to_p_setup_ns": 81376098392,
+    "note": "An additional analysis assertion of global inode uniqueness failed. Sequential namespace lifetimes allow numeric reuse. The registered checks require separation from the parent and stable identities within each run."
+  },
+  "map_sha256": "710c5fcdcae0dd9dfc8fe104a14f32e4c37f51e40d3afb4f22d146ac6e8a3a77",
+  "evidence_sha256": {
+    "build-01.log": "ccceee47f8ddff18c443449bb6035b3883fe8ccee25b7416a4affac3c72d2e67",
+    "build-02.log": "cca284fe2a9802eecd45e978b6a70186c4ddfecd47fae14a12d3a64ebaf2ed5d",
+    "build-03.log": "e7614661b6afbe9b57017fcb76f7b3195175cb9d812c6aae01bd4412a02d03ab",
+    "build-04.log": "cbbc82352eb9571be8451f3ec4b081c6d523810166401ee07abdb14f415eb6f3",
+    "build-05.log": "dc24d92a806691ffed54c8bd3d0b69997704f2d7aa63f8405726bc8eaa1f9000",
+    "build-06.log": "a3b44e6a22394fc5440493a7986ecff93f359f132eaf9bd870a6553475683e98",
+    "build-start.log": "6eff3b1762e419184e490ab93ca14705333ed4b885760f88135cd30a682bff46",
+    "built-verified.log": "310777eb0537d6dee9b3be4b4b72a4fc758c597f66084dca7021ab6e3e99fb0a",
+    "cohorts.py": "b909fdb9597bb2694edb205827dd9d28a2fa1cb4121b1d8ed5482041033184df",
+    "controller-lock.json": "518b3cd71fe3e79310a1ced37c297204f11e4c820fbab1c02f904088791fcf91",
+    "direction.json": "8c3d5a700b1aefc52853f2081b67e680add6fae47ccde24c299cd1793f1d641e",
+    "docs-preflight.json": "538457a5ad26fa230489e8fb8856065566433f99257125f5a6e5f7464a7519e9",
+    "endcheck.log": "0637bc0aff01e5ac746955bdb6bd6d304e4c7f772a16128ad6f9976bc36f239e",
+    "inputs.json": "87d25f473ce5a89fe6c47bdd11a6eda53f36a13fda733d957451804dc74d0e8a",
+    "offline-build.txt": "25c3660bb661f4a4035cc67e3d1f3e29358b203e5b11a21ae63af4db2317ff3a",
+    "owner-final.log": "6d34099475d44844533abaf4d0de6635b82137ad9bf3b970bf8dfb0536f4b4d7",
+    "P-accept.json": "fdc10d0d538bf7da7fa3df9795f22468f5dd7b10fd53fd2a0826026f77a785b1",
+    "P-cohorts.json": "c37f6994e2002e6c086038551645fe84129727e32c27521f080e19ebad0cf6b2",
+    "P-launch.log": "6930bd32edc98078cab918102096aace1684d301c6ed71632bf5ef0b367d2020",
+    "P-launch.txt": "c2c7dd7d87a10e511f517c38b2d381c79e15ff94b8ab94a9d019c12e08e68508",
+    "P-monitor-1.log": "bf9585df9f7843ea655c58ac221fbdc2ab4180e497e5ddc58c0516a839926428",
+    "P-monitor-2.log": "6b9fea8b1cacfbbc8fe8030a363d12370d2625d6b53993fae40f8a3b38e2457f",
+    "P-monitor-3.log": "5cb491ca63f0b9cceca388095547bdc080260e0b1873fca3ea95e1d08807484a",
+    "P-monitor-4.log": "6159cb52b4dcb520f2b41f1b37b7a80905243374dc918977b60f73d99d189d1a",
+    "P-monitor-5.log": "7c7da50c7792958a5f2e6bb514df00c4f9fe6d7e5b989ed041c3a5795e900379",
+    "P-seal.log": "e4f4fdb0f1bd28f556935322533d2745bdfa116be87f05ec43d5cc06b934de36",
+    "P-sol.json": "12327eb3189def71c9e43e66bedb1d0ae00faee560d98203c209cac71cb4ba25",
+    "P-verified.json": "3bec7de2bc155bdb391e795b83f640d9c630e7edb26ab27bf30baafa776d31ba",
+    "package-cli.log": "02c686d874189d490a6b20a5d9c46f2798fb27fbb8c74a3868a9a333d74addbf",
+    "package-import.log": "805c5cbf67254dde2a7488b4fbc65b438828dd57fdbb10c51b9fbab9d8b95abd",
+    "period.json": "762e8ac4c449a31c8c307d8e32da28e4b06ec46d3bda946928641a624c35d79c",
+    "period.py": "4d48d458a44df36b7e57ac93f2b181b465bfceeaab8b6600497644f9c293cf7d",
+    "pre-fix-count.log": "7c1e3a5ff270215c2659812920dfeb70568538ee7f4323987979fdcf877aed7c",
+    "preflight-01.log": "bb64538ed3f4f5be5c44c541c37b4732b28b58bc3bef43b9482d172d8c04093c",
+    "preflight-02.log": "c866989f34a82450e60615ceff73f87fe2a2413efc3de8fc77a8c4fb71ed4458",
+    "preflight-03.log": "635982e863fd68c9956485b4326384a5e2d19b5a14840ee6d3864aa7dcbf2e17",
+    "preflight-04.log": "e60eff5b684d9d88a3f43c6c8438c637945333d0d12350e2a4b95e3b5c478209",
+    "preflight.sha256": "f70c13e28c534256b9220ebb95b508547df44b412e1b9a2f95737191599bfb4e",
+    "profile-final.log": "ce7d664368f9993e5638c7a7c16f693ca78c1abbb72e52dc266b74ddc4dd811f",
+    "rust-p3.log": "2a691365752eda2dab73357c938ca69cc36f7d4a433fde080808d113933e919e",
+    "rust-startup.log": "f42b93e7bf5c0d316c507aa966a99ea9105375aedefd73d894fa46e57ce7fd03",
+    "S-accept.json": "1f6fe330dda821bebf9aee2cea282bc49d7a3315b60075089cd2d7087033380e",
+    "S-cohorts.json": "d9ea640bc6bf53a9da0b3e017e18702696616b6d8a7003eb91b2151c96dcfaf9",
+    "S-launch.log": "119dadc021bd6c4b4ac6d01bc16eb7f2d36b202fbdec23890ddd118bd54f304e",
+    "S-launch.txt": "0937017f0300f82b4c7dce17b8cda3f7c7bb4e478817aacff15d00da084156b1",
+    "S-monitor-1.log": "2974a8d16e7e81ae2c2e4611ee67c60fcd2db06742fdfdac6962b4831eae7bd1",
+    "S-monitor-2.log": "752a29de9ccc43f8fe80da0896bf87df7ac5d54ecc22c7ba0be404e39f59c41e",
+    "S-monitor-3.log": "630ebb3d2210645da260f0140401d3e67dd35e61c1176181d6f017c5d2a7fe4a",
+    "S-monitor-4.log": "38339f8d04dbc37cb14300dbd83b2f3dbcc9c960cd3dcc169244466a460129fe",
+    "S-monitor-5.log": "1f8b25841eb957e6e5c9898c53ef332c5d5e408128ae30798d81acfc47ad0ba9",
+    "S-seal.log": "e5cc3416b4113ea3ffba40cad5efaa1b545cdf01ba5fcbf4baca1bca0b7cca0d",
+    "S-sol.json": "2fa2fed5fa711896ff217f9711f5b510035c26531e889f66f4c48c5afef967dc",
+    "S-verified.json": "ae5d780f435cb9a8daf481d10b227c0a003b70d7f4edf0520ea60e96e56de8f1",
+    "sdk-order.json": "f64ca49f46ff1a1b2d7ab412c07e8e6a88be3b4279644f75fad1b55ba690f107",
+    "sdk_order.py": "cb191491a22595fe210e3a57ced427909cb07da89ddc17de2e34cfe113ab506d",
+    "sol-tails.json": "a0972cb73c3e47e033a6e6b97141541198d4deca4d67ca49dbf5d5489772e685",
+    "sol_readback.py": "d86f4b82ba578abb59008af6f87ab5a8094762f74c71172101842fc998fa53d9",
+    "sol_tails.py": "45260cd36453702f0f573eb34a355e5966f90df6a7377f0ca38dfdda770b8ac3",
+    "source-lock.json": "45346a852062f446e6a122bb7f4e59ea694af86f819b7af627e843e6f92f5047",
+    "stage-01.log": "b1b6f9e92b3b9970e6dc5e0d960527f104c4fa781f4cb71626fd2acf17eec527",
+    "transfer-01.log": "0130b7813b81ac0d52c2edf14d773c83b87610c400f5a43f0f2f48a33684fca1",
+    "workspace-fmt.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "evidence_location": "target/od7-pipeline-075/p3-sp-scout-01",
+  "endcheck": "Both units inactive, eight recorded child PIDs gone, host qdisc fingerprint unchanged"
+}

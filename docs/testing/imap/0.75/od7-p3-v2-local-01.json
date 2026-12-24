@@ -1,0 +1,328 @@
+{
+  "scope": "V4.1 local fixed V2 rehearsal only",
+  "date": "2026-12-23",
+  "base": "1dd3aeed58385017f45b8fcf375403a8c7e41a70",
+  "working_tree": "uncommitted, diagnostic Python only",
+  "local_artifacts": "target/od7-pipeline-075/p3-v2-local-01",
+  "input_manifest_sha256": "df5876c1ebad6855ed94b06999fbe99c117f750c92928daa1db0bf7e89319ff8",
+  "source_files_sha256": {
+    "scripts/imap/od7-h4-prime/rv7_firstread.py": "9fcf4aeba532c019ee3e441fc31d01d7bff86820394cf3d9fd90f820afa69d19",
+    "scripts/imap/od7-h4-prime/rv7_observer.py": "1d367148a81c8ac4e9e3a21ebe2a61d1d3b78ad9256c995b95bd1f294daa6602",
+    "scripts/imap/od7-h4-prime/rv7_p3.py": "2fccba08d7f9c344f2192c85f028d43b2a21aba000eee37cc5cacae76af50f6c",
+    "scripts/imap/od7-h4-prime/rv7_preflight.py": "6dab885f61903005cb1ec8c61ed1b91cc19aa03bff4cedd251262517e100b406",
+    "scripts/imap/od7-h4-prime/rv7_scout_audit.py": "dba71ff1d70099194fa597aa05c139d431facb520a56a1e9d36d42ccad11c790",
+    "scripts/imap/od7-h4-prime/rv7_supervisor.py": "6a558a89960cd491fc5dba0a5415beb2b4f32615bad003c44f7ae516e0e6a68d",
+    "scripts/imap/od7-h4-prime/rv7_v2_export.py": "aa43bb5b16b1c43d2d5f22a091aac236f47093efa6bcbf8e4e5b7a1d96096296",
+    "scripts/imap/od7-h4-prime/rv7_v3.py": "9cd30130aa0b8af856a65743370d14ce915e965cf6dbf866e797bc816548d373",
+    "scripts/imap/od7-h4-prime/test_rv7_firstread.py": "793797e6e3762dd27bcfd9ecdfeec741135e9857e01560670dabc052b2ae32e9",
+    "scripts/imap/od7-h4-prime/test_rv7_observer.py": "bdddc005a0259faa8926a6ce4b5f5698d934d1b948317918859d03cdc97723df",
+    "scripts/imap/od7-h4-prime/test_rv7_p3.py": "f87b3a4dac1a5bcfa48e23170a3b0af16e8e7dda6a8b2dd7fc803910f029b761",
+    "scripts/imap/od7-h4-prime/test_rv7_p3_observer.py": "952e79a531f2c7b044191632e7f91eb0874667c88c8091f86fb1edb135ee0f32",
+    "scripts/imap/od7-h4-prime/test_rv7_p3_owner.py": "71de9ce754efd5a80a18e76756d85bd023bfce705f11af08ac59d9041351fccb",
+    "scripts/imap/od7-h4-prime/test_rv7_p3_pipeline.py": "f4f8bb39a33b929831abae62bc76f7b48145bebdd76440b76c1104bb4a62fe5b",
+    "scripts/imap/od7-h4-prime/test_rv7_supervisor.py": "f61d6b1ff1f83f1e762e45eae151fcb70943024bb36ee75e601b3a78571fb0c4",
+    "scripts/imap/od7-h4-prime/test_rv7_v2_export.py": "839685dbec4dc3b0f38c020559bdca7965aca12930818f56c9c6686d63c36344",
+    "scripts/imap/od7-h4-prime/test_rv7_v2_integration.py": "90c0a3271d58eaed94f764d136ecee11355ce7327ed2a2a2a06adc403ec7c517"
+  },
+  "no_spawn_binding": {
+    "binary_hashes": {
+      "member_binary_sha256": "2115705cdfd54b738344d4f2a375f8cb3594cccf27a430859dc919be92bf1ccc",
+      "measurement_binary_sha256": "91d1abcf9eecbc0278a8ae73d31d13436aa72fd552627ef5b914cf7fa4d299b1"
+    },
+    "modes": [
+      "sequential",
+      "p3"
+    ],
+    "refusals": [
+      [
+        "sequential",
+        "member_mode"
+      ],
+      [
+        "sequential",
+        "slot"
+      ],
+      [
+        "sequential",
+        "profile"
+      ],
+      [
+        "sequential",
+        "disposable"
+      ],
+      [
+        "sequential",
+        "private_args"
+      ],
+      [
+        "p3",
+        "member_mode"
+      ],
+      [
+        "p3",
+        "slot"
+      ],
+      [
+        "p3",
+        "profile"
+      ],
+      [
+        "p3",
+        "disposable"
+      ],
+      [
+        "p3",
+        "private_args"
+      ]
+    ],
+    "spawned_members": 0,
+    "sha256": "acf6d0b4fd53368ce480e5760fa0aea8469473bd7af51da1fecf7af5fec18508"
+  },
+  "final_suite": {
+    "name": "full-03",
+    "tests": 112,
+    "passed": 112,
+    "skipped": 0,
+    "log_sha256": "72c743ab17f232f2bb1e9e6377080da6cfb59b30d99cc3f5f0f1f437c655ac45",
+    "fixed_pipeline_test_methods": 4,
+    "fixed_pipeline_scenarios": 18
+  },
+  "attempts": {
+    "regression-01": "102/102 intermediate",
+    "owner-01": "5/6 wrong message in assertion, unregistered build correctly refused",
+    "pipeline-01": "12 scenarios in 3 methods passed before late revocation checks",
+    "full-02": "111/112 second-stop entered Q4 with one signal but misclassified the stop marker as extra raw output",
+    "full-03": "explicit stop checked before and after readback"
+  },
+  "earlier_logs": {
+    "full-02.log": "38a7e1f5096b15c17d0a7960de4dae1d3815d0f33ec7a1057d5ab7e3b1548774",
+    "owner-01.log": "b70151ff57ab56978c175e20d44cccb5d65ca38ca4218217e739348145b4e96d",
+    "pipeline-01.log": "b7a99d5415a2d31879d08ff24d356e96c26b774a90ab2cc74940b45073358c6a",
+    "regression-01.log": "e5d50da05b362762e13e87a7ad2a1b000037027d415bc278d87d72d954f954c3"
+  },
+  "accepted_each": {
+    "archived_gets": 30000,
+    "archived_preloads": 813,
+    "phases": [
+      "inflight_1",
+      "util_50",
+      "util_80"
+    ],
+    "sdk_totals": [
+      10353,
+      10236,
+      10224
+    ],
+    "barriers": 9,
+    "files_per_tree": 46,
+    "independent_copies": 2,
+    "remaining": 0,
+    "foreign": 0
+  },
+  "scenarios": {
+    "p3": {
+      "outcome": "forced_end",
+      "receipt_verified": true,
+      "supervisor_signals": 3,
+      "live_simulators_before_cleanup": 0,
+      "both_stop_markers": false,
+      "journal_sha256": "55f72d281fa80b7ee43d61ba6ea7b333b2be68c2b54cf9c29443f05f8b0cd24f"
+    },
+    "copy": {
+      "outcome": "q4",
+      "receipt_verified": false,
+      "supervisor_signals": 0,
+      "live_simulators_before_cleanup": 3,
+      "both_stop_markers": true,
+      "journal_sha256": "599ce566cf952008bcf0c7b3859a82dc29f3d558d91e0a76fbda3fee15ee0de4"
+    },
+    "crash": {
+      "outcome": "q4",
+      "receipt_verified": false,
+      "supervisor_signals": 0,
+      "live_simulators_before_cleanup": 3,
+      "both_stop_markers": true,
+      "journal_sha256": "552ee21bcf39ba2f0366b205b973f81d218ba376a67ac04d4219e3c1ebf9b52e"
+    },
+    "events": {
+      "outcome": "q4",
+      "receipt_verified": true,
+      "supervisor_signals": 0,
+      "live_simulators_before_cleanup": 3,
+      "both_stop_markers": true,
+      "journal_sha256": "8597131c9681146c0e52cc18298ceeeef3be2b27efe5c9e682528108b91859e1"
+    },
+    "fallback": {
+      "outcome": "q4",
+      "receipt_verified": false,
+      "supervisor_signals": 0,
+      "live_simulators_before_cleanup": 3,
+      "both_stop_markers": true,
+      "journal_sha256": "bbb6576aa1698ec6142d6a670d58ee8f3fe8661624fc4dd8daae52b0cd79df77"
+    },
+    "late-eof": {
+      "outcome": "q4",
+      "receipt_verified": false,
+      "supervisor_signals": 0,
+      "live_simulators_before_cleanup": 3,
+      "both_stop_markers": true,
+      "journal_sha256": "5f22be353e3dae8e47d1016a393275b9f4f94ba06c51ab5c79b09281e3857436"
+    },
+    "late": {
+      "outcome": "q4",
+      "receipt_verified": true,
+      "supervisor_signals": 0,
+      "live_simulators_before_cleanup": 3,
+      "both_stop_markers": true,
+      "journal_sha256": "08216b043e9d8ece87469f5c9b3a4e0ef99d5450ba07a3aa6ae3bc1291b84dad"
+    },
+    "manifest": {
+      "outcome": "q4",
+      "receipt_verified": true,
+      "supervisor_signals": 0,
+      "live_simulators_before_cleanup": 3,
+      "both_stop_markers": true,
+      "journal_sha256": "18204009dadc5a809d5872f5f504e1c58ee27bff940b0df6f992aaa1c8b22614"
+    },
+    "mode": {
+      "outcome": "q4",
+      "receipt_verified": false,
+      "supervisor_signals": 0,
+      "live_simulators_before_cleanup": 3,
+      "both_stop_markers": true,
+      "journal_sha256": "e8dd717ee0be19c2b9d637d42b6bb36433835bba04df1679e7237d55b1a1d6d1"
+    },
+    "no-eof": {
+      "outcome": "q4",
+      "receipt_verified": false,
+      "supervisor_signals": 0,
+      "live_simulators_before_cleanup": 3,
+      "both_stop_markers": true,
+      "journal_sha256": "bb298e4e32f7e2dea7f9e75a64162fc447c2c8c058ce2d00654e4f050e318a8e"
+    },
+    "no-exit": {
+      "outcome": "q4",
+      "receipt_verified": false,
+      "supervisor_signals": 0,
+      "live_simulators_before_cleanup": 3,
+      "both_stop_markers": true,
+      "journal_sha256": "5a8d67f73d2c77551c41811c50d9645f91520d36366f67473208ff512e8dcfdd"
+    },
+    "reserve": {
+      "outcome": "q4",
+      "receipt_verified": true,
+      "supervisor_signals": 0,
+      "live_simulators_before_cleanup": 3,
+      "both_stop_markers": true,
+      "journal_sha256": "4a2cb6678c2a579b0b5ce5b1a3f99f751a800e31f5828be2fe0358f54ff1ef03"
+    },
+    "second-copy": {
+      "outcome": "q4",
+      "receipt_verified": true,
+      "supervisor_signals": 1,
+      "live_simulators_before_cleanup": 2,
+      "both_stop_markers": true,
+      "journal_sha256": "13378f24a49fcae2647a8780aaa03e768669edb625f4c539b0172773e0ad58a9"
+    },
+    "second-stop": {
+      "outcome": "q4",
+      "receipt_verified": true,
+      "supervisor_signals": 1,
+      "live_simulators_before_cleanup": 2,
+      "both_stop_markers": true,
+      "journal_sha256": "33d29bd447b45e7a5ffe86ce9d55f7dd3d9d2d8f07ef589b1927f72b1fd8a0fd"
+    },
+    "stop": {
+      "outcome": "q4",
+      "receipt_verified": false,
+      "supervisor_signals": 0,
+      "live_simulators_before_cleanup": 3,
+      "both_stop_markers": true,
+      "journal_sha256": "51323f11512fb0313cc9a67dd65aee4322c52afd7ec288f86f5d153d6c814f8b"
+    },
+    "terminal": {
+      "outcome": "q4",
+      "receipt_verified": false,
+      "supervisor_signals": 0,
+      "live_simulators_before_cleanup": 3,
+      "both_stop_markers": true,
+      "journal_sha256": "2beeb692a94c860b14f8fb3e93cad1af18019c816789d493aa755ac409c8cb9d"
+    },
+    "watch": {
+      "outcome": "q4",
+      "receipt_verified": true,
+      "supervisor_signals": 0,
+      "live_simulators_before_cleanup": 3,
+      "both_stop_markers": true,
+      "journal_sha256": "9bedbc36b3da75d2b2f818669df0fd32a2b83a89a3875048140e3f1bb2316d21"
+    },
+    "sequential": {
+      "outcome": "forced_end",
+      "receipt_verified": true,
+      "supervisor_signals": 3,
+      "live_simulators_before_cleanup": 0,
+      "both_stop_markers": false,
+      "journal_sha256": "3186698a034ff94e5689bfdeace1dcdd0e5c22ee1d65cd60d2ad0d52dc9147a3"
+    }
+  },
+  "extra_archive_replays": {
+    "p3-accepted.zip": {
+      "sha256": "ad12e9c8c57c1b1eecb8bdae20cd8b09987d5067b4277807bccd30313bcd6971",
+      "bytes": 12916965,
+      "hash_checks": 138,
+      "expected_mismatches": [],
+      "final_event": "forced_end"
+    },
+    "p3-second-copy.zip": {
+      "sha256": "b6121fce4d1d286a7df0e9996c7e627c0d35ffe1e6a34c587ffa9c59ce5f257a",
+      "bytes": 12917033,
+      "hash_checks": 138,
+      "expected_mismatches": [
+        "copy/comparison.json"
+      ],
+      "final_event": "q4"
+    },
+    "p3-watch.zip": {
+      "sha256": "f5739233b3ec0c5403105db68a2db145aaa4405400a1c544e6173546167533d3",
+      "bytes": 12918010,
+      "hash_checks": 138,
+      "expected_mismatches": [],
+      "final_event": "q4"
+    },
+    "sequential-accepted.zip": {
+      "sha256": "7972f55cd76ecb3597d73904365b0fe31b72de4490212618e20a675870791fab",
+      "bytes": 12916783,
+      "hash_checks": 138,
+      "expected_mismatches": [],
+      "final_event": "forced_end"
+    }
+  },
+  "stop_rule": "Signals are from the supervisor before separate cleanup of inert children. A verified receipt is not a signal.",
+  "constraints": {
+    "reserve_bytes": 67108864,
+    "max_read_wait_ms": 500,
+    "readiness_ms": 750,
+    "aa_pairs_per_mode": 4,
+    "aa_percent": 5
+  },
+  "real_components": [
+    "Linux pidfd signals on inert Python processes",
+    "Unix socket peer and stream",
+    "V2 supervisor and export verifier",
+    "file and hash checks"
+  ],
+  "simulated_components": [
+    "member and measurement roles",
+    "HTTP metrics and activity",
+    "network and CPU placement",
+    "storage pressure",
+    "timing and GET outcomes replayed from V3"
+  ],
+  "live_positions": 0,
+  "live_authorized": false,
+  "release_eligible": false,
+  "AA_observed": null,
+  "p3_effect": null,
+  "budget": null,
+  "verdict": null
+}

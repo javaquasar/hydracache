@@ -1,0 +1,412 @@
+{
+  "scope": "V4.4 local empty P3, isolated Linux namespace, S2, R11 and SDK E",
+  "date": "2026-12-24",
+  "base": "1dd3aeed58385017f45b8fcf375403a8c7e41a70",
+  "working_tree": "uncommitted test fixture, adapter and documentation",
+  "release_eligible": false,
+  "live_positions": 0,
+  "loaded_stop_proven": false,
+  "product_shutdown_proven": false,
+  "qualifying": false,
+  "local_artifacts": "target/od7-pipeline-075/p3-native-local-01",
+  "source_files_sha256": {
+    "Cargo.lock": "6bec4cf48b84e0c91d99b7d37ba897f5b25ed19098add7dd1567e4dbdd145ff6",
+    "crates/hydracache-server/tests/hc2_daemon_process.rs": "ab6e92ef2c630ec85755830da8d112761473ea78ee2bcaff766111db6ea0970a",
+    "crates/hydracache-server/tests/support/imap_od7_i5.rs": "624a1221b21a300dd085004358f9db0308026ed04d6841fbd51a5c7a5abf0ec8",
+    "crates/hydracache-server/tests/support/imap_od7_rv7_receipts.rs": "b3658ad75c011027209e5f5ad61694a61e17d229675689ce03bc9f6c4ad599bf",
+    "crates/hydracache-server/tests/support/od7_connect214.rs": "c6c83df9d9fe5cfc09166782b9fb9c74b8635129fd3595852093c49419b54391",
+    "crates/hydracache-server/tests/support/od7_grid189.rs": "d183116ed0501abea8ecb959e6bc8917ca2a9e552bc46f607a01ef4cc489f774",
+    "crates/hydracache-server/tests/support/od7_v3_entry.rs": "6a07a216cdcacd989c1b131f961702295b5712d9eaa1e31b9476323cc54ae2ff",
+    "crates/hydracache-server/tests/support/od7_v3_connect_only.rs": "7a552eb5dd04f0a1036feedfc6581c2698bcc06fdc8b93a85b7ea353f1f37ab7",
+    "scripts/imap/od7-h4-prime/rv7_p3_native.py": "c8e53868197b853bbac54e371fa46d1db30090fbc09023a67039690fef9a07c5",
+    "scripts/imap/od7-h4-prime/rv7_p3_native_probe.py": "186d51b4a186f8fb426eaeed2ee0285e9dd9cedd809cb3790a0e6c0fe26c88c4",
+    "scripts/imap/od7-h4-prime/rv7_p3_probe.py": "c79fc97be9b889a89b14364a639cd18c6644a4d2d25113f3504be6f4e3b60084",
+    "scripts/imap/od7-h4-prime/rv7_p3_adapter.py": "989ded21a154c73d878404c3931394e0578d99fd5559efe4be14e64f251e9d34",
+    "scripts/imap/od7-h4-prime/rv7_p3.py": "8eb9b6b3608975b42133f1a2a0f150cbf29835a001e6801afe9f913df54001b6",
+    "scripts/imap/od7-h4-prime/rv7_v3.py": "76d0fbd4186beae013bd8c36dd8398b7fc5b571c1410f7647e8d200df90ab4a2",
+    "scripts/imap/od7-h4-prime/rv7_supervisor.py": "6a558a89960cd491fc5dba0a5415beb2b4f32615bad003c44f7ae516e0e6a68d",
+    "scripts/imap/od7-h4-prime/rv7_observer.py": "1d367148a81c8ac4e9e3a21ebe2a61d1d3b78ad9256c995b95bd1f294daa6602",
+    "scripts/imap/od7-h4-prime/rv7_p3_series.py": "1b042a9e3da0e260cc94488502a582ae534a03c2a7b89ef4e0dd227a18beb668",
+    "scripts/imap/od7-h4-prime/rv7_p3_space.py": "ce30ccf7be8a93b83ba3cc0e73b2ff0c287af8b9b2d516c1d1bcc9835f1dac39",
+    "scripts/imap/od7-h4-prime/rv7_firstread.py": "9fcf4aeba532c019ee3e441fc31d01d7bff86820394cf3d9fd90f820afa69d19",
+    "scripts/imap/od7-h4-prime/local189/read_grid.py": "19afde6c8f4883c27e6349ca4c701211e52ae7c88aa890ea0e399f7c2c19a84f",
+    "scripts/imap/od7-h4-prime/local211/uap211.py": "1d7bb1d9a6d3fd3f1058c33c8e095136b7d871c3d8f059cd607b5c3eb4627bee",
+    "scripts/imap/od7-h4-prime/local211/evidence211.py": "11be5bb3cda9b5213b5a0e612e15b5176d3d09a5f769be275395ba152e59da30",
+    "scripts/imap/od7-h4-prime/local215/independent215.py": "a51beb005e8566958c07f68586c68e049ad2cc0fe4d8ec14a8c8ba33ee790c97",
+    "scripts/imap/od7-h4-prime/test_rv7_p3_native.py": "b071c66498b7fd9bd84be09d33a28e37e27a1c830b375d41b3d6968e477e64e7",
+    "scripts/imap/od7-h4-prime/test_rv7_p3_native_probe.py": "0f313a00c0fb21f3901c56b3adf31f9353720e1cdd287c49b32227d1ce6cc128"
+  },
+  "prelaunch_pins": 23,
+  "builds": {
+    "test": "204504032370f44327508a3228072e38297f0a3a000a23161ae9ffb614e6cf43",
+    "daemon": "2115705cdfd54b738344d4f2a375f8cb3594cccf27a430859dc919be92bf1ccc"
+  },
+  "rust_features": [
+    "od7-p3",
+    "od7-r9",
+    "od7-read-trace"
+  ],
+  "attempts": {
+    "01": {
+      "outcome": "Q4",
+      "ack_event_to_send_ns": [
+        24184258
+      ],
+      "member_registration": "5a90b84df70af1d96e25a89d5dab15437df2a137a47f25768ee3eb2f61378b24",
+      "issued_gets": 0,
+      "r9_commands": 0,
+      "journal_sha256": "747caee9b1f19758e3516d694655b9b48180d86dafdf3f4cdba090ea94563f2c",
+      "absent_after": true,
+      "reason": "unclassified Chitchat UDP sockets",
+      "automatic_signals": 0,
+      "stops": 2,
+      "held_pidfds": 3,
+      "operator_pidfd_exits": 3,
+      "operator_approval": "explicit after separate empty-group verification",
+      "owner_exit": 4,
+      "missing": [
+        "complete",
+        "native close receipt",
+        "full opening process inventory"
+      ]
+    },
+    "02": {
+      "outcome": "empty_disposable_stopped",
+      "ack_event_to_send_ns": [
+        22081576,
+        7452654
+      ],
+      "member_registration": "816fda91e08818b4ef7ef8abb6a5760b108fc73c1b2fe07a9c121e96c5f3551a",
+      "issued_gets": 0,
+      "r9_commands": 0,
+      "journal_sha256": "bc8d910dee4b0261ef273fdb0ce34a10dd56ba96eea0b30e87bb13c04788ec7c",
+      "absent_after": true,
+      "proof_sha256": "618960b632152832dba993d01dfb18f0a4d48fa36aa181247f3832ab1f1599b3",
+      "sdk_attempts": [
+        1,
+        1,
+        1
+      ],
+      "opening": {
+        "tcp_listeners": 9,
+        "udp": 3,
+        "sdk_connections": 3,
+        "internal_tcp_endpoints": 44,
+        "available_kib": 14886744,
+        "children": {
+          "member0": {
+            "tasks": 16,
+            "rss_kib": 22528,
+            "peak_kib": 22528,
+            "fd_count": 34
+          },
+          "member1": {
+            "tasks": 16,
+            "rss_kib": 22656,
+            "peak_kib": 22656,
+            "fd_count": 30
+          },
+          "member2": {
+            "tasks": 16,
+            "rss_kib": 22528,
+            "peak_kib": 22528,
+            "fd_count": 40
+          },
+          "sdk": {
+            "tasks": 3,
+            "rss_kib": 14720,
+            "peak_kib": 14720,
+            "fd_count": 17
+          }
+        }
+      },
+      "closed": {
+        "tcp_listeners": 9,
+        "udp": 3,
+        "sdk_connections": 0,
+        "internal_tcp_endpoints": 44,
+        "available_kib": 14886168,
+        "children": {
+          "member0": {
+            "tasks": 16,
+            "rss_kib": 22784,
+            "peak_kib": 22784,
+            "fd_count": 33
+          },
+          "member1": {
+            "tasks": 16,
+            "rss_kib": 22656,
+            "peak_kib": 22656,
+            "fd_count": 29
+          },
+          "member2": {
+            "tasks": 16,
+            "rss_kib": 22784,
+            "peak_kib": 22784,
+            "fd_count": 39
+          }
+        }
+      },
+      "forced_exits": [
+        -9,
+        -9,
+        -9
+      ]
+    },
+    "03": {
+      "outcome": "empty_disposable_stopped",
+      "ack_event_to_send_ns": [
+        65376646,
+        19715927
+      ],
+      "member_registration": "e6ec09ee12cb4b9b5b55c493df9826b92410c155e23abdaff2429ed9141a3243",
+      "issued_gets": 0,
+      "r9_commands": 0,
+      "journal_sha256": "45c6cfb548e97f6c63af18ebbf199b3e4899531b63ec423cff77763ba22d569f",
+      "absent_after": true,
+      "proof_sha256": "1d1668953d5d0ea8c3727f7938320d9357be37ee5f25d0deda35bd26d62de6e9",
+      "sdk_attempts": [
+        1,
+        1,
+        1
+      ],
+      "opening": {
+        "tcp_listeners": 9,
+        "udp": 3,
+        "sdk_connections": 3,
+        "internal_tcp_endpoints": 36,
+        "available_kib": 14901112,
+        "children": {
+          "member0": {
+            "tasks": 16,
+            "rss_kib": 22400,
+            "peak_kib": 22400,
+            "fd_count": 30
+          },
+          "member1": {
+            "tasks": 16,
+            "rss_kib": 22528,
+            "peak_kib": 22528,
+            "fd_count": 30
+          },
+          "member2": {
+            "tasks": 16,
+            "rss_kib": 22528,
+            "peak_kib": 22528,
+            "fd_count": 36
+          },
+          "sdk": {
+            "tasks": 3,
+            "rss_kib": 13952,
+            "peak_kib": 13952,
+            "fd_count": 17
+          }
+        }
+      },
+      "closed": {
+        "tcp_listeners": 9,
+        "udp": 3,
+        "sdk_connections": 0,
+        "internal_tcp_endpoints": 36,
+        "available_kib": 14899940,
+        "children": {
+          "member0": {
+            "tasks": 16,
+            "rss_kib": 22528,
+            "peak_kib": 22528,
+            "fd_count": 29
+          },
+          "member1": {
+            "tasks": 16,
+            "rss_kib": 22656,
+            "peak_kib": 22656,
+            "fd_count": 29
+          },
+          "member2": {
+            "tasks": 16,
+            "rss_kib": 22656,
+            "peak_kib": 22656,
+            "fd_count": 35
+          }
+        }
+      },
+      "forced_exits": [
+        -9,
+        -9,
+        -9
+      ]
+    }
+  },
+  "limits": {
+    "max_rss_kib": 524288,
+    "max_peak_rss_kib": 524288,
+    "max_fds": 512,
+    "min_mem_available_kib": 524288
+  },
+  "controls": {
+    "rust": 2,
+    "denied_without_admission": true,
+    "python_native": 31,
+    "python_previous_probe": 10,
+    "archived_mutations_rejected": [
+      "missing complete",
+      "deadline equality",
+      "foreign SDK",
+      "dropped R11 page",
+      "missing handshake",
+      "listener replacement",
+      "UDP replacement",
+      "pair replacement",
+      "missing lifecycle",
+      "issued IMap",
+      "P3 active",
+      "missing close"
+    ],
+    "independent_hold_owner_exit": 4,
+    "independent_hold_children": [
+      0,
+      0,
+      0
+    ]
+  },
+  "backing": {
+    "verified_windows_system_drive": true,
+    "virtual_disk_file_bytes": 320310607872,
+    "host_available_after": 34560638976,
+    "physical_preflight": {
+      "remaining": 1,
+      "sufficient": true,
+      "volumes": [
+        {
+          "device": 97,
+          "roles": [
+            "work",
+            "export"
+          ],
+          "reserve_bytes": 67108864,
+          "required_bytes": 2753560576,
+          "free_bytes": 34561867776,
+          "shortfall_bytes": 0
+        }
+      ],
+      "work_bytes_per_position": 2147483648,
+      "export_bytes_per_position": 536870912,
+      "journal_bytes_per_position_per_root": 1048576
+    },
+    "retained_series": {
+      "remaining": 20,
+      "sufficient": false,
+      "volumes": [
+        {
+          "device": 97,
+          "roles": [
+            "work",
+            "export"
+          ],
+          "reserve_bytes": 67108864,
+          "required_bytes": 53796143104,
+          "free_bytes": 34561867776,
+          "shortfall_bytes": 19234275328
+        }
+      ],
+      "work_bytes_per_position": 2147483648,
+      "export_bytes_per_position": 536870912,
+      "journal_bytes_per_position_per_root": 1048576
+    }
+  },
+  "exclusions": [
+    "no SDK GET, preload or benchmark",
+    "no R9 exchange",
+    "no live series or AX42",
+    "no qualification"
+  ],
+  "evidence_sha256": {
+    "daemon-01.json": "20af007e644e64b59b60e65bd23ef0665b29e400a4eee572c921efb317285ce3",
+    "daemon-01.jsonl": "f899a8002c715bf361c43a5596d4434bafef43a8a184f5fe97b80036a30136f6",
+    "daemon-01.log": "76e489c9cb122cc1baa2a89aec84c80a0ca6ed428dadda845c929cd351d03d11",
+    "hold-01.log": "b7a81246e700f71916fb29cf91680600df6f99c38bea5cc9b10db32fa1e4a765",
+    "hold-02.log": "51184bce75ef347c712e4cdfa095fadee3f7a0cc548010866231d3ef0a86695d",
+    "hold-final.json": "a0e84427c69ecbb894a2b7314e6aa31a79d49f46cd3c9567b73a88f966c4ce71",
+    "hold-report.json": "8b880f11430e558e6ae5ee2734364d1bf08415f7da4dd455a521dd7950be74e6",
+    "hold_control.py": "2e4536c26fd7a9318a19cd0edae00472695872d7451c75417bad93ea9c68caee",
+    "independent.json": "a1f9675c53287a0532c480ed9a8b96020f6c52a491d6f6f7d8e3807e9bc830fb",
+    "inert-unit-01.log": "e9d703c2fd274d1d3db10cb96c46d66e4627bedc4b8956cc78f4db3c988fc024",
+    "inert-unit-02.log": "2dd489aafb96d421055f73a89305e25e49ae1b3bb6f6f30e9e4eccb4bf912380",
+    "list-01.log": "f79113858f7ea8de0bc0df4b2c7a7d6b897f1f0189527b06fb762fb54d627a96",
+    "native-01/absence.json": "1a317776b5682484b1a363f164d7a3696c4f2665f18ee381196a0c8a625a0ad9",
+    "native-01/admission.json": "9c3c90d6b7b14e5cb156c87a2fa5fa2c2355d57b69ee270ad1a0251fd01d5696",
+    "native-01/build.txt": "d3da5c850977c01e742dfaef65fda129fd15f17d1f719a7ed8b39ae3f01865b0",
+    "native-01/comparison.json": "b8e6bcea98541757da4ea2fa6beda5ba2ca9b9010d6e06f5447b4392f1f6a9e7",
+    "native-01/connect-attempts.jsonl": "f55f3bfead9614705363ddc7122ed12b719e125ac1230674f2fe2845343629ff",
+    "native-01/connect.log": "eafc4b70f9b6da3e356cd74e04dcc943497d298712aa50b7258c3faf588b224f",
+    "native-01/empty-after-q4.json": "6ee1abeef5a828079fe7ffbdd165469e09485cb278db454b26531d07eeffc0ee",
+    "native-01/failed.json": "2a70ce46b991a76ce7982a2c095ddfc8c98e65413d0958ea0d0edec7d27369f6",
+    "native-01/grid.json": "833008600cccf6582a8420ed69a96077fdf8c3f8b52042e5db89e48fb27bab4e",
+    "native-01/hold-observation.json": "d83bb140dfbf75d0c7888db87b1e327df27ecfe49df49821da7be9510e4d2c42",
+    "native-01/operator-exit-0.json": "06d7e97b56343d302e36f9ed9b9beb2da5f5833bc65027013ca93af9cde5f806",
+    "native-01/operator-exit-1.json": "e7bdd1a9bab9172a54a93781362bbd967a1dd44d86d3a3af6489d1b715cd3cb3",
+    "native-01/operator-exit-2.json": "61282d389b891b3c95f0d882837e96f8b5064c57e8f30dc6b1c483eb28c2d907",
+    "native-01/operator-precheck.json": "e4f5dbc4ff0ee6a8f0158d4ebe7ac808e1703eb2659d6fdacedc58c4b427f716",
+    "native-01/owner.jsonl": "747caee9b1f19758e3516d694655b9b48180d86dafdf3f4cdba090ea94563f2c",
+    "native-01/prepare.log": "908cc34345aceccc82c428ff1176a240e5d89347437f644ade2f16153ce0ba0e",
+    "native-01/proc-after-q4.json": "1184f12121b483c96aacb547a2930e3233385e248216f9da8980c6cb795dd364",
+    "native-02/admission.json": "08961496d3a66bfa13a1ab15b4270054b0a5c54dfdcaa30a43f37f8415f3c261",
+    "native-02/build.txt": "d3da5c850977c01e742dfaef65fda129fd15f17d1f719a7ed8b39ae3f01865b0",
+    "native-02/comparison.json": "0bdea74c685e6b4e304e191b2d5abf45d0622087a81cb4edd532202ebacf6cf0",
+    "native-02/connect-attempts.jsonl": "e4f0da91b0fb77520f11fe3cc855dfa059856d3357384302dad83e5bf0d2974e",
+    "native-02/connect.log": "5ef301544d2bbb595c996b79b6055f17a9af5ee5b8e8a4755a7d566b3f5f04ec",
+    "native-02/final-counters.json": "805bcfdb33039642fda47f0e14dcb9bb523dd7249bc01220469c40cdb76a1055",
+    "native-02/grid.json": "68b220e59d66fdcfd30b27ea6f7ebb66bd15750a3e826e6fd377547991dd4371",
+    "native-02/owner.jsonl": "bc8d910dee4b0261ef273fdb0ce34a10dd56ba96eea0b30e87bb13c04788ec7c",
+    "native-02/prepare.log": "908cc34345aceccc82c428ff1176a240e5d89347437f644ade2f16153ce0ba0e",
+    "native-02/proof.json": "618960b632152832dba993d01dfb18f0a4d48fa36aa181247f3832ab1f1599b3",
+    "native-02/result.json": "4571db240fc87303cdb4bd236c40eeed3c9c6d4568de1e4c5434f79ac7f1ced2",
+    "native-02/rv7_p3_native.py.source": "29af00a01f6402bc6f1add6d7fa4a2be0b21e60cc40b9d15e5a6ac5e44668b2e",
+    "native-02/rv7_p3_native_probe.py.source": "186d51b4a186f8fb426eaeed2ee0285e9dd9cedd809cb3790a0e6c0fe26c88c4",
+    "native-03/admission.json": "4417d2aca3eda69488174ba70f48e7a3034bb9b469e303e26b2e49762b093f42",
+    "native-03/build.txt": "d3da5c850977c01e742dfaef65fda129fd15f17d1f719a7ed8b39ae3f01865b0",
+    "native-03/comparison.json": "153b29cf3ae96d87be716e49528e7d1de9a36d6c7d7706c165460fd4bf3bb607",
+    "native-03/connect-attempts.jsonl": "9a0460a79e794ac5c28e8830f2a441d7e391c55c28b97953a146009e32216004",
+    "native-03/connect.log": "3df77fefbec27d18ec4cf19ca532dedea33111b7167b82b49a09995d9cc2133e",
+    "native-03/final-counters.json": "ba1d9319a23594331ddf39e82a4c2a4ca3933bd861ea691ebd82f9c3128be9b6",
+    "native-03/grid.json": "400105cadcf00d797d26bc8841f9838c3ad1ff197f7c8166eb17878aa9567cbf",
+    "native-03/owner.jsonl": "45c6cfb548e97f6c63af18ebbf199b3e4899531b63ec423cff77763ba22d569f",
+    "native-03/prepare.log": "908cc34345aceccc82c428ff1176a240e5d89347437f644ade2f16153ce0ba0e",
+    "native-03/proof.json": "1d1668953d5d0ea8c3727f7938320d9357be37ee5f25d0deda35bd26d62de6e9",
+    "native-03/result.json": "279333ae26e4b4aa28492146bd6021f2f8cceacf2c615ccfc7c15568d49701b0",
+    "native-unit-01.log": "45a30a11cc7738301ce087dba76473a2fcb77158d84ad85366b04fc3d367d709",
+    "native-unit-02.log": "7b3a8f7bf2e41f92319505113776ffd432ad5737611c1279995de54a53104435",
+    "pins-03.json": "38a207af1f97990dff9c12693e3f7bffd10c2ab316e8a6b310323348fcce2406",
+    "plan-01.json": "63a7007db13754ae837697479caacea91ebd625e03e44261562414a5eec6cad3",
+    "q4-hold-ncs638bh/member-0-exit.json": "ce5d04a4cadd9a8ba32e62fd0d62ea332096ce0ceac3c411b42d2ef990cd14f4",
+    "q4-hold-ncs638bh/member-0.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "q4-hold-ncs638bh/member-1-exit.json": "0dc295e0e674ad3ae926332dde56ef0d2877d7b0ec5399b4b2f13767367280e3",
+    "q4-hold-ncs638bh/member-1.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "q4-hold-ncs638bh/member-2-exit.json": "15cb6e75e06d83b0c3637f94385e699deb60671b17091679e6967bf7384880c9",
+    "q4-hold-ncs638bh/member-2.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "q4-hold-ncs638bh/owner-result.json": "468fd7c780ce8cdd42c3c645c5e7dfbfe233f0879a5c8022b54d7a006d5d48e7",
+    "q4-hold-ncs638bh/owner.jsonl": "2073d2a48acaa367d43cd2a868e0d80775575bf4bda7a239065611c983a8133d",
+    "q4-hold-ncs638bh/owner.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "q4-hold-ncs638bh/private/s2/stop": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "q4-hold-ncs638bh/ready.json": "2e15c0e44e82dcd4dca3b201a42e93355021facaa3b1c1214da8f705b46454f0",
+    "q4-hold-ncs638bh/stop": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "q4-hold-t61n33pp/member-0-exit.json": "e37452cabc46eb1846cd32ce090578dba99dd21838eefd29a87ba46b8b6cd09b",
+    "q4-hold-t61n33pp/member-0.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "q4-hold-t61n33pp/member-1-exit.json": "94c3dd6ddc5058b39ad409a880673f3e800a4612acd5f97455151927b318014f",
+    "q4-hold-t61n33pp/member-1.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "q4-hold-t61n33pp/member-2-exit.json": "f190b59cd4361ab6356f72cc40ff6cf11919f460fde35793396748812d272ec7",
+    "q4-hold-t61n33pp/member-2.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "q4-hold-t61n33pp/owner-result.json": "0546fe278e604284e753c7b184382de7df041b6752aaa9fa8ed0a2f73d7b6808",
+    "q4-hold-t61n33pp/owner.jsonl": "18471939925f25db83b7fd254cae837a3c5d89debb40947adfd0b865c43a0947",
+    "q4-hold-t61n33pp/owner.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "q4-hold-t61n33pp/private/s2/stop": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "q4-hold-t61n33pp/ready.json": "9f98a3a6796c72b45c7567205e8418d2264376d464d2e8861239764044cd84f6",
+    "q4-hold-t61n33pp/stop": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "recount.json": "1d54506f7b9036f11e33ffec51b2d1f461fe31d388e0623c57f7c21c27968e2f",
+    "rust-control-01.log": "ae58a10bc85b5ca0060aec24cc3fb2d3bf4f6e909bd6bae3d7c4358a7b753b1f",
+    "rust-deny-01.log": "dd5fd0300e74a33d746e257d0daab9306b2ce55d1d1a030443287f74d9b1ecce",
+    "test-01.json": "faab736e3232c59e551b5787773f181af86b395b812ab73858f5dc13989a0c33",
+    "test-01.jsonl": "b7b733cbcbfe29609171d68f97839859cf1b77730e50e3ebdaac19882b82692f",
+    "test-01.log": "9a7f6117e811536d4bc3bc8e82cfde2336652fa54ac36d01d7478ea9e190d72c"
+  }
+}

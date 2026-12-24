@@ -82,9 +82,15 @@ def recheck(source, exported, manifest):
          "evidence changed during verification")
 
 
-def required_paths(labels):
-    names = {"grid.json", "build.txt", "i5-native/128-saturation.json",
+def required_paths(labels, *, comparison=None):
+    names = {"grid.json", "build.txt",
              "idle-before.json", "idle-after.json", "native-before.json", "native-after.json"}
+    if comparison is None:
+        names.add("i5-native/128-saturation.json")
+    else:
+        labels = tuple(labels)
+        need(labels == v3.LOADS, "unexpected comparison phases")
+        names.add("comparison.json")
     for i in range(3):
         names.update((f"commands/{i}.json", f"index-{i}.json", f"listeners/ready-{i}.json",
                       f"results/ready-{i}.json"))
@@ -94,6 +100,25 @@ def required_paths(labels):
         names.update(f"i5-native/128-{label}/{stem}.json" for stem in
                      ("plan", "admission", "preload", "phase", "placement-after", last))
     return names
+
+
+def check_comparison(root, grid, comparison):
+    """Bind the public declaration to the owner's separately registered profile."""
+    from rv7_p3 import _canonical, registration
+
+    need(type(comparison) is dict, "invalid comparison profile")
+    identity = dict(run_id=grid["registration_id"], registration_sha256=grid["registration_sha256"],
+                    member_binary_sha256=grid["build_sha256"],
+                    measurement_binary_sha256=comparison.get("measurement_binary_sha256"))
+    pinned = registration(identity, comparison.get("position"), scout=comparison.get("schema_version") == 2)
+    need(_canonical(pinned) == _canonical(comparison) == _canonical(read(root / "comparison.json")),
+         "comparison profile mismatch")
+    build = root / "build.txt"
+    need(stat.S_ISREG(build.lstat().st_mode) and build.read_text(encoding="ascii").splitlines() == [
+        pinned["measurement_binary_sha256"] + "  hc2_daemon_process",
+        pinned["member_binary_sha256"] + "  hydracache-server",
+    ], "unregistered build")
+    return pinned
 
 
 def check_bounds(root, grid):
@@ -138,7 +163,8 @@ def check_bounds(root, grid):
     return bounds["native-before"][1], bounds["native-after"][0]
 
 
-def check_issues(root, witness, start, end):
+def check_issues(root, witness, start, end, *, comparison=None):
+    from rv7_p3 import count_for
     count = 0
     for phase in witness.phases:
         folder = root / f"i5-native/128-{phase.label}"
@@ -148,7 +174,7 @@ def check_issues(root, witness, start, end):
              <= uint(phase.preload_end_ns, "last PUT") <= origin, "preload outside phase")
         releases = measurement["dispatch"]["releases"]
         ids = tuple(uint(row["id"], "release") for row in releases)
-        need(ids == phase.issued and ids == tuple(range(v3.MIN_SAMPLES))
+        need(ids == phase.issued and ids == tuple(range(count_for(phase.label, comparison)))
              and all(type(i) is int for i in phase.issued), "owner issue stream differs")
         ledger = measurement["ledger"]
         last_issue = origin + max(uint(row["released_ns"], "release time") for row in ledger["attempts"])
@@ -159,7 +185,7 @@ def check_issues(root, witness, start, end):
     return count
 
 
-def verify(source, exported, *, run_id, registration_sha256, member_pids, witness):
+def verify(source, exported, *, run_id, registration_sha256, member_pids, witness, comparison=None):
     """Fail closed. Only the independent owner can decide what to do with the result."""
     need(type(witness) is Observation and witness.run_id == run_id
          and witness.registration_sha256 == registration_sha256
@@ -170,28 +196,44 @@ def verify(source, exported, *, run_id, registration_sha256, member_pids, witnes
     need(0 < uint(witness.closed_ns, "closed") <= uint(witness.drained_ns, "drained"),
          "admission not closed")
     labels = tuple(p.label for p in witness.phases)
-    rungs = len(labels) - len(v3.LOADS)
-    need(2 <= rungs <= 6 and labels == tuple(f"saturation-{2**i}" for i in range(rungs)) + v3.LOADS,
-         "unexpected phases")
+    if comparison is None:
+        rungs = len(labels) - len(v3.LOADS)
+        need(2 <= rungs <= 6 and labels == tuple(f"saturation-{2**i}" for i in range(rungs)) + v3.LOADS,
+             "unexpected phases")
+    paths = required_paths(labels, comparison=comparison)
     source, exported = Path(source).absolute(), Path(exported).absolute()
     need(not source.is_relative_to(exported) and not exported.is_relative_to(source)
          and not source.samefile(exported), "separate source and export required")
     identities = set()
     manifest = inventory(source, seen=identities)
-    need(manifest == witness.manifest and {item[0] for item in manifest} == required_paths(labels),
+    need(manifest == witness.manifest and {item[0] for item in manifest} == paths,
          "source manifest or required files")
     need(inventory(exported, seen=identities) == manifest, "export differs from source")
     grid = read(exported / "grid.json")
     need(grid["registration_id"] == run_id and grid["registration_sha256"] == registration_sha256
          and tuple(m["pid"] for m in grid["members"]) == member_pids, "grid identity")
     start, end = check_bounds(exported, grid)
-    count = check_issues(exported, witness, start, end)
+    count = check_issues(exported, witness, start, end, comparison=comparison)
     # Independent replay checks every plan, receipt, value, timestamp, release and reap.
-    result = v3.replay(exported)
-    actual = tuple(f"saturation-{r['workers']}" for r in result["ladder"]["rungs"])
-    terminal = sum(r["n"] for r in result["ladder"]["rungs"])
-    terminal += sum(c["terminal"] for c in result["cells"].values())
-    need(actual + tuple(result["cells"]) == labels and count == terminal, "unbalanced replay")
+    if comparison is None:
+        result = v3.replay(exported)
+        cells = result["cells"]
+        actual = tuple(f"saturation-{r['workers']}" for r in result["ladder"]["rungs"])
+        terminal = sum(r["n"] for r in result["ladder"]["rungs"])
+        extra = {}
+    else:
+        from rv7_p3 import check_cells
+
+        pinned = check_comparison(exported, grid, comparison)
+        series = v3.read_grid(exported)
+        need(series["registration_sha256"] == registration_sha256, "registration changed")
+        idle = v3.single_idle(series)
+        cells = check_cells(exported, idle["last_bounds_ns"][1], pinned)
+        actual = ()
+        terminal = 0
+        extra = {"comparison": pinned}
+    terminal += sum(c["terminal"] for c in cells.values())
+    need(actual + tuple(cells) == labels and count == terminal, "unbalanced replay")
     recheck(source, exported, manifest)
     return dict(run_id=run_id, registration_sha256=registration_sha256, member_pids=member_pids,
                 files=len(manifest), issued=count, terminal=terminal, active=0, manifest=manifest,
@@ -201,4 +243,4 @@ def verify(source, exported, *, run_id, registration_sha256, member_pids, witnes
                              first_id=p.issued[0], last_id=p.issued[-1], count=len(p.issued))
                         for p in witness.phases],
                 manifest_sha256=manifest_digest(manifest),
-                release_eligible=False)
+                release_eligible=False, **extra)
