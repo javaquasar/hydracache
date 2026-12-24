@@ -1,17 +1,17 @@
+use std::io::{BufRead, Read, Write};
+
 use super::delta::consecutive;
 use super::*;
 use crate::imap_value_repair::{
     bytes_digest, is_prefix_at_most, repair_error, version, RepairManifest, RepairReceipt,
-    RepairRequest, RepairStep, MAX_DELTA_ROWS, MAX_IMAGE_BYTES, MAX_IMAGE_ROWS,
+    RepairRequest, RepairStep, MAX_DELTA_ROWS, MAX_IMAGE_BYTES, MAX_IMAGE_META_BYTES,
+    MAX_IMAGE_ROW_BYTES,
 };
 
 const TRANSFER_KEY: &[u8] = b"repair";
-
-#[derive(Serialize, Deserialize)]
-struct PartitionImage {
-    meta: PartitionJournal,
-    rows: Vec<ImageRow>,
-}
+pub(super) const INSTALLING: &[u8] = b"repair snapshot install incomplete";
+const ROWS_OPEN: &[u8] = b",\"rows\":[";
+const META_OPEN: &[u8] = b"{\"meta\":";
 
 #[derive(Serialize, Deserialize)]
 struct ImageRow {
@@ -19,61 +19,45 @@ struct ImageRow {
     value: JournalRecord,
 }
 
-impl PartitionImage {
-    fn encode(&self) -> CacheResult<Vec<u8>> {
-        let bytes = serde_json::to_vec(self).map_err(storage_error)?;
-        if bytes.len() > MAX_IMAGE_BYTES {
-            return Err(repair_error("encoded partition exceeds the snapshot limit"));
-        }
-        Ok(bytes)
-    }
-}
-
 impl ValueJournal {
-    /// Capture under the source partition lane while its writer permit is held.
+    #[cfg(test)]
     pub(crate) fn export_image(
         &self,
         partition: PartitionId,
         required: Option<PartitionValuePrefix>,
     ) -> CacheResult<Vec<u8>> {
-        self.partition_image(partition, required)?.encode()
+        let mut bytes = Vec::new();
+        self.write_image(partition, required, &mut bytes, |_| true)?;
+        Ok(bytes)
     }
 
-    /// Validate and hash the same certified journal image used by snapshot transfer.
+    /// Hash the canonical JSON incrementally, exactly as capture serializes it.
     pub(crate) fn audit_image(
         &self,
         required: PartitionValuePrefix,
         admits_key: impl Fn(&str) -> bool,
     ) -> CacheResult<([u8; 32], usize, usize)> {
-        let image = self.partition_image(required.partition, Some(required))?;
-        let outcomes = image.meta.outcomes.len();
-        if outcomes > RETAINED_IDENTITIES {
-            return Err(repair_error(
-                "partition exceeds the retained decision limit",
-            ));
-        }
-        let digest = bytes_digest(&image.encode()?);
-        let rows = image.rows.len();
-        for ImageRow { key, value } in image.rows {
-            if !admits_key(&key) {
-                return Err(repair_error("invalid audit key scope"));
-            }
-            value.into_entry(required.partition, Some(required))?;
-        }
-        Ok((digest, rows, outcomes))
+        let mut writer = HashWriter(Sha256::new());
+        let (rows, outcomes) =
+            self.write_image(required.partition, Some(required), &mut writer, admits_key)?;
+        Ok((writer.0.finalize().into(), rows, outcomes))
     }
 
-    fn partition_image(
+    /// Call while holding the source storage lane. The canonical image stays
+    /// stable when the same certified pending mutation is materialized.
+    pub(super) fn write_image(
         &self,
         partition: PartitionId,
         required: Option<PartitionValuePrefix>,
-    ) -> CacheResult<PartitionImage> {
+        output: impl Write,
+        admits_key: impl Fn(&str) -> bool,
+    ) -> CacheResult<(usize, usize)> {
         let stored = self.0.get(meta_key(partition)).map_err(storage_error)?;
         if stored
             .as_ref()
-            .is_some_and(|bytes| bytes.len() > MAX_IMAGE_BYTES)
+            .is_some_and(|bytes| bytes.len() > MAX_IMAGE_META_BYTES + MAX_IMAGE_ROW_BYTES)
         {
-            return Err(repair_error("partition journal exceeds the snapshot limit"));
+            return Err(repair_error("partition metadata exceeds the buffer bound"));
         }
         let mut meta: PartitionJournal = stored
             .map(|bytes| serde_json::from_slice(&bytes).map_err(storage_error))
@@ -82,44 +66,70 @@ impl ValueJournal {
         if !meta.covers(required) {
             return Err(repair_error("owner lacks the certified prefix"));
         }
-        // A certified prefix's image is stable across journal materialization.
         let materialized = meta
             .materialize_pending(required)
             .filter(|row| !row.outcome_only);
         meta.pending = None;
+        let encoded = serde_json::to_vec(&meta).map_err(storage_error)?;
+        if encoded.len() > MAX_IMAGE_META_BYTES {
+            return Err(repair_error(
+                "partition metadata exceeds the snapshot bound",
+            ));
+        }
+        validate_meta(&meta, partition, required)?;
+        let mut output = BoundedWriter::new(output, MAX_IMAGE_BYTES);
+        output.write_all(META_OPEN).map_err(storage_error)?;
+        output.write_all(&encoded).map_err(storage_error)?;
+        output.write_all(ROWS_OPEN).map_err(storage_error)?;
+        drop(encoded);
+
         let records = record_key(partition, "");
-        let mut size = serde_json::to_vec(&meta).map_err(storage_error)?.len();
-        let mut rows = Vec::new();
+        let mut materialized = materialized.map(|row| ImageRow {
+            value: JournalRecord::V2(JournalRecordV2::from_mutation(&row)),
+            key: row.key,
+        });
+        let mut count = 0;
+        let mut emit = |image: ImageRow| -> CacheResult<()> {
+            if !admits_key(&image.key) {
+                return Err(repair_error("invalid snapshot key scope"));
+            }
+            let mut row = BoundedWriter::new(Vec::new(), MAX_IMAGE_ROW_BYTES);
+            serde_json::to_writer(&mut row, &image).map_err(storage_error)?;
+            image.value.into_entry(partition, required)?;
+            if count != 0 {
+                output.write_all(b",").map_err(storage_error)?;
+            }
+            output.write_all(&row.inner).map_err(storage_error)?;
+            count += 1;
+            Ok(())
+        };
         for pair in self.0.scan_prefix(&records) {
             let (key, value) = pair.map_err(storage_error)?;
             let key = std::str::from_utf8(&key[records.len()..]).map_err(storage_error)?;
-            if materialized.as_ref().is_some_and(|row| row.key == key) {
-                continue;
+            if materialized
+                .as_ref()
+                .is_some_and(|row| row.key.as_str() <= key)
+            {
+                let pending = materialized.take().unwrap();
+                let replaces = pending.key == key;
+                emit(pending)?;
+                if replaces {
+                    continue;
+                }
             }
-            size += key.len() + value.len();
-            if size > MAX_IMAGE_BYTES || rows.len() == MAX_IMAGE_ROWS {
-                return Err(repair_error("partition exceeds the staged snapshot limits"));
+            if value.len() > MAX_IMAGE_ROW_BYTES {
+                return Err(repair_error("stored row exceeds the snapshot buffer bound"));
             }
-            rows.push(ImageRow {
+            emit(ImageRow {
                 key: key.to_owned(),
                 value: serde_json::from_slice(&value).map_err(storage_error)?,
-            });
+            })?;
         }
-        if let Some(row) = materialized {
-            if rows.len() == MAX_IMAGE_ROWS {
-                return Err(repair_error("partition exceeds the staged snapshot limits"));
-            }
-            let index = rows.partition_point(|prior| prior.key < row.key);
-            let value = JournalRecord::V2(JournalRecordV2::from_mutation(&row));
-            rows.insert(
-                index,
-                ImageRow {
-                    key: row.key,
-                    value,
-                },
-            );
+        if let Some(pending) = materialized {
+            emit(pending)?;
         }
-        Ok(PartitionImage { meta, rows })
+        output.write_all(b"]}").map_err(storage_error)?;
+        Ok((count, meta.retained_decision_count()))
     }
 
     /// Receive under the staging and partition locks. The caller validates
@@ -155,6 +165,7 @@ impl ValueJournal {
             return Err(repair_error("invalid persisted transfer cursor"));
         }
         let mut batch = sled::Batch::default();
+        let mut clear_chunks = false;
         let mut state = match previous {
             Some(prior) if prior.manifest == manifest => prior,
             prior
@@ -164,8 +175,21 @@ impl ValueJournal {
                         .is_none_or(|prior| supersedes(prior, &manifest)) =>
             {
                 if let Some(prior) = prior {
-                    remove_chunks(&mut batch, prior.next);
+                    let old_partition = prior.manifest.plan.partition;
+                    if old_partition != manifest.plan.partition
+                        && self
+                            .0
+                            .get(meta_key(old_partition))
+                            .map_err(storage_error)?
+                            .as_deref()
+                            == Some(INSTALLING)
+                    {
+                        return Err(repair_error(
+                            "interrupted snapshot install must be recovered first",
+                        ));
+                    }
                 }
+                clear_chunks = true;
                 RepairReceipt {
                     manifest,
                     next: 0,
@@ -204,23 +228,14 @@ impl ValueJournal {
                     return Err(repair_error("snapshot is incomplete"));
                 }
                 if !state.installed {
-                    let mut bytes = Vec::with_capacity(state.manifest.image_len);
-                    for index in 0..chunks {
-                        let chunk = self
-                            .0
-                            .get(chunk_key(index))
-                            .map_err(storage_error)?
-                            .ok_or_else(|| repair_error("a verified chunk is missing"))?;
-                        if state.manifest.chunk_len(index) != Some(chunk.len()) {
-                            return Err(repair_error("stored chunk has the wrong size"));
-                        }
-                        bytes.extend_from_slice(&chunk);
-                    }
-                    if bytes_digest(&bytes) != state.manifest.plan.snapshot_digest {
-                        return Err(repair_error("snapshot root checksum mismatch"));
-                    }
-                    self.stage_image(&mut batch, &state.manifest, &bytes, admits_key)?;
-                    remove_chunks(&mut batch, chunks);
+                    let (meta, row_bytes) = self.install_snapshot(&state.manifest, &admits_key)?;
+                    let partition = state.manifest.plan.partition;
+                    batch.insert(
+                        meta_key(partition).as_slice(),
+                        serde_json::to_vec(&meta).map_err(storage_error)?,
+                    );
+                    stage_snapshot_budget(&mut batch, partition, meta.visible, row_bytes)?;
+                    clear_chunks = true;
                     state.installed = true;
                     state.applied = state.manifest.plan.required;
                 }
@@ -275,81 +290,417 @@ impl ValueJournal {
         );
         self.0.apply_batch(batch).map_err(storage_error)?;
         self.0.flush().map_err(storage_error)?;
+        if clear_chunks {
+            self.remove_received_chunks()?;
+        }
         Ok(state)
     }
 
-    fn stage_image(
+    fn install_snapshot(
         &self,
-        batch: &mut sled::Batch,
         manifest: &RepairManifest,
-        bytes: &[u8],
-        admits_key: impl Fn(&str) -> bool,
-    ) -> CacheResult<()> {
+        admits_key: &impl Fn(&str) -> bool,
+    ) -> CacheResult<(PartitionJournal, usize)> {
+        let partition = manifest.plan.partition;
+        let mut digest = Sha256::new();
+        for index in 0..manifest.chunks() {
+            digest.update(self.received_chunk(manifest, index)?);
+        }
+        if <[u8; 32]>::from(digest.finalize()) != manifest.plan.snapshot_digest {
+            return Err(repair_error("snapshot root checksum mismatch"));
+        }
+        // Validate the entire certified image before changing any live row.
+        self.scan_snapshot(manifest, admits_key, |_, _, _| Ok(()))?;
+
+        // The target is inactive. Make the metadata unreadable before
+        // replacing rows and keep it fenced even across cancellation or crash.
+        // Old binaries also reject this sentinel as invalid metadata.
+        self.0
+            .insert(meta_key(partition), INSTALLING)
+            .map_err(storage_error)?;
+        self.0.flush().map_err(storage_error)?;
+        for prefix in [
+            record_key(partition, ""),
+            expiry_key(partition, ""),
+            event_prefix(partition).to_vec(),
+        ] {
+            for key in self.0.scan_prefix(prefix).keys() {
+                self.0
+                    .remove(key.map_err(storage_error)?)
+                    .map_err(storage_error)?;
+            }
+        }
+        let image = self.scan_snapshot(manifest, admits_key, |key, record, expiry| {
+            let mut rows = sled::Batch::default();
+            if let Some(expiry) = expiry {
+                rows.insert(
+                    expiry_key(partition, &key),
+                    serde_json::to_vec(&expiry).map_err(storage_error)?,
+                );
+            }
+            rows.insert(record_key(partition, &key), record);
+            self.0.apply_batch(rows).map_err(storage_error)?;
+            #[cfg(test)]
+            {
+                let inject_failure = self.1.lock().unwrap().is_some();
+                if inject_failure {
+                    PendingFlush { journal: self }.flush()?;
+                }
+            }
+            Ok(())
+        })?;
+        self.0.flush().map_err(storage_error)?;
+        Ok(image)
+    }
+
+    fn received_chunk(&self, manifest: &RepairManifest, index: u32) -> CacheResult<sled::IVec> {
+        let chunk = self
+            .0
+            .get(chunk_key(index))
+            .map_err(storage_error)?
+            .ok_or_else(|| repair_error("a verified chunk is missing"))?;
+        if manifest.chunk_len(index) != Some(chunk.len()) {
+            return Err(repair_error("stored chunk has the wrong size"));
+        }
+        Ok(chunk)
+    }
+
+    fn scan_snapshot(
+        &self,
+        manifest: &RepairManifest,
+        admits_key: &impl Fn(&str) -> bool,
+        mut on_row: impl FnMut(String, Vec<u8>, Option<ExpiryCandidate>) -> CacheResult<()>,
+    ) -> CacheResult<(PartitionJournal, usize)> {
+        let mut input = ChunkReader {
+            journal: self,
+            manifest,
+            next: 0,
+            chunk: std::io::Cursor::new(sled::IVec::from(&[][..])),
+        };
         let partition = manifest.plan.partition;
         let required = manifest.plan.required;
-        let PartitionImage { meta, rows } = serde_json::from_slice(bytes).map_err(storage_error)?;
-        if meta.pending.is_some()
-            || meta.visible != required
-            || rows.len() > MAX_IMAGE_ROWS
-            || meta.outcomes.len() > RETAINED_IDENTITIES
-            || meta
-                .visible
-                .is_some_and(|prefix| prefix.partition != partition)
-            || (meta.visible.is_none() && (!rows.is_empty() || !meta.outcomes.is_empty()))
-        {
-            return Err(repair_error(
-                "image does not cover the required partition prefix",
-            ));
-        }
-        for prefix in [record_key(partition, ""), expiry_key(partition, "")] {
-            for (index, key) in self.0.scan_prefix(prefix).keys().enumerate() {
-                if index == MAX_IMAGE_ROWS {
-                    return Err(repair_error(
-                        "recipient partition exceeds the snapshot limits",
-                    ));
-                }
-                batch.remove(key.map_err(storage_error)?);
-            }
-        }
-        for (index, key) in self
-            .0
-            .scan_prefix(event_prefix(partition))
-            .keys()
-            .enumerate()
-        {
-            if index >= 2 * RETAINED_EVENT_VERSIONS as usize {
-                return Err(repair_error("recipient event history exceeds its bound"));
-            }
-            batch.remove(key.map_err(storage_error)?);
-        }
+        expect(&mut input, META_OPEN)?;
+        let meta = read_object(&mut input, MAX_IMAGE_META_BYTES)?;
+        let meta: PartitionJournal = serde_json::from_slice(&meta).map_err(storage_error)?;
+        validate_meta(&meta, partition, required)?;
+        expect(&mut input, ROWS_OPEN)?;
         let mut prior = None;
-        for ImageRow { key, value } in rows {
-            if prior.as_ref().is_some_and(|previous| previous >= &key) || !admits_key(&key) {
-                return Err(repair_error("invalid snapshot key order or scope"));
-            }
-            let encoded = serde_json::to_vec(&value).map_err(storage_error)?;
-            let entry = value.into_entry(partition, meta.visible)?;
-            if let Some(deadline) = entry.expires_not_before_ms {
-                let timer = ExpiryCandidate {
+        let mut row_bytes = 0;
+        if input.fill_buf().map_err(storage_error)?.first() == Some(&b'{') {
+            loop {
+                let bytes = read_object(&mut input, MAX_IMAGE_ROW_BYTES)?;
+                let ImageRow { key, value } =
+                    serde_json::from_slice(&bytes).map_err(storage_error)?;
+                if prior.as_ref().is_some_and(|previous| previous >= &key)
+                    || !admits_key(&key)
+                    || required.is_none()
+                {
+                    return Err(repair_error("invalid snapshot key order or scope"));
+                }
+                let record = serde_json::to_vec(&value).map_err(storage_error)?;
+                row_bytes += row_encoded_len(&key, record.len())?;
+                let entry = value.into_entry(partition, required)?;
+                let expiry = entry.expires_not_before_ms.map(|deadline| ExpiryCandidate {
                     partition,
                     key: key.clone(),
                     version: entry.record.version,
                     deadline,
-                };
-                batch.insert(
-                    expiry_key(partition, &key),
-                    serde_json::to_vec(&timer).map_err(storage_error)?,
-                );
+                });
+                on_row(key.clone(), record, expiry)?;
+                prior = Some(key);
+                if input.fill_buf().map_err(storage_error)?.first() != Some(&b',') {
+                    break;
+                }
+                input.consume(1);
             }
-            batch.insert(record_key(partition, &key), encoded);
-            prior = Some(key);
         }
-        batch.insert(
-            &meta_key(partition),
-            serde_json::to_vec(&meta).map_err(storage_error)?,
-        );
+        expect(&mut input, b"]}")?;
+        if !input.fill_buf().map_err(storage_error)?.is_empty() {
+            return Err(repair_error("trailing bytes in staged snapshot"));
+        }
+        Ok((meta, row_bytes))
+    }
+
+    fn remove_received_chunks(&self) -> CacheResult<()> {
+        for key in self.0.scan_prefix(b"x").keys() {
+            self.0
+                .remove(key.map_err(storage_error)?)
+                .map_err(storage_error)?;
+        }
+        self.0.flush().map_err(storage_error)?;
         Ok(())
     }
+}
+
+fn validate_meta(
+    meta: &PartitionJournal,
+    partition: PartitionId,
+    required: Option<PartitionValuePrefix>,
+) -> CacheResult<()> {
+    if meta.pending.is_some()
+        || meta.visible != required
+        || !meta.decision_bounds_hold()
+        || meta
+            .visible
+            .is_some_and(|prefix| prefix.partition != partition)
+        || (meta.visible.is_none() && !meta.outcomes.is_empty())
+    {
+        return Err(repair_error(
+            "image does not cover the required partition prefix",
+        ));
+    }
+    Ok(())
+}
+
+struct ChunkReader<'a> {
+    journal: &'a ValueJournal,
+    manifest: &'a RepairManifest,
+    next: u32,
+    chunk: std::io::Cursor<sled::IVec>,
+}
+
+impl Read for ChunkReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let size = self.fill_buf()?.read(buf)?;
+        self.consume(size);
+        Ok(size)
+    }
+}
+
+impl BufRead for ChunkReader<'_> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if self.chunk.position() == self.chunk.get_ref().len() as u64
+            && self.next < self.manifest.chunks()
+        {
+            let bytes = self
+                .journal
+                .received_chunk(self.manifest, self.next)
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            self.next += 1;
+            self.chunk = std::io::Cursor::new(bytes);
+        }
+        self.chunk.fill_buf()
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.chunk.consume(amount);
+    }
+}
+
+fn expect(input: &mut impl Read, expected: &[u8]) -> CacheResult<()> {
+    let mut bytes = vec![0; expected.len()];
+    input.read_exact(&mut bytes).map_err(storage_error)?;
+    if bytes != expected {
+        return Err(repair_error("invalid snapshot JSON envelope"));
+    }
+    Ok(())
+}
+
+/// Read exactly one bounded object. Serde validates its structure afterwards.
+fn read_object(input: &mut impl Read, max_bytes: usize) -> CacheResult<Vec<u8>> {
+    expect(input, b"{")?;
+    let mut object = vec![b'{'];
+    let mut depth = 1u32;
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut byte = [0];
+    while depth != 0 && object.len() < max_bytes {
+        input.read_exact(&mut byte).map_err(storage_error)?;
+        let [value] = byte;
+        object.push(value);
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if value == b'\\' {
+                escaped = true;
+            } else if value == b'"' {
+                quoted = false;
+            }
+        } else {
+            match value {
+                b'"' => quoted = true,
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                _ => {}
+            }
+        }
+    }
+    if depth != 0 {
+        return Err(repair_error("snapshot object exceeds its buffer bound"));
+    }
+    Ok(object)
+}
+
+struct HashWriter(Sha256);
+
+impl Write for HashWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct BoundedWriter<W> {
+    inner: W,
+    remaining: usize,
+}
+
+impl<W> BoundedWriter<W> {
+    fn new(inner: W, limit: usize) -> Self {
+        Self {
+            inner,
+            remaining: limit,
+        }
+    }
+}
+
+impl<W: Write> Write for BoundedWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > self.remaining {
+            return Err(std::io::Error::other("snapshot size exceeds its bound"));
+        }
+        let written = self.inner.write(bytes)?;
+        self.remaining -= written;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SnapshotBudget {
+    materialized: Option<PartitionValuePrefix>,
+    row_bytes: usize,
+}
+
+impl ValueJournal {
+    // Bind the sidecar to the exact materialized certificate. Old journals or
+    // writes by an older binary have no matching entry and must be recounted.
+    pub(super) fn admit_snapshot_growth(
+        &self,
+        partition: PartitionId,
+        old_visible: Option<PartitionValuePrefix>,
+        meta: &PartitionJournal,
+        materialized: Option<(&Mutation, usize)>,
+        mutation: &Mutation,
+        batch: &mut sled::Batch,
+    ) -> CacheResult<bool> {
+        let saved = self
+            .0
+            .get(snapshot_budget_key(partition))
+            .map_err(storage_error)?;
+        let saved = saved
+            .map(|bytes| serde_json::from_slice::<SnapshotBudget>(&bytes).map_err(storage_error))
+            .transpose()?;
+        let mut row_bytes = match saved {
+            Some(saved) if saved.materialized == old_visible => saved.row_bytes,
+            _ => self.materialized_row_bytes(partition)?,
+        };
+        let mut just_materialized = None;
+        if let Some((previous, encoded_len)) = materialized {
+            let replaced = self.stored_row_size(partition, &previous.key)?;
+            let inserted = row_encoded_len(&previous.key, encoded_len)?;
+            row_bytes = replace_row_size(row_bytes, replaced, inserted)?;
+            just_materialized = Some((previous.key.as_str(), inserted));
+        }
+        let projected_rows = if mutation.outcome_only {
+            row_bytes
+        } else {
+            let replaced = match just_materialized {
+                Some((key, size)) if key == mutation.key => size,
+                _ => self.stored_row_size(partition, &mutation.key)?,
+            };
+            replace_row_size(row_bytes, replaced, pending_row_size(mutation)?)?
+        };
+        let metadata_bytes = meta.projected_snapshot_meta_bytes(mutation)?;
+        let envelope = META_OPEN.len() + ROWS_OPEN.len() + 2;
+        if metadata_bytes > MAX_IMAGE_META_BYTES
+            || projected_rows
+                .saturating_add(metadata_bytes)
+                .saturating_add(envelope)
+                > MAX_IMAGE_BYTES
+        {
+            return Ok(false);
+        }
+        stage_snapshot_budget(batch, partition, meta.visible, row_bytes)?;
+        Ok(true)
+    }
+
+    fn stored_row_size(&self, partition: PartitionId, key: &str) -> CacheResult<usize> {
+        self.0
+            .get(record_key(partition, key))
+            .map_err(storage_error)?
+            .map_or(Ok(0), |value| row_encoded_len(key, value.len()))
+    }
+
+    fn materialized_row_bytes(&self, partition: PartitionId) -> CacheResult<usize> {
+        let records = record_key(partition, "");
+        let mut size = 0usize;
+        for pair in self.0.scan_prefix(&records) {
+            let (key, value) = pair.map_err(storage_error)?;
+            let key = std::str::from_utf8(&key[records.len()..]).map_err(storage_error)?;
+            size = size
+                .checked_add(row_encoded_len(key, value.len())?)
+                .ok_or_else(|| repair_error("snapshot row accounting overflow"))?;
+        }
+        Ok(size)
+    }
+}
+
+fn row_encoded_len(key: &str, record_bytes: usize) -> CacheResult<usize> {
+    // Includes {"key":KEY,"value":ROW} and one separator byte.
+    let bytes = 18 + serde_json::to_vec(key).map_err(storage_error)?.len() + record_bytes;
+    if bytes > MAX_IMAGE_ROW_BYTES {
+        return Err(repair_error("row exceeds the snapshot buffer bound"));
+    }
+    Ok(bytes)
+}
+
+fn pending_row_size(mutation: &Mutation) -> CacheResult<usize> {
+    // The checksummed V2 envelope adds format, checksum, digest and deadline
+    // around the serialized record. The largest possible envelope is <512 bytes.
+    const RECORD_ENVELOPE: usize = 512;
+    let mut counter = BoundedWriter::new(std::io::sink(), MAX_IMAGE_ROW_BYTES);
+    serde_json::to_writer(&mut counter, &mutation.record).map_err(storage_error)?;
+    row_encoded_len(
+        &mutation.key,
+        MAX_IMAGE_ROW_BYTES - counter.remaining + RECORD_ENVELOPE,
+    )
+}
+
+fn replace_row_size(total: usize, remove: usize, insert: usize) -> CacheResult<usize> {
+    total
+        .checked_sub(remove)
+        .and_then(|n| n.checked_add(insert))
+        .ok_or_else(|| repair_error("invalid snapshot row accounting"))
+}
+
+fn snapshot_budget_key(partition: PartitionId) -> [u8; 5] {
+    let [a, b, c, d] = partition.value().to_be_bytes();
+    [b'w', a, b, c, d]
+}
+
+fn stage_snapshot_budget(
+    batch: &mut sled::Batch,
+    partition: PartitionId,
+    materialized: Option<PartitionValuePrefix>,
+    row_bytes: usize,
+) -> CacheResult<()> {
+    let budget = SnapshotBudget {
+        materialized,
+        row_bytes,
+    };
+    batch.insert(
+        snapshot_budget_key(partition).as_slice(),
+        serde_json::to_vec(&budget).map_err(storage_error)?,
+    );
+    Ok(())
 }
 
 fn supersedes(prior: &RepairReceipt, next: &RepairManifest) -> bool {
@@ -372,12 +723,6 @@ fn chunk_key(index: u32) -> [u8; 5] {
     [b'x', a, b, c, d]
 }
 
-fn remove_chunks(batch: &mut sled::Batch, count: u32) {
-    for index in 0..count {
-        batch.remove(&chunk_key(index));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,76 +730,346 @@ mod tests {
     use std::time::SystemTime;
 
     #[test]
-    fn m1_snapshot_rejects_the_4097th_committed_row() {
-        assert_snapshot_limit(4096, b"v", "partition exceeds the staged snapshot limits");
+    fn m1_snapshot_transfers_more_than_4096_committed_rows() {
+        assert_large_snapshot(4097, b"v");
     }
 
     #[test]
-    fn m1_snapshot_rejects_over_four_mib_before_the_row_limit() {
-        // JSON encodes each 255 byte as four bytes including its delimiter.
-        // Seven values fit, while eight exceed 4 MiB once record metadata is included.
-        let value = vec![255; 128 * 1024];
-        assert_snapshot_limit(7, &value, "encoded partition exceeds the snapshot limit");
+    fn m1_snapshot_transfers_more_than_four_mib_before_the_row_limit() {
+        assert_large_snapshot(8, &vec![255; 128 * 1024]);
     }
 
-    fn assert_snapshot_limit(rows_that_fit: usize, value: &[u8], refusal: &str) {
+    fn assert_large_snapshot(rows: usize, value: &[u8]) {
+        let with_retained_ids = rows > 4096;
         let directory = tempfile::tempdir().unwrap();
-        let journal = ValueJournal::open(directory.path()).unwrap();
-        let mut prior = None;
-        for row in 1..=rows_that_fit {
-            prior = Some(write_row(
-                &journal,
-                prior,
+        let source_path = directory.path().join("source");
+        let target_path = directory.path().join("target");
+        let source = ValueJournal::open(&source_path).unwrap();
+        let stale = ValueJournal::open(&target_path).unwrap();
+        let stale_prefix = write(&stale, None, "stale", Some(b"stale".to_vec()), Some(90));
+        drop(stale);
+
+        let mut prefix = None;
+        for row in 1..=rows {
+            prefix = Some(write_row(
+                &source,
+                prefix,
                 &format!("row-{row:04}"),
                 Some(value.to_vec()),
                 None,
-                false,
+                with_retained_ids && row > rows - 130,
             ));
         }
-        let prior = prior.unwrap();
-        let partition = prior.partition;
-        let exported = journal.export_image(partition, Some(prior)).unwrap();
-        assert!(exported.len() <= 4 * 1024 * 1024);
-        assert_eq!(
-            journal.audit_image(prior, |_| true).unwrap(),
-            (bytes_digest(&exported), rows_that_fit, 0)
+        let prefix = prefix.unwrap();
+        let partition = prefix.partition;
+        let old_format = legacy_json_image(&source, prefix);
+        let expected = (
+            bytes_digest(&old_format),
+            rows,
+            if with_retained_ids { 128 } else { 0 },
         );
+        assert!(rows > 4096 || old_format.len() > 4 * 1024 * 1024);
+        assert_eq!(source.audit_image(prefix, |_| true).unwrap(), expected);
 
-        let extra_key = format!("row-{:04}", rows_that_fit + 1);
-        let extra = write_row(
-            &journal,
-            Some(prior),
-            &extra_key,
-            Some(value.to_vec()),
-            None,
-            false,
-        );
-        assert_eq!(extra.version, (rows_that_fit + 1) as u64);
-
-        let check_refusal = |journal: &ValueJournal| {
-            let meta = journal.load(partition).unwrap();
-            assert_eq!(meta.coverage_and_retained_count(Some(extra)), (true, 0));
-            let stored = journal
-                .read_entry(partition, &extra_key, &meta, Some(extra))
-                .unwrap()
+        let described = manifest(Some(prefix), &old_format);
+        let manifest = source
+            .capture_source_image(described.plan.clone(), described.scope, |_| true)
+            .unwrap();
+        assert_eq!(manifest, described);
+        drop(source);
+        let source = ValueJournal::open(&source_path).unwrap();
+        source.verify_capture(&manifest).unwrap();
+        let target = ValueJournal::open(&target_path).unwrap();
+        target
+            .receive_image(request(&manifest, RepairStep::Status), |_| true)
+            .unwrap();
+        let checkpoint = manifest.chunks() / 2;
+        for index in 0..checkpoint {
+            let bytes = source.captured_chunk(&manifest, index).unwrap();
+            target
+                .receive_image(request(&manifest, chunk(index, &bytes)), |_| true)
                 .unwrap();
-            assert_eq!(stored.value(), Some(value));
-            assert_eq!(stored.record.version, extra.version);
+        }
+        assert!(target
+            .receive_image(request(&manifest, RepairStep::Install), |_| true)
+            .is_err());
+        assert!(target.load(partition).unwrap().covers(Some(stale_prefix)));
+        drop(target);
 
-            let expected = format!("W10f replica repair: {refusal}");
-            for error in [
-                journal.export_image(partition, Some(extra)).unwrap_err(),
-                journal.audit_image(extra, |_| true).unwrap_err(),
-            ] {
-                assert!(
-                    matches!(&error, CacheError::Backend(message) if message == &expected),
-                    "unexpected snapshot refusal: {error:?}"
-                );
-            }
+        let target = ValueJournal::open(&target_path).unwrap();
+        assert_eq!(
+            target
+                .receive_image(request(&manifest, RepairStep::Status), |_| true)
+                .unwrap()
+                .next,
+            checkpoint
+        );
+        for index in checkpoint..manifest.chunks() {
+            let bytes = source.captured_chunk(&manifest, index).unwrap();
+            target
+                .receive_image(request(&manifest, chunk(index, &bytes)), |_| true)
+                .unwrap();
+        }
+        let last = format!("row-{rows:04}");
+        assert!(target
+            .receive_image(request(&manifest, RepairStep::Install), |key| key != last)
+            .is_err());
+        assert!(target.load(partition).unwrap().covers(Some(stale_prefix)));
+        let ack = target
+            .receive_image(request(&manifest, RepairStep::Install), |_| true)
+            .unwrap();
+        assert!(ack.installed);
+        assert_eq!(ack.applied, Some(prefix));
+        drop(target);
+
+        let target = ValueJournal::open(&target_path).unwrap();
+        assert_eq!(target.audit_image(prefix, |_| true).unwrap(), expected);
+        let meta = target.load(partition).unwrap();
+        assert!(target
+            .read_entry(partition, "stale", &meta, Some(prefix))
+            .unwrap()
+            .is_none());
+        let installed = target
+            .read_entry(partition, &last, &meta, Some(prefix))
+            .unwrap()
+            .unwrap();
+        assert_eq!(installed.value(), Some(value));
+        assert_eq!(installed.record.version, prefix.version);
+        assert!(target.expiry_batch(&mut None, 90, 8).unwrap().is_empty());
+        if with_retained_ids {
+            let oldest_id = format!("request-{}", rows - 129);
+            assert!(meta.identity_retired(Some(prefix), &oldest_id));
+            assert!(meta
+                .retained(Some(prefix), &format!("request-{rows}"))
+                .is_some());
+            let mut mutation = delta(
+                &manifest,
+                Some(prefix),
+                "after-repair",
+                Some(b"delta".to_vec()),
+            );
+            mutation.identity = Some("delta-id".into());
+            mutation.decision = Some(CachedDecision {
+                request: [8; 32],
+                response: ClientResponse::Stored,
+            });
+            let applied = mutation.certificate();
+            assert_eq!(
+                source.apply(Some(prefix), mutation.clone(), true).unwrap(),
+                ApplyResult::Flushed
+            );
+            target
+                .receive_image(
+                    request(
+                        &manifest,
+                        RepairStep::Delta {
+                            mutation: Box::new(mutation),
+                        },
+                    ),
+                    |_| true,
+                )
+                .unwrap();
+            assert_eq!(
+                target
+                    .receive_image(
+                        request(
+                            &manifest,
+                            RepairStep::Seal {
+                                prefix: Some(applied)
+                            }
+                        ),
+                        |_| true
+                    )
+                    .unwrap()
+                    .applied,
+                Some(applied)
+            );
+            assert_eq!(
+                target.audit_image(applied, |_| true).unwrap(),
+                source.audit_image(applied, |_| true).unwrap()
+            );
+            let loaded = target.load(partition).unwrap();
+            assert!(loaded.identity_retired(Some(applied), &oldest_id));
+            let mut retry = delta(
+                &manifest,
+                Some(applied),
+                "row-0001",
+                Some(b"must not apply".to_vec()),
+            );
+            retry.identity = Some(oldest_id);
+            assert_eq!(
+                target.apply(Some(applied), retry, true).unwrap(),
+                ApplyResult::IdentityRetired
+            );
+        }
+        source.finish_capture(&manifest).unwrap();
+        assert!(source.captured_transfer().unwrap().is_none());
+        assert!(source.captured_chunk(&manifest, 0).is_err());
+    }
+
+    fn legacy_json_image(source: &ValueJournal, prefix: PartitionValuePrefix) -> Vec<u8> {
+        #[derive(Serialize)]
+        struct LegacyImage {
+            meta: PartitionJournal,
+            rows: Vec<ImageRow>,
+        }
+        let partition = prefix.partition;
+        let mut meta = source.load(partition).unwrap();
+        let pending = meta.materialize_pending(Some(prefix)).unwrap();
+        let key_prefix = record_key(partition, "");
+        let mut rows: Vec<_> = source
+            .0
+            .scan_prefix(&key_prefix)
+            .map(|pair| {
+                let (key, value) = pair.unwrap();
+                ImageRow {
+                    key: std::str::from_utf8(&key[key_prefix.len()..])
+                        .unwrap()
+                        .to_owned(),
+                    value: serde_json::from_slice(&value).unwrap(),
+                }
+            })
+            .filter(|row| row.key != pending.key)
+            .collect();
+        let index = rows.partition_point(|row| row.key < pending.key);
+        rows.insert(
+            index,
+            ImageRow {
+                key: pending.key.clone(),
+                value: JournalRecord::V2(JournalRecordV2::from_mutation(&pending)),
+            },
+        );
+        serde_json::to_vec(&LegacyImage { meta, rows }).unwrap()
+    }
+
+    #[test]
+    fn partial_snapshot_install_is_fenced_across_journal_reopen_and_replayed() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = ValueJournal::temporary();
+        let target = ValueJournal::open(directory.path()).unwrap();
+        let prefix = write(&source, None, "canonical", Some(b"value".to_vec()), None);
+        let image = source.export_image(prefix.partition, Some(prefix)).unwrap();
+        let manifest = manifest(Some(prefix), &image);
+        target
+            .receive_image(request(&manifest, RepairStep::Status), |_| true)
+            .unwrap();
+        target
+            .receive_image(request(&manifest, chunk(0, &image)), |_| true)
+            .unwrap();
+        target.before_next_flush(|| Err(repair_error("injected snapshot interruption")));
+        assert!(target
+            .receive_image(request(&manifest, RepairStep::Install), |_| true)
+            .unwrap_err()
+            .to_string()
+            .contains("injected snapshot interruption"));
+        assert!(target
+            .0
+            .get(record_key(prefix.partition, "canonical"))
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            target
+                .0
+                .get(meta_key(prefix.partition))
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            INSTALLING
+        );
+        target.0.flush().unwrap();
+        drop(target);
+
+        let target = ValueJournal::open(directory.path()).unwrap();
+        let mut newer = manifest.clone();
+        newer.plan.partition = PartitionId::new(8);
+        newer.plan.old_epoch = manifest.plan.new_epoch;
+        newer.plan.new_epoch = ClusterEpoch::new(newer.plan.old_epoch.value() + 1);
+        assert!(target
+            .receive_image(request(&newer, RepairStep::Status), |_| true)
+            .unwrap_err()
+            .to_string()
+            .contains("interrupted snapshot install"));
+        assert!(target.load(prefix.partition).is_err());
+        assert!(target.audit_image(prefix, |_| true).is_err());
+        assert!(target
+            .receive_image(
+                request(
+                    &manifest,
+                    RepairStep::Seal {
+                        prefix: Some(prefix)
+                    }
+                ),
+                |_| true
+            )
+            .is_err());
+        assert!(
+            target
+                .receive_image(request(&manifest, RepairStep::Install), |_| true)
+                .unwrap()
+                .installed
+        );
+        assert_eq!(
+            target.audit_image(prefix, |_| true).unwrap(),
+            (bytes_digest(&image), 1, 1)
+        );
+        let meta = target.load(prefix.partition).unwrap();
+        assert_eq!(
+            target
+                .read_entry(prefix.partition, "canonical", &meta, Some(prefix))
+                .unwrap()
+                .unwrap()
+                .value(),
+            Some(b"value".as_slice())
+        );
+    }
+
+    #[test]
+    fn snapshot_capacity_fails_before_applying_a_new_mutation() {
+        let journal = ValueJournal::temporary();
+        let prefix = write(&journal, None, "current", Some(b"value".to_vec()), None);
+        let next = write(
+            &journal,
+            Some(prefix),
+            "current",
+            Some(b"new-value".to_vec()),
+            None,
+        );
+        let mut batch = sled::Batch::default();
+        stage_snapshot_budget(&mut batch, prefix.partition, Some(prefix), MAX_IMAGE_BYTES).unwrap();
+        journal.0.apply_batch(batch).unwrap();
+        let plan = manifest(Some(next), b"").plan;
+        let mutation = Mutation {
+            owner: plan.owner,
+            backups: vec![plan.replaced],
+            previous: next.digest,
+            key: "overflows".into(),
+            identity: None,
+            record: next_record(
+                next.partition,
+                next.epoch,
+                Some(next),
+                Some(b"overflow".to_vec()),
+            )
+            .unwrap(),
+            expires_not_before_ms: None,
+            decision: None,
+            outcome_only: false,
         };
-        check_refusal(&journal);
-        drop(journal);
-        check_refusal(&ValueJournal::open(directory.path()).unwrap());
+        let request_prefix = mutation.certificate();
+        assert_eq!(
+            journal.apply(Some(next), mutation, true).unwrap(),
+            ApplyResult::SnapshotCapacity
+        );
+        assert!(!journal
+            .load(prefix.partition)
+            .unwrap()
+            .covers(Some(request_prefix)));
+        assert!(journal.load(prefix.partition).unwrap().covers(Some(next)));
+        assert!(journal
+            .0
+            .get(record_key(prefix.partition, "overflows"))
+            .unwrap()
+            .is_none());
     }
 
     #[test]

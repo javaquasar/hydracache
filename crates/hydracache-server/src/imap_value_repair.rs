@@ -13,8 +13,12 @@ use sha2::{Digest, Sha256};
 use crate::imap_value_journal::Mutation;
 
 pub(crate) const CHUNK_BYTES: usize = 64 * 1024;
-pub(crate) const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
-pub(crate) const MAX_IMAGE_ROWS: usize = 4096;
+/// Durable staging budget per transfer. The sender and receiver each admit one
+/// transfer and hold at most one chunk and one record in the image codec.
+pub(crate) const MAX_IMAGE_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_IMAGE_META_BYTES: usize = 4 * 1024 * 1024;
+// A 128 KiB value expands to at most 512 KiB as JSON, plus its 64 KiB hex key.
+pub(crate) const MAX_IMAGE_ROW_BYTES: usize = 1024 * 1024;
 pub(crate) const REPAIR_WAIT: Duration = Duration::from_secs(30);
 pub(crate) const MAX_DELTA_ROWS: u64 = 128;
 pub(crate) const MAX_DELTA_BYTES: usize = 4 * 1024 * 1024;

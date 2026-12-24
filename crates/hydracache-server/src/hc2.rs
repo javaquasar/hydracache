@@ -1377,7 +1377,24 @@ fn from_dispatch_response(response: ClientResponseEnvelope) -> InvocationRespons
             StableErrorCode::StableErrorUnsupported,
             "unsupported HC/2 result",
         ),
-        Err(error) => wire_error(map_client_error(error.code), "request rejected"),
+        Err(error) => {
+            use crate::imap_value_plane::{
+                is_dedup_expired, DEDUP_EXPIRED_DETAIL, IDEMPOTENCY_CAPACITY_DETAIL,
+                SNAPSHOT_CAPACITY_DETAIL,
+            };
+            let detail = if is_dedup_expired(&error) {
+                DEDUP_EXPIRED_DETAIL
+            } else if error.code == ClientErrorCode::TenantQuota && !error.retryable {
+                match error.message.as_str() {
+                    IDEMPOTENCY_CAPACITY_DETAIL => IDEMPOTENCY_CAPACITY_DETAIL,
+                    SNAPSHOT_CAPACITY_DETAIL => SNAPSHOT_CAPACITY_DETAIL,
+                    _ => "request rejected",
+                }
+            } else {
+                "request rejected"
+            };
+            wire_error(map_client_error(error.code), detail)
+        }
     }
 }
 
@@ -1862,6 +1879,55 @@ mod tests {
             b"Opaque",
         ] {
             assert_eq!(scoped_identity(invalid), None);
+        }
+    }
+
+    #[test]
+    fn m2_point_errors_use_stable_wire_codes_and_terminal_details() {
+        use crate::imap_value_plane::{
+            DEDUP_EXPIRED_DETAIL, IDEMPOTENCY_CAPACITY_DETAIL, SNAPSHOT_CAPACITY_DETAIL,
+        };
+        use hydracache_client_hc2::wire::RetryDirective;
+        use hydracache_client_protocol::ClientErrorEnvelope;
+
+        for (code, detail, wire_code) in [
+            (
+                ClientErrorCode::TenantQuota,
+                IDEMPOTENCY_CAPACITY_DETAIL,
+                StableErrorCode::StableErrorQuotaExceeded,
+            ),
+            (
+                ClientErrorCode::BackendUnavailable,
+                DEDUP_EXPIRED_DETAIL,
+                StableErrorCode::StableErrorUnavailable,
+            ),
+            (
+                ClientErrorCode::TenantQuota,
+                SNAPSHOT_CAPACITY_DETAIL,
+                StableErrorCode::StableErrorQuotaExceeded,
+            ),
+            (
+                ClientErrorCode::BackendUnavailable,
+                "opaque server detail",
+                StableErrorCode::StableErrorUnavailable,
+            ),
+        ] {
+            let response = from_dispatch_response(ClientResponseEnvelope::error(
+                "m2".to_owned(),
+                ClientErrorEnvelope::new(code, false, detail),
+            ));
+            assert!(response.result.is_none());
+            let meta = response.meta.unwrap();
+            assert_eq!(meta.error, wire_code as i32);
+            assert_eq!(meta.retry, RetryDirective::Never as i32);
+            assert_eq!(
+                meta.safe_detail,
+                if detail == "opaque server detail" {
+                    "request rejected"
+                } else {
+                    detail
+                }
+            );
         }
     }
 

@@ -2,8 +2,8 @@ use super::*;
 use crate::imap_value_journal::CapturedTransfer;
 use crate::imap_value_repair::{
     admits_repair, admits_transfer, bytes_digest, is_prefix_at_most, version, BackupTransfer,
-    RepairManifest, RepairStep, ReplicaRepairOutcome, CHUNK_BYTES, FINAL_CUT_WAIT,
-    FINAL_DELTA_BYTES, FINAL_DELTA_ROWS, REPAIR_WAIT,
+    RepairManifest, RepairStep, ReplicaRepairOutcome, FINAL_CUT_WAIT, FINAL_DELTA_BYTES,
+    FINAL_DELTA_ROWS, REPAIR_WAIT,
 };
 use hydracache::PartitionReplicaRepair;
 
@@ -192,7 +192,7 @@ impl ValueReplica {
                 deltas: 0,
             });
         }
-        let (manifest, image) = self.capture_image(plan)?;
+        let manifest = self.capture_image(plan)?;
         drop(writer);
         let transfer = LiveRepair {
             raft,
@@ -223,19 +223,15 @@ impl ValueReplica {
                 .await?
                 .next;
             progress("resume", resumed_from);
-            for (index, bytes) in image
-                .chunks(CHUNK_BYTES)
-                .enumerate()
-                .skip(resumed_from as usize)
-            {
-                let index = index as u32;
+            for index in resumed_from..manifest.chunks() {
+                let bytes = self.journal.captured_chunk(&manifest, index)?;
                 let ack = send_step(
                     transport,
                     &manifest,
                     RepairStep::Chunk {
                         index,
-                        digest: bytes_digest(bytes),
-                        bytes: bytes.to_vec(),
+                        digest: bytes_digest(&bytes),
+                        bytes,
                     },
                 )
                 .await?;
@@ -270,10 +266,7 @@ impl ValueReplica {
         .map_err(|_| repair_error("transfer or activation timed out"))?
     }
 
-    fn capture_image(
-        &self,
-        mut plan: PartitionReplicaRepair,
-    ) -> CacheResult<(RepairManifest, Vec<u8>)> {
+    fn capture_image(&self, plan: PartitionReplicaRepair) -> CacheResult<RepairManifest> {
         if let Some(CapturedTransfer { manifest, .. }) = self.journal.captured_transfer()? {
             let prior = &manifest.plan;
             if prior.old_epoch == plan.old_epoch {
@@ -281,8 +274,8 @@ impl ValueReplica {
                     if !is_prefix_at_most(prior.required, plan.required) {
                         return Err(repair_error("source snapshot prefix is no longer current"));
                     }
-                    let image = self.journal.captured_image(&manifest)?;
-                    return Ok((manifest, image));
+                    self.journal.verify_capture(&manifest)?;
+                    return Ok(manifest);
                 }
                 if prior.partition != plan.partition {
                     return Err(repair_error(
@@ -299,15 +292,11 @@ impl ValueReplica {
             .storage
             .try_lock()
             .map_err(|_| repair_error("owner storage lane busy"))?;
-        let image = self.journal.export_image(plan.partition, plan.required)?;
-        plan.snapshot_digest = bytes_digest(&image);
-        let manifest = RepairManifest {
-            plan,
-            scope: self.repair_scope(),
-            image_len: image.len(),
-        };
-        self.journal.start_capture(&manifest, &image)?;
-        Ok((manifest, image))
+        let partition = plan.partition;
+        self.journal
+            .capture_source_image(plan, self.repair_scope(), |key| {
+                self.scope.admits_storage_key(key, partition)
+            })
     }
 
     fn clear_capture(&self, manifest: &RepairManifest) -> CacheResult<()> {

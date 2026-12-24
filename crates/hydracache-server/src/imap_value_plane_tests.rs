@@ -277,6 +277,9 @@ fn observation_rejects_unadmitted_error_and_unrepresentable_bounds() {
     );
 }
 
+#[path = "imap_partition_recovery_tests.rs"]
+mod partition_recovery;
+
 impl Fixture {
     async fn new(backups: usize) -> Self {
         Self::with_scope(backups, scope).await
@@ -489,8 +492,8 @@ async fn zero_one_two_backup_profiles_commit_and_replay_one_version() {
 }
 
 #[tokio::test]
-async fn m2_retained_identity_capacity_survives_journal_reopen() {
-    let seed = Fixture::new(0).await;
+async fn m2_retired_identity_survives_journal_reopen() {
+    let seed = Fixture::new(1).await;
     let directory = tempfile::tempdir().unwrap();
     let open = || {
         let owner = ValueReplica::open(
@@ -503,7 +506,7 @@ async fn m2_retained_identity_capacity_survives_journal_reopen() {
         Fixture::assemble(
             seed.transport.raft.clone(),
             Arc::new(owner),
-            Vec::new(),
+            seed.transport.replicas.clone(),
             seed.partition,
             seed.clock.clone(),
         )
@@ -527,7 +530,18 @@ async fn m2_retained_identity_capacity_survives_journal_reopen() {
             ClientResponse::Stored
         );
     }
-    assert_idempotency_capacity(&fixture, &first, 128, b"latest").await;
+    // The full window continues to replay its oldest decision before a
+    // new outcome is certified.
+    assert_eq!(
+        fixture.command(first.clone(), Some("id-0")).await.unwrap(),
+        ClientResponse::ConditionalStored { stored: true }
+    );
+    assert_eq!(fixture.version(), 128);
+    assert_eq!(
+        fixture.put(b"latest", "id-128").await.unwrap(),
+        ClientResponse::Stored
+    );
+    assert_idempotency_retirement(&fixture, &first, 129, b"latest").await;
 
     let anonymous = ClientRequest::Put {
         ns,
@@ -540,14 +554,14 @@ async fn m2_retained_identity_capacity_survives_journal_reopen() {
         fixture.command(anonymous, None).await.unwrap(),
         ClientResponse::Stored
     );
-    assert_eq!(fixture.version(), 129);
+    assert_eq!(fixture.version(), 130);
     drop(fixture);
 
     let fixture = open();
-    assert_idempotency_capacity(&fixture, &first, 129, b"anonymous").await;
+    assert_idempotency_retirement(&fixture, &first, 130, b"anonymous").await;
 }
 
-async fn assert_idempotency_capacity(
+async fn assert_idempotency_retirement(
     fixture: &Fixture,
     first: &ClientRequest,
     version: u64,
@@ -557,7 +571,7 @@ async fn assert_idempotency_capacity(
     let prefix = snapshot.value_prefixes[&fixture.partition];
     assert_eq!(prefix.version, version);
     let journal = &fixture.owner.journal;
-    let (_, rows, retained) = journal
+    let image = journal
         .audit_image(prefix, |key| {
             fixture
                 .owner
@@ -565,30 +579,36 @@ async fn assert_idempotency_capacity(
                 .admits_storage_key(key, fixture.partition)
         })
         .unwrap();
+    let (_, rows, retained) = image;
     assert_eq!((rows, retained), (1, 128));
+    let backup = &fixture.transport.replicas[0];
+    let peer = backup.journal.load(fixture.partition).unwrap();
+    assert!(peer.identity_retired(Some(prefix), "id-0"));
+    assert!(peer.retained(Some(prefix), "id-128").is_some());
+    assert_eq!(
+        backup
+            .journal
+            .audit_image(prefix, |key| backup
+                .scope
+                .admits_storage_key(key, fixture.partition))
+            .unwrap(),
+        image
+    );
 
     let applies = fixture.owner.owner_applies();
     for _ in 0..2 {
         assert_eq!(
-            fixture.put(b"overflow", "id-128").await,
-            Err(ClientErrorEnvelope::new(
-                ClientErrorCode::BackendUnavailable,
-                true,
-                "mutation refused before apply",
-            ))
+            fixture.command(first.clone(), Some("id-0")).await,
+            Err(dedup_expired())
         );
     }
-    // Re-evaluating the first conditional put would now return stored: false.
+    assert_eq!(fixture.put(b"conflict", "id-0").await, Err(dedup_expired()));
     assert_eq!(
-        fixture.command(first.clone(), Some("id-0")).await.unwrap(),
-        ClientResponse::ConditionalStored { stored: true }
-    );
-    assert_eq!(
-        fixture.put(b"latest", "id-127").await.unwrap(),
+        fixture.put(b"latest", "id-128").await.unwrap(),
         ClientResponse::Stored
     );
     assert_eq!(
-        fixture.put(b"conflict", "id-0").await,
+        fixture.put(b"conflict", "id-127").await,
         Err(ClientErrorEnvelope::new(
             ClientErrorCode::Conflict,
             false,

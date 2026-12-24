@@ -1,13 +1,20 @@
 //! Durable, version-ordered changes behind an in-progress repair snapshot.
 
+use std::io::{self, Write};
+
 use super::*;
 use crate::imap_value_repair::{
-    bytes_digest, is_prefix_at_most, repair_error, version, RepairManifest, MAX_DELTA_BYTES,
-    MAX_DELTA_ROWS,
+    is_prefix_at_most, repair_error, version, RepairManifest, CHUNK_BYTES, MAX_DELTA_BYTES,
+    MAX_DELTA_ROWS, MAX_IMAGE_BYTES,
 };
+use hydracache::PartitionReplicaRepair;
 
 const SOURCE_STATE: &[u8] = b"repair-source";
 const SOURCE_IMAGE: &[u8] = b"repair-source-image";
+#[cfg(test)]
+use crate::imap_value_repair::bytes_digest;
+
+const SOURCE_CHUNKS: &[u8] = b"y";
 const DELTA_KEY: u8 = b'z';
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -38,44 +45,127 @@ impl ValueJournal {
     }
 
     /// Called with the captured partition's writer and storage locks.
-    pub(crate) fn start_capture(&self, manifest: &RepairManifest, image: &[u8]) -> CacheResult<()> {
-        if !manifest.is_bounded()
-            || image.len() != manifest.image_len
-            || bytes_digest(image) != manifest.plan.snapshot_digest
-            || self.captured_transfer()?.is_some()
-        {
-            return Err(repair_error("invalid or overlapping source transfer"));
+    pub(crate) fn capture_source_image(
+        &self,
+        mut plan: PartitionReplicaRepair,
+        scope: [u8; 32],
+        admits_key: impl Fn(&str) -> bool,
+    ) -> CacheResult<RepairManifest> {
+        self.prepare_capture()?;
+        let mut writer = CaptureWriter::new(self);
+        self.write_image(plan.partition, plan.required, &mut writer, admits_key)?;
+        let (image_len, digest) = writer.finish()?;
+        plan.snapshot_digest = digest;
+        let manifest = RepairManifest {
+            plan,
+            scope,
+            image_len,
+        };
+        self.publish_capture(&manifest)?;
+        Ok(manifest)
+    }
+
+    fn prepare_capture(&self) -> CacheResult<()> {
+        if self.captured_transfer()?.is_some() {
+            return Err(repair_error("overlapping source transfer"));
         }
+        // A crash before publishing a capture can leave unreachable chunk keys.
+        self.remove_source_chunks()
+    }
+
+    fn publish_capture(&self, manifest: &RepairManifest) -> CacheResult<()> {
+        if !manifest.is_bounded() {
+            return Err(repair_error("invalid source transfer length"));
+        }
+        // Only publish the resumable manifest once every source chunk is durable.
+        self.0.flush().map_err(storage_error)?;
         let state = CapturedTransfer {
             manifest: manifest.clone(),
             last: manifest.plan.required,
             bytes: 0,
         };
-        let mut batch = sled::Batch::default();
-        batch.insert(
-            SOURCE_STATE,
-            serde_json::to_vec(&state).map_err(storage_error)?,
-        );
-        batch.insert(SOURCE_IMAGE, image);
-        self.0.apply_batch(batch).map_err(storage_error)?;
+        self.0
+            .insert(
+                SOURCE_STATE,
+                serde_json::to_vec(&state).map_err(storage_error)?,
+            )
+            .map_err(storage_error)?;
         self.0.flush().map_err(storage_error)?;
         Ok(())
     }
 
-    pub(crate) fn captured_image(&self, manifest: &RepairManifest) -> CacheResult<Vec<u8>> {
-        let image = self
-            .0
-            .get(SOURCE_IMAGE)
-            .map_err(storage_error)?
-            .ok_or_else(|| repair_error("source snapshot is missing"))?;
-        if image.len() != manifest.image_len
-            || bytes_digest(&image) != manifest.plan.snapshot_digest
+    #[cfg(test)]
+    pub(crate) fn start_capture(&self, manifest: &RepairManifest, image: &[u8]) -> CacheResult<()> {
+        if image.len() != manifest.image_len || bytes_digest(image) != manifest.plan.snapshot_digest
         {
+            return Err(repair_error("invalid source transfer digest"));
+        }
+        self.prepare_capture()?;
+        let mut writer = CaptureWriter::new(self);
+        writer.write_all(image).map_err(storage_error)?;
+        writer.finish()?;
+        self.publish_capture(manifest)
+    }
+
+    pub(crate) fn captured_chunk(
+        &self,
+        manifest: &RepairManifest,
+        index: u32,
+    ) -> CacheResult<Vec<u8>> {
+        let length = manifest
+            .chunk_len(index)
+            .ok_or_else(|| repair_error("chunk index"))?;
+        let value = match self.0.get(source_chunk_key(index)).map_err(storage_error)? {
+            Some(bytes) => bytes.to_vec(),
+            None => {
+                // Older journals stored a single image. Its historical maximum
+                // was 4 MiB. Resume without modifying the recorded manifest.
+                let legacy = self.0.get(SOURCE_IMAGE).map_err(storage_error)?;
+                let legacy = legacy
+                    .filter(|data| {
+                        data.len() == manifest.image_len && data.len() <= 4 * 1024 * 1024
+                    })
+                    .ok_or_else(|| repair_error("source snapshot chunk is missing"))?;
+                let start = index as usize * CHUNK_BYTES;
+                legacy[start..start + length].to_vec()
+            }
+        };
+        if value.len() != length {
+            return Err(repair_error("source chunk size changed"));
+        }
+        Ok(value)
+    }
+
+    pub(crate) fn verify_capture(&self, manifest: &RepairManifest) -> CacheResult<()> {
+        let mut digest = Sha256::new();
+        for index in 0..manifest.chunks() {
+            digest.update(self.captured_chunk(manifest, index)?);
+        }
+        if <[u8; 32]>::from(digest.finalize()) != manifest.plan.snapshot_digest {
             return Err(repair_error("source snapshot digest changed"));
         }
-        // A retry must also finish any interrupted flush before relying on the capture.
+        // A retry must also complete any interrupted durability barrier.
         self.0.flush().map_err(storage_error)?;
-        Ok(image.to_vec())
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn captured_image(&self, manifest: &RepairManifest) -> CacheResult<Vec<u8>> {
+        let mut image = Vec::new();
+        for index in 0..manifest.chunks() {
+            image.extend(self.captured_chunk(manifest, index)?);
+        }
+        Ok(image)
+    }
+
+    fn remove_source_chunks(&self) -> CacheResult<()> {
+        for key in self.0.scan_prefix(SOURCE_CHUNKS).keys() {
+            self.0
+                .remove(key.map_err(storage_error)?)
+                .map_err(storage_error)?;
+        }
+        self.0.flush().map_err(storage_error)?;
+        Ok(())
     }
 
     /// Clear after its epoch is fenced or under the original storage lock.
@@ -96,7 +186,7 @@ impl ValueJournal {
         batch.remove(SOURCE_STATE);
         self.0.apply_batch(batch).map_err(storage_error)?;
         self.0.flush().map_err(storage_error)?;
-        Ok(())
+        self.remove_source_chunks()
     }
 
     /// Append in the same batch as the owner apply, before acknowledging it.
@@ -217,4 +307,70 @@ pub(super) fn consecutive(prior: Option<PartitionValuePrefix>, next: PartitionVa
 fn delta_key(version: u64) -> [u8; 9] {
     let [a, b, c, d, e, f, g, h] = version.to_be_bytes();
     [DELTA_KEY, a, b, c, d, e, f, g, h]
+}
+
+fn source_chunk_key(index: u32) -> [u8; 5] {
+    let [a, b, c, d] = index.to_be_bytes();
+    [SOURCE_CHUNKS[0], a, b, c, d]
+}
+
+struct CaptureWriter<'a> {
+    journal: &'a ValueJournal,
+    next: u32,
+    total: usize,
+    buffer: Vec<u8>,
+    digest: Sha256,
+}
+
+impl<'a> CaptureWriter<'a> {
+    fn new(journal: &'a ValueJournal) -> Self {
+        Self {
+            journal,
+            next: 0,
+            total: 0,
+            buffer: Vec::with_capacity(CHUNK_BYTES),
+            digest: Sha256::new(),
+        }
+    }
+
+    fn stage_buffer(&mut self) -> io::Result<()> {
+        self.journal
+            .0
+            .insert(source_chunk_key(self.next), self.buffer.as_slice())
+            .map_err(io::Error::other)?;
+        self.buffer.clear();
+        self.next += 1;
+        Ok(())
+    }
+
+    fn finish(mut self) -> CacheResult<(usize, [u8; 32])> {
+        if !self.buffer.is_empty() {
+            self.stage_buffer().map_err(storage_error)?;
+        }
+        Ok((self.total, self.digest.finalize().into()))
+    }
+}
+
+impl Write for CaptureWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let size = (CHUNK_BYTES - self.buffer.len()).min(data.len());
+        if self.total.saturating_add(size) > MAX_IMAGE_BYTES {
+            return Err(io::Error::other(
+                "snapshot capture exceeds its storage bound",
+            ));
+        }
+        let bytes = &data[..size];
+        self.buffer.extend_from_slice(bytes);
+        if self.buffer.len() == CHUNK_BYTES {
+            self.stage_buffer()?;
+        }
+        self.digest.update(bytes);
+        self.total += size;
+        Ok(size)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        // Only finish can write the final short chunk.
+        Ok(())
+    }
 }

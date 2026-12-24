@@ -1762,20 +1762,37 @@ fn map_batch_item(
 }
 
 fn response_success(response: &InvocationResponse) -> Result<(), ClientError> {
+    use crate::wire::StableErrorCode;
+
     let meta = response
         .meta
         .as_ref()
         .ok_or_else(|| protocol_error("peer omitted response metadata"))?;
-    let code = crate::wire::StableErrorCode::try_from(meta.error)
+    let code = StableErrorCode::try_from(meta.error)
         .map_err(|_| protocol_error("peer returned an unknown stable error code"))?;
-    if code == crate::wire::StableErrorCode::StableErrorUnspecified {
+    if code == StableErrorCode::StableErrorUnspecified {
         return Ok(());
     }
-    Err(ClientError::new(
-        map_error(code),
-        map_retry(meta.retry)?,
-        "peer rejected HC/2 operation",
-    ))
+    let retry = map_retry(meta.retry)?;
+    let detail = match (code, retry, meta.safe_detail.as_str()) {
+        (
+            StableErrorCode::StableErrorQuotaExceeded,
+            RetryAdvice::Never,
+            "idempotency_capacity_exhausted",
+        ) => "idempotency_capacity_exhausted",
+        (
+            StableErrorCode::StableErrorQuotaExceeded,
+            RetryAdvice::Never,
+            "snapshot_capacity_exhausted",
+        ) => "snapshot_capacity_exhausted",
+        (
+            StableErrorCode::StableErrorUnavailable,
+            RetryAdvice::Never,
+            "outcome_unknown_dedup_expired",
+        ) => "outcome_unknown_dedup_expired",
+        _ => "peer rejected HC/2 operation",
+    };
+    Err(ClientError::new(map_error(code), retry, detail))
 }
 
 fn validate_handshake(config: &ClientConfig, ack: &HandshakeAck) -> Result<(), ClientError> {
@@ -2033,6 +2050,57 @@ mod tests {
             i32::MAX,
         ))
         .is_err());
+    }
+
+    #[test]
+    fn m2_terminal_details_are_allowlisted_without_returning_peer_text() {
+        use crate::wire::{RetryDirective, StableErrorCode};
+
+        for (code, detail, expected, retry) in [
+            (
+                StableErrorCode::StableErrorQuotaExceeded,
+                "idempotency_capacity_exhausted",
+                "idempotency_capacity_exhausted",
+                RetryDirective::Never,
+            ),
+            (
+                StableErrorCode::StableErrorQuotaExceeded,
+                "snapshot_capacity_exhausted",
+                "snapshot_capacity_exhausted",
+                RetryDirective::Never,
+            ),
+            (
+                StableErrorCode::StableErrorUnavailable,
+                "outcome_unknown_dedup_expired",
+                "outcome_unknown_dedup_expired",
+                RetryDirective::Never,
+            ),
+            (
+                StableErrorCode::StableErrorUnavailable,
+                "outcome_unknown_dedup_expired",
+                "peer rejected HC/2 operation",
+                RetryDirective::ReconnectIdempotent,
+            ),
+            (
+                StableErrorCode::StableErrorQuotaExceeded,
+                "outcome_unknown_dedup_expired",
+                "peer rejected HC/2 operation",
+                RetryDirective::Never,
+            ),
+            (
+                StableErrorCode::StableErrorUnavailable,
+                "arbitrary peer detail",
+                "peer rejected HC/2 operation",
+                RetryDirective::Never,
+            ),
+        ] {
+            let mut invocation = response(code as i32, retry as i32);
+            invocation.meta.as_mut().unwrap().safe_detail = detail.to_owned();
+            let error = response_success(&invocation).unwrap_err();
+            assert_eq!(error.safe_detail(), expected);
+            assert_eq!(error.code(), map_error(code));
+            assert_eq!(error.retry_advice(), map_retry(retry as i32).unwrap());
+        }
     }
 
     #[test]

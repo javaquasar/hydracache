@@ -4,7 +4,7 @@ use super::*;
 use crate::imap_hc2_route::{BatchExecution, BatchState};
 use crate::imap_value_decision::WriteOp;
 use crate::imap_value_journal::hash;
-use crate::imap_value_plane::MAX_VALUE_BYTES;
+use crate::imap_value_plane::{is_fenced_outcome, MAX_VALUE_BYTES};
 use hydracache_client_hc2::wire::{BatchItemReceipt, BatchItemState, BatchRequest, RetryDirective};
 
 pub(super) const MAX_ACTIVE_BATCHES: usize = 8;
@@ -108,29 +108,7 @@ pub(super) async fn dispatch(
         .map(|(index, result)| {
             let (partition, execution) =
                 result.expect("one result for each admitted batch operation");
-            let refused_retryable = execution
-                .outcome
-                .as_ref()
-                .is_err_and(|error| error.retryable);
-            let (state, retry) = match execution.state {
-                BatchState::Confirmed => (BatchItemState::Confirmed, RetryDirective::Never),
-                BatchState::NotApplied => (
-                    BatchItemState::NotApplied,
-                    if refused_retryable {
-                        RetryDirective::SameConnection
-                    } else {
-                        RetryDirective::Never
-                    },
-                ),
-                BatchState::Unknown => (
-                    BatchItemState::OutcomeUnknown,
-                    if parent.is_empty() {
-                        RetryDirective::Never
-                    } else {
-                        RetryDirective::ReconnectIdempotent
-                    },
-                ),
-            };
+            let (state, retry) = item_state(&execution, !parent.is_empty());
             let envelope = match execution.outcome {
                 Ok(value) => ClientResponseEnvelope::ok(correlation.to_string(), value),
                 Err(error) => ClientResponseEnvelope::error(correlation.to_string(), error),
@@ -165,6 +143,32 @@ pub(super) async fn dispatch(
         items,
         receipts,
     })))
+}
+
+fn item_state(execution: &BatchExecution, has_identity: bool) -> (BatchItemState, RetryDirective) {
+    match execution.state {
+        BatchState::Confirmed => (BatchItemState::Confirmed, RetryDirective::Never),
+        BatchState::NotApplied => (
+            BatchItemState::NotApplied,
+            if execution
+                .outcome
+                .as_ref()
+                .is_err_and(|error| error.retryable)
+            {
+                RetryDirective::SameConnection
+            } else {
+                RetryDirective::Never
+            },
+        ),
+        BatchState::Unknown => (
+            BatchItemState::OutcomeUnknown,
+            if has_identity && !execution.outcome.as_ref().is_err_and(is_fenced_outcome) {
+                RetryDirective::ReconnectIdempotent
+            } else {
+                RetryDirective::Never
+            },
+        ),
+    }
 }
 
 fn normalize(
@@ -274,5 +278,76 @@ mod tests {
         assert!(id.starts_with("w10e:4:batch:"));
         assert!(scoped_identity(id.as_bytes()).is_none());
         assert!(item_identity(b"opaque", None, 0).starts_with("batch:"));
+    }
+
+    #[test]
+    fn m2_batch_preserves_terminal_certainty_after_epoch_marker_reclamation() {
+        use hydracache_client_protocol::ClientErrorEnvelope;
+
+        // After the new epoch is certified an old scoped ID may have no
+        // marker left. A parent batch ID must not re-enable automatic retry.
+        let error = ClientErrorEnvelope::new(
+            ClientErrorCode::BackendUnavailable,
+            false,
+            "W10e outcome_unknown",
+        );
+        let execution = BatchExecution::from_error(error, false);
+        let encoded = serde_json::to_vec(&execution).unwrap();
+        let remote: BatchExecution = serde_json::from_slice(&encoded).unwrap();
+        for result in [execution, remote] {
+            assert_eq!(
+                item_state(&result, true),
+                (BatchItemState::OutcomeUnknown, RetryDirective::Never)
+            );
+            let response = from_dispatch_response(ClientResponseEnvelope::error(
+                "reclaimed".to_owned(),
+                result.outcome.unwrap_err(),
+            ));
+            assert_eq!(response.meta.unwrap().safe_detail, "request rejected");
+        }
+    }
+
+    #[test]
+    fn m2_batch_keeps_certainty_and_disables_retry_for_both_terminal_errors() {
+        use crate::imap_value_plane::{DEDUP_EXPIRED_DETAIL, IDEMPOTENCY_CAPACITY_DETAIL};
+        use hydracache_client_protocol::ClientErrorEnvelope;
+
+        for (code, detail, expected) in [
+            (
+                ClientErrorCode::TenantQuota,
+                IDEMPOTENCY_CAPACITY_DETAIL,
+                BatchItemState::NotApplied,
+            ),
+            (
+                ClientErrorCode::BackendUnavailable,
+                DEDUP_EXPIRED_DETAIL,
+                BatchItemState::OutcomeUnknown,
+            ),
+        ] {
+            let error = ClientErrorEnvelope::new(code, false, detail);
+            let execution = BatchExecution::from_error(error, false);
+            assert!(execution.applied.is_none());
+            assert_eq!(
+                item_state(&execution, true),
+                (expected, RetryDirective::Never)
+            );
+            let response = from_dispatch_response(ClientResponseEnvelope::error(
+                "m2".to_owned(),
+                execution.outcome.unwrap_err(),
+            ));
+            assert_eq!(response.meta.unwrap().safe_detail, detail);
+        }
+
+        let generic = BatchExecution::from_error(
+            ClientErrorEnvelope::new(ClientErrorCode::BackendUnavailable, false, "unknown"),
+            false,
+        );
+        assert_eq!(
+            item_state(&generic, true),
+            (
+                BatchItemState::OutcomeUnknown,
+                RetryDirective::ReconnectIdempotent
+            )
+        );
     }
 }

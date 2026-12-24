@@ -9,6 +9,7 @@ use hydracache::{
     PartitionValuePrefix, ReplicatedSlot, ReplicatedValueRecord,
 };
 use hydracache_client_protocol::ClientResponse;
+use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -21,6 +22,10 @@ mod snapshot;
 pub(crate) use delta::CapturedTransfer;
 
 const RETAINED_IDENTITIES: usize = 128;
+const MAX_RECORDED_IDENTITIES: usize = 4096;
+// Keep the exact key in the legacy map shape. A reader that predates
+// retirement still sees a conflicting identity and cannot apply it again.
+const RETIRED_DECISION: [u8; 32] = [0; 32];
 pub(crate) const RETAINED_EVENT_VERSIONS: u64 = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +99,27 @@ enum StoredDecision {
     },
     Current(CachedDecision),
     Legacy([u8; 32]),
+}
+
+impl StoredDecision {
+    fn is_retired(&self) -> bool {
+        matches!(self, Self::Legacy(digest) if *digest == RETIRED_DECISION)
+    }
+
+    fn certified_version(&self) -> Option<u64> {
+        match self {
+            Self::Certified { prefix, .. } => Some(prefix.version),
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn issued_identity_epoch(identity: &str) -> Option<u64> {
+    let (issued, nonce) = identity.strip_prefix("w10e:")?.split_once(':')?;
+    if nonce.is_empty() {
+        return None;
+    }
+    issued.parse().ok()
 }
 
 #[derive(Debug)]
@@ -201,14 +227,170 @@ pub(crate) struct PartitionJournal {
 }
 
 impl PartitionJournal {
+    fn reclaimable(identity: &str, outcome: &StoredDecision, epoch: ClusterEpoch) -> bool {
+        outcome.is_retired()
+            && issued_identity_epoch(identity).is_some_and(|issued| issued < epoch.value())
+    }
+
+    fn can_record_identity(&self, epoch: ClusterEpoch) -> bool {
+        self.outcomes.len() < MAX_RECORDED_IDENTITIES
+            || self
+                .outcomes
+                .iter()
+                .any(|(id, outcome)| Self::reclaimable(id, outcome, epoch))
+    }
+
+    pub fn retained_decision_count(&self) -> usize {
+        self.outcomes
+            .values()
+            .filter(|outcome| !outcome.is_retired())
+            .count()
+    }
+
+    pub fn decision_bounds_hold(&self) -> bool {
+        self.outcomes.len() <= MAX_RECORDED_IDENTITIES
+            && self.retained_decision_count() <= RETAINED_IDENTITIES
+    }
+
+    /// Bound the projected JSON encoding without re-hashing a value body.
+    fn projected_snapshot_meta_bytes(&self, mutation: &Mutation) -> CacheResult<usize> {
+        #[derive(Serialize)]
+        struct ImageMeta<'a> {
+            visible: Option<PartitionValuePrefix>,
+            pending: Option<()>,
+            outcomes: ProjectedOutcomes<'a>,
+        }
+
+        struct ProjectedOutcomes<'a> {
+            meta: &'a PartitionJournal,
+            mutation: &'a Mutation,
+            prefix: PartitionValuePrefix,
+        }
+
+        impl Serialize for ProjectedOutcomes<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                #[derive(Serialize)]
+                struct CertifiedRef<'a> {
+                    #[serde(flatten)]
+                    decision: &'a CachedDecision,
+                    prefix: PartitionValuePrefix,
+                }
+
+                let mut map = serializer.serialize_map(None)?;
+                let retired = self.meta.retirement_candidate(self.mutation);
+                for (id, outcome) in &self.meta.outcomes {
+                    if PartitionJournal::reclaimable(id, outcome, self.prefix.epoch) {
+                        continue;
+                    }
+                    if Some(id) == self.mutation.identity.as_ref() {
+                        continue;
+                    }
+                    if Some(id.as_str()) == retired {
+                        map.serialize_entry(id, &StoredDecision::Legacy(RETIRED_DECISION))?;
+                    } else {
+                        map.serialize_entry(id, outcome)?;
+                    }
+                }
+                if let Some(identity) = &self.mutation.identity {
+                    if let Some(decision) = &self.mutation.decision {
+                        map.serialize_entry(
+                            identity,
+                            &CertifiedRef {
+                                decision,
+                                prefix: self.prefix,
+                            },
+                        )?;
+                    } else {
+                        map.serialize_entry(identity, &StoredDecision::Legacy([255; 32]))?;
+                    }
+                }
+                map.end()
+            }
+        }
+
+        struct Count(usize);
+        impl std::io::Write for Count {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0 = self
+                    .0
+                    .checked_add(data.len())
+                    .ok_or_else(|| std::io::Error::other("snapshot metadata length overflow"))?;
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let prefix = PartitionValuePrefix {
+            partition: mutation.record.partition,
+            epoch: mutation.record.epoch,
+            version: mutation.record.version,
+            previous: mutation.previous,
+            // JSON encodes each digest byte as at most three decimal digits.
+            digest: [255; 32],
+        };
+        let mut count = Count(0);
+        serde_json::to_writer(
+            &mut count,
+            &ImageMeta {
+                visible: Some(prefix),
+                pending: None,
+                outcomes: ProjectedOutcomes {
+                    meta: self,
+                    mutation,
+                    prefix,
+                },
+            },
+        )
+        .map_err(storage_error)?;
+        Ok(count.0)
+    }
+
+    fn retirement_candidate(&self, pending: &Mutation) -> Option<&str> {
+        let identity = pending.identity.as_deref()?;
+        if self.outcomes.contains_key(identity)
+            || self.retained_decision_count() < RETAINED_IDENTITIES
+        {
+            return None;
+        }
+        self.outcomes
+            .iter()
+            .filter(|(_, outcome)| !outcome.is_retired())
+            // Legacy materialized outcomes predate per-decision certificates.
+            // Use lexical order where their individual versions are unavailable.
+            .map(|(id, outcome)| (outcome.certified_version().unwrap_or(0), id.as_str()))
+            .filter(|(version, _)| *version < pending.record.version)
+            .min()
+            .map(|(_, id)| id)
+    }
+
+    pub fn identity_retired(&self, required: Option<PartitionValuePrefix>, id: &str) -> bool {
+        self.outcomes.get(id).is_some_and(|outcome| {
+            outcome.is_retired()
+                || (self
+                    .pending
+                    .as_ref()
+                    .and_then(|pending| self.retirement_candidate(pending))
+                    == Some(id)
+                    && self.matching_pending(required).is_some())
+        })
+    }
+
     pub fn coverage_and_retained_count(
         &self,
         prefix: Option<PartitionValuePrefix>,
     ) -> (bool, usize) {
         let pending = self.matching_pending(prefix);
         let covered = self.visible == prefix || pending.is_some();
-        let retained =
-            self.outcomes.len() + usize::from(pending.is_some_and(|m| m.identity.is_some()));
+        let retained = self.retained_decision_count()
+            + usize::from(pending.is_some_and(|m| {
+                m.identity
+                    .as_ref()
+                    .is_some_and(|id| !self.outcomes.contains_key(id))
+                    && self.retirement_candidate(m).is_none()
+            }));
         (covered, retained)
     }
 
@@ -221,7 +403,15 @@ impl PartitionJournal {
     fn materialize_pending(&mut self, required: Option<PartitionValuePrefix>) -> Option<Mutation> {
         self.matching_pending(required)?;
         let previous = self.pending.take().expect("certified pending record");
+        // An older scoped identity cannot be admitted in this certified epoch.
+        // Keep opaque identities forever within the configured hard bound.
+        self.outcomes
+            .retain(|id, outcome| !Self::reclaimable(id, outcome, previous.record.epoch));
         if let Some(identity) = &previous.identity {
+            if let Some(oldest) = self.retirement_candidate(&previous).map(str::to_owned) {
+                self.outcomes
+                    .insert(oldest, StoredDecision::Legacy(RETIRED_DECISION));
+            }
             let decision = previous
                 .decision
                 .clone()
@@ -254,6 +444,9 @@ impl PartitionJournal {
         required: Option<PartitionValuePrefix>,
         id: &str,
     ) -> Option<(&CachedDecision, Option<PartitionValuePrefix>)> {
+        if self.identity_retired(required, id) {
+            return None;
+        }
         match self.outcomes.get(id) {
             Some(StoredDecision::Certified { decision, prefix }) => Some((decision, Some(*prefix))),
             Some(StoredDecision::Current(decision)) => Some((decision, None)),
@@ -290,6 +483,9 @@ pub(crate) enum ApplyResult {
     Replay,
     Conflict,
     Busy,
+    IdentityCapacity,
+    IdentityRetired,
+    SnapshotCapacity,
 }
 
 pub(crate) enum InstallResult<'a> {
@@ -297,6 +493,9 @@ pub(crate) enum InstallResult<'a> {
     Replay,
     Conflict,
     Busy,
+    IdentityCapacity,
+    IdentityRetired,
+    SnapshotCapacity,
 }
 
 /// A batch was installed under the local partition lane. A caller must keep
@@ -373,7 +572,12 @@ impl ValueJournal {
         self.0
             .get(meta_key(partition))
             .map_err(storage_error)?
-            .map(|bytes| serde_json::from_slice(&bytes).map_err(storage_error))
+            .map(|bytes| {
+                if bytes.as_ref() == snapshot::INSTALLING {
+                    return Err(storage_error("replica snapshot install is incomplete"));
+                }
+                serde_json::from_slice(&bytes).map_err(storage_error)
+            })
             .transpose()
             .map(Option::unwrap_or_default)
     }
@@ -410,6 +614,9 @@ impl ValueJournal {
             InstallResult::Replay => Ok(ApplyResult::Replay),
             InstallResult::Conflict => Ok(ApplyResult::Conflict),
             InstallResult::Busy => Ok(ApplyResult::Busy),
+            InstallResult::IdentityCapacity => Ok(ApplyResult::IdentityCapacity),
+            InstallResult::IdentityRetired => Ok(ApplyResult::IdentityRetired),
+            InstallResult::SnapshotCapacity => Ok(ApplyResult::SnapshotCapacity),
         }
     }
 
@@ -433,6 +640,8 @@ impl ValueJournal {
     ) -> CacheResult<InstallResult<'_>> {
         let partition = mutation.record.partition;
         let mut meta = self.load(partition)?;
+        let old_visible = meta.visible;
+        let mut materialized = None;
         if meta.visible != required {
             let Some(previous) = meta.materialize_pending(required) else {
                 return Ok(InstallResult::Busy);
@@ -464,20 +673,26 @@ impl ValueJournal {
             }
             if !previous.outcome_only {
                 let stored = JournalRecordV2::from_mutation(&previous);
-                batch.insert(
-                    record_key(partition, &previous.key),
-                    serde_json::to_vec(&stored).map_err(storage_error)?,
-                );
+                let encoded = serde_json::to_vec(&stored).map_err(storage_error)?;
+                let encoded_len = encoded.len();
+                batch.insert(record_key(partition, &previous.key), encoded);
                 let timer = expiry_key(partition, &previous.key);
                 if let Some(expiry) = previous.expiry() {
                     batch.insert(timer, serde_json::to_vec(&expiry).map_err(storage_error)?);
                 } else {
                     batch.remove(timer);
                 }
+                materialized = Some((previous, encoded_len));
             }
         }
 
         if let Some(identity) = &mutation.identity {
+            if meta.identity_retired(required, identity)
+                || issued_identity_epoch(identity)
+                    .is_some_and(|epoch| epoch < mutation.record.epoch.value())
+            {
+                return Ok(InstallResult::IdentityRetired);
+            }
             if let Some(stored) = meta.outcomes.get(identity) {
                 return Ok(
                     if owner_request
@@ -489,8 +704,8 @@ impl ValueJournal {
                     },
                 );
             }
-            if meta.outcomes.len() >= RETAINED_IDENTITIES {
-                return Ok(InstallResult::Busy);
+            if !meta.can_record_identity(mutation.record.epoch) {
+                return Ok(InstallResult::IdentityCapacity);
             }
         }
         if let Some(pending) = &meta.pending {
@@ -507,14 +722,28 @@ impl ValueJournal {
                 return Ok(InstallResult::Busy);
             }
         }
+        if !self.admit_snapshot_growth(
+            partition,
+            old_visible,
+            &meta,
+            materialized.as_ref().map(|(item, len)| (item, *len)),
+            &mutation,
+            &mut batch,
+        )? {
+            return Ok(InstallResult::SnapshotCapacity);
+        }
         if owner_request && !self.capture_delta(&mut batch, required, &mutation)? {
             return Ok(InstallResult::Busy);
         }
         meta.pending = Some(mutation);
-        batch.insert(
-            meta_key(partition).as_slice(),
-            serde_json::to_vec(&meta).map_err(storage_error)?,
-        );
+        let encoded = serde_json::to_vec(&meta).map_err(storage_error)?;
+        if encoded.len()
+            > crate::imap_value_repair::MAX_IMAGE_META_BYTES
+                + crate::imap_value_repair::MAX_IMAGE_ROW_BYTES
+        {
+            return Ok(InstallResult::SnapshotCapacity);
+        }
+        batch.insert(meta_key(partition).as_slice(), encoded);
         self.0.apply_batch(batch).map_err(storage_error)?;
         Ok(InstallResult::Pending(PendingFlush { journal: self }))
     }
@@ -718,10 +947,12 @@ impl ValueJournal {
             };
             let expiry = match key.first() {
                 Some(b'e') => Some(serde_json::from_slice(&data).map_err(storage_error)?),
-                Some(b'm') => serde_json::from_slice::<PartitionJournal>(&data)
-                    .map_err(storage_error)?
-                    .pending
-                    .and_then(|mutation| mutation.expiry()),
+                Some(b'm') if data.as_ref() != snapshot::INSTALLING => {
+                    serde_json::from_slice::<PartitionJournal>(&data)
+                        .map_err(storage_error)?
+                        .pending
+                        .and_then(|mutation| mutation.expiry())
+                }
                 _ => None,
             };
             if let Some(expiry) = expiry.filter(|expiry| expiry.deadline <= lower) {
@@ -796,6 +1027,152 @@ mod tests {
         pub(super) static CERTIFICATE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
+    fn identity_mutation(
+        partition: PartitionId,
+        epoch: ClusterEpoch,
+        prior: Option<PartitionValuePrefix>,
+        id: &str,
+    ) -> Mutation {
+        Mutation {
+            owner: PartitionMember {
+                node: "owner".into(),
+                generation: hydracache::ClusterGeneration::new(1),
+            },
+            backups: Vec::new(),
+            previous: prior.map_or([0; 32], |prefix| prefix.digest),
+            key: "key".into(),
+            identity: Some(id.to_owned()),
+            record: next_record(partition, epoch, prior, Some(vec![1])).unwrap(),
+            expires_not_before_ms: None,
+            decision: Some(CachedDecision {
+                request: [42; 32],
+                response: ClientResponse::Stored,
+            }),
+            outcome_only: false,
+        }
+    }
+
+    #[test]
+    fn m2_retirement_requires_the_new_certificate_and_matches_materialization() {
+        let partition = PartitionId::new(8);
+        let epoch = ClusterEpoch::new(3);
+        let mut meta = PartitionJournal::default();
+        let mut prior = None;
+        for id in 0..RETAINED_IDENTITIES {
+            let mutation = identity_mutation(partition, epoch, prior, &format!("id-{id}"));
+            prior = Some(mutation.certificate());
+            meta.pending = Some(mutation);
+            meta.materialize_pending(prior).unwrap();
+        }
+        let pending = identity_mutation(partition, epoch, prior, "latest");
+        let certificate = pending.certificate();
+        let committed = Some(certificate);
+        let projected_bytes = meta.projected_snapshot_meta_bytes(&pending).unwrap();
+        meta.pending = Some(pending);
+
+        assert!(meta.retained(prior, "id-0").is_some());
+        assert!(!meta.identity_retired(prior, "id-0"));
+        let mut wrong_prefix = certificate;
+        wrong_prefix.digest[0] ^= 1;
+        let mut uncommitted: PartitionJournal =
+            serde_json::from_slice(&serde_json::to_vec(&meta).unwrap()).unwrap();
+        assert!(uncommitted
+            .materialize_pending(Some(wrong_prefix))
+            .is_none());
+        assert!(uncommitted.retained(prior, "id-0").is_some());
+        assert!(!uncommitted.identity_retired(prior, "id-0"));
+        assert!(uncommitted.retained(prior, "latest").is_none());
+
+        assert!(meta.retained(committed, "id-0").is_none());
+        assert!(meta.identity_retired(committed, "id-0"));
+        assert_eq!(
+            meta.coverage_and_retained_count(committed),
+            (true, RETAINED_IDENTITIES)
+        );
+        assert!(meta.retained(committed, "latest").is_some());
+        meta.materialize_pending(committed).unwrap();
+
+        let bytes = serde_json::to_vec(&meta).unwrap();
+        assert!(projected_bytes >= bytes.len());
+        assert!(projected_bytes - bytes.len() <= 128);
+        let reopened: PartitionJournal = serde_json::from_slice(&bytes).unwrap();
+        assert!(reopened.identity_retired(committed, "id-0"));
+        assert!(reopened.retained(committed, "id-0").is_none());
+        assert!(reopened.retained(committed, "latest").is_some());
+        assert!(reopened.decision_bounds_hold());
+    }
+
+    #[test]
+    fn m2_marker_bound_is_terminal_for_opaque_ids_and_scoped_markers_can_be_reclaimed() {
+        let partition = PartitionId::new(8);
+        let epoch = ClusterEpoch::new(3);
+        let next_epoch = ClusterEpoch::new(4);
+        let journal = ValueJournal::temporary();
+        let mut meta = PartitionJournal {
+            outcomes: (0..MAX_RECORDED_IDENTITIES)
+                .map(|n| {
+                    (
+                        format!("opaque-{n}"),
+                        StoredDecision::Legacy(RETIRED_DECISION),
+                    )
+                })
+                .collect(),
+            ..PartitionJournal::default()
+        };
+        let save = |meta: &PartitionJournal| {
+            journal
+                .0
+                .insert(meta_key(partition), serde_json::to_vec(meta).unwrap())
+                .unwrap();
+        };
+        save(&meta);
+        assert_eq!(
+            journal
+                .apply(
+                    None,
+                    identity_mutation(partition, epoch, None, "fresh"),
+                    true
+                )
+                .unwrap(),
+            ApplyResult::IdentityCapacity
+        );
+        assert_eq!(
+            journal
+                .apply(
+                    None,
+                    identity_mutation(partition, epoch, None, "opaque-0"),
+                    true,
+                )
+                .unwrap(),
+            ApplyResult::IdentityRetired
+        );
+        assert!(journal.load(partition).unwrap().pending.is_none());
+
+        let marker = meta.outcomes.remove("opaque-0").unwrap();
+        meta.outcomes.insert("w10e:3:retired".into(), marker);
+        assert!(!meta.can_record_identity(epoch));
+        assert!(meta.can_record_identity(next_epoch));
+        let mutation = identity_mutation(partition, next_epoch, None, "w10e:4:live");
+        let required = Some(mutation.certificate());
+        meta.pending = Some(mutation);
+        assert!(meta.identity_retired(None, "w10e:3:retired"));
+        meta.materialize_pending(required).unwrap();
+        assert!(!meta.outcomes.contains_key("w10e:3:retired"));
+        assert!(meta.identity_retired(required, "opaque-1"));
+        assert!(meta.decision_bounds_hold());
+        save(&meta);
+        assert_eq!(
+            journal
+                .apply(
+                    required,
+                    identity_mutation(partition, next_epoch, required, "w10e:3:retired"),
+                    true,
+                )
+                .unwrap(),
+            ApplyResult::IdentityRetired
+        );
+    }
+
     #[test]
     fn readiness_checks_a_pending_certificate_once() {
         let mut pending = Mutation {
@@ -830,7 +1207,7 @@ mod tests {
                         pending: has_pending.then(|| pending.clone()),
                         outcomes: BTreeMap::from([(
                             "prior".to_owned(),
-                            StoredDecision::Legacy([0; 32]),
+                            StoredDecision::Legacy([1; 32]),
                         )]),
                     };
                     for prefix in [None, Some(matching), Some(other)] {

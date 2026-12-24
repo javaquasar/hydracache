@@ -38,8 +38,8 @@ use crate::imap_replicated_read::{ReplicaReadScope, D2_PARTITION_COUNT};
 use crate::imap_topology::{PartitionMember, PartitionPlacement, PartitionTopology};
 use crate::imap_value_decision::{Bounds, Change, WriteOp};
 use crate::imap_value_journal::{
-    hash, next_record, ApplyResult, CachedDecision, InstallResult, Mutation, PartitionJournal,
-    PendingFlush, StoredEntry, ValueJournal,
+    hash, issued_identity_epoch, next_record, ApplyResult, CachedDecision, InstallResult, Mutation,
+    PartitionJournal, PendingFlush, StoredEntry, ValueJournal,
 };
 use crate::imap_value_repair::{repair_error, RepairReceipt, RepairRequest, ReplicaReady};
 use crate::value_plane_subscription::{
@@ -71,6 +71,10 @@ const MAX_ID_BYTES: usize = 128;
 const MAX_WRITES: usize = 32;
 const WRITE_WAIT: Duration = Duration::from_secs(2);
 const EXPIRY_TICK: Duration = Duration::from_millis(75);
+pub(crate) const IDEMPOTENCY_CAPACITY_DETAIL: &str = "idempotency_capacity_exhausted";
+pub(crate) const DEDUP_EXPIRED_DETAIL: &str = "outcome_unknown_dedup_expired";
+const OUTSIDE_IDENTITY_EPOCH: &str = "W10e outcome_unknown";
+pub(crate) const SNAPSHOT_CAPACITY_DETAIL: &str = "snapshot_capacity_exhausted";
 
 /// An explicitly supplied bounded clock. A host without an admitted provider
 /// leaves time-dependent operations unavailable.
@@ -1067,12 +1071,10 @@ impl PromotionWriteCut {
 fn new_identity(identity: Option<&str>, epoch: ClusterEpoch, promotion_started: bool) -> bool {
     match identity {
         None => true,
-        Some(identity) => match identity.strip_prefix("w10e:") {
-            Some(scoped) => scoped.split_once(':').is_some_and(|(issued, nonce)| {
-                !nonce.is_empty() && issued.parse::<u64>() == Ok(epoch.value())
-            }),
-            None => !promotion_started,
-        },
+        Some(identity) if identity.starts_with("w10e:") => {
+            issued_identity_epoch(identity) == Some(epoch.value())
+        }
+        Some(_) => !promotion_started,
     }
 }
 
@@ -1711,6 +1713,13 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 Err(identity_conflict())
             };
         }
+        if input
+            .identity
+            .as_deref()
+            .is_some_and(|id| meta.identity_retired(prior, id))
+        {
+            return Err(dedup_expired());
+        }
         let cut = PromotionWriteCut::from_snapshot(snapshot, input.partition);
         if !new_identity(
             input.identity.as_deref(),
@@ -1721,7 +1730,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
         ) {
             #[cfg(feature = "od7-read-trace")]
             crate::imap_od7_lane_probe::point("h2_stale_mutation_unknown");
-            return Err(write_error(false, "W10e outcome_unknown"));
+            return Err(write_error(false, OUTSIDE_IDENTITY_EPOCH));
         }
         if cut.is_some() && cut != ready {
             return Err(before_apply());
@@ -1805,6 +1814,17 @@ impl<S: RaftLogStore> ValueBackend<S> {
             InstallResult::Replay => Ok((None, (response, None))),
             InstallResult::Busy => Err(before_apply()),
             InstallResult::Conflict => Err(identity_conflict()),
+            InstallResult::IdentityCapacity => Err(ClientErrorEnvelope::new(
+                ClientErrorCode::TenantQuota,
+                false,
+                IDEMPOTENCY_CAPACITY_DETAIL,
+            )),
+            InstallResult::IdentityRetired => Err(dedup_expired()),
+            InstallResult::SnapshotCapacity => Err(ClientErrorEnvelope::new(
+                ClientErrorCode::TenantQuota,
+                false,
+                SNAPSHOT_CAPACITY_DETAIL,
+            )),
         }
     }
 
@@ -1930,6 +1950,27 @@ fn identity_conflict() -> ClientErrorEnvelope {
 
 fn before_apply() -> ClientErrorEnvelope {
     write_error(true, "mutation refused before apply")
+}
+
+fn dedup_expired() -> ClientErrorEnvelope {
+    write_error(false, DEDUP_EXPIRED_DETAIL)
+}
+
+pub(crate) fn is_dedup_expired(error: &ClientErrorEnvelope) -> bool {
+    error.code == ClientErrorCode::BackendUnavailable
+        && !error.retryable
+        && error.message == DEDUP_EXPIRED_DETAIL
+}
+
+/// Reclaiming a marker cannot authorize a reconnect retry of an old epoch.
+/// Keep this distinct from an interruption with a still-valid identity.
+pub(crate) fn is_fenced_outcome(error: &ClientErrorEnvelope) -> bool {
+    error.code == ClientErrorCode::BackendUnavailable
+        && !error.retryable
+        && matches!(
+            error.message.as_str(),
+            DEDUP_EXPIRED_DETAIL | OUTSIDE_IDENTITY_EPOCH
+        )
 }
 
 fn ambiguous() -> ClientErrorEnvelope {

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::imap_value_decision::WriteOp;
-use crate::imap_value_plane::MAX_VALUE_BYTES;
+use crate::imap_value_plane::{is_fenced_outcome, MAX_VALUE_BYTES};
 use futures_util::{stream, StreamExt};
 use hydracache_client_protocol::ClientResponse;
 use hydracache_cluster_transport_axum::{
@@ -74,6 +74,20 @@ impl BatchExecution {
             applied: None,
             state: BatchState::Unknown,
         }
+    }
+
+    pub(crate) fn from_error(error: ClientErrorEnvelope, read: bool) -> Self {
+        if !read && error.code == ClientErrorCode::BackendUnavailable && !error.retryable {
+            if is_fenced_outcome(&error) {
+                return Self {
+                    outcome: Err(error),
+                    applied: None,
+                    state: BatchState::Unknown,
+                };
+            }
+            return Self::unknown();
+        }
+        Self::not_applied(error)
     }
 }
 
@@ -321,14 +335,7 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
                 applied,
                 state: BatchState::Confirmed,
             },
-            Err(error)
-                if !read
-                    && error.code == ClientErrorCode::BackendUnavailable
-                    && !error.retryable =>
-            {
-                BatchExecution::unknown()
-            }
-            Err(error) => BatchExecution::not_applied(error),
+            Err(error) => BatchExecution::from_error(error, read),
         }
     }
 

@@ -25,6 +25,33 @@ versions, invalid lengths and checksum failures. This staged subset cannot repre
 new TTL or fabricate a historical request identity. The independent W10d journal retains
 its own expiry and reply records. Shared-store activation remains opt-in.
 
+### Staged member journal and snapshot capacity (0.75)
+
+The repair manifest and 64 KiB wire chunks retain their shape. The canonical
+JSON root still covers the certified metadata and key-ordered rows. A transfer
+may now stage up to 256 MiB of encoded data with separate 4 MiB metadata and
+1 MiB row bounds. The source persists chunks under `y` plus the big-endian
+index and can resume the former single-image representation. The journal
+reserves `w` plus the big-endian partition for row accounting tied to a
+materialized certificate. Absent or stale accounting requires a recount.
+The inactive receiver flushes the non-JSON marker `repair snapshot install incomplete`
+under the partition's metadata key before replacing rows. An interrupted install
+must finish from verified chunks before the partition may serve again.
+
+The private member journal reserves the legacy digest of 32 zero bytes as
+an expired-outcome marker for the exact identity. Keep up to 128 full replies
+and 4,096 total entries including markers per partition. Only a certified
+epoch change can retire earlier epoch-scoped markers. Opaque identifiers
+remain fenced. This partition bound does not implement the separate tenant
+quota. On exhaustion use a terminal quota refusal before apply. Expired
+replay is indeterminate and cannot trigger automatic reapplication.
+No new public error number or HC/2 operation is allocated.
+
+Use homogeneous builds. An older member can refuse a large image or the
+129th identity. It cannot safely resume the new source layout. Restore a
+compatible backup for rollback. The limits govern encoded data, without
+promising physical free space or bounded completion time.
+
 ### Existing artifacts
 
 The opt-in W10d journal and replica apply payload use staged format `2` for an absolute expiry
