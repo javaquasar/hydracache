@@ -24,7 +24,8 @@ fn sources() -> AuditSources<'static> {
 
 #[test]
 fn capability_audit_keeps_actual_reference_sdk_and_planned_claims_distinct() {
-    assert!(check_sources(&sources()).unwrap().is_empty());
+    let problems = check_sources(&sources()).unwrap();
+    assert!(problems.is_empty(), "{problems:?}");
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -68,7 +69,8 @@ fn capability_audit_rejects_code_contract_manifest_and_comment_spoof_drift() {
                 sources.sdk_map = &changed;
             }
             "properties" => {
-                changed = PROPERTIES.replace("IMap.get,IMap.put", "IMap.get,IMap.getAll,IMap.put");
+                changed =
+                    PROPERTIES.replace("IMap.get,IMap.put", "IMap.get,IMap.unregistered,IMap.put");
                 sources.sdk_properties = &changed;
             }
             _ => {
@@ -85,11 +87,53 @@ fn capability_audit_rejects_code_contract_manifest_and_comment_spoof_drift() {
     sources = super_sources();
     sources.sdk_properties = "supported=IMap.get\nsupported=IMap.put\n";
     assert!(check_sources(&sources).is_err());
+    let duplicate_token = PROPERTIES.replace("IMap.get,IMap.put", "IMap.get,IMap.get,IMap.put");
+    sources.sdk_properties = &duplicate_token;
+    assert_eq!(
+        check_sources(&sources).unwrap_err().to_string(),
+        "empty or duplicate SDK capability token"
+    );
     sources = super_sources();
     sources.java_descriptor = "/* unterminated";
     assert!(check_sources(&sources).is_err());
     assert!(xtask::imap_capability_audit::run(vec!["--release".into(), "0.74".into()]).is_err());
 }
+
+#[test]
+fn capability_audit_requires_each_existing_sdk_batch_method_and_token() {
+    for method in ["getAll", "putAll", "removeAll"] {
+        let declaration = format!("public List<MapBatchItem<K, V>> {method}(");
+        let renamed = format!("{method}Unregistered");
+        let replacement = format!("public List<MapBatchItem<K, V>> {renamed}(");
+        let map = MAP.replacen(&declaration, &replacement, 1);
+        let problems = check_sources(&AuditSources {
+            sdk_map: &map,
+            ..sources()
+        })
+        .unwrap();
+        assert_eq!(
+            problems,
+            [format!(
+                "SDK map public methods drift: missing [{method:?}]; extra [{renamed:?}]"
+            )]
+        );
+
+        let token = format!("IMap.{method}");
+        let manifest = PROPERTIES.replacen(&format!(",{token}"), "", 1);
+        let problems = check_sources(&AuditSources {
+            sdk_properties: &manifest,
+            ..sources()
+        })
+        .unwrap();
+        assert_eq!(
+            problems,
+            [format!(
+                "SDK supported manifest drift: missing [{token:?}]; extra []"
+            )]
+        );
+    }
+}
+
 fn super_sources() -> AuditSources<'static> {
     sources()
 }

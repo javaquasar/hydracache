@@ -7,7 +7,9 @@ freeze the final SDK ABI, or qualify a production daemon or official Hazelcast c
 `ServiceCommand` in Rust and `DomainCommand` in Java are development dispatch records. The 40
 canonical operation IDs below are local reference operations. SDK entries describe only the
 existing narrow Java facade; `reference only` is an explicit absence of an expanded SDK claim.
-The actual SDK manifest retains six IMap and five FencedLock tokens. Lock behavior is outside this
+The actual SDK manifest contains nine IMap and five FencedLock tokens. Three IMap tokens
+expose the existing ordered batch API. The [24 December W0 inventory](../testing/imap/0.75/release-w0-inventory.md)
+distinguishes these projections from the detailed W3 receipts. Lock behavior is outside this
 map-ledger tranche. Unsupported remote processors, predicates, interceptors, MapStore, SQL,
 distributed transactions and unbounded scans remain unsupported.
 
@@ -29,9 +31,9 @@ metadata are explicit; void convenience methods never gain an implicit previous-
 | core:replace_if_present | replaced with previous bytes, or absent | reference only |
 | core:get_and_remove | removed previous bytes, or absent | reference only |
 | core:get_and_put | inserted/replaced with optional previous bytes | reference only |
-| core:get_all | ordered present/absent item receipts; duplicate keys rejected | reference only |
-| core:put_all_detailed | ordered inserted/replaced receipts; duplicate keys rejected | reference only |
-| core:remove_all_detailed | ordered removed/absent receipts with old bytes; response preflight | reference only |
+| core:get_all | ordered present/absent item receipts; duplicate keys rejected | existing `HydraMap.getAll` via batch, reference duplicate policy not implied |
+| core:put_all_detailed | ordered inserted/replaced receipts; duplicate keys rejected | existing `HydraMap.putAll` via batch, no detailed insert/replace claim |
+| core:remove_all_detailed | ordered removed/absent receipts with old bytes; response preflight | existing `HydraMap.removeAll` via batch delete, no old-byte claim |
 | core:set_ttl | replaced/absent; only Eternal or positive ExpireAfter | reference only |
 | core:remaining_ttl | absent, eternal or positive remaining logical ticks | reference only |
 | core:entry_listener | bounded prefix AND optional exact-key filter; opt-in values | existing map-scoped `addEntryListener` only |

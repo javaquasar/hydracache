@@ -11,6 +11,8 @@ docs/testing/perf-host-profiles/memory-reference-071-v1.json text eol=lf
 docs/testing/perf-artifacts/0.67.1/**/accepted-receipts/*.json text eol=lf
 # W11 contracts bind schema bytes to SHA-256 on both Linux and Windows.
 docs/testing/performance/0.74/schemas/*.json text eol=lf
+# Shared IMap v2 inputs have a strict ASCII grammar with LF record delimiters.
+tests/java-imap-benchmark/src/test/resources/imap-v2-boundaries/*.tsv text eol=lf
 
 # Archived performance evidence is immutable. Do not normalize text files inside
 # these byte-for-byte campaign copies on add or checkout.

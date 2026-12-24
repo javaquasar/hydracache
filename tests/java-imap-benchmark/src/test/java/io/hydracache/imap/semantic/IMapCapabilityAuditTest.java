@@ -16,7 +16,14 @@ final class IMapCapabilityAuditTest {
     assertEquals(21, bounded.operations().size()); assertEquals(40, unified.operations().size());
     assertEquals(8, unified.interfaceFeatures().size()); assertEquals("unified_reference", unified.scope());
     assertTrue(unified.operations().containsAll(bounded.operations())); assertTrue(bounded.interfaceFeatures().isEmpty());
-    assertEquals(11, sdk.operations().size()); assertTrue(sdk.supports("IMap.put")); assertFalse(sdk.supports("get_all"));
+    assertEquals(14, sdk.operations().size());
+    assertTrue(sdk.supports("IMap.put"));
+    assertTrue(sdk.supports("IMap.getAll"));
+    assertTrue(sdk.supports("IMap.putAll"));
+    assertTrue(sdk.supports("IMap.removeAll"));
+    assertFalse(sdk.supports("get_all"));
+    assertFalse(sdk.supports("put_all_detailed"));
+    assertFalse(sdk.supports("remove_all_detailed"));
     assertEquals("sdk_existing_narrow", sdk.scope()); assertFalse(sdk.productionEnabled()); assertFalse(unified.productionEnabled());
     Path root = Path.of("").toAbsolutePath();
     while (root != null && !Files.isDirectory(root.resolve("sdks/java"))) root = root.getParent();

@@ -1,6 +1,7 @@
 //! Source/contract audit of actual local and legacy SDK capabilities, never production admission.
 use hydracache_cluster_testkit::value_plane_capability_075::{
-    LocalCapabilityDescriptor, LIFECYCLE_FEATURES,
+    LocalCapabilityDescriptor, BOUNDED_OPERATIONS, LIFECYCLE_FEATURES, SDK_OPERATIONS,
+    UNIFIED_OPERATIONS,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,7 +28,13 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     if !problems.is_empty() {
         return Err(problems.join("; ").into());
     }
-    println!("imap-capability-audit 0.75: OK (Bounded 21; Unified 40 + 7 typed families; existing SDK 11 tokens; expanded production disabled)");
+    println!(
+        "imap-capability-audit 0.75: OK (Bounded {}; Unified {} + {} typed families; existing SDK {} tokens; expanded production disabled)",
+        BOUNDED_OPERATIONS.len(),
+        UNIFIED_OPERATIONS.len(),
+        LIFECYCLE_FEATURES.len(),
+        SDK_OPERATIONS.len(),
+    );
     Ok(())
 }
 
@@ -168,6 +175,9 @@ fn check_clean(s: &AuditSources<'_>) -> Result<Vec<String>, Box<dyn Error>> {
             "put",
             "replace",
             "remove",
+            "getAll",
+            "putAll",
+            "removeAll",
             "addEntryListener",
             "getLock",
             "executeOnKey",

@@ -15,7 +15,7 @@ fn actual_capabilities_keep_reference_owners_and_existing_sdk_separate() {
     let sdk = LocalCapabilityDescriptor::sdk_actual();
     assert_eq!(bounded.operations.len(), 21);
     assert_eq!(unified.operations.len(), 40);
-    assert_eq!(sdk.operations.len(), 11);
+    assert_eq!(sdk.operations.len(), 14);
     assert_eq!(unified.interface_features.len(), 8);
     assert!(unified
         .interface_features
@@ -23,7 +23,15 @@ fn actual_capabilities_keep_reference_owners_and_existing_sdk_separate() {
     assert!(bounded.interface_features.is_empty());
     assert!(sdk.interface_features.is_empty());
     assert!(bounded.operations.is_subset(&unified.operations));
-    assert!(!sdk.operations.contains("get_all"));
+    for (sdk_token, planned_operation) in [
+        ("IMap.getAll", "get_all"),
+        ("IMap.putAll", "put_all_detailed"),
+        ("IMap.removeAll", "remove_all_detailed"),
+    ] {
+        assert!(sdk.operations.contains(sdk_token));
+        assert!(!sdk.operations.contains(planned_operation));
+        assert!(unified.operations.contains(planned_operation));
+    }
     for descriptor in [bounded, unified, sdk] {
         assert!(!descriptor.production_enabled);
     }

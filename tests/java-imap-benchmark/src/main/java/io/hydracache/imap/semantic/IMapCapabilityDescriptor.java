@@ -39,6 +39,7 @@ public record IMapCapabilityDescriptor(
   /** Existing SDK tokens only; productionEnabled concerns the expanded 0.75 capability. */
   public static IMapCapabilityDescriptor sdkActual() {
     Set<String> operations = Set.of("IMap.get", "IMap.put", "IMap.replace", "IMap.remove(key,value)",
+        "IMap.getAll", "IMap.putAll", "IMap.removeAll",
         "IMap.addEntryListener", "IMap.getLock", "FencedLock.tryLock", "FencedLock.unlock",
         "FencedLock.renew", "FencedLock.isLocked", "FencedLock.getFence");
     return new IMapCapabilityDescriptor(operations, operations, Map.of(), Set.of("existing_sdk_surface_only", "no_expanded_075_claim"),
