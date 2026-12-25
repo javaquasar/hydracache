@@ -5,12 +5,14 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.google.protobuf.ByteString;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -114,6 +116,11 @@ final class RecoveringHydraCacheClientTest {
         .join().applied());
     assertEquals(2, connector.attempts.get());
     assertEquals(1, client.recoveryMetrics().invocationRetries());
+    ByteString key = ByteString.copyFromUtf8("key");
+    ByteString value = ByteString.copyFromUtf8("value");
+    PutAttempt expected = new PutAttempt(key, value, ByteString.copyFromUtf8("request-1"));
+    assertEquals(List.of(new PutAttempt(key, value, ByteString.EMPTY), expected), first.puts);
+    assertEquals(List.of(expected), second.puts);
     client.close();
   }
 
@@ -222,8 +229,11 @@ final class RecoveringHydraCacheClientTest {
     }
   }
 
+  private record PutAttempt(ByteString key, ByteString value, ByteString idempotencyKey) {}
+
   private static class FakeClient implements HydraCacheClient {
     private final boolean failOperations;
+    private final List<PutAttempt> puts = new ArrayList<>();
     private volatile CacheEventListener listener;
     private final AtomicInteger subscriptionIds = new AtomicInteger();
 
@@ -244,6 +254,8 @@ final class RecoveringHydraCacheClientTest {
 
     @Override public CompletableFuture<MutationResult> put(
         byte[] key, byte[] value, Duration ttl, RequestOptions options) {
+      puts.add(new PutAttempt(ByteString.copyFrom(key), ByteString.copyFrom(value),
+          ByteString.copyFrom(options.idempotencyKey())));
       return failOperations ? unavailable()
           : CompletableFuture.completedFuture(new MutationResult(true));
     }

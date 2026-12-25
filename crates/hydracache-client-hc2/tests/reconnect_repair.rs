@@ -13,8 +13,9 @@ use hydracache_client_hc2::adapter::{AdapterConnection, ConnectionControl, Trans
 use hydracache_client_hc2::wire::client_envelope;
 use hydracache_client_hc2::wire::server_envelope;
 use hydracache_client_hc2::wire::{
-    invocation_response, CacheEvent, HandshakeAck, InvocationResponse, MutationResult,
-    ResponseMeta, ServerEnvelope, SessionHeartbeat, SubscriptionAck, ValueResult,
+    invocation_request, invocation_response, CacheEvent, HandshakeAck, InvocationResponse,
+    MutationResult, PutRequest, ResponseMeta, ServerEnvelope, SessionHeartbeat, SubscriptionAck,
+    ValueResult,
 };
 use hydracache_client_hc2::{
     ClientConfig, ClientError, ErrorCode, InvocationRetryPolicy, ReconnectEndpoint,
@@ -32,6 +33,7 @@ struct ScriptState {
     fail_after_first_connection: AtomicBool,
     fail_connects_remaining: AtomicUsize,
     received_generations: Mutex<Vec<u64>>,
+    received_puts: Mutex<Vec<(PutRequest, Bytes)>>,
 }
 
 impl ScriptState {
@@ -120,6 +122,11 @@ impl TransportAdapter for ScriptedAdapter {
                                 if inbound_tx.send(Ok(response)).await.is_err() { return; }
                             }
                             Some(client_envelope::Message::Invocation(invocation)) => {
+                                if let Some(invocation_request::Operation::Put(put)) = &invocation.operation {
+                                    let meta = invocation.meta.as_ref().expect("PUT metadata");
+                                    state.received_puts.lock().unwrap()
+                                        .push((put.clone(), meta.idempotency_key.clone()));
+                                }
                                 let disconnect = invocation.operation.as_ref().is_some_and(|operation| {
                                     match operation {
                                         hydracache_client_hc2::wire::invocation_request::Operation::Get(get) => get.key == b"disconnect-once"[..],
@@ -549,5 +556,17 @@ async fn exhaustion_and_unsafe_mutation_fail_loud_without_hidden_replay() {
     assert_eq!(safe_state.completions.load(Ordering::Acquire), 1);
     assert_eq!(client.recovery_metrics().invocation_retries, 1);
     assert_eq!(client.recovery_metrics().reconnect_successes, 1);
+    let expected = (
+        PutRequest {
+            key: Bytes::from_static(b"unsafe-disconnect"),
+            value: Bytes::from_static(b"value"),
+            ttl_ms: 0,
+        },
+        Bytes::from_static(b"stable-operation-id"),
+    );
+    assert_eq!(
+        safe_state.received_puts.lock().unwrap().as_slice(),
+        &[expected.clone(), expected],
+    );
     client.close();
 }

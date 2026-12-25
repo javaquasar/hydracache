@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 import unittest
 
 import grpc
@@ -10,6 +11,8 @@ from hydracache_hc2 import (
     ErrorCode,
     HydraCacheError,
     MutationResult,
+    RequestOptions,
+    RetryAdvice,
 )
 from hydracache_hc2_generated import hc2_contract_pb2 as wire
 from hydracache_hc2_generated import hc2_contract_pb2_grpc as wire_grpc
@@ -20,6 +23,9 @@ class TestService(wire_grpc.ClientPlaneAlphaServicer):
         self.connections = 0
         self.cancel_seen = asyncio.Event()
         self.disconnect_first_subscription = disconnect_first_subscription
+        self.legacy_handshake = False
+        self.ack_generation_override = None
+        self.invocations = []
 
     async def Open(self, request_iterator, context):
         self.connections += 1
@@ -32,19 +38,26 @@ class TestService(wire_grpc.ClientPlaneAlphaServicer):
                 "correlation_id": request.correlation_id,
             }
             if kind == "handshake":
+                policy = {} if self.legacy_handshake else {
+                    "minimum_generation": 5,
+                    "preferred_generation": 6,
+                    "negotiated_generation_deprecated": request.generation == 5,
+                }
                 yield wire.ServerEnvelope(
                     **common,
                     handshake=wire.HandshakeAck(
-                        generation=request.generation,
+                        generation=self.ack_generation_override or request.generation,
                         connection_generation=request.connection_generation,
                         cluster_id="python-test-cluster",
                         accepted=request.handshake.requested,
-                        minimum_generation=5,
-                        preferred_generation=6,
+                        **policy,
                     ),
                 )
             elif kind == "invocation":
                 operation = request.invocation.WhichOneof("operation")
+                self.invocations.append((connection, request.invocation))
+                if operation == "put" and request.invocation.put.key == b"stream-reset":
+                    return
                 if operation == "get" and request.invocation.get.key == b"cancel":
                     continue
                 if operation == "get":
@@ -190,6 +203,51 @@ class AsyncClientTest(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
 
+    async def test_h18_generation_five_legacy_ack_and_current_deprecation(self):
+        config = replace(self.config(), protocol_generation=5)
+        for legacy, expected in ((True, (5, False)), (False, (6, True))):
+            with self.subTest(legacy=legacy):
+                self.service.legacy_handshake = legacy
+                client = await AsyncHydraCacheClient.connect(config)
+                try:
+                    self.assertEqual(expected, (
+                        client.preferred_protocol_generation,
+                        client.negotiated_generation_deprecated,
+                    ))
+                    self.assertEqual(b"value", (await client.get(b"key")).value)
+                finally:
+                    await client.close()
+
+    async def test_h18_rejects_mismatched_negotiated_generation(self):
+        self.service.ack_generation_override = 5
+        config = replace(self.config(), reconnect_max_attempts=0)
+        with self.assertRaises(HydraCacheError):
+            await AsyncHydraCacheClient.connect(config)
+        self.assertEqual([], self.service.invocations)
+
+    async def test_invocation_lost_after_send_is_never_replayed_by_python(self):
+        client = await AsyncHydraCacheClient.connect(self.config())
+        try:
+            for identity in (b"", b"retain-exactly"):
+                with self.subTest(identity=identity):
+                    with self.assertRaises(HydraCacheError) as lost:
+                        await client.put(
+                            b"stream-reset",
+                            b"payload",
+                            options=RequestOptions(idempotency_key=identity),
+                        )
+                    self.assertEqual(ErrorCode.UNAVAILABLE, lost.exception.code)
+                    self.assertEqual(RetryAdvice.RECONNECT_IDEMPOTENT, lost.exception.retry_advice)
+                    self.assertEqual(b"value", (await client.get(b"key")).value)
+            received = [
+                (connection, invocation.meta.idempotency_key, invocation.put.value)
+                for connection, invocation in self.service.invocations
+                if invocation.WhichOneof("operation") == "put"
+            ]
+            self.assertEqual([(1, b"", b"payload"), (2, b"retain-exactly", b"payload")], received)
+            self.assertEqual(0, client.metrics.pending_invocations)
+        finally:
+            await client.close()
 
 if __name__ == "__main__":
     unittest.main()

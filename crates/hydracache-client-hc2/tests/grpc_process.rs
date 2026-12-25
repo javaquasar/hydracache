@@ -361,6 +361,19 @@ async fn rust_sdk_is_bounded_cancel_safe_and_process_interoperable() {
     process.finish();
 }
 
+// The retained daemon accepts generation 5. All its test connections
+// (including replacements) must use the matrix-selected protocol.
+fn production_config(name: &str) -> ClientConfig {
+    let mut config = ClientConfig::new(name, "tenant-a");
+    if let Some(generation) = std::env::var_os("HC2_RUST_PROTOCOL_GENERATION") {
+        config.protocol_generation = generation
+            .to_string_lossy()
+            .parse()
+            .expect("HC2_RUST_PROTOCOL_GENERATION must be an integer");
+    }
+    config
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rust_sdk_uses_the_real_production_daemon_and_drains_cleanly() {
     if std::env::var_os("HC2_RUST_INTEROP_SERVER").is_none()
@@ -370,13 +383,7 @@ async fn rust_sdk_uses_the_real_production_daemon_and_drains_cleanly() {
         return;
     }
     let process = ProductionDaemonProcess::start();
-    let mut config = ClientConfig::new("rust-production-proof", "tenant-a");
-    if let Some(generation) = std::env::var_os("HC2_RUST_PROTOCOL_GENERATION") {
-        config.protocol_generation = generation
-            .to_string_lossy()
-            .parse()
-            .expect("HC2_RUST_PROTOCOL_GENERATION must be an integer");
-    }
+    let config = production_config("rust-production-proof");
     let client = Hc2Client::connect(&process.adapter(), config)
         .await
         .expect("connect Rust SDK to production daemon");
@@ -453,10 +460,11 @@ async fn linux_quickack_is_scoped_to_the_adapter_and_survives_reconnect() {
         .adapter()
         .with_quickack_policy(GrpcQuickAckPolicy::Standard);
     let config = |name, generation| {
-        let mut config = ClientConfig::new(name, "tenant-a");
+        let mut config = production_config(name);
         config.connection_generation = generation;
         config
     };
+    let expected_protocol = config("ack-first", 11).protocol_generation;
     let client = Hc2Client::connect(&adapter, config("ack-first", 11))
         .await
         .expect("first mTLS connection");
@@ -466,6 +474,9 @@ async fn linux_quickack_is_scoped_to_the_adapter_and_survives_reconnect() {
     let baseline = Hc2Client::connect(&standard, config("ack-standard", 14))
         .await
         .expect("standard tonic mTLS connection");
+    for connection in [&client, &other, &baseline] {
+        assert_eq!(connection.protocol_generation(), expected_protocol);
+    }
     let key = Bytes::from_static(b"ack/key");
     let bytes = Bytes::from_static(b"ack-value");
     client
@@ -493,6 +504,7 @@ async fn linux_quickack_is_scoped_to_the_adapter_and_survives_reconnect() {
     let next = Hc2Client::connect(&adapter, config("ack-first", 13))
         .await
         .expect("independent new transport generation");
+    assert_eq!(next.protocol_generation(), expected_protocol);
     let found = next
         .get(key.clone(), None)
         .await

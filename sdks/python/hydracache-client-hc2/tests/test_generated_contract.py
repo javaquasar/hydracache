@@ -5,6 +5,8 @@ import unittest
 
 import grpc
 import google.protobuf
+from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
+from google.protobuf.message import DecodeError
 
 import hydracache_hc2_generated
 from hydracache_hc2_generated import hc2_contract_pb2 as contract
@@ -35,6 +37,32 @@ GOLDEN = bytes(
         0x07,
     ]
 )
+GENERATION_VECTORS = (
+    pathlib.Path(__file__).resolve().parents[4]
+    / "crates/hydracache-client-plane-spike/tests/fixtures/hc2_generations_5_6.tsv"
+)
+
+
+def generation_vectors():
+    cases = {}
+    for line in GENERATION_VECTORS.read_text(encoding="ascii").splitlines():
+        if not line.startswith("#"):
+            name, old, current = line.split("\t")
+            cases[name] = bytes.fromhex(old), bytes.fromhex(current)
+    return cases
+
+
+def legacy_server_envelope():
+    # Project the H18 generation-5 handshake (539d74e7) by hiding fields 6-8.
+    legacy = descriptor_pb2.FileDescriptorProto.FromString(contract.DESCRIPTOR.serialized_pb)
+    ack = next(item for item in legacy.message_type if item.name == "HandshakeAck")
+    del ack.field[5:]
+    ack.reserved_range[0].start = 6
+    pool = descriptor_pool.DescriptorPool()
+    pool.Add(legacy)
+    return message_factory.GetMessageClass(
+        pool.FindMessageTypeByName(contract.ServerEnvelope.DESCRIPTOR.full_name)
+    )
 
 
 class EchoClientPlane(contract_grpc.ClientPlaneAlphaServicer):
@@ -94,6 +122,58 @@ class GeneratedContractTest(unittest.TestCase):
         parsed = contract.ClientEnvelope.FromString(bytes(future))
         self.assertEqual(9, parsed.correlation_id)
         self.assertEqual(bytes(future), parsed.SerializeToString())
+
+    def test_h18_generation_vectors_decode_both_directions(self):
+        cases = generation_vectors()
+        self.assertEqual({"handshake", "ack", "request", "response", "error", "event", "session"}, cases.keys())
+        for name, (old_bytes, current_bytes) in cases.items():
+            with self.subTest(case=name):
+                codec = contract.ClientEnvelope if name in {"handshake", "request"} else contract.ServerEnvelope
+                old = codec.FromString(old_bytes)
+                current = codec.FromString(current_bytes)
+                self.assertEqual((5, 6), (old.generation, current.generation))
+                self.assertEqual((7, 7), (old.connection_generation, current.connection_generation))
+                for payload in (old_bytes, current_bytes):
+                    with self.assertRaises(DecodeError):
+                        codec.FromString(payload[:-1])
+                if name == "ack":
+                    self.assertEqual(0, old.handshake.minimum_generation)
+                    self.assertEqual(0, old.handshake.preferred_generation)
+                    self.assertEqual(5, current.handshake.minimum_generation)
+                    self.assertEqual(6, current.handshake.preferred_generation)
+                    current.handshake.ClearField("minimum_generation")
+                    current.handshake.ClearField("preferred_generation")
+                if name in {"handshake", "ack"}:
+                    self.assertEqual((5, 6), (old.handshake.generation, current.handshake.generation))
+                    current.handshake.generation = old.handshake.generation
+                current.generation = old.generation
+                self.assertEqual(old, current)
+
+    def test_h18_legacy_python_reader_keeps_new_policy_and_unknown_fields(self):
+        old_bytes, current_bytes = generation_vectors()["ack"]
+        legacy = legacy_server_envelope()
+        old = legacy.FromString(old_bytes)
+        current = legacy.FromString(current_bytes)
+        self.assertEqual("k9-cluster", current.handshake.cluster_id)
+        self.assertNotIn("preferred_generation", current.handshake.DESCRIPTOR.fields_by_name)
+        current.generation = old.generation
+        current.handshake.generation = old.handshake.generation
+        forwarded = contract.ServerEnvelope.FromString(current.SerializeToString())
+        self.assertEqual((5, 6), (forwarded.handshake.minimum_generation, forwarded.handshake.preferred_generation))
+        current.DiscardUnknownFields()
+        self.assertEqual(old, current)
+
+        forwarded.handshake.negotiated_generation_deprecated = True
+        raw_with_extension = forwarded.SerializeToString() + b"\xfa\x03\x03new"
+        relayed = legacy.FromString(raw_with_extension).SerializeToString()
+        restored = contract.ServerEnvelope.FromString(relayed)
+        self.assertTrue(restored.handshake.negotiated_generation_deprecated)
+        restored.DiscardUnknownFields()
+        self.assertEqual(forwarded, restored)
+        self.assertNotEqual(
+            restored, contract.ServerEnvelope.FromString(relayed),
+            "unknown outer field must survive forwarding",
+        )
 
     def test_generated_bidirectional_stub_runs_on_real_loopback(self):
         server = grpc.server(concurrent.futures.ThreadPoolExecutor(max_workers=2))
