@@ -37,6 +37,12 @@ materialized certificate. Absent or stale accounting requires a recount.
 The inactive receiver flushes the non-JSON marker `repair snapshot install incomplete`
 under the partition's metadata key before replacing rows. An interrupted install
 must finish from verified chunks before the partition may serve again.
+A new transfer may reuse the journal's staging cursor while that marker remains
+on a different partition. For an interrupted installation, require an admitted
+status request in the same scope at a strictly newer epoch. Its applied placement
+must exclude the local node from both primary and backup roles on the old
+partition. Missing placement or a contradictory installed receipt blocks reuse.
+The persisted marker, receipt encoding, wire steps and install checks are unchanged.
 
 The private member journal reserves the legacy digest of 32 zero bytes as
 an expired-outcome marker for the exact identity. Keep up to 128 full replies
