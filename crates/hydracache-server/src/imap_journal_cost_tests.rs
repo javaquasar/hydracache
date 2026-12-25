@@ -3,6 +3,8 @@
 //! Set HYDRACACHE_IMAP_JOURNAL_COST_JSONL to a new output file. Use TMPDIR to
 //! select the sled filesystem and HYDRACACHE_IMAP_JOURNAL_COST_REVERSE=1 to
 //! reverse the fixture order in a separate run.
+//! Run `imap_journal_exact_local` with the same cargo flags and set
+//! HYDRACACHE_IMAP_JOURNAL_EXACT_JSONL to a new file for both M2.2 directions.
 
 use super::*;
 use std::fs::OpenOptions;
@@ -504,6 +506,277 @@ fn imap_journal_cost_local() {
         run_case(&mut output, order + 1, count, bytes);
     }
     output.flush().unwrap();
+}
+
+// Scoped to one fixture journal and PARTITION. A fresh metadata read is
+// mandatory for each lookup, under the same assumed lock as the baseline.
+#[derive(Default)]
+struct ExactMetadata {
+    raw: Option<sled::IVec>,
+    decoded: PartitionJournal,
+}
+
+impl ExactMetadata {
+    fn load(&mut self, fresh: sled::Result<Option<sled::IVec>>) -> CacheResult<&PartitionJournal> {
+        match fresh {
+            Ok(Some(bytes)) => {
+                if self.raw.as_deref() != Some(bytes.as_ref()) {
+                    *self = Self::default();
+                    if bytes.as_ref() == snapshot::INSTALLING {
+                        return Err(storage_error("replica snapshot install is incomplete"));
+                    }
+                    self.decoded = serde_json::from_slice(&bytes).map_err(storage_error)?;
+                    self.raw = Some(bytes);
+                }
+                Ok(&self.decoded)
+            }
+            Ok(None) => {
+                *self = Self::default();
+                Ok(&self.decoded)
+            }
+            Err(error) => {
+                *self = Self::default();
+                Err(storage_error(error))
+            }
+        }
+    }
+}
+
+const EXACT_REPEATS: usize = 10;
+
+fn run_exact_case(
+    output: &mut impl Write,
+    reverse: bool,
+    case_order: usize,
+    recorded: usize,
+    payload_bytes: usize,
+) {
+    let path = tempfile::tempdir().unwrap();
+    let journal = ValueJournal::open(path.path()).unwrap();
+    journal.bind_scope("local", "journal-cost", 1).unwrap();
+    let hot: Vec<_> = (0..payload_bytes).map(|i| i as u8).collect();
+    let other: Vec<_> = hot.iter().map(|byte| !byte).collect();
+    let required = seed(&journal, recorded, &hot, &other);
+    verify_seed(&journal, required, recorded, &hot, &other);
+
+    let mut exact = ExactMetadata::default();
+    let mut read = |reuse, key| {
+        if reuse {
+            let meta = exact.load(journal.0.get(meta_key(PARTITION))).unwrap();
+            get(&journal, meta, required, key)
+        } else {
+            let meta = journal.load(PARTITION).unwrap();
+            get(&journal, &meta, required, key)
+        }
+    };
+    let operations = [("get_pending", HOT_KEY), ("get_materialized", OTHER_KEY)];
+    for (_, key) in operations {
+        let baseline = read(false, key);
+        let reused = read(true, key);
+        assert_eq!(baseline.record, reused.record);
+        assert_eq!(baseline.expires_not_before_ms, reused.expires_not_before_ms);
+    }
+    let meta_bytes = journal.0.get(meta_key(PARTITION)).unwrap().unwrap().len();
+    let retained_ids = recorded.min(RETAINED_IDENTITIES);
+    let direction = if reverse { "reverse" } else { "forward" };
+    for round in 0..WARMUPS + EXACT_REPEATS {
+        for (operation_index, (operation, key)) in operations.into_iter().enumerate() {
+            // Balance both arm orders per key and phase without an RNG in the interval.
+            let exact_first =
+                (round + case_order + operation_index + usize::from(reverse)).is_multiple_of(2);
+            for (position, reuse) in [exact_first, !exact_first].into_iter().enumerate() {
+                let elapsed = timed(LOAD_ITERATIONS, || {
+                    black_box(read(reuse, key));
+                });
+                if round >= WARMUPS {
+                    jsonl(
+                        output,
+                        serde_json::json!({
+                            "kind": "sample",
+                            "direction": direction,
+                            "case_order": case_order,
+                            "repeat": round + 1 - WARMUPS,
+                            "operation": operation,
+                            "arm": if reuse { "exact" } else { "baseline" },
+                            "arm_order": position + 1,
+                            "iterations": LOAD_ITERATIONS,
+                            "elapsed_ns": as_ns(elapsed),
+                            "payload_bytes": payload_bytes,
+                            "recorded_ids": recorded,
+                            "retained_ids": retained_ids,
+                            "retired_markers": recorded - retained_ids,
+                            "meta_bytes": meta_bytes,
+                            "pending": true,
+                        }),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "explicit local file-backed exact metadata reuse diagnostic"]
+fn imap_journal_exact_local() {
+    let path = std::env::var_os("HYDRACACHE_IMAP_JOURNAL_EXACT_JSONL")
+        .expect("HYDRACACHE_IMAP_JOURNAL_EXACT_JSONL must name a new output file");
+    let file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)
+        .expect("create a new exact metadata JSONL file");
+    let mut output = BufWriter::with_capacity(1024 * 1024, file);
+    let cases: Vec<_> = PAYLOAD_SIZES
+        .into_iter()
+        .flat_map(|bytes| COUNTS.into_iter().map(move |count| (count, bytes)))
+        .collect();
+    assert_eq!(RETAINED_IDENTITIES, 128);
+    assert_eq!(MAX_RECORDED_IDENTITIES, 4096);
+    jsonl(
+        &mut output,
+        serde_json::json!({
+            "kind": "config",
+            "schema": 1,
+            "directions": ["forward", "reverse"],
+            "warmups": WARMUPS,
+            "repeats": EXACT_REPEATS,
+            "counts": COUNTS,
+            "payload_sizes": PAYLOAD_SIZES,
+            "debug_assertions": cfg!(debug_assertions),
+            "scope": "single partition, warm file-backed sled, opaque IDs, one thread",
+            "baseline": "load, covers, read_entry",
+            "exact": "fresh metadata get, full byte equality, covers, read_entry",
+            "limitations": [
+                "the exact arm holds one raw metadata value and one decoded PartitionJournal",
+                "the timed interval covers unchanged metadata only, after warming the decoded copy",
+                "no mutations, full PUT, full readiness, concurrency, Raft, network or replica acknowledgments",
+                "elapsed_ns is the wall-clock total for iterations, without subtraction or latency gates",
+            ],
+        }),
+    );
+    for reverse in [false, true] {
+        for order in 0..cases.len() {
+            let index = if reverse {
+                cases.len() - 1 - order
+            } else {
+                order
+            };
+            let (recorded, bytes) = cases[index];
+            run_exact_case(&mut output, reverse, order + 1, recorded, bytes);
+            output.flush().unwrap();
+        }
+    }
+}
+
+#[test]
+fn imap_journal_exact_observes_changed_outcome_at_same_prefix() {
+    let path = tempfile::tempdir().unwrap();
+    let journal = ValueJournal::open(path.path()).unwrap();
+    let required = seed(&journal, 1, b"hot", b"other");
+    let key = meta_key(PARTITION);
+    let id = identity(0);
+    let mut exact = ExactMetadata::default();
+    let stale = journal.load(PARTITION).unwrap();
+    let original = journal.0.get(key).unwrap().unwrap();
+    let first = exact.load(journal.0.get(key)).unwrap();
+    assert_eq!(
+        retained_response(first, required, &id),
+        retained_response(&stale, required, &id)
+    );
+
+    // Keep both prefixes and the encoded length unchanged. A repair or a
+    // change in the outcome map cannot be detected from those fields alone.
+    let mut changed = journal.load(PARTITION).unwrap();
+    let Some(StoredDecision::Certified { decision, .. }) = changed.outcomes.get_mut(&id) else {
+        panic!("expected a certified outcome on the seeded image");
+    };
+    decision.request = [43; 32];
+    let bytes = serde_json::to_vec(&changed).unwrap();
+    assert_eq!(original.len(), bytes.len());
+    assert_ne!(original.as_ref(), bytes.as_slice());
+    journal.0.insert(key, bytes).unwrap();
+
+    let current = exact.load(journal.0.get(key)).unwrap();
+    assert_eq!(stale.visible, current.visible);
+    assert_eq!(stale.pending, current.pending);
+    assert!(stale.covers(Some(required)));
+    assert!(current.covers(Some(required)));
+    assert!(retained_response(&stale, required, &id).is_some());
+    assert_eq!(retained_response(current, required, &id), None);
+    let baseline = journal.load(PARTITION).unwrap();
+    assert_eq!(retained_response(&baseline, required, &id), None);
+}
+
+#[test]
+fn imap_journal_exact_revalidates_pending_and_invalidates_on_read_failure() {
+    let path = tempfile::tempdir().unwrap();
+    let journal = ValueJournal::open(path.path()).unwrap();
+    let old_pending = seed(&journal, 0, b"hot", b"other");
+    let key = meta_key(PARTITION);
+    let mut exact = ExactMetadata::default();
+    let stale = journal.load(PARTITION).unwrap();
+    let visible = stale.visible.unwrap();
+    assert!(exact
+        .load(journal.0.get(key))
+        .unwrap()
+        .covers(Some(old_pending)));
+
+    // The local pending from an earlier epoch can be replaced while the
+    // materialized prefix stays fixed. A stale copy would still cover it.
+    let mut next = mutation(Some(visible), HOT_KEY, None, b"new");
+    next.record = next_record(
+        PARTITION,
+        ClusterEpoch::new(4),
+        Some(visible),
+        Some(b"new".to_vec()),
+    )
+    .unwrap();
+    let new_pending = next.certificate();
+    install_and_flush(&journal, visible, next);
+    let current = exact.load(journal.0.get(key)).unwrap();
+    let baseline = journal.load(PARTITION).unwrap();
+    assert_eq!(current.visible, stale.visible);
+    assert_eq!(current.pending, baseline.pending);
+    assert!(stale.covers(Some(old_pending)));
+    assert!(!current.covers(Some(old_pending)));
+    assert_eq!(
+        get(&journal, current, new_pending, HOT_KEY).value(),
+        Some(b"new".as_slice())
+    );
+
+    let raw = journal.0.get(key).unwrap().unwrap();
+    for rejected in [snapshot::INSTALLING, b"malformed"] {
+        journal.0.insert(key, rejected).unwrap();
+        let expected = journal.load(PARTITION).unwrap_err();
+        let failed = exact.load(journal.0.get(key)).unwrap_err();
+        assert_eq!(expected.to_string(), failed.to_string());
+        assert!(exact.raw.is_none());
+        assert!(!exact.decoded.covers(Some(new_pending)));
+        journal.0.insert(key, raw.clone()).unwrap();
+        assert!(exact
+            .load(journal.0.get(key))
+            .unwrap()
+            .covers(Some(new_pending)));
+    }
+
+    let io_error = sled::Error::Io(std::io::Error::other("injected metadata read failure"));
+    let expected = storage_error(&io_error);
+    assert_eq!(
+        exact.load(Err(io_error)).unwrap_err().to_string(),
+        expected.to_string()
+    );
+    assert!(exact.raw.is_none());
+    assert!(!exact.decoded.covers(Some(new_pending)));
+    assert!(exact
+        .load(journal.0.get(key))
+        .unwrap()
+        .covers(Some(new_pending)));
+
+    journal.0.remove(key).unwrap();
+    let missing = exact.load(journal.0.get(key)).unwrap();
+    assert!(missing.covers(None));
+    assert!(!missing.covers(Some(new_pending)));
+    assert!(exact.raw.is_none());
 }
 
 #[test]
