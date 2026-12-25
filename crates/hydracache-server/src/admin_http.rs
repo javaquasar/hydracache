@@ -320,6 +320,11 @@ async fn management_imap(
         "retained_decisions": observation.retained_decisions,
         "repairs_committed": observation.repairs,
         "promotions_committed": observation.promotions,
+        "snapshot_installs": if evidence.age_ms <= crate::imap_ops::HEALTH_TTL.as_millis() as u64 {
+            observation.installs
+        } else {
+            crate::imap_ops::InstallObservation::Unavailable
+        },
         "partitions": page,
         "next_after": next_after,
     }))

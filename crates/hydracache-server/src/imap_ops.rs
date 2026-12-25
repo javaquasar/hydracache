@@ -63,6 +63,66 @@ pub(crate) struct PartitionHealth {
     pub certified_version: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum InstallPhase {
+    Fencing,
+    WritingRows,
+    AwaitingPublication,
+    SyncingPublication,
+    CleaningChunks,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct InstallProgress {
+    pub partition: u32,
+    pub phase: InstallPhase,
+    #[serde(rename = "attempt_age_ms", serialize_with = "serialize_install_age")]
+    pub started: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct FencedInstallObservation {
+    pub partition: u32,
+    #[serde(rename = "observed_age_ms", serialize_with = "serialize_install_age")]
+    pub first_seen: Instant,
+    pub epoch: Option<u64>,
+    pub staged_chunks: Option<u32>,
+    pub total_chunks: Option<u32>,
+}
+
+fn serialize_install_age<S: serde::Serializer>(
+    at: &Instant,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u64(at.elapsed().as_millis() as u64)
+}
+
+fn serialize_oldest_install_age<S: serde::Serializer>(
+    at: &Option<Instant>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    at.map(|at| at.elapsed().as_millis() as u64)
+        .serialize(serializer)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum InstallObservation {
+    Unavailable,
+    ScanFailed,
+    Observed {
+        fenced_count: usize,
+        #[serde(
+            rename = "oldest_observed_age_ms",
+            serialize_with = "serialize_oldest_install_age"
+        )]
+        oldest: Option<Instant>,
+        active: Option<InstallProgress>,
+        details: Vec<FencedInstallObservation>,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HealthObservation {
     pub epoch: u64,
@@ -73,6 +133,7 @@ pub(crate) struct HealthObservation {
     pub retained_decisions: usize,
     pub repairs: usize,
     pub promotions: usize,
+    pub installs: InstallObservation,
 }
 
 impl HealthObservation {
@@ -86,6 +147,7 @@ impl HealthObservation {
             retained_decisions: 0,
             repairs: 0,
             promotions: 0,
+            installs: InstallObservation::Unavailable,
         }
     }
 }
@@ -444,6 +506,16 @@ impl IMapOps {
             write_imap_metric_header(&mut out, &name);
             let _ = writeln!(out, "{name} {value}");
         }
+        let install_count = match &evidence.observation.installs {
+            InstallObservation::Observed { fenced_count, .. }
+                if evidence.sequence != 0 && evidence.age_ms <= HEALTH_TTL.as_millis() as u64 =>
+            {
+                fenced_count.to_string()
+            }
+            _ => "NaN".to_owned(),
+        };
+        write_imap_metric_header(&mut out, "hydracache_imap_interrupted_installs");
+        let _ = writeln!(out, "hydracache_imap_interrupted_installs {install_count}");
         let counters = &self.counters;
         for (metric, value) in [
             ("direct_total", &counters.direct),
@@ -697,11 +769,43 @@ mod tests {
         assert!(metrics.contains("hydracache_imap_replica_ack_seconds_bucket{le=\"0.000500\"} 2\n"));
         assert!(metrics.contains("hydracache_imap_replica_ack_seconds_count 2\n"));
         assert!(metrics.contains("hydracache_imap_replica_ack_failed_total 2\n"));
+        assert!(metrics.contains("hydracache_imap_interrupted_installs NaN\n"));
         assert!(!metrics.contains("partition_id="));
         ops.begin_drain();
         assert_eq!(
             ops.evidence(Some((epoch, true))).readiness.reason,
             IMapReadinessReason::Draining
         );
+    }
+
+    #[test]
+    fn snapshot_install_metrics_distinguish_zero_from_an_unknown_sample() {
+        let ops = IMapOps::new(IMapOperationalConfig::default());
+        let epoch = ClusterEpoch::new(4);
+        let mut observation = HealthObservation::unavailable(IMapReadinessReason::Ready, 4);
+        for (fenced_count, expected) in [(0, "0"), (2, "2")] {
+            observation.installs = InstallObservation::Observed {
+                fenced_count,
+                oldest: None,
+                active: None,
+                details: Vec::new(),
+            };
+            ops.publish(observation.clone());
+            let mut evidence = ops.evidence(Some((epoch, true)));
+            assert!(ops.prometheus(&evidence).contains(&format!(
+                "hydracache_imap_interrupted_installs {expected}\n"
+            )));
+            assert!(evidence.readiness.ready);
+            evidence.age_ms = HEALTH_TTL.as_millis() as u64 + 1;
+            assert!(ops
+                .prometheus(&evidence)
+                .contains("hydracache_imap_interrupted_installs NaN\n"));
+        }
+        observation.installs = InstallObservation::ScanFailed;
+        ops.publish(observation);
+        let evidence = ops.evidence(Some((epoch, true)));
+        assert!(ops
+            .prometheus(&evidence)
+            .contains("hydracache_imap_interrupted_installs NaN\n"));
     }
 }

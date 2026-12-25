@@ -14,11 +14,12 @@ use tokio::sync::watch;
 use tokio::time::{sleep, timeout, Duration, Instant};
 
 use super::{
-    storage_lane, ClusterEpoch, PartitionId, PartitionJournal, PartitionValuePrefix,
+    storage_lane, ClusterEpoch, JournalView, PartitionId, PartitionValuePrefix,
     RaftPartitionSnapshot, ValueBackend, ValueJournal,
 };
 use crate::grid_host::MemberReadHost;
 use crate::imap_od7_lane_probe as probe;
+use crate::imap_value_journal::PartitionJournal;
 use crate::imap_value_repair::{RepairReceipt, RepairRequest, RepairStep};
 
 const CONTROL_BUDGET: Duration = Duration::from_secs(8);
@@ -133,9 +134,9 @@ pub(super) fn sample_for_read(
     partition: PartitionId,
     snapshot: &RaftPartitionSnapshot,
     required: Option<PartitionValuePrefix>,
-    live: PartitionJournal,
+    live: JournalView,
 ) -> (
-    PartitionJournal,
+    JournalView,
     Option<(PartitionValuePrefix, PartitionValuePrefix)>,
 ) {
     if !enabled() {
@@ -157,7 +158,7 @@ pub(super) fn sample_for_read(
     });
     if selected {
         let sample = slot.take().expect("selected metadata sample");
-        (sample.meta, Some((sample.prefix, required)))
+        (sample.meta.into(), Some((sample.prefix, required)))
     } else {
         (live, None)
     }

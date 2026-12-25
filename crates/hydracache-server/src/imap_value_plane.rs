@@ -38,8 +38,8 @@ use crate::imap_replicated_read::{ReplicaReadScope, D2_PARTITION_COUNT};
 use crate::imap_topology::{PartitionMember, PartitionPlacement, PartitionTopology};
 use crate::imap_value_decision::{Bounds, Change, WriteOp};
 use crate::imap_value_journal::{
-    hash, issued_identity_epoch, next_record, ApplyResult, CachedDecision, InstallResult, Mutation,
-    PartitionJournal, PendingFlush, StoredEntry, ValueJournal,
+    hash, issued_identity_epoch, next_record, ApplyResult, CachedDecision, InstallResult,
+    JournalView, Mutation, PendingFlush, StoredEntry, ValueJournal,
 };
 use crate::imap_value_repair::{repair_error, RepairReceipt, RepairRequest, ReplicaReady};
 use crate::value_plane_subscription::{
@@ -268,7 +268,12 @@ impl ValueReplica {
         };
 
         let epoch = snapshot.epoch.value();
-        let fallback = |reason| HealthObservation::unavailable(reason, epoch);
+        let installs = self.journal.install_observation();
+        let fallback = |reason| {
+            let mut view = HealthObservation::unavailable(reason, epoch);
+            view.installs = installs.clone();
+            view
+        };
         if snapshot.applied_index != snapshot.commit_index {
             return fallback(Reason::EpochStale);
         }
@@ -319,6 +324,7 @@ impl ValueReplica {
             retained_decisions: 0,
             repairs: snapshot.value_repairs.len(),
             promotions: snapshot.value_promotions.len(),
+            installs,
         };
         let mut catching_up = false;
         let mut under_replicated = false;
@@ -335,7 +341,7 @@ impl ValueReplica {
                 .is_some_and(|place| place.backups.contains(&self.local));
             let mut behind = false;
             if prefix.is_some() && (local_primary || local_backup) {
-                match self.journal.load(partition) {
+                match self.journal.peek(partition) {
                     Ok(journal) => {
                         let (covered, retained) = journal.coverage_and_retained_count(prefix);
                         behind = !covered;
@@ -450,7 +456,7 @@ impl ValueReplica {
             return Ok(None);
         };
         let through = required.version.min(cursor.after.saturating_add(budget));
-        if through <= cursor.after || !self.journal.load(partition)?.covers(Some(required)) {
+        if through <= cursor.after || !self.journal.view(partition)?.covers(Some(required)) {
             return Ok(None);
         }
         let mut events = Vec::new();
@@ -642,7 +648,7 @@ impl ValueReplica {
         let _guard = lane.storage.try_lock().map_err(|_| replica_rejected())?;
         if !self
             .journal
-            .load(request.partition)?
+            .view(request.partition)?
             .covers(request.required)
         {
             return Err(replica_rejected());
@@ -675,7 +681,7 @@ impl ValueReplica {
                         return Err(promotion_refused());
                     }
                     let required = snapshot.value_prefixes.get(&partition).copied();
-                    if !self.journal.load(partition)?.covers(required) {
+                    if !self.journal.peek(partition)?.covers(required) {
                         return Err(promotion_refused());
                     }
                     if !admitted(&snapshot, &self.local) {
@@ -774,11 +780,7 @@ pub struct JournalReadLane<'a> {
     deadline: Option<Instant>,
     invocation: OwnerReadRoute,
     scope: (&'a str, &'a Namespace),
-    proof: Option<(
-        OwnerReadProgress,
-        PartitionJournal,
-        Option<PartitionValuePrefix>,
-    )>,
+    proof: Option<(OwnerReadProgress, JournalView, Option<PartitionValuePrefix>)>,
 }
 
 impl OwnerReadLane for JournalReadLane<'_> {
@@ -803,7 +805,7 @@ impl OwnerReadLane for JournalReadLane<'_> {
         let meta = self
             .replica
             .journal
-            .load(self.invocation.partition)
+            .view(self.invocation.partition)
             .map_err(|_| unavailable())?;
         #[cfg(feature = "od7-read-trace")]
         let (meta, stale) = od7_lane_extension::sample_for_read(
@@ -1644,7 +1646,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
         }
         {
             let _guard = lane.storage.try_lock().ok()?;
-            let meta = self.replica.journal.load(input.partition).ok()?;
+            let meta = self.replica.journal.peek(input.partition).ok()?;
             if !meta.covers(cut.prefix)
                 || identity.is_some_and(|id| meta.retained(cut.prefix, id).is_some())
             {
@@ -1695,7 +1697,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
         }
         let prior = snapshot.value_prefixes.get(&input.partition).copied();
         let journal = &self.replica.journal;
-        let meta = journal.load(input.partition).map_err(|_| before_apply())?;
+        let meta = journal.peek(input.partition).map_err(|_| before_apply())?;
         if !meta.covers(prior) {
             return Err(before_apply());
         }

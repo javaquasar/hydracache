@@ -1,7 +1,14 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::Instant;
 
 use super::delta::consecutive;
 use super::*;
+use crate::imap_ops::{
+    FencedInstallObservation, InstallObservation, InstallPhase, InstallProgress,
+};
 use crate::imap_value_repair::{
     bytes_digest, is_prefix_at_most, repair_error, version, RepairManifest, RepairReceipt,
     RepairRequest, RepairStep, MAX_DELTA_ROWS, MAX_IMAGE_BYTES, MAX_IMAGE_META_BYTES,
@@ -12,6 +19,113 @@ const TRANSFER_KEY: &[u8] = b"repair";
 pub(super) const INSTALLING: &[u8] = b"repair snapshot install incomplete";
 const ROWS_OPEN: &[u8] = b",\"rows\":[";
 const META_OPEN: &[u8] = b"{\"meta\":";
+const INSTALL_BATCH_ROWS: usize = 256;
+const INSTALL_BATCH_BYTES: usize = 1024 * 1024;
+const MAX_INSTALL_DETAILS: usize = 16;
+
+#[derive(Default)]
+pub(super) struct InstallTracker {
+    state: Mutex<InstallTrackerState>,
+    has_pending_publication: AtomicBool,
+    publication_generation: AtomicU64,
+    #[cfg(test)]
+    checkpoint: Mutex<Option<(InstallCheckpoint, CheckpointHook)>>,
+}
+
+#[derive(Default)]
+struct InstallTrackerState {
+    active: Option<InstallProgress>,
+    fenced_since: BTreeMap<u32, Instant>,
+    pending_publications: BTreeSet<PartitionId>,
+}
+
+impl InstallTracker {
+    fn begin(&self, partition: PartitionId) -> InstallProgressGuard<'_> {
+        let mut state = self.state.lock().expect("snapshot install tracker");
+        debug_assert!(state.active.is_none());
+        state.active = Some(InstallProgress {
+            partition: partition.value(),
+            phase: InstallPhase::Fencing,
+            started: Instant::now(),
+        });
+        InstallProgressGuard(self)
+    }
+
+    pub(super) fn publication_unconfirmed(&self, partition: PartitionId) -> bool {
+        self.has_pending_publication.load(Ordering::Acquire)
+            && self
+                .state
+                .lock()
+                .expect("snapshot install tracker")
+                .pending_publications
+                .contains(&partition)
+    }
+
+    pub(super) fn publication_generation(&self) -> u64 {
+        self.publication_generation.load(Ordering::Acquire)
+    }
+
+    fn set_publication_pending(&self, partition: PartitionId, pending: bool, confirmed: bool) {
+        if pending || self.has_pending_publication.load(Ordering::Acquire) {
+            let mut state = self.state.lock().expect("snapshot install tracker");
+            let changed = if pending {
+                state.pending_publications.insert(partition)
+            } else {
+                state.pending_publications.remove(&partition)
+            };
+            if confirmed {
+                state.fenced_since.remove(&partition.value());
+            }
+            if changed {
+                self.publication_generation.fetch_add(1, Ordering::Release);
+            }
+            self.has_pending_publication
+                .store(!state.pending_publications.is_empty(), Ordering::Release);
+        }
+    }
+}
+
+struct InstallProgressGuard<'a>(&'a InstallTracker);
+
+impl InstallProgressGuard<'_> {
+    fn phase(&self, phase: InstallPhase) {
+        if let Some(active) = &mut self
+            .0
+            .state
+            .lock()
+            .expect("snapshot install tracker")
+            .active
+        {
+            active.phase = phase;
+        }
+    }
+}
+
+impl Drop for InstallProgressGuard<'_> {
+    fn drop(&mut self) {
+        self.0
+            .state
+            .lock()
+            .expect("snapshot install tracker")
+            .active = None;
+    }
+}
+
+#[cfg(test)]
+type CheckpointHook = Box<dyn FnOnce() -> CacheResult<()> + Send>;
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstallCheckpoint {
+    FenceInserted,
+    FenceDurable,
+    OldRowsRemoved,
+    RowsWritten,
+    RowsDurable,
+    Published,
+    PublicationDurable,
+    ChunksRemoved,
+}
 
 #[derive(Serialize, Deserialize)]
 struct ImageRow {
@@ -25,45 +139,365 @@ pub(crate) struct PreparedSnapshotInstall<'a, F> {
     admits_key: F,
 }
 
-impl<F: Fn(&str) -> bool> PreparedSnapshotInstall<'_, F> {
-    /// Call with the staging and partition locks held, after admission under Raft.
+pub(crate) struct FencedInstall<'a, F> {
+    prepared: PreparedSnapshotInstall<'a, F>,
+    progress: InstallProgressGuard<'a>,
+}
+
+pub(crate) struct WrittenInstall<'a> {
+    journal: &'a ValueJournal,
+    progress: InstallProgressGuard<'a>,
+    previous: RepairReceipt,
+    receipt: RepairReceipt,
+    batches: Option<(sled::Batch, sled::Batch)>,
+}
+
+pub(crate) struct PublishedInstall<'a> {
+    journal: &'a ValueJournal,
+    progress: InstallProgressGuard<'a>,
+    receipt: RepairReceipt,
+    rollback: Option<sled::Batch>,
+}
+
+impl<'a, F: Fn(&str) -> bool> PreparedSnapshotInstall<'a, F> {
+    #[cfg(test)]
     pub(crate) fn install(self) -> CacheResult<RepairReceipt> {
+        self.recheck_root()?;
+        self.fence()?.write_rows()?.publish()?.finish()
+    }
+
+    /// Re-read all staged bytes while holding the receiver lock, outside Raft.
+    pub(crate) fn recheck_root(&self) -> CacheResult<()> {
+        if !self.state.installed {
+            self.journal.verify_snapshot_root(&self.state.manifest)?;
+        }
+        Ok(())
+    }
+
+    /// Call after admission under Raft, with the receiver and storage locks held.
+    pub(crate) fn fence(self) -> CacheResult<FencedInstall<'a, F>> {
         if self.journal.received_cursor()?.as_ref() != Some(&self.state) {
             return Err(repair_error("snapshot cursor changed after preparation"));
         }
+        let partition = self.state.manifest.plan.partition;
+        let progress = self.journal.install_tracker().begin(partition);
         if !self.state.installed {
-            // Recheck the staged bytes before fencing the partition. The cursor
-            // alone cannot establish that the stored chunks still match the root.
-            self.journal.verify_snapshot_root(&self.state.manifest)?;
+            self.journal.fence_partition(partition)?;
         }
-        self.publish()
-    }
-
-    fn publish(self) -> CacheResult<RepairReceipt> {
-        let Self {
-            journal,
-            mut state,
-            admits_key,
-        } = self;
-        let mut batch = sled::Batch::default();
-        let clear_chunks = !state.installed;
-        if clear_chunks {
-            let partition = state.manifest.plan.partition;
-            let (meta, row_bytes) = journal.install_snapshot(&state.manifest, &admits_key)?;
-            batch.insert(
-                meta_key(partition).as_slice(),
-                serde_json::to_vec(&meta).map_err(storage_error)?,
-            );
-            stage_snapshot_budget(&mut batch, partition, meta.visible, row_bytes)?;
-            state.installed = true;
-            state.applied = state.manifest.plan.required;
-        }
-        journal.persist_received_cursor(&state, batch, clear_chunks)?;
-        Ok(state)
+        Ok(FencedInstall {
+            prepared: self,
+            progress,
+        })
     }
 }
 
+impl<'a, F: Fn(&str) -> bool> FencedInstall<'a, F> {
+    pub(crate) fn write_rows(self) -> CacheResult<WrittenInstall<'a>> {
+        self.write_rows_mode(true)
+    }
+
+    fn write_rows_mode(self, batched: bool) -> CacheResult<WrittenInstall<'a>> {
+        let PreparedSnapshotInstall {
+            journal,
+            state,
+            admits_key,
+        } = self.prepared;
+        let partition = state.manifest.plan.partition;
+        let mut receipt = state.clone();
+        let batches = if state.installed {
+            if !journal.load(partition)?.covers(state.applied) {
+                return Err(repair_error(
+                    "installed snapshot is missing from the recipient journal",
+                ));
+            }
+            None
+        } else {
+            #[cfg(test)]
+            journal.install_checkpoint(InstallCheckpoint::FenceInserted)?;
+            // Rows may only change after the sentinel is durable.
+            journal.0.flush().map_err(storage_error)?;
+            #[cfg(test)]
+            journal.install_checkpoint(InstallCheckpoint::FenceDurable)?;
+            self.progress.phase(InstallPhase::WritingRows);
+            let (meta, row_bytes) =
+                journal.install_snapshot(&state.manifest, &admits_key, batched)?;
+            receipt.installed = true;
+            receipt.applied = state.manifest.plan.required;
+            let mut publication = sled::Batch::default();
+            publication.insert(
+                meta_key(partition).as_slice(),
+                serde_json::to_vec(&meta).map_err(storage_error)?,
+            );
+            stage_snapshot_budget(&mut publication, partition, meta.visible, row_bytes)?;
+            publication.insert(
+                TRANSFER_KEY,
+                serde_json::to_vec(&receipt).map_err(storage_error)?,
+            );
+            let mut rollback = sled::Batch::default();
+            rollback.insert(meta_key(partition).as_slice(), INSTALLING);
+            let budget_key = snapshot_budget_key(partition);
+            match journal.0.get(budget_key).map_err(storage_error)? {
+                Some(budget) => rollback.insert(budget_key.as_slice(), budget),
+                None => rollback.remove(budget_key.as_slice()),
+            }
+            rollback.insert(
+                TRANSFER_KEY,
+                serde_json::to_vec(&state).map_err(storage_error)?,
+            );
+            Some((publication, rollback))
+        };
+        self.progress.phase(InstallPhase::AwaitingPublication);
+        Ok(WrittenInstall {
+            journal,
+            progress: self.progress,
+            previous: state,
+            receipt,
+            batches,
+        })
+    }
+}
+
+impl<'a> WrittenInstall<'a> {
+    /// The caller rechecks Raft authority while holding both local locks.
+    pub(crate) fn publish(self) -> CacheResult<PublishedInstall<'a>> {
+        if self.journal.received_cursor()?.as_ref() != Some(&self.previous) {
+            return Err(repair_error("snapshot cursor changed before publication"));
+        }
+        let partition = self.receipt.manifest.plan.partition;
+        let mut published = PublishedInstall {
+            journal: self.journal,
+            progress: self.progress,
+            receipt: self.receipt,
+            rollback: None,
+        };
+        if let Some((publication, rollback)) = self.batches {
+            self.journal
+                .install_tracker()
+                .set_publication_pending(partition, true, false);
+            published.rollback = Some(rollback);
+            self.journal
+                .0
+                .apply_batch(publication)
+                .map_err(storage_error)?;
+        }
+        Ok(published)
+    }
+}
+
+impl PublishedInstall<'_> {
+    pub(crate) fn finish(mut self) -> CacheResult<RepairReceipt> {
+        self.progress.phase(InstallPhase::SyncingPublication);
+        #[cfg(test)]
+        if self.rollback.is_some() {
+            self.journal
+                .install_checkpoint(InstallCheckpoint::Published)?;
+        }
+        self.journal.0.flush().map_err(storage_error)?;
+        self.rollback = None;
+        self.journal.install_tracker().set_publication_pending(
+            self.receipt.manifest.plan.partition,
+            false,
+            true,
+        );
+        self.progress.phase(InstallPhase::CleaningChunks);
+        #[cfg(test)]
+        self.journal
+            .install_checkpoint(InstallCheckpoint::PublicationDurable)?;
+        // A prior attempt can have flushed publication and lost its reply or
+        // failed cleanup. Retry removal even for an already-installed receipt.
+        self.journal.remove_received_chunks()?;
+        Ok(self.receipt.clone())
+    }
+}
+
+impl Drop for PublishedInstall<'_> {
+    fn drop(&mut self) {
+        if let Some(rollback) = self.rollback.take() {
+            let partition = self.receipt.manifest.plan.partition;
+            // Until this atomic re-fence succeeds, both data and receipts
+            // remain denied in-process. Reopen may see either coherent batch.
+            match self.journal.0.apply_batch(rollback) {
+                Ok(()) => self
+                    .journal
+                    .install_tracker()
+                    .set_publication_pending(partition, false, false),
+                Err(error) => eprintln!(
+                    "snapshot publication rollback failed for partition {}: {error}",
+                    partition.value()
+                ),
+            }
+        }
+    }
+}
+
+struct InstallBatches<'a> {
+    journal: &'a ValueJournal,
+    batch: sled::Batch,
+    rows: usize,
+    bytes: usize,
+    limit_rows: usize,
+}
+
+impl<'a> InstallBatches<'a> {
+    fn new(journal: &'a ValueJournal, limit_rows: usize) -> Self {
+        Self {
+            journal,
+            batch: sled::Batch::default(),
+            rows: 0,
+            bytes: 0,
+            limit_rows,
+        }
+    }
+
+    fn add(&mut self, key: impl Into<sled::IVec>, value: Option<Vec<u8>>) -> CacheResult<()> {
+        let key = key.into();
+        let bytes = checked_install_bytes(key.len(), value.as_ref().map_or(0, Vec::len))?;
+        if self.rows == self.limit_rows || self.bytes + bytes > INSTALL_BATCH_BYTES {
+            self.write()?;
+        }
+        match value {
+            Some(value) => self.batch.insert(key, value),
+            None => self.batch.remove(key),
+        }
+        self.rows += 1;
+        self.bytes += bytes;
+        Ok(())
+    }
+
+    fn write(&mut self) -> CacheResult<()> {
+        if self.rows != 0 {
+            self.journal
+                .0
+                .apply_batch(std::mem::take(&mut self.batch))
+                .map_err(storage_error)?;
+            self.rows = 0;
+            self.bytes = 0;
+        }
+        Ok(())
+    }
+}
+
+fn checked_install_bytes(key: usize, value: usize) -> CacheResult<usize> {
+    key.checked_add(value)
+        .filter(|&bytes| bytes <= INSTALL_BATCH_BYTES)
+        .ok_or_else(|| repair_error("snapshot row exceeds the install batch bound"))
+}
+
 impl ValueJournal {
+    fn fence_partition(&self, partition: PartitionId) -> CacheResult<()> {
+        let tracker = self.install_tracker();
+        let mut state = tracker.state.lock().expect("snapshot install tracker");
+        self.0
+            .insert(meta_key(partition), INSTALLING)
+            .map_err(storage_error)?;
+        state
+            .fenced_since
+            .entry(partition.value())
+            .or_insert_with(Instant::now);
+        tracker
+            .publication_generation
+            .fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn before_snapshot_publication_flush(
+        &self,
+        hook: impl FnOnce() -> CacheResult<()> + Send + 'static,
+    ) {
+        self.before_install_checkpoint(InstallCheckpoint::Published, hook);
+    }
+
+    pub(crate) fn install_observation(&self) -> InstallObservation {
+        self.scan_install_observation(
+            #[cfg(test)]
+            || {},
+        )
+        .unwrap_or(InstallObservation::ScanFailed)
+    }
+
+    fn scan_install_observation(
+        &self,
+        #[cfg(test)] at_cut: impl FnOnce(),
+    ) -> CacheResult<InstallObservation> {
+        // Only inspect raw metadata once and decode the small receiver cursor.
+        let generation = self.install_tracker().publication_generation();
+        let mut fenced = BTreeSet::new();
+        for pair in self.0.scan_prefix(b"m") {
+            let (key, value) = pair.map_err(storage_error)?;
+            let id: [u8; 4] = key[1..].try_into().map_err(storage_error)?;
+            if value.as_ref() == INSTALLING {
+                fenced.insert(PartitionId::new(u32::from_be_bytes(id)));
+            }
+        }
+        let cursor = self.received_cursor()?;
+        #[cfg(test)]
+        at_cut();
+        let mut state = self
+            .install_tracker()
+            .state
+            .lock()
+            .expect("snapshot install tracker");
+        if generation != self.install_tracker().publication_generation() {
+            return Err(repair_error("snapshot install changed during observation"));
+        }
+        fenced.extend(state.pending_publications.iter().copied());
+        state
+            .fenced_since
+            .retain(|id, _| fenced.contains(&PartitionId::new(*id)));
+        let fenced_count = fenced.len();
+        let mut oldest = None;
+        let mut details = Vec::new();
+        for partition in fenced {
+            let id = partition.value();
+            let first_seen = *state.fenced_since.entry(id).or_insert_with(Instant::now);
+            oldest = Some(oldest.map_or(first_seen, |prior: Instant| prior.min(first_seen)));
+            if details.len() < MAX_INSTALL_DETAILS {
+                let cursor = cursor
+                    .as_ref()
+                    .filter(|cursor| cursor.manifest.plan.partition == partition);
+                details.push(FencedInstallObservation {
+                    partition: id,
+                    first_seen,
+                    epoch: cursor.map(|cursor| cursor.manifest.plan.old_epoch.value()),
+                    staged_chunks: cursor.map(|cursor| cursor.next),
+                    total_chunks: cursor.map(|cursor| cursor.manifest.chunks()),
+                });
+            }
+        }
+        Ok(InstallObservation::Observed {
+            fenced_count,
+            oldest,
+            active: state.active.clone(),
+            details,
+        })
+    }
+
+    #[cfg(test)]
+    fn before_install_checkpoint(
+        &self,
+        checkpoint: InstallCheckpoint,
+        hook: impl FnOnce() -> CacheResult<()> + Send + 'static,
+    ) {
+        let mut pending = self.install_tracker().checkpoint.lock().unwrap();
+        assert!(pending.replace((checkpoint, Box::new(hook))).is_none());
+    }
+
+    #[cfg(test)]
+    fn install_checkpoint(&self, checkpoint: InstallCheckpoint) -> CacheResult<()> {
+        let hook = {
+            let mut pending = self.install_tracker().checkpoint.lock().unwrap();
+            pending
+                .as_ref()
+                .is_some_and(|(next, _)| *next == checkpoint)
+                .then(|| pending.take().unwrap().1)
+        };
+        if let Some(hook) = hook {
+            hook()?;
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn export_image(
         &self,
@@ -96,6 +530,9 @@ impl ValueJournal {
         output: impl Write,
         admits_key: impl Fn(&str) -> bool,
     ) -> CacheResult<(usize, usize)> {
+        if self.install_tracker().publication_unconfirmed(partition) {
+            return Err(repair_error("snapshot publication is not durable"));
+        }
         let stored = self.0.get(meta_key(partition)).map_err(storage_error)?;
         if stored
             .as_ref()
@@ -209,7 +646,17 @@ impl ValueJournal {
         }
         if !state.installed {
             self.verify_snapshot_root(manifest)?;
-            self.scan_snapshot(manifest, &admits_key, |_, _, _| Ok(()))?;
+            let partition = manifest.plan.partition;
+            self.scan_snapshot(manifest, &admits_key, |key, record, expiry| {
+                checked_install_bytes(record_key(partition, &key).len(), record.len())?;
+                if let Some(expiry) = expiry {
+                    checked_install_bytes(
+                        expiry_key(partition, &key).len(),
+                        serde_json::to_vec(&expiry).map_err(storage_error)?.len(),
+                    )?;
+                }
+                Ok(())
+            })?;
         }
         Ok(PreparedSnapshotInstall {
             journal: self,
@@ -272,8 +719,17 @@ impl ValueJournal {
             }
             _ => return Err(repair_error("conflicting or missing staged manifest")),
         };
+        if state.installed
+            && self
+                .install_tracker()
+                .publication_unconfirmed(state.manifest.plan.partition)
+        {
+            return Err(repair_error("snapshot publication is not durable"));
+        }
         match step {
-            RepairStep::Status => {}
+            RepairStep::Status => {
+                clear_chunks |= state.installed || state.next == 0;
+            }
             RepairStep::Chunk {
                 index,
                 digest,
@@ -382,7 +838,7 @@ impl ValueJournal {
             serde_json::to_vec(state).map_err(storage_error)?,
         );
         self.0.apply_batch(batch).map_err(storage_error)?;
-        self.0.flush().map_err(storage_error)?;
+        PendingFlush { journal: self }.flush()?;
         if clear_chunks {
             self.remove_received_chunks()?;
         }
@@ -404,46 +860,44 @@ impl ValueJournal {
         &self,
         manifest: &RepairManifest,
         admits_key: &impl Fn(&str) -> bool,
+        batched: bool,
     ) -> CacheResult<(PartitionJournal, usize)> {
         let partition = manifest.plan.partition;
-        // The target is inactive. Make the metadata unreadable before
-        // replacing rows and keep it fenced even across cancellation or crash.
-        // Old binaries also reject this sentinel as invalid metadata.
-        self.0
-            .insert(meta_key(partition), INSTALLING)
-            .map_err(storage_error)?;
-        self.0.flush().map_err(storage_error)?;
+        let mut batches = InstallBatches::new(self, if batched { INSTALL_BATCH_ROWS } else { 1 });
         for prefix in [
             record_key(partition, ""),
             expiry_key(partition, ""),
             event_prefix(partition).to_vec(),
         ] {
             for key in self.0.scan_prefix(prefix).keys() {
-                self.0
-                    .remove(key.map_err(storage_error)?)
-                    .map_err(storage_error)?;
+                batches.add(key.map_err(storage_error)?, None)?;
             }
         }
+        batches.write()?;
+        #[cfg(test)]
+        self.install_checkpoint(InstallCheckpoint::OldRowsRemoved)?;
         let image = self.scan_snapshot(manifest, admits_key, |key, record, expiry| {
-            let mut rows = sled::Batch::default();
             if let Some(expiry) = expiry {
-                rows.insert(
+                batches.add(
                     expiry_key(partition, &key),
-                    serde_json::to_vec(&expiry).map_err(storage_error)?,
-                );
+                    Some(serde_json::to_vec(&expiry).map_err(storage_error)?),
+                )?;
             }
-            rows.insert(record_key(partition, &key), record);
-            self.0.apply_batch(rows).map_err(storage_error)?;
+            batches.add(record_key(partition, &key), Some(record))?;
             #[cfg(test)]
-            {
-                let inject_failure = self.1.lock().unwrap().is_some();
-                if inject_failure {
-                    PendingFlush { journal: self }.flush()?;
-                }
+            if self.has_flush_hook() {
+                // Preserve the existing first-row pause/fault for replay tests.
+                batches.write()?;
+                PendingFlush { journal: self }.flush()?;
             }
             Ok(())
         })?;
+        batches.write()?;
+        #[cfg(test)]
+        self.install_checkpoint(InstallCheckpoint::RowsWritten)?;
         self.0.flush().map_err(storage_error)?;
+        #[cfg(test)]
+        self.install_checkpoint(InstallCheckpoint::RowsDurable)?;
         Ok(image)
     }
 
@@ -516,12 +970,18 @@ impl ValueJournal {
     }
 
     fn remove_received_chunks(&self) -> CacheResult<()> {
+        let mut batches = InstallBatches::new(self, INSTALL_BATCH_ROWS);
+        let mut removed = false;
         for key in self.0.scan_prefix(b"x").keys() {
-            self.0
-                .remove(key.map_err(storage_error)?)
-                .map_err(storage_error)?;
+            batches.add(key.map_err(storage_error)?, None)?;
+            removed = true;
         }
-        self.0.flush().map_err(storage_error)?;
+        if removed {
+            batches.write()?;
+            #[cfg(test)]
+            self.install_checkpoint(InstallCheckpoint::ChunksRemoved)?;
+            self.0.flush().map_err(storage_error)?;
+        }
         Ok(())
     }
 }
@@ -1107,6 +1567,312 @@ mod tests {
                 .value(),
             Some(b"value".as_slice())
         );
+    }
+
+    #[test]
+    fn m12_install_failure_boundaries_reopen_and_cleanup_on_retry() {
+        use InstallCheckpoint::*;
+
+        for checkpoint in [
+            FenceInserted,
+            FenceDurable,
+            OldRowsRemoved,
+            RowsWritten,
+            RowsDurable,
+            Published,
+            PublicationDurable,
+            ChunksRemoved,
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let source = ValueJournal::temporary();
+            let target = ValueJournal::open(directory.path()).unwrap();
+            let first = write(&target, None, "old", Some(b"previous".to_vec()), Some(90));
+            let previous = write(&target, Some(first), "old-tail", Some(vec![1]), None);
+            assert!(target
+                .0
+                .contains_key(record_key(previous.partition, "old"))
+                .unwrap());
+            assert!(target
+                .0
+                .contains_key(expiry_key(previous.partition, "old"))
+                .unwrap());
+            let prefix = write(&source, None, "new", Some(b"incoming".to_vec()), Some(120));
+            let partition = prefix.partition;
+            let image = source.export_image(partition, Some(prefix)).unwrap();
+            let manifest = manifest(Some(prefix), &image);
+            target
+                .receive_image(request(&manifest, RepairStep::Status), |_| true)
+                .unwrap();
+            target
+                .receive_image(request(&manifest, chunk(0, &image)), |_| true)
+                .unwrap();
+            target.before_install_checkpoint(checkpoint, || {
+                Err(repair_error("checkpoint storage failure"))
+            });
+            let error = target
+                .receive_image(request(&manifest, RepairStep::Install), |_| true)
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("checkpoint storage failure"),
+                "{checkpoint:?}: {error}"
+            );
+            let durable_publication = matches!(checkpoint, PublicationDurable | ChunksRemoved);
+            assert_eq!(
+                target.received_cursor().unwrap().unwrap().installed,
+                durable_publication,
+                "{checkpoint:?}"
+            );
+            if durable_publication {
+                assert_eq!(target.export_image(partition, Some(prefix)).unwrap(), image);
+            } else {
+                assert!(target.load(partition).is_err(), "{checkpoint:?}");
+                assert!(
+                    target.audit_image(prefix, |_| true).is_err(),
+                    "{checkpoint:?}"
+                );
+                assert!(target
+                    .receive_image(
+                        request(
+                            &manifest,
+                            RepairStep::Seal {
+                                prefix: Some(prefix)
+                            }
+                        ),
+                        |_| true
+                    )
+                    .is_err());
+                assert_eq!(
+                    target.0.get(chunk_key(0)).unwrap().unwrap().as_ref(),
+                    image.as_slice()
+                );
+            }
+            if checkpoint == FenceInserted {
+                // Insertion alone must never delete prior rows or TTL keys.
+                assert!(target
+                    .0
+                    .contains_key(record_key(previous.partition, "old"))
+                    .unwrap());
+                assert!(target
+                    .0
+                    .contains_key(expiry_key(previous.partition, "old"))
+                    .unwrap());
+            }
+            drop(target);
+
+            let target = ValueJournal::open(directory.path()).unwrap();
+            let cursor = target.received_cursor().unwrap().unwrap();
+            if cursor.installed {
+                assert_eq!(cursor.applied, Some(prefix));
+                assert_eq!(target.export_image(partition, Some(prefix)).unwrap(), image);
+            } else {
+                // Before the marker's first flush, an actual crash can leave
+                // the whole old image. Later failures keep the partition fenced.
+                if checkpoint != FenceInserted || target.load(partition).is_err() {
+                    assert!(target.load(partition).is_err(), "{checkpoint:?}");
+                } else {
+                    assert!(target.load(partition).unwrap().covers(Some(previous)));
+                }
+            }
+            let ack = target
+                .receive_image(request(&manifest, RepairStep::Install), |_| true)
+                .unwrap();
+            assert_eq!(ack.applied, Some(prefix));
+            assert!(ack.installed);
+            assert_eq!(target.export_image(partition, Some(prefix)).unwrap(), image);
+            assert!(!target.0.contains_key(expiry_key(partition, "old")).unwrap());
+            assert!(target.0.contains_key(expiry_key(partition, "new")).unwrap());
+            assert!(target.0.scan_prefix(b"x").next().is_none());
+        }
+    }
+
+    #[test]
+    fn m12_live_publication_is_fenced_until_final_flush() {
+        let target = ValueJournal::temporary();
+        let source = ValueJournal::temporary();
+        let first = write(&source, None, "materialized", Some(vec![1]), Some(120));
+        let prefix = write(&source, Some(first), "pending", Some(vec![2]), Some(120));
+        assert!(source
+            .0
+            .contains_key(expiry_key(prefix.partition, "materialized"))
+            .unwrap());
+        assert!(!source
+            .0
+            .contains_key(expiry_key(prefix.partition, "pending"))
+            .unwrap());
+        let image = source.export_image(prefix.partition, Some(prefix)).unwrap();
+        let manifest = manifest(Some(prefix), &image);
+        target
+            .receive_image(request(&manifest, RepairStep::Status), |_| true)
+            .unwrap();
+        target
+            .receive_image(request(&manifest, chunk(0, &image)), |_| true)
+            .unwrap();
+        let prepared = target
+            .prepare_snapshot_install(&manifest, |_| true)
+            .unwrap();
+        prepared.recheck_root().unwrap();
+        let published = prepared
+            .fence()
+            .unwrap()
+            .write_rows()
+            .unwrap()
+            .publish()
+            .unwrap();
+        assert!(target.received_cursor().unwrap().unwrap().installed);
+        assert!(target.load(prefix.partition).is_err());
+        assert!(target.view(prefix.partition).is_err());
+        assert!(target.audit_image(prefix, |_| true).is_err());
+        assert!(target.expiry_batch(&mut None, 120, 32).unwrap().is_empty());
+        assert!(matches!(
+            target.install_observation(),
+            InstallObservation::Observed {
+                fenced_count: 1,
+                active: Some(_),
+                ..
+            }
+        ));
+        assert!(published.finish().unwrap().installed);
+        let expiry_keys = target
+            .expiry_batch(&mut None, 120, 32)
+            .unwrap()
+            .into_iter()
+            .map(|candidate| candidate.key)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            expiry_keys,
+            BTreeSet::from(["materialized".to_owned(), "pending".to_owned()])
+        );
+        assert!(matches!(
+            target.install_observation(),
+            InstallObservation::Observed {
+                fenced_count: 0,
+                active: None,
+                ..
+            }
+        ));
+        assert_eq!(
+            target.export_image(prefix.partition, Some(prefix)).unwrap(),
+            image
+        );
+    }
+
+    #[test]
+    fn m12_install_observation_rejects_a_rollback_during_its_scan() {
+        let target = ValueJournal::temporary();
+        let source = ValueJournal::temporary();
+        let prefix = write(&source, None, "new", Some(vec![1]), None);
+        let image = source.export_image(prefix.partition, Some(prefix)).unwrap();
+        let manifest = manifest(Some(prefix), &image);
+        target
+            .receive_image(request(&manifest, RepairStep::Status), |_| true)
+            .unwrap();
+        target
+            .receive_image(request(&manifest, chunk(0, &image)), |_| true)
+            .unwrap();
+        let prepared = target
+            .prepare_snapshot_install(&manifest, |_| true)
+            .unwrap();
+        prepared.recheck_root().unwrap();
+        let mut fenced = None;
+        assert!(target
+            .scan_install_observation(|| fenced = Some(prepared.fence().unwrap()))
+            .is_err());
+        let published = fenced.unwrap().write_rows().unwrap().publish().unwrap();
+        assert!(target.scan_install_observation(|| drop(published)).is_err());
+        assert!(matches!(
+            target.install_observation(),
+            InstallObservation::Observed {
+                fenced_count: 1,
+                active: None,
+                ..
+            }
+        ));
+        assert!(
+            target
+                .receive_image(request(&manifest, RepairStep::Install), |_| true)
+                .unwrap()
+                .installed
+        );
+        // Clear history on confirmed publication even without a later sampler.
+        assert!(!target
+            .install_tracker()
+            .state
+            .lock()
+            .unwrap()
+            .fenced_since
+            .contains_key(&prefix.partition.value()));
+    }
+
+    #[test]
+    fn m12_install_batches_include_keys_and_split_before_the_boundary() {
+        let target = ValueJournal::temporary();
+        let mut batch = InstallBatches::new(&target, INSTALL_BATCH_ROWS);
+        batch
+            .add(b"a", Some(vec![0; INSTALL_BATCH_BYTES - 1]))
+            .unwrap();
+        assert_eq!(batch.bytes, INSTALL_BATCH_BYTES);
+        assert!(batch
+            .add(b"oversized", Some(vec![0; INSTALL_BATCH_BYTES]))
+            .is_err());
+        assert!(target.0.get(b"a").unwrap().is_none());
+        batch.add(b"b", None).unwrap();
+        assert_eq!(batch.bytes, 1);
+        assert_eq!(batch.rows, 1);
+        assert!(target.0.get(b"a").unwrap().is_some());
+        batch.write().unwrap();
+        for id in 0..=INSTALL_BATCH_ROWS {
+            batch
+                .add(id.to_be_bytes().as_slice(), Some(vec![0]))
+                .unwrap();
+        }
+        assert_eq!(batch.rows, 1);
+        assert!(target
+            .0
+            .get((INSTALL_BATCH_ROWS - 1).to_be_bytes())
+            .unwrap()
+            .is_some());
+        assert!(target
+            .0
+            .get(INSTALL_BATCH_ROWS.to_be_bytes())
+            .unwrap()
+            .is_none());
+        batch.write().unwrap();
+        assert!(target
+            .0
+            .get(INSTALL_BATCH_ROWS.to_be_bytes())
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn m12_install_observation_caps_detail_and_reports_unknown() {
+        let target = ValueJournal::temporary();
+        for id in 0..MAX_INSTALL_DETAILS as u32 + 3 {
+            target
+                .0
+                .insert(meta_key(PartitionId::new(id)), INSTALLING)
+                .unwrap();
+        }
+        let observation = target.install_observation();
+        assert_eq!(target.install_observation(), observation);
+        let InstallObservation::Observed {
+            fenced_count,
+            oldest,
+            active,
+            details,
+        } = observation
+        else {
+            panic!("expected a successful scan");
+        };
+        assert_eq!(fenced_count, MAX_INSTALL_DETAILS + 3);
+        assert_eq!(details.len(), MAX_INSTALL_DETAILS);
+        assert!(oldest.is_some() && active.is_none());
+        assert!(details.iter().all(|row| row.staged_chunks.is_none()));
+        target
+            .0
+            .insert(TRANSFER_KEY, b"corrupt".as_slice())
+            .unwrap();
+        assert_eq!(target.install_observation(), InstallObservation::ScanFailed);
     }
 
     #[test]

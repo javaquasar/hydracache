@@ -22,7 +22,10 @@ mod delta;
 mod journal_cost_tests;
 #[path = "imap_value_snapshot.rs"]
 mod snapshot;
+#[path = "imap_value_view.rs"]
+mod view;
 pub(crate) use delta::CapturedTransfer;
+pub(crate) use view::JournalView;
 
 const RETAINED_IDENTITIES: usize = 128;
 const MAX_RECORDED_IDENTITIES: usize = 4096;
@@ -478,7 +481,15 @@ impl PartitionJournal {
 #[cfg(test)]
 type FlushHook = std::sync::Mutex<Option<Box<dyn FnOnce() -> CacheResult<()> + Send>>>;
 
-pub(crate) struct ValueJournal(sled::Db, #[cfg(test)] FlushHook);
+#[derive(Default)]
+struct JournalRuntime {
+    #[cfg(test)]
+    flush_hook: FlushHook,
+    views: view::ViewCache,
+    install_tracker: snapshot::InstallTracker,
+}
+
+pub(crate) struct ValueJournal(sled::Db, JournalRuntime);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ApplyResult {
@@ -511,7 +522,7 @@ impl PendingFlush<'_> {
     pub(crate) fn flush(self) -> CacheResult<()> {
         #[cfg(test)]
         {
-            let hook = self.journal.1.lock().unwrap().take();
+            let hook = self.journal.1.flush_hook.lock().unwrap().take();
             if let Some(hook) = hook {
                 hook()?;
             }
@@ -522,11 +533,11 @@ impl PendingFlush<'_> {
 
 impl ValueJournal {
     fn new(db: sled::Db) -> Self {
-        Self(
-            db,
-            #[cfg(test)]
-            Default::default(),
-        )
+        Self(db, JournalRuntime::default())
+    }
+
+    fn install_tracker(&self) -> &snapshot::InstallTracker {
+        &self.1.install_tracker
     }
 
     #[cfg(test)]
@@ -542,7 +553,23 @@ impl ValueJournal {
         &self,
         hook: impl FnOnce() -> CacheResult<()> + Send + 'static,
     ) {
-        assert!(self.1.lock().unwrap().replace(Box::new(hook)).is_none());
+        assert!(self
+            .1
+            .flush_hook
+            .lock()
+            .unwrap()
+            .replace(Box::new(hook))
+            .is_none());
+    }
+
+    #[cfg(test)]
+    fn has_flush_hook(&self) -> bool {
+        self.1.flush_hook.lock().unwrap().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forget_flush_hook(&self) {
+        let _ = self.1.flush_hook.lock().unwrap().take();
     }
 
     pub(crate) fn has_value_state(&self) -> CacheResult<bool> {
@@ -572,17 +599,32 @@ impl ValueJournal {
     }
 
     pub fn load(&self, partition: PartitionId) -> CacheResult<PartitionJournal> {
-        self.0
-            .get(meta_key(partition))
-            .map_err(storage_error)?
-            .map(|bytes| {
-                if bytes.as_ref() == snapshot::INSTALLING {
-                    return Err(storage_error("replica snapshot install is incomplete"));
-                }
-                serde_json::from_slice(&bytes).map_err(storage_error)
-            })
+        self.read_meta_bytes(partition)?
+            .map(|bytes| view::decode(&bytes))
             .transpose()
             .map(Option::unwrap_or_default)
+    }
+
+    fn check_publication(&self, partition: PartitionId) -> CacheResult<()> {
+        if self.install_tracker().publication_unconfirmed(partition) {
+            return Err(storage_error("replica snapshot install is incomplete"));
+        }
+        Ok(())
+    }
+
+    fn read_meta_bytes(&self, partition: PartitionId) -> CacheResult<Option<sled::IVec>> {
+        for _ in 0..2 {
+            let generation = self.install_tracker().publication_generation();
+            self.check_publication(partition)?;
+            let bytes = self.0.get(meta_key(partition)).map_err(storage_error)?;
+            self.check_publication(partition)?;
+            if generation == self.install_tracker().publication_generation() {
+                return Ok(bytes);
+            }
+        }
+        Err(storage_error(
+            "replica snapshot publication changed during metadata read",
+        ))
     }
 
     /// Apply and flush under the local partition lane before acknowledging.
@@ -747,12 +789,13 @@ impl ValueJournal {
             return Ok(InstallResult::SnapshotCapacity);
         }
         batch.insert(meta_key(partition).as_slice(), encoded);
+        self.1.views.invalidate(partition);
         self.0.apply_batch(batch).map_err(storage_error)?;
         Ok(InstallResult::Pending(PendingFlush { journal: self }))
     }
 
     pub(crate) fn has_pending(&self, mutation: &Mutation) -> CacheResult<bool> {
-        Ok(self.load(mutation.record.partition)?.pending.as_ref() == Some(mutation))
+        Ok(self.peek(mutation.record.partition)?.pending.as_ref() == Some(mutation))
     }
 
     /// A missing event slot cannot prove continuity. An existing empty slot is
@@ -767,7 +810,7 @@ impl ValueJournal {
         if version > required.version {
             return Ok(None);
         }
-        let meta = self.load(partition)?;
+        let meta = self.view(partition)?;
         if !meta.covers(Some(required)) {
             return Ok(None);
         }
@@ -944,17 +987,44 @@ impl ValueJournal {
         let mut expiries = Vec::new();
         let mut scan = self.0.range((start, Bound::Excluded(vec![b'n'])));
         for _ in 0..limit {
+            let generation = self.install_tracker().publication_generation();
             let Some((key, data)) = scan.next().transpose().map_err(storage_error)? else {
                 *cursor = None;
                 break;
             };
             let expiry = match key.first() {
-                Some(b'e') => Some(serde_json::from_slice(&data).map_err(storage_error)?),
+                Some(b'e') => {
+                    // Materialized timers are installed before publication.
+                    // A scan can overlap either the durable marker or a live
+                    // publication that subsequently rolls back.
+                    let expiry: ExpiryCandidate =
+                        serde_json::from_slice(&data).map_err(storage_error)?;
+                    if expiry.deadline <= lower
+                        && self.check_publication(expiry.partition).is_ok()
+                        && self
+                            .0
+                            .get(meta_key(expiry.partition))
+                            .map_err(storage_error)?
+                            .is_some_and(|raw| raw.as_ref() != snapshot::INSTALLING)
+                        && self.check_publication(expiry.partition).is_ok()
+                        && generation == self.install_tracker().publication_generation()
+                    {
+                        Some(expiry)
+                    } else {
+                        None
+                    }
+                }
                 Some(b'm') if data.as_ref() != snapshot::INSTALLING => {
-                    serde_json::from_slice::<PartitionJournal>(&data)
-                        .map_err(storage_error)?
-                        .pending
-                        .and_then(|mutation| mutation.expiry())
+                    let meta = view::decode(&data)?;
+                    meta.pending.as_ref().and_then(|pending| {
+                        if let [b'm', a, b, c, d] = key.as_ref() {
+                            let partition = PartitionId::new(u32::from_be_bytes([*a, *b, *c, *d]));
+                            self.check_publication(partition).ok()?;
+                        }
+                        (generation == self.install_tracker().publication_generation())
+                            .then(|| pending.expiry())
+                            .flatten()
+                    })
                 }
                 _ => None,
             };

@@ -14,6 +14,9 @@ use super::*;
 
 #[path = "imap_lane_contention_tests.rs"]
 pub(super) mod contention;
+#[allow(dead_code)]
+#[path = "../../hydracache/tests/support/fault_injector.rs"]
+mod repair_faults;
 
 fn scope() -> ReplicaReadScope {
     ReplicaReadScope::new(
@@ -1319,6 +1322,27 @@ async fn m11_reassigned_partition_stays_fenced_while_recipient_repairs_another()
 // promotion must both make progress before the receiver can start publication.
 #[tokio::test]
 async fn m12_validation_allows_read_index_but_cannot_publish_across_promotion() {
+    promotion_during_install(InstallPause::Validation).await;
+}
+
+#[tokio::test]
+async fn m12_row_install_allows_read_index_but_cannot_publish_across_promotion() {
+    promotion_during_install(InstallPause::Rows).await;
+}
+
+#[tokio::test]
+async fn m12_durable_install_cannot_acknowledge_a_promotion_in_the_final_flush() {
+    promotion_during_install(InstallPause::Publication).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InstallPause {
+    Validation,
+    Rows,
+    Publication,
+}
+
+async fn promotion_during_install(when: InstallPause) {
     use crate::imap_value_repair::{bytes_digest, RepairManifest, RepairStep, CHUNK_BYTES};
     use hydracache::PartitionReplicaRepair;
 
@@ -1396,6 +1420,24 @@ async fn m12_validation_allows_read_index_but_cannot_publish_across_promotion() 
         let manifest = manifest.clone();
         tokio::task::spawn_blocking(move || {
             let plan = manifest.plan.clone();
+            let mut gate = Some(move || {
+                entered.send(()).unwrap();
+                paused.recv_timeout(Duration::from_secs(10)).unwrap();
+            });
+            if when != InstallPause::Validation {
+                let pause = gate.take().unwrap();
+                let pause_with_result = move || {
+                    pause();
+                    Ok(())
+                };
+                if when == InstallPause::Rows {
+                    target.journal.before_next_flush(pause_with_result);
+                } else {
+                    target
+                        .journal
+                        .before_snapshot_publication_flush(pause_with_result);
+                }
+            }
             target.receive_repair_at_cut(
                 &raft,
                 plan.owner.node.as_str(),
@@ -1405,13 +1447,27 @@ async fn m12_validation_allows_read_index_but_cannot_publish_across_promotion() 
                     step: RepairStep::Install,
                 },
                 || {
-                    entered.send(()).unwrap();
-                    paused.recv_timeout(Duration::from_secs(10)).unwrap();
+                    if let Some(pause) = gate {
+                        pause();
+                    }
                 },
             )
         })
     };
     waiting.await.unwrap();
+    if when != InstallPause::Validation {
+        assert!(target.journal.load(p).is_err());
+        let expected_phase = if when == InstallPause::Rows {
+            crate::imap_ops::InstallPhase::WritingRows
+        } else {
+            crate::imap_ops::InstallPhase::SyncingPublication
+        };
+        assert!(matches!(
+            target.journal.install_observation(),
+            crate::imap_ops::InstallObservation::Observed { fenced_count: 1, active: Some(progress), .. }
+                if progress.phase == expected_phase
+        ));
+    }
     assert!(send(RepairStep::Status)
         .unwrap_err()
         .to_string()
@@ -1443,9 +1499,28 @@ async fn m12_validation_allows_read_index_but_cannot_publish_across_promotion() 
         .unwrap_err()
         .to_string()
         .contains("no matching applied cut"));
-    assert_eq!(target.journal.export_image(p, None).unwrap(), before);
-    assert!(target.journal.export_image(p, required).is_err());
-    // The failed authority check must leave the complete staging receipt intact.
+    match when {
+        InstallPause::Validation => {
+            assert_eq!(target.journal.export_image(p, None).unwrap(), before);
+            assert!(target.journal.export_image(p, required).is_err());
+        }
+        InstallPause::Rows => {
+            assert!(target.journal.load(p).is_err());
+            assert!(matches!(
+                target.journal.install_observation(),
+                crate::imap_ops::InstallObservation::Observed {
+                    fenced_count: 1,
+                    active: None,
+                    ..
+                }
+            ));
+        }
+        InstallPause::Publication => {
+            assert_eq!(target.journal.export_image(p, required).unwrap(), bytes);
+        }
+    }
+    assert!(send(RepairStep::Status).is_err());
+    // The failed authority check must keep the staged or durable receipt intact.
     let receipt = target
         .journal
         .receive_admitted_image(
@@ -1457,6 +1532,320 @@ async fn m12_validation_allows_read_index_but_cannot_publish_across_promotion() 
             |_| false,
         )
         .unwrap();
-    assert!(!receipt.installed);
+    assert_eq!(receipt.installed, when == InstallPause::Publication);
     assert_eq!(receipt.next, manifest.chunks());
+
+    if when == InstallPause::Rows {
+        let new_owner = &f.transport.replicas[0];
+        let image = new_owner.journal.export_image(p, required).unwrap();
+        assert_eq!(image, bytes);
+        let next = RepairManifest {
+            plan: PartitionReplicaRepair {
+                partition: p,
+                old_epoch: promoted.epoch,
+                new_epoch: ClusterEpoch::new(promoted.epoch.value() + 1),
+                owner: new_owner.local.clone(),
+                replaced: owner.clone(),
+                target: target.local.clone(),
+                required,
+                snapshot_digest: bytes_digest(&image),
+                prior_backups: None,
+                wave: None,
+            },
+            scope: target.repair_scope(),
+            image_len: image.len(),
+        };
+        let send = |step| {
+            target.receive_repair(
+                raft,
+                next.plan.owner.node.as_str(),
+                next.plan.old_epoch.value(),
+                RepairRequest {
+                    manifest: next.clone(),
+                    step,
+                },
+            )
+        };
+        assert_eq!(send(RepairStep::Status).unwrap().next, 0);
+        for (index, data) in image.chunks(CHUNK_BYTES).enumerate() {
+            send(RepairStep::Chunk {
+                index: index as u32,
+                digest: bytes_digest(data),
+                bytes: data.to_vec(),
+            })
+            .unwrap();
+        }
+        assert!(target.journal.load(p).is_err());
+        assert!(send(RepairStep::Install).unwrap().installed);
+        assert_eq!(target.journal.export_image(p, required).unwrap(), image);
+        assert!(matches!(
+            target.journal.install_observation(),
+            crate::imap_ops::InstallObservation::Observed {
+                fenced_count: 0,
+                active: None,
+                ..
+            }
+        ));
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RepairFault {
+    None,
+    LoseRequest,
+    FailFlush,
+    LoseReply,
+}
+
+struct FaultedRepair {
+    raft: Arc<RaftMetadataRuntime>,
+    target: Arc<Mutex<Option<ValueReplica>>>,
+    network: Mutex<repair_faults::FaultInjector>,
+    fault_choices: Vec<hydracache::ClusterNodeId>,
+    healed: AtomicBool,
+    fired: Arc<[std::sync::atomic::AtomicUsize; 3]>,
+}
+
+impl FaultedRepair {
+    fn fault(&self, plan: &hydracache::PartitionReplicaRepair) -> RepairFault {
+        use repair_faults::Fault;
+
+        if self.healed.load(Ordering::Acquire) {
+            return RepairFault::None;
+        }
+        let mut network = self.network.lock().unwrap();
+        if !network.can_deliver(&plan.owner.node, &plan.target.node) {
+            return RepairFault::LoseRequest;
+        }
+        match network.next_fault(&self.fault_choices).unwrap() {
+            Fault::Partition { from, .. } => match from.as_str() {
+                "drop_request" => RepairFault::LoseRequest,
+                "fail_flush" => RepairFault::FailFlush,
+                "drop_reply" => RepairFault::LoseReply,
+                _ => RepairFault::None,
+            },
+            _ => unreachable!("the seeded harness generates a partition"),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ReplicaTransport for FaultedRepair {
+    async fn apply(&self, _: ReplicaApply) -> CacheResult<ReplicaApplyAck> {
+        Err(replica_rejected())
+    }
+
+    async fn probe(&self, _: ReplicaPrefix) -> CacheResult<ReplicaPrefix> {
+        Err(replica_rejected())
+    }
+
+    async fn repair(&self, request: RepairRequest) -> CacheResult<RepairReceipt> {
+        use crate::imap_value_repair::repair_error;
+
+        let plan = request.manifest.plan.clone();
+        let fault = self.fault(&plan);
+        if matches!(fault, RepairFault::LoseRequest) {
+            self.fired[0].fetch_add(1, Ordering::Relaxed);
+            return Err(repair_error("injected lost repair request"));
+        }
+        let target = self.target.clone();
+        let raft = self.raft.clone();
+        let fired = self.fired.clone();
+        tokio::task::spawn_blocking(move || {
+            let target = target.lock().unwrap();
+            let target = target.as_ref().expect("target running");
+            if matches!(fault, RepairFault::FailFlush) {
+                let counter = fired.clone();
+                target.journal.before_next_flush(move || {
+                    counter[1].fetch_add(1, Ordering::Relaxed);
+                    Err(repair_error("injected repair journal flush failure"))
+                });
+            }
+            let receipt = target.receive_repair(
+                &raft,
+                plan.owner.node.as_str(),
+                plan.old_epoch.value(),
+                request,
+            );
+            target.journal.forget_flush_hook();
+            let receipt = receipt?;
+            if matches!(fault, RepairFault::LoseReply) {
+                fired[2].fetch_add(1, Ordering::Relaxed);
+                return Err(repair_error("injected lost repair reply"));
+            }
+            Ok(receipt)
+        })
+        .await
+        .expect("repair recipient worker")
+    }
+}
+
+#[tokio::test]
+async fn replacement_converges_after_lost_messages_disk_errors_and_restarts() {
+    use std::sync::atomic::AtomicUsize;
+
+    let fired: Arc<[AtomicUsize; 3]> = Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
+    let mut healed_seeds = 0;
+    let mut restarts = 0;
+    for seed in 1..=24u64 {
+        let initial_faults = fired.each_ref().map(|count| count.load(Ordering::Relaxed));
+        let initial_restarts = restarts;
+        let fixture = Fixture::new(1).await;
+        fixture.put(b"first", "convergence-start").await.unwrap();
+        let raft = &fixture.transport.raft;
+        let partition = fixture.partition;
+        let replaced = fixture.transport.replicas[0].local.clone();
+        let spare = raft
+            .partition_snapshot()
+            .unwrap()
+            .members
+            .into_iter()
+            .find(|member| {
+                member.node_id != fixture.owner.local.node && member.node_id != replaced.node
+            })
+            .map(|member| PartitionMember {
+                node: member.node_id,
+                generation: member.generation,
+            })
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let open = || {
+            let started = Instant::now();
+            let journal = loop {
+                match ValueJournal::open(directory.path()) {
+                    Ok(journal) => break journal,
+                    Err(error)
+                        if error.to_string().contains("could not acquire lock on")
+                            && error.to_string().contains("WouldBlock")
+                            && started.elapsed() < Duration::from_secs(2) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("seed {seed}: reopen target: {error}"),
+                }
+            };
+            ValueReplica::with_journal(journal, spare.clone(), scope(), fixture.owner.replication)
+                .unwrap()
+        };
+        let mut network = repair_faults::FaultInjector::new(seed);
+        if seed % 6 == 0 {
+            network.partition(fixture.owner.local.node.clone(), spare.node.clone(), false);
+        }
+        let transport = FaultedRepair {
+            raft: raft.clone(),
+            target: Arc::new(Mutex::new(Some(open()))),
+            network: Mutex::new(network),
+            fault_choices: [
+                "drop_request",
+                "fail_flush",
+                "drop_reply",
+                "deliver_a",
+                "deliver_b",
+                "deliver_c",
+                "deliver_d",
+            ]
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+            healed: AtomicBool::new(false),
+            fired: fired.clone(),
+        };
+        let mut complete = None;
+        let mut errors = Vec::new();
+        for attempt in 1..=14 {
+            if attempt == 13 {
+                transport.healed.store(true, Ordering::Release);
+                healed_seeds += 1;
+            }
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                fixture.owner.repair_backup(
+                    raft,
+                    &fixture.backend.raft_transport,
+                    &transport,
+                    partition,
+                    replaced.clone(),
+                    spare.clone(),
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("seed {seed} attempt {attempt}: timed out"));
+            match result {
+                Ok(_) => {
+                    complete = Some(attempt);
+                    break;
+                }
+                Err(error) => errors.push((attempt, error.to_string())),
+            }
+            let snapshot = raft.partition_snapshot().unwrap();
+            assert_eq!(
+                fixture
+                    .owner
+                    .placement(&snapshot, partition)
+                    .unwrap()
+                    .backups,
+                vec![replaced.clone()]
+            );
+            fixture
+                .put(
+                    format!("value-{attempt}").as_bytes(),
+                    &format!("id-{attempt}"),
+                )
+                .await
+                .unwrap();
+            if attempt % 3 == 0 {
+                let mut target = transport.target.lock().unwrap();
+                drop(target.take());
+                *target = Some(open());
+                restarts += 1;
+            }
+        }
+        let attempt = complete.unwrap_or_else(|| {
+            panic!("seed {seed}: no convergence by attempt 14, failures {errors:?}")
+        });
+        let snapshot = raft.partition_snapshot().unwrap();
+        assert_eq!(
+            fixture
+                .owner
+                .placement(&snapshot, partition)
+                .unwrap()
+                .backups,
+            vec![spare.clone()]
+        );
+        assert!(fixture.owner.journal.captured_transfer().unwrap().is_none());
+        let required = snapshot.value_prefixes.get(&partition).copied();
+        let owner_image = fixture
+            .owner
+            .journal
+            .export_image(partition, required)
+            .unwrap();
+        let mut target = transport.target.lock().unwrap();
+        assert_eq!(
+            target
+                .as_ref()
+                .unwrap()
+                .journal
+                .export_image(partition, required)
+                .unwrap(),
+            owner_image
+        );
+        drop(target.take());
+        assert_eq!(
+            open().journal.export_image(partition, required).unwrap(),
+            owner_image
+        );
+        let seed_faults = fired.each_ref().map(|count| count.load(Ordering::Relaxed));
+        eprintln!(
+            "repair convergence seed={seed} converged_at={attempt} lost_request={} flush_failure={} lost_reply={} target_reopens={} failures={errors:?}",
+            seed_faults[0] - initial_faults[0],
+            seed_faults[1] - initial_faults[1],
+            seed_faults[2] - initial_faults[2],
+            restarts - initial_restarts + 1,
+        );
+    }
+    let fired = fired.each_ref().map(|count| count.load(Ordering::Relaxed));
+    eprintln!("repair faults fired: lost_request={} flush_failure={} lost_reply={} target_reopens={} healed_seeds={}", fired[0], fired[1], fired[2], restarts, healed_seeds);
+    assert!(fired.into_iter().all(|count| count > 0));
+    assert!(restarts > 0);
+    assert!((1..24).contains(&healed_seeds));
 }

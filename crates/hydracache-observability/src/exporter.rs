@@ -280,6 +280,11 @@ pub const IMAP_METRIC_DESCRIPTORS: &[IMapMetricDescriptor] = &[
         "Active primary promotion records in the observed topology."
     ),
     imap_metric!(
+        "interrupted_installs",
+        "gauge",
+        "Local partitions fenced by snapshot installation, including active installs. NaN when unknown."
+    ),
+    imap_metric!(
         "partitions",
         "gauge",
         "Partitions by state in the local IMap observation."

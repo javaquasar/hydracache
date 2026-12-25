@@ -56,7 +56,7 @@ impl ValueReplica {
                 .storage
                 .try_lock()
                 .map_err(|_| repair_error("recipient lane busy"))?;
-            // Keep exclusive staging ownership across both cuts. Validation
+            // Keep exclusive staging ownership across all cuts. Validation
             // reads only staged bytes and confers no right to publish them.
             let manifest = &request.manifest;
             raft.with_applied_partition_snapshot(|snapshot| admit_image(&snapshot, manifest))
@@ -70,12 +70,27 @@ impl ValueReplica {
                 }
                 self.scope.admits_storage_key(key, partition)
             })?;
-            return raft
+            prepared.recheck_root()?;
+            let unavailable = || repair_error("recipient Raft view unavailable");
+            let fenced = raft
                 .with_applied_partition_snapshot(|snapshot| {
                     admit_image(&snapshot, manifest)?;
-                    prepared.install()
+                    prepared.fence()
                 })
-                .ok_or_else(|| repair_error("recipient Raft view unavailable"))?;
+                .ok_or_else(unavailable)??;
+            let written = fenced.write_rows()?;
+            let published = raft
+                .with_applied_partition_snapshot(|snapshot| {
+                    admit_image(&snapshot, manifest)?;
+                    written.publish()
+                })
+                .ok_or_else(unavailable)??;
+            let receipt = published.finish()?;
+            // Raft may have advanced during the final disk barrier. A durable
+            // image can survive the old transfer, but its receipt cannot.
+            raft.with_applied_partition_snapshot(|snapshot| admit_image(&snapshot, manifest))
+                .ok_or_else(unavailable)??;
+            return Ok(receipt);
         }
         let touches_partition = matches!(
             request.step,
