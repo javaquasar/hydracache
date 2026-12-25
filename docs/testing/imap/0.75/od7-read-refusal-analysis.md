@@ -7175,3 +7175,70 @@ The archive `od7-m11-m21-075-20261225-0147` retains the two original failures, i
 The measured release executable has SHA-256 `a94994a12badb339587db936ce64805e3c7d3add5a78e7227e611ac681e40a19`. Both logs identify that executable. The archived release input hashes and the two earlier test files preserve the timing build. Only untimed regressions changed afterwards. The final library suite passed 210 tests with the opt-in diagnostic ignored. The diagnostic passed separately in both directions. All 17 focused tests passed with all features, two additional four-test repeats passed, and workspace formatting and server Clippy with all features and warnings denied passed. See [the reproduction commands and remaining admission criteria](../../../plans/0.75/PLAN-001.md).
 
 No external campaign or qualification was run. Preserve ADR-0024, the 500 ms read cap, the 30 s drain deadline, readiness every 750 ms, the 64 MiB free-space reserve, four A/A pairs within ±5% and the existing [latency budget](latency-budget.json).
+
+<a id="m12-m22-evidence"></a>
+### V4.7e. Snapshot validation outside the Raft mutex and exact reuse of partition metadata, 25 December 2026
+
+[Plan 002](../../../plans/0.75/PLAN-002.md) · [Plan history](../../../plans/V0_75_RELEASE_READINESS.md#plan-versions) · [Metadata and compatibility proposal](../../../plans/0.75/M2.2-METADATA-DESIGN.md) · [Pipeline](od7-pipeline-status.md#m12-m22-status) · [Hypotheses](od7-hypothesis-verification-plan.md#m12-m22-hypotheses) · [Next checks](od7-h3-fixture-and-h2-process-plan.md#m12-m22-plan)
+
+**Decision.** Accept the local M1.2 validation change with a remaining long critical section. Keep bounded publication, member-loss behavior and M3 open. Accept the M2.2 prototype as a warm-read diagnostic only. Retain the current production read and storage formats. Evaluate mixed access, memory and recovery costs before selecting an implementation. No qualification result follows from these checks.
+
+#### M1.2. Scope and authority
+
+The [receiver](../../../../crates/hydracache-server/src/imap_value_repair_owner.rs) retains staging ownership and the partition lane throughout Install. An initial applied Raft snapshot admits the transfer and its wave. The [journal](../../../../crates/hydracache-server/src/imap_value_snapshot.rs) verifies a bounded complete receipt, the digest, keys and contents outside the Raft mutex. A second applied snapshot checks authority again before publication. The receiver rechecks the entire normalized receipt and, for an uninstalled image, the staged digest under the lock. The added digest pass costs another read of the staged chunks. The fence, replacement of live rows, flushes, atomic metadata and receipt batch, and chunk cleanup remain guarded. Acknowledging an already installed image does not require the removed chunks. A later compatible prefix may still need delta transfer and a final seal.
+
+In the [barrier test](../../../../crates/hydracache-server/src/imap_value_plane_tests.rs) a busy lane rejected the installation. With a pause on the first key a competing status was refused, an independent ReadIndex completed and a backup promotion applied. The resumed installation failed at the second admission check. The previous exported image and complete uninstalled cursor survived. Separate tests exercised a changed cursor, same-length chunk substitution, invalid key scope, cancellation and repeated acknowledgement. These controls cover one voter and logical data members. They do not measure progress across multiple processes or prove behavior after loss of power.
+
+#### Measured local installation costs
+
+[Interval records](od7-local-m12-m22/install-pairs.csv) · [All stage summaries](od7-local-m12-m22/install-summary.csv) · [Reconstruction of the two orderings](../../../../crates/hydracache-server/src/imap_snapshot_cost_tests.rs)
+
+The timing build used Rust 1.94.0, optimized tests, WSL Linux and new file-backed sled journals on ext4. An isolated overlay placed timestamps at the actual Raft mutex and the journal stages. Each arm ran with an otherwise idle single voter. The control reconstructs the original order in the same code, with preparation and publication inside one guard. The split arm takes a short snapshot, prepares outside the mutex and takes a second guard for publication. The timing loop isolates journal work from routing, slot validation, network and cluster traffic. The target starts with just one stale pending write. Large old-image cleanup remains unmeasured.
+
+Profiles were one 96 KiB value and one ID (295,940 encoded bytes, five chunks), 4,097 short rows (1,511,932 bytes, 24 chunks), and eight high-expansion values (4,197,412 bytes, 65 chunks). The first approximates the M3 payload. It does not reconstruct the November transfer. Each profile uses one warmup pair and eight measured pairs with alternating order. Every accepted installation must pass byte comparison and audit after reopen, including the absence of staged chunks.
+
+Attempt A retained all 18 completed small-image rows. The first 4,097-row reopen failed with a file-lock WouldBlock. A is excluded from installation comparisons. In B, only that specific transient reopen error can trigger a five-millisecond delay followed by another attempt. The test stops retrying on a continuing error at two seconds. Reopen is outside the install timer. B recorded nine retries across five of 54 opens. Following the spread in the 4,097-row flush times, series C repeated the same protocol with the same executable and identical image digests. It recorded 20 retries across 11 opens. All 108 opens ultimately succeeded. These lock errors followed completed installations and are distinct from stalls inside flush.
+
+Values are medians in milliseconds, **guarded / split**. Each row summarizes eight pairs. The held interval is summed over actual acquisitions for each installation before taking the median. Longest is the largest uninterrupted hold per installation. Total includes preparation and lock acquisition through return. No stage medians have been added or subtracted.
+
+| Series | Profile | Sum held | Longest | Total | Lower sum held | Lower total |
+|---|---|---:|---:|---:|---:|---:|
+| B | one96 | 9.674 / 6.903 | 9.674 / 6.899 | 9.676 / 11.003 | 7/8 | 4/8 |
+| B | rows4097 | 872.375 / 695.911 | 872.375 / 695.907 | 872.376 / 714.535 | 7/8 | 7/8 |
+| B | over4m | 105.553 / 65.666 | 105.553 / 65.662 | 105.555 / 106.567 | 8/8 | 4/8 |
+| C | one96 | 9.717 / 5.976 | 9.717 / 5.972 | 9.718 / 9.501 | 8/8 | 6/8 |
+| C | rows4097 | 505.081 / 489.599 | 505.081 / 489.595 | 505.082 / 506.847 | 6/8 | 3/8 |
+| C | over4m | 102.718 / 63.694 | 102.718 / 63.690 | 102.719 / 102.711 | 8/8 | 4/8 |
+
+Holding time decreased in 22 of 24 measured pairs in B and 22 of 24 in C. The large encoded image improved in every pair. Total duration did not consistently decrease. The 4,097-row profile remains a concern. Its longest continuous hold exceeded 500 ms in 8/8 control and 8/8 split installations in B, then 5/8 and 3/8 respectively in C. This is a risk for operations sharing the mutex. No concurrent GET latency or deadline failure was measured here.
+
+The post-write row flush took longer than the write scan in all 32 timed installations of this profile. In B its medians were 686.839 / 517.635 ms and in C 332.558 / 341.970 ms. The validation pass outside Raft took 17.764 ms in B and 16.697 ms in C. Variation in storage time prevents attributing the full change in holding time to moving validation. The results identify the next stage to isolate without establishing why sled or the filesystem took that long. The lock wait measured here was uncontended.
+
+#### M2.2. Diagnostic only, exact byte comparison
+
+[Prototype and negative controls](../../../../crates/hydracache-server/src/imap_journal_cost_tests.rs) · [All 96 comparison groups](od7-local-m12-m22/exact-summary.csv)
+
+The test retains a single decoded partition and its exact bytes. Every call reads the current metadata from sled. A match permits reuse, with coverage and value lookup still required. Changes force decoding of the new bytes. The regressions changed one outcome at equal length and unchanged prefixes, replaced a pending mutation, introduced an installation fence and malformed data, injected an I/O failure and removed the metadata. Caching by the prefix alone would miss relevant changes. The test establishes no production memory bound or cross-thread invalidation policy.
+
+Each of A and B contains 960 timed intervals, 480 pairs with eight calls per arm. The matrix covers two key locations, sizes of 128 and 4,096 B and 0, 128, 129, 1,024, 4,000 and 4,096 IDs. Each direction has ten measured pairs per condition with balanced arm order after three warmups. Each build recorded 477 faster reuse intervals in 480 pairs. All six losses involved the materialized key at zero IDs. The two builds preserve the same measured inputs. B includes lint cleanup and the diagnostic reopen change for Install.
+
+Medians below are microseconds per operation for the confirmed pending key. Each interval was divided by eight before summarizing. Entries are **current load / exact reuse**, reported separately by direction and build.
+
+| B | IDs | A forward | A reverse | B forward | B reverse |
+|---:|---:|---:|---:|---:|---:|
+| 128 | 0 | 4.471 / 2.001 | 4.621 / 2.032 | 4.507 / 1.954 | 4.589 / 1.997 |
+| 128 | 128 | 365.702 / 2.590 | 396.003 / 2.859 | 376.801 / 2.722 | 392.512 / 2.805 |
+| 128 | 4000 | 5976.458 / 8.129 | 4655.864 / 7.562 | 4478.360 / 6.999 | 4741.131 / 7.226 |
+| 128 | 4096 | 5544.273 / 8.809 | 4867.828 / 8.070 | 4756.605 / 7.407 | 4864.542 / 7.510 |
+| 4096 | 0 | 60.518 / 25.962 | 46.243 / 23.037 | 47.482 / 23.475 | 51.979 / 25.969 |
+| 4096 | 128 | 539.470 / 26.540 | 424.114 / 24.821 | 434.857 / 25.222 | 495.237 / 27.300 |
+| 4096 | 4000 | 4758.578 / 27.722 | 4596.732 / 28.629 | 4579.315 / 29.250 | 4904.483 / 31.695 |
+| 4096 | 4096 | 4933.413 / 29.741 | 4693.863 / 27.318 | 5289.383 / 32.403 | 5667.376 / 33.866 |
+
+The measurement excludes initial decoding, writes and eviction. Comparing complete bytes still scales with encoded size. A full PUT, an entire readiness pass, multiple active partitions and realistic change frequency could yield different results. A separate durable index would require an explicit compatibility decision covering atomic publication, detection of damage outside the accessed ID, migration and rollback.
+
+#### Evidence and next decision
+
+The archive `od7-m12-m22-075-20261225-0212` includes failed attempts, both release executables, source hashes and timing overlays, the registration in plan 002, original JSONL, environment samples, test logs, replay and summaries. From a copy of the extracted checks directory run `python3 replay.py`. The reader verifies both orderings, lock and stage accounting, group counts and inputs, and rejects eight altered controls. A separate calculation checked the raw results. The final library suite passed 216 tests with three opt-in diagnostics ignored. All 23 focused tests passed with all features, two opt-in diagnostics ignored. Formatting and server Clippy with warnings denied passed.
+
+Prioritize bounding row application and flush under the publication guard, then verify behavior with a populated previous image. Keep the two durable confirmations, [ADR-0024](../../../adr/0024-imap-quorum-backed-read-barrier.md), 500 ms read cap, 30 s drain deadline, readiness every 750 ms, 64 MiB free reserve, four A/A pairs within ±5% and the existing [latency budget](latency-budget.json). M1.3, the original M3 timeout, I5, OD-7 and long qualification remain open.
