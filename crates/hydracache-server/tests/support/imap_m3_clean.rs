@@ -1,0 +1,988 @@
+use std::cell::Cell;
+use std::future::Future;
+use std::io::{BufWriter, Seek, SeekFrom};
+use std::panic::AssertUnwindSafe;
+use std::process::ExitStatus;
+
+use futures_util::FutureExt;
+use hydracache_client_hc2::{ClientError, MutationResult};
+use hydracache_server::IMapReplicaDigest;
+use tokio::time::{timeout, timeout_at};
+
+use super::*;
+
+const PORTS: [u16; 12] = [
+    32610, 32929, 32502, 32613, 32614, 32615, 32616, 32617, 32618, 32619, 32620, 32621,
+];
+const ADMIN_TIMEOUT: Duration = Duration::from_secs(40);
+const PUT_TIMEOUT: Duration = Duration::from_secs(4);
+const MAX_ATTEMPTS: u64 = 8_192;
+const LOG_INTERVAL: Duration = Duration::from_millis(25);
+const RESERVE_BYTES: u64 = 64 * 1024 * 1024;
+const IMAGE_WORK_BYTES: u64 = 8 * 1024 * 1024;
+const SEED_BYTES: usize = 96 * 1024;
+const STAGES: [&str; 5] = [
+    "ownership",
+    "hc2_resources",
+    "raft_leave",
+    "readiness",
+    "services",
+];
+
+struct WriterSeed {
+    slot: u8,
+    partition: u32,
+    key: Bytes,
+    initial_value: Bytes,
+    before: ReplicaCheckpoint,
+}
+
+struct WriterResult {
+    attempts: Vec<Value>,
+    acknowledged: u64,
+    last_acknowledged: Bytes,
+    hit_attempt_limit: bool,
+}
+
+#[derive(Clone, Copy)]
+struct WriterFailure {
+    slot: u8,
+    seq: u64,
+    finished_us: u128,
+}
+
+#[derive(Default)]
+struct AdminResponse {
+    status: Option<u16>,
+    headers_us: Option<u128>,
+    finished_us: u128,
+    bytes: Option<Bytes>,
+    error: Option<String>,
+}
+
+fn disk_checkpoint(evidence: &mut Evidence, stage: &str, paths: &[&Path]) {
+    let available: Vec<_> = paths
+        .iter()
+        .map(|path| fs2::available_space(path).unwrap())
+        .collect();
+    evidence.record(stage, json!({
+        "available_bytes":available, "reserve_bytes":RESERVE_BYTES, "image_work_bytes":IMAGE_WORK_BYTES
+    }));
+    assert!(available
+        .iter()
+        .all(|&bytes| bytes >= RESERVE_BYTES + IMAGE_WORK_BYTES));
+}
+
+fn checkpoint_digest(checkpoint: &Value) -> IMapReplicaDigest {
+    serde_json::from_value(checkpoint["digests"][0].clone()).expect("typed M3 digest")
+}
+
+fn image_sha256(digest: &IMapReplicaDigest) -> String {
+    digest
+        .image_sha256
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    line.split_whitespace().find_map(|part| {
+        let (name, value) = part.split_once('=')?;
+        (name == key).then_some(value)
+    })
+}
+
+fn image_audit(
+    cluster: &MemberCluster,
+    slot: u8,
+    partition: u32,
+    image: &str,
+) -> Option<(u64, String)> {
+    let log =
+        std::fs::read_to_string(cluster.spec.root.join(format!("member-{slot}.log"))).unwrap();
+    log.lines().rev().find_map(|line| {
+        if !line.starts_with("HYDRACACHE_M3_AUDIT ")
+            || field(line, "partition")?.parse().ok() != Some(partition)
+            || field(line, "image")? != image
+        {
+            return None;
+        }
+        Some((field(line, "bytes")?.parse().ok()?, line.to_owned()))
+    })
+}
+
+async fn seed_writer(
+    cluster: &MemberCluster,
+    http: &reqwest::Client,
+    slot: u8,
+    exclude_partition: Option<u32>,
+    epoch: u64,
+    evidence: &mut Evidence,
+) -> WriterSeed {
+    let backup = 3 - slot;
+    let label = if exclude_partition.is_some() {
+        "ranking"
+    } else {
+        "writer"
+    };
+    let key = cluster.pick_key(
+        usize::from(slot),
+        Some(usize::from(backup)),
+        |n| format!("m3/{label}/{slot}/{n}").into_bytes(),
+        |partition| exclude_partition != Some(partition.value()),
+    );
+    let (partition, _) = fixture_imap_scope().locate(key.to_vec()).unwrap();
+    let partition = partition.value();
+    let identity = format!("m3-{label}-{slot}-seed");
+    let initial_value = Bytes::from(identity.clone());
+    let put = timeout(
+        PUT_TIMEOUT,
+        cluster.clients[usize::from(slot)].put(
+            key.clone(),
+            initial_value.clone(),
+            None,
+            scoped_request(epoch, &identity),
+        ),
+    )
+    .await;
+    evidence.record(
+        "writer_seed_put",
+        json!({"kind":label,"writer_slot":slot, "partition":partition, "result":format!("{put:?}")}),
+    );
+    assert!(put.is_ok_and(|result| result.is_ok_and(|reply| reply.applied)));
+    let before = owner_checkpoint(http, &cluster.spec, [slot, backup], partition, 1, 0).await;
+    assert_eq!(before.rows(), 1);
+    WriterSeed {
+        slot,
+        partition,
+        key,
+        initial_value,
+        before,
+    }
+}
+
+async fn write_during_post(
+    client: Option<&Hc2Client>,
+    seed: &WriterSeed,
+    posted: Instant,
+    post_done: &Cell<bool>,
+    failure: &Cell<Option<WriterFailure>>,
+) -> WriterResult {
+    run_writer(
+        (seed.slot, seed.partition, &seed.initial_value),
+        posted,
+        post_done,
+        failure,
+        client.map(|client| {
+            move |value| {
+                client.put(
+                    seed.key.clone(),
+                    value,
+                    None,
+                    Some(RequestOptions {
+                        timeout: PUT_TIMEOUT,
+                        idempotency_key: Bytes::new(),
+                    }),
+                )
+            }
+        }),
+    )
+    .await
+}
+
+async fn run_writer<F>(
+    (slot, partition, initial_value): (u8, u32, &Bytes),
+    posted: Instant,
+    post_done: &Cell<bool>,
+    failure: &Cell<Option<WriterFailure>>,
+    put: Option<impl FnMut(Bytes) -> F>,
+) -> WriterResult
+where
+    F: Future<Output = Result<MutationResult, ClientError>>,
+{
+    let mut result = WriterResult {
+        attempts: Vec::new(),
+        acknowledged: 0,
+        last_acknowledged: initial_value.clone(),
+        hit_attempt_limit: false,
+    };
+    let Some(mut put) = put else { return result };
+    let stop = posted + ADMIN_TIMEOUT;
+    for seq in 1..=MAX_ATTEMPTS {
+        if post_done.get() || failure.get().is_some() || Instant::now() >= stop {
+            break;
+        }
+        let value = Bytes::from(format!("m3-writer-{slot}-{seq}"));
+        let started = Instant::now();
+        let reply = timeout_at((started + PUT_TIMEOUT).min(stop), put(value.clone())).await;
+        let finished_us = posted.elapsed().as_micros();
+        let (outcome, error_code, retry, error) = match reply {
+            Ok(Ok(reply)) if reply.applied => {
+                result.acknowledged += 1;
+                result.last_acknowledged = value.clone();
+                ("applied", None, None, None)
+            }
+            Ok(Ok(_)) => ("rejected", None, None, None),
+            Ok(Err(error)) => (
+                "sdk_error",
+                Some(format!("{:?}", error.code())),
+                Some(format!("{:?}", error.retry_advice())),
+                Some(error.to_string()),
+            ),
+            Err(error) => ("local_timeout", None, None, Some(error.to_string())),
+        };
+        result.attempts.push(json!({
+            "writer_slot":slot, "partition":partition, "seq":seq,
+            "started_us":started.duration_since(posted).as_micros(), "finished_us":finished_us,
+            "outcome":outcome, "error_code":error_code, "retry_advice":retry, "error":error,
+            "value_sha256":sha256_hex(&value)
+        }));
+        if outcome != "applied" && failure.get().is_none() {
+            failure.set(Some(WriterFailure {
+                slot,
+                seq,
+                finished_us,
+            }));
+        }
+    }
+    result.hit_attempt_limit = result.attempts.len() as u64 == MAX_ATTEMPTS && !post_done.get();
+    result
+}
+
+fn save_writer(
+    evidence: &mut Evidence,
+    seed: &WriterSeed,
+    result: &WriterResult,
+    response: &AdminResponse,
+) -> bool {
+    let mut file = BufWriter::new(
+        File::create(evidence.root.join(format!("writer-{}.jsonl", seed.slot))).unwrap(),
+    );
+    for attempt in &result.attempts {
+        writeln!(file, "{attempt}").unwrap();
+    }
+    file.flush().unwrap();
+    file.get_ref().sync_data().unwrap();
+    let applied_in_post = result
+        .attempts
+        .iter()
+        .filter(|attempt| {
+            attempt["outcome"] == "applied"
+                && u128::from(attempt["finished_us"].as_u64().unwrap()) <= response.finished_us
+        })
+        .count();
+    evidence.record(
+        "writer_complete",
+        json!({
+            "writer_slot":seed.slot, "partition":seed.partition, "attempts":result.attempts.len(),
+            "acknowledged":result.acknowledged, "applied_in_post":applied_in_post,
+            "hit_attempt_limit":result.hit_attempt_limit
+        }),
+    );
+    applied_in_post > 0 && !result.hit_attempt_limit
+}
+
+async fn admin_post(http: &reqwest::Client, address: SocketAddr, posted: Instant) -> AdminResponse {
+    let mut observed = AdminResponse::default();
+    let reply = timeout_at(posted + ADMIN_TIMEOUT, async {
+        let reply = w10h_admin(http.post(format!("http://{address}{ADMIN_DRAIN_PATH}")))
+            .send()
+            .await?;
+        observed.status = Some(reply.status().as_u16());
+        observed.headers_us = Some(posted.elapsed().as_micros());
+        reply.bytes().await
+    })
+    .await;
+    observed.finished_us = posted.elapsed().as_micros();
+    match reply {
+        Ok(Ok(bytes)) => observed.bytes = Some(bytes),
+        Ok(Err(error)) => observed.error = Some(error.to_string()),
+        Err(error) => observed.error = Some(error.to_string()),
+    }
+    observed
+}
+
+struct LogTail {
+    slot: usize,
+    file: File,
+    previous_poll_us: u128,
+    partial: Vec<u8>,
+}
+
+impl LogTail {
+    fn new(root: &Path, slot: usize) -> Self {
+        let mut file = File::open(root.join(format!("member-{slot}.log"))).unwrap();
+        file.seek(SeekFrom::End(0)).unwrap();
+        Self {
+            slot,
+            file,
+            previous_poll_us: 0,
+            partial: Vec::new(),
+        }
+    }
+
+    fn poll(&mut self, posted: Instant, samples: &mut Vec<Value>) -> io::Result<()> {
+        self.file.read_to_end(&mut self.partial)?;
+        let now_us = posted.elapsed().as_micros();
+        if let Some(end) = self.partial.iter().rposition(|&byte| byte == b'\n') {
+            let complete = self.partial.drain(..=end).collect::<Vec<_>>();
+            for line in String::from_utf8_lossy(&complete).lines() {
+                if LOG_PREFIXES.iter().any(|prefix| line.starts_with(prefix)) {
+                    samples.push(json!({
+                        "slot":self.slot, "since_post_us":now_us,
+                        "previous_poll_us":self.previous_poll_us, "line":line
+                    }));
+                }
+            }
+        }
+        self.previous_poll_us = now_us;
+        Ok(())
+    }
+}
+
+async fn watch_drain(
+    child: &mut Child,
+    mut tails: [LogTail; 3],
+    posted: Instant,
+    post_status: &Cell<Option<u16>>,
+) -> (Vec<Value>, Option<(ExitStatus, u128)>, Vec<String>) {
+    let mut samples = Vec::new();
+    let mut errors = Vec::new();
+    let mut exit = None;
+    loop {
+        for tail in &mut tails {
+            if let Err(error) = tail.poll(posted, &mut samples) {
+                errors.push(format!("slot {} log: {error}", tail.slot));
+            }
+        }
+        if exit.is_none() {
+            match child.try_wait() {
+                Ok(Some(status)) => exit = Some((status, posted.elapsed().as_micros())),
+                Ok(None) => (),
+                Err(error) => errors.push(format!("departing process: {error}")),
+            }
+        }
+        if (post_status.get().is_some() && (post_status.get() != Some(200) || exit.is_some()))
+            || posted.elapsed() >= ADMIN_TIMEOUT
+        {
+            return (samples, exit, errors);
+        }
+        sleep(LOG_INTERVAL).await;
+    }
+}
+
+fn check_stages(
+    samples: &[Value],
+    copy: &CopySeed,
+    source_image: &str,
+    expected_bytes: u64,
+) -> Value {
+    let mut drain = Vec::new();
+    let mut snapshots = Vec::new();
+    let mut active_epoch = None;
+    let mut encoded_bytes = None;
+    let mut cursor = 0;
+    let mut cursor_regressed = false;
+    let mut image_mismatch = false;
+    let mut fault_hits = 0;
+    let mut moved_at_us = 0;
+    let mut max_observed_gap_us = 0;
+    for sample in samples {
+        let line = sample["line"].as_str().unwrap();
+        fault_hits += usize::from(line.starts_with("HYDRACACHE_TEST_RAFT_OUTBOUND_FAULT_HIT "));
+        if sample["slot"] != 0 {
+            continue;
+        }
+        let stage = field(line, "stage");
+        let mut movement = line.starts_with("HYDRACACHE_IMAP_DRAIN ");
+        if movement && field(line, "complete") == Some("true") {
+            drain.push(stage.unwrap());
+        }
+        if line.starts_with("HYDRACACHE_IMAP_SNAPSHOT ") {
+            image_mismatch |= field(line, "partition").and_then(|part| part.parse().ok())
+                != Some(copy.partition)
+                || field(line, "image") != Some(source_image);
+            let epoch = field(line, "epoch").and_then(|epoch| epoch.parse::<u64>().ok());
+            let bytes = field(line, "bytes").and_then(|bytes| bytes.parse::<u64>().ok());
+            image_mismatch |= active_epoch.is_some() && active_epoch != epoch;
+            image_mismatch |= bytes != Some(expected_bytes);
+            active_epoch = epoch;
+            encoded_bytes = bytes;
+            if let Some(next) = field(line, "next_chunk").and_then(|next| next.parse::<u64>().ok())
+            {
+                cursor_regressed |= next < cursor;
+                movement = next > cursor
+                    || stage.is_some_and(|stage| ["installed", "activated"].contains(&stage));
+                cursor = next;
+            }
+            if let Some(stage) = stage {
+                snapshots.push(stage);
+            }
+        }
+        if movement {
+            let observed_us = sample["since_post_us"].as_u64().unwrap();
+            max_observed_gap_us = max_observed_gap_us.max(observed_us.saturating_sub(moved_at_us));
+            moved_at_us = observed_us;
+        }
+    }
+    let mut sequence = snapshots.iter();
+    let ordered_snapshot = ["resume", "chunk_staged", "installed", "activated"]
+        .iter()
+        .all(|expected| sequence.any(|stage| stage == expected));
+    json!({
+        "drain_stages_completed":drain, "snapshot_stages":snapshots, "fault_hits":fault_hits,
+        "source_epoch":active_epoch,"encoded_image_bytes":encoded_bytes,"cursor_regressed":cursor_regressed,
+        "image_mismatch":image_mismatch,"observed_max_progress_gap_us":max_observed_gap_us,
+        "last_progress_observed_us":moved_at_us,
+        "passed":drain == STAGES && ordered_snapshot && !cursor_regressed && !image_mismatch && fault_hits == 0
+    })
+}
+
+async fn audit_pair(
+    cluster: &MemberCluster,
+    http: &reqwest::Client,
+    candidates: &[[u8; 2]],
+    partition: u32,
+    min_version: u64,
+    min_epoch: u64,
+) -> Result<([u8; 2], ReplicaCheckpoint), String> {
+    timeout(Duration::from_secs(12), async {
+        loop {
+            for &slots in candidates {
+                let observed = AssertUnwindSafe(observe_certified_pair(
+                    http,
+                    &cluster.spec,
+                    slots,
+                    partition,
+                    min_version,
+                ))
+                .catch_unwind()
+                .await
+                .map_err(|panic| {
+                    let detail = panic
+                        .downcast_ref::<String>()
+                        .map(String::as_str)
+                        .or_else(|| panic.downcast_ref::<&str>().copied())
+                        .unwrap_or("non-text panic");
+                    format!("audit failed on slots {slots:?}: {detail}")
+                })?;
+                if let Some(checkpoint) = observed {
+                    if checkpoint.epoch() >= min_epoch {
+                        return Ok((slots, checkpoint));
+                    }
+                }
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+async fn audit_reads(
+    cluster: &MemberCluster,
+    slots: [u8; 2],
+    key: &Bytes,
+    expected: &Bytes,
+) -> (bool, Vec<Value>) {
+    let mut reads = Vec::new();
+    let mut matched = true;
+    for slot in slots {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let read = timeout_at(
+                deadline,
+                cluster.clients[usize::from(slot)].get(key.clone(), None),
+            )
+            .await;
+            let (matches, data) = match read {
+                Ok(Ok(Some(entry))) => (
+                    entry.value == *expected && entry.expires_at.is_none(),
+                    json!({"value_sha256":sha256_hex(&entry.value), "ttl_none":entry.expires_at.is_none()}),
+                ),
+                Ok(Ok(None)) => (false, json!({"missing":true})),
+                Ok(Err(error)) => (
+                    false,
+                    json!({"error_code":format!("{:?}",error.code()), "error":error.to_string()}),
+                ),
+                Err(error) => (false, json!({"error":error.to_string()})),
+            };
+            reads.push(json!({"ingress_slot":slot, "matches":matches, "result":data}));
+            if matches {
+                break;
+            }
+            if Instant::now() >= deadline {
+                matched = false;
+                break;
+            }
+            sleep(Duration::from_millis(70)).await;
+        }
+    }
+    (matched, reads)
+}
+
+async fn audit_after(
+    evidence: &mut Evidence,
+    cluster: &MemberCluster,
+    http: &reqwest::Client,
+    copy: &CopySeed,
+    writers: &[WriterSeed; 2],
+    results: &[WriterResult; 2],
+    complete: bool,
+) -> bool {
+    let candidates: &[[u8; 2]] = if complete {
+        &[[1, 2], [2, 1]]
+    } else {
+        &[[1, 2], [2, 1], [0, 1]]
+    };
+    let copy_epoch = copy.before.epoch() + u64::from(complete);
+    let copy_audit = audit_pair(cluster, http, candidates, copy.partition, 1, copy_epoch).await;
+    let mut verified = match copy_audit {
+        Ok((slots, checkpoint)) => {
+            let before = checkpoint_digest(&json!(copy.before));
+            let after = json!(checkpoint);
+            let digest = checkpoint_digest(&after);
+            let reads = audit_reads(cluster, slots, &copy.key, &copy.value).await;
+            let verified = reads.0
+                && before.prefix == digest.prefix
+                && before.image_sha256 == digest.image_sha256
+                && before.rows == digest.rows
+                && before.retained_outcomes == digest.retained_outcomes;
+            evidence.record(
+                "post_drain_verified",
+                json!({
+                    "kind":"copy", "partition":copy.partition, "slots":slots, "verified":verified,
+                    "checkpoint":after, "sdk_reads":reads.1
+                }),
+            );
+            verified
+        }
+        Err(error) => {
+            evidence.record(
+                "post_drain_verified",
+                json!({
+                    "kind":"copy", "partition":copy.partition, "verified":false,
+                    "error":error, "candidate_slots":candidates
+                }),
+            );
+            false
+        }
+    };
+    for (writer, result) in writers.iter().zip(results) {
+        let slots = [writer.slot, 3 - writer.slot];
+        let version = 1 + result.acknowledged;
+        let check = audit_pair(
+            cluster,
+            http,
+            &[slots],
+            writer.partition,
+            version,
+            writer.before.epoch(),
+        )
+        .await;
+        let (matched, receipt) = match check {
+            Ok((_, checkpoint)) => {
+                let after = json!(checkpoint);
+                let digest = checkpoint_digest(&after);
+                let reads =
+                    audit_reads(cluster, slots, &writer.key, &result.last_acknowledged).await;
+                let matched = reads.0
+                    && digest.prefix.version == version
+                    && digest.rows == writer.before.rows()
+                    && digest.retained_outcomes
+                        == checkpoint_digest(&json!(writer.before)).retained_outcomes;
+                (matched, json!({"checkpoint":after, "sdk_reads":reads.1}))
+            }
+            Err(error) => (false, json!({"error":error})),
+        };
+        evidence.record(
+            "post_drain_verified",
+            json!({
+                "kind":"writer", "writer_slot":writer.slot, "partition":writer.partition,
+                "slots":slots, "verified":matched, "expected_version":version,
+                "expected_value_sha256":sha256_hex(&result.last_acknowledged), "receipt":receipt
+            }),
+        );
+        verified &= matched;
+    }
+    verified
+}
+
+fn preregister(
+    cluster: &MemberCluster,
+    evidence: &mut Evidence,
+    copy: &CopySeed,
+    writers: &[WriterSeed; 2],
+    ranking: &WriterSeed,
+    expected_image_sha256: Option<String>,
+    expected_image_bytes: Option<u64>,
+) -> (String, u64) {
+    let checkpoint = json!(copy.before);
+    let digest = checkpoint_digest(&checkpoint);
+    let image = image_sha256(&digest);
+    let [source, backup] = [0, 1].map(|slot| image_audit(cluster, slot, copy.partition, &image));
+    let encoded_bytes = source.as_ref().map(|(bytes, _)| *bytes);
+    evidence.record("clean_fixture", json!({
+        "copy":{
+            "partition":copy.partition,"slots":[0,1],"key_sha256":sha256_hex(&copy.key), "value_sha256":sha256_hex(&copy.value),
+            "value_bytes":SEED_BYTES,"ttl_ms":null,"image_sha256":image,"encoded_image_bytes":encoded_bytes,
+            "checkpoint":checkpoint,"audit_lines":[source,backup]
+        },
+        "ranking":{
+            "partition":ranking.partition,"slots":[1,2],"checkpoint":ranking.before,
+            "key_sha256":sha256_hex(&ranking.key),"value_sha256":sha256_hex(&ranking.initial_value),"ttl_ms":null
+        },
+        "writers":writers.iter().map(|writer| json!({
+            "writer_slot":writer.slot,"slots":[writer.slot,3-writer.slot],"partition":writer.partition,
+            "key_sha256":sha256_hex(&writer.key),"value_sha256":sha256_hex(&writer.initial_value),
+            "checkpoint":writer.before,"ttl_ms":null
+        })).collect::<Vec<_>>()
+    }));
+    let encoded_bytes = encoded_bytes
+        .expect("clean M3 requires the passive HYDRACACHE_M3_AUDIT marker in the source daemon");
+    assert_eq!(
+        backup.map(|(bytes, _)| bytes),
+        Some(encoded_bytes),
+        "backup image length differs or its passive audit marker is missing"
+    );
+    assert!(encoded_bytes >= SEED_BYTES as u64 && encoded_bytes <= IMAGE_WORK_BYTES);
+    assert_eq!(
+        (digest.rows, digest.retained_outcomes, digest.prefix.version),
+        (1, 1, 1)
+    );
+    assert!(
+        expected_image_sha256.is_none_or(|expected| expected == image),
+        "source image differs from preregistration"
+    );
+    assert!(
+        expected_image_bytes.is_none_or(|expected| expected == encoded_bytes),
+        "source image length differs from preregistration"
+    );
+    assert_ne!(writers[0].partition, writers[1].partition);
+    assert!(writers
+        .iter()
+        .all(|writer| writer.partition != copy.partition));
+    (image, encoded_bytes)
+}
+
+pub(super) async fn run(root: PathBuf, writer_count: usize) {
+    let mut evidence = Evidence::new(root);
+    let expected_image_sha256 = std::env::var("HYDRACACHE_M3_IMAGE_SHA256").ok();
+    let expected_image_bytes = std::env::var("HYDRACACHE_M3_IMAGE_BYTES").ok().map(|raw| {
+        raw.parse::<u64>()
+            .expect("invalid HYDRACACHE_M3_IMAGE_BYTES")
+    });
+    let names = PORTS[..3]
+        .iter()
+        .map(|port| format!("member-127-0-0-1-{port}"))
+        .collect::<Vec<_>>();
+    let roster = serde_json::from_value(json!({"ports":PORTS, "identities":names})).unwrap();
+    evidence.record("registration", json!({
+        "mode":"clean", "writers":writer_count, "ports":PORTS, "members":names, "drain_ms":DRAIN_MS,
+        "clock":"driver monotonic Instant relative to POST for *_us; timeline envelope relative to evidence creation",
+        "log_poll_ms":LOG_INTERVAL.as_millis(), "max_writer_attempts":MAX_ATTEMPTS,
+        "put_timeout_ms":PUT_TIMEOUT.as_millis(), "admin_timeout_ms":ADMIN_TIMEOUT.as_millis(),
+        "expected_image_sha256":expected_image_sha256, "expected_image_bytes":expected_image_bytes,
+        "daemon_sha256":imap_hc2_campaign::digest_file(Path::new(env!("CARGO_BIN_EXE_hydracache-server"))).unwrap(),
+        "runner_sha256":imap_hc2_campaign::digest_file(&std::env::current_exe().unwrap()).unwrap()
+    }));
+    let evidence_dir = evidence.root.clone();
+    disk_checkpoint(&mut evidence, "pre_start_disk", &[&evidence_dir]);
+    let mut cluster = timeout(
+        Duration::from_secs(45),
+        MemberCluster::start_fixture(
+            "m3-clean",
+            &pki(),
+            MemberOptions {
+                artifact_root: Some(evidence.root.join("processes")),
+                fixed_owners: Some(roster),
+                drain_timeout_ms: Some(DRAIN_MS),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .expect("clean M3 member startup deadline");
+    let http = w10h_http();
+    let ready = timeout(
+        Duration::from_secs(18),
+        wait_cluster_imap(&http, cluster.spec.addresses[7], |body| {
+            body["ready"] == true && cluster_imap_members(body).len() == 3
+        }),
+    )
+    .await
+    .expect("clean M3 readiness deadline");
+    let epoch = ready["epoch"].as_u64().unwrap();
+    let writers = [
+        seed_writer(&cluster, &http, 1, None, epoch, &mut evidence).await,
+        seed_writer(&cluster, &http, 2, None, epoch, &mut evidence).await,
+    ];
+    // With equal survivor primary counts the planner can favor the existing backup.
+    // The static 2:1 counts give slot 2 priority for the new copy.
+    let ranking = seed_writer(
+        &cluster,
+        &http,
+        1,
+        Some(writers[0].partition),
+        epoch,
+        &mut evidence,
+    )
+    .await;
+    let partition = first_copy_partitions(&cluster, 1)[0];
+    let copy = timeout(
+        Duration::from_secs(18),
+        seed_copy(
+            &cluster,
+            &http,
+            partition,
+            Bytes::from(vec![0x5a; SEED_BYTES]),
+            epoch,
+            &mut evidence,
+        ),
+    )
+    .await
+    .expect("clean M3 copy seed deadline");
+    let (source_image, image_bytes) = preregister(
+        &cluster,
+        &mut evidence,
+        &copy,
+        &writers,
+        &ranking,
+        expected_image_sha256,
+        expected_image_bytes,
+    );
+
+    let mut clients = Vec::new();
+    for writer in &writers[..writer_count] {
+        let address = &cluster.spec.addresses[9 + usize::from(writer.slot)];
+        let mut config = ClientConfig::new(format!("m3-sdk-writer-{}", writer.slot), "w10i");
+        config.connection_generation = 75100 + u64::from(writer.slot);
+        config.capabilities = vec![Capability::Data];
+        let connected = timeout(
+            Duration::from_secs(8),
+            Hc2Client::connect(&cluster.adapters[usize::from(writer.slot)], config),
+        )
+        .await;
+        evidence.record("writer_connect", json!({"writer_slot":writer.slot,"ingress_port":address.port(),"result":format!("{connected:?}")}));
+        clients.push(
+            connected
+                .expect("SDK writer connection deadline")
+                .expect("SDK writer connection"),
+        );
+    }
+    let member_dirs = cluster
+        .spec
+        .names
+        .iter()
+        .map(|name| cluster.spec.root.join(name))
+        .collect::<Vec<_>>();
+    disk_checkpoint(
+        &mut evidence,
+        "pre_post_disk",
+        &member_dirs.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
+    );
+    let tails = std::array::from_fn(|slot| LogTail::new(&cluster.spec.root, slot));
+    evidence.record(
+        "admin_post",
+        json!({"partition":partition,"since_post_us":0}),
+    );
+    let posted = Instant::now();
+    let post_done = Cell::new(false);
+    let post_status = Cell::new(None);
+    let writer_failure = Cell::new(None);
+    let address = cluster.spec.addresses[6];
+    let post = async {
+        let response = admin_post(&http, address, posted).await;
+        post_done.set(true);
+        post_status.set(Some(response.status.unwrap_or(0)));
+        response
+    };
+    let (response, first, second, (samples, exit, observer_errors)) = tokio::join!(biased;
+        post,
+        write_during_post(clients.first(), &writers[0], posted, &post_done, &writer_failure),
+        write_during_post(clients.get(1), &writers[1], posted, &post_done, &writer_failure),
+        watch_drain(&mut cluster.daemons[0].0, tails, posted, &post_status),
+    );
+    let results = [first, second];
+    let body = response.bytes.as_ref().and_then(|bytes| {
+        std::fs::write(evidence.root.join("admin-response.body"), bytes).unwrap();
+        match serde_json::from_slice::<Value>(bytes) {
+            Ok(body) => Some(body),
+            Err(error) => {
+                evidence.record(
+                    "admin_response_invalid_json",
+                    json!({"error":error.to_string()}),
+                );
+                None
+            }
+        }
+    });
+    evidence.record("admin_response", json!({
+        "status":response.status,"headers_since_post_us":response.headers_us,"since_post_us":response.finished_us,
+        "body":body,"error":response.error,"body_sha256":response.bytes.as_ref().map(|bytes| sha256_hex(bytes))
+    }));
+    let mut writers_overlapped = true;
+    for (writer, result) in writers.iter().zip(&results).take(writer_count) {
+        writers_overlapped &= save_writer(&mut evidence, writer, result, &response);
+    }
+    let writer_failure = writer_failure.get();
+    if let Some(failure) = writer_failure {
+        evidence.record(
+            "writer_failed",
+            json!({
+                "writer_slot":failure.slot, "seq":failure.seq, "since_post_us":failure.finished_us
+            }),
+        );
+    }
+    for sample in &samples {
+        evidence.record("stage_observed", sample.clone());
+    }
+    let stages = check_stages(&samples, &copy, &source_image, image_bytes);
+    evidence.record("stage_summary", stages.clone());
+    evidence.record("departing_exit", json!({
+        "status":exit.map(|(status, _)| status.to_string()),"success":exit.map(|(status, _)| status.success()),
+        "since_post_us":exit.map(|(_, at)| at),"observer_errors":observer_errors
+    }));
+    let complete = response.status == Some(200);
+    if !complete && exit.is_none() {
+        let reply = w10h_admin(http.get(format!(
+            "http://{}{ADMIN_CLUSTER_OVERVIEW_PATH}",
+            cluster.spec.addresses[7]
+        )))
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await;
+        let roster = match reply {
+            Ok(reply) => {
+                json!({"status":reply.status().as_u16(),"body":reply.text().await.map_err(|error| error.to_string())})
+            }
+            Err(error) => json!({"error":error.to_string()}),
+        };
+        evidence.record("failed_drain_roster", roster);
+    }
+    let replicas_verified = audit_after(
+        &mut evidence,
+        &cluster,
+        &http,
+        &copy,
+        &writers,
+        &results,
+        complete,
+    )
+    .await;
+    let ranking_after = audit_pair(
+        &cluster,
+        &http,
+        &[[1, 2]],
+        ranking.partition,
+        1,
+        ranking.before.epoch(),
+    )
+    .await;
+    let ranking_verified = match ranking_after {
+        Ok((slots, checkpoint)) => {
+            let before = checkpoint_digest(&json!(ranking.before));
+            let after = json!(checkpoint);
+            let digest = checkpoint_digest(&after);
+            let reads = audit_reads(&cluster, slots, &ranking.key, &ranking.initial_value).await;
+            let matched = reads.0
+                && before.prefix == digest.prefix
+                && before.image_sha256 == digest.image_sha256;
+            evidence.record("post_drain_verified", json!({
+            "kind":"ranking", "partition":ranking.partition,"slots":slots,"verified":matched,
+            "checkpoint":after,"sdk_reads":reads.1
+        }));
+            matched
+        }
+        Err(error) => {
+            evidence.record(
+                "post_drain_verified",
+                json!({
+                    "kind":"ranking", "partition":ranking.partition,"verified":false,
+                    "error":error
+                }),
+            );
+            false
+        }
+    };
+    let replicas_verified = replicas_verified && ranking_verified;
+    let drain_body_ok = body
+        .is_some_and(|body| body["drain"]["timed_out"] == false && body["drain"]["remaining"] == 0);
+    let deadline_us = u128::from(DRAIN_MS) * 1_000;
+    let within_deadline = response.finished_us <= deadline_us
+        && exit.is_some_and(|(status, at)| status.success() && at <= deadline_us);
+    let passed = complete
+        && drain_body_ok
+        && within_deadline
+        && writers_overlapped
+        && writer_failure.is_none()
+        && stages["passed"] == true
+        && observer_errors.is_empty()
+        && replicas_verified;
+    evidence.record("clean_result", json!({
+        "passed":passed,"within_deadline":within_deadline,"replicas_verified":replicas_verified,
+        "drain_body_ok":drain_body_ok,"writers_overlapped":writers_overlapped,"writers_ok":writer_failure.is_none(),
+        "stages_ok":stages["passed"]
+    }));
+    drop(cluster);
+    assert!(
+        passed,
+        "clean M3 failed; evidence {}",
+        evidence.root.display()
+    );
+    evidence.record("complete", json!({"status":response.status}));
+    evidence.preserve().unwrap();
+    evidence.finished = true;
+    println!("M3 evidence {}", evidence.root.display());
+}
+
+#[tokio::test]
+async fn first_writer_error_stops_both_after_inflight() {
+    let posted = Instant::now();
+    let post_done = Cell::new(false);
+    let failure = Cell::new(None);
+    let first_calls = Cell::new(0);
+    let second_started = tokio::sync::Notify::new();
+    let seed = Bytes::from_static(b"seed");
+    let first_put = |_| {
+        let call = first_calls.get() + 1;
+        first_calls.set(call);
+        let second_started = &second_started;
+        async move {
+            if call == 1 {
+                return Ok(MutationResult { applied: true });
+            }
+            second_started.notified().await;
+            Err(ClientError::new(
+                ErrorCode::Unavailable,
+                hydracache_client_hc2::RetryAdvice::Never,
+                "injected writer failure",
+            ))
+        }
+    };
+    let second_put = |_| async {
+        second_started.notify_one();
+        while failure.get().is_none() {
+            sleep(Duration::from_millis(1)).await;
+        }
+        Ok(MutationResult { applied: true })
+    };
+    let (first, second) = timeout(Duration::from_secs(2), async {
+        tokio::join!(biased;
+            run_writer((1, 149, &seed), posted, &post_done, &failure, Some(first_put)),
+            run_writer((2, 78, &seed), posted, &post_done, &failure, Some(second_put)),
+        )
+    })
+    .await
+    .expect("both writer loops should stop and keep their in-flight receipts");
+    let failure = failure.get().expect("first PUT refusal must stop the arm");
+    assert_eq!((failure.slot, failure.seq), (1, 2));
+    assert_eq!(first.acknowledged, 1);
+    assert_eq!(first.attempts.len(), 2);
+    assert_eq!(first.attempts[1]["outcome"], "sdk_error");
+    assert_eq!(first.attempts[1]["error_code"], "Unavailable");
+    assert_eq!(second.acknowledged, 1);
+    assert_eq!(second.attempts.len(), 1);
+    assert_eq!(second.attempts[0]["outcome"], "applied");
+    assert!(u128::from(second.attempts[0]["finished_us"].as_u64().unwrap()) >= failure.finished_us);
+}

@@ -1,0 +1,98 @@
+--- a/crates/hydracache-server/src/imap_value_repair_owner.rs
++++ b/crates/hydracache-server/src/imap_value_repair_owner.rs
+@@ -263,19 +263,23 @@
+             journal: &self.journal,
+             manifest: &manifest,
+         };
+-        let progress = |stage: &str, next_chunk: u32| {
+-            if self
+-                .operations
+-                .as_ref()
+-                .is_some_and(|ops| ops.observes_evacuation())
++        let progress = |stage: &str, next_chunk: u32, applied_version: u64| {
+             {
++                use std::fmt::Write as _;
++                static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
++                let clock_us = START.get_or_init(std::time::Instant::now).elapsed().as_micros();
++                let mut image = String::with_capacity(64);
++                for byte in manifest.plan.snapshot_digest {
++                    write!(&mut image, "{byte:02x}").unwrap();
++                }
+                 eprintln!(
+-                    "HYDRACACHE_IMAP_SNAPSHOT stage={stage} partition={} epoch={} next_chunk={next_chunk} chunks={} bytes={} attempt_ms={}",
++                    "HYDRACACHE_IMAP_SNAPSHOT stage={stage} partition={} epoch={} next_chunk={next_chunk} chunks={} bytes={} attempt_ms={} image={image} clock_us={clock_us} source_version={} applied_version={applied_version}",
+                     partition.value(),
+                     manifest.plan.old_epoch.value(),
+                     manifest.chunks(),
+                     manifest.image_len,
+                     started.elapsed().as_millis(),
++                    version(manifest.plan.required),
+                 );
+             }
+         };
+@@ -283,7 +287,7 @@
+             let resumed_from = send_step(transport, &manifest, RepairStep::Status)
+                 .await?
+                 .next;
+-            progress("resume", resumed_from);
++            progress("resume", resumed_from, 0);
+             for index in resumed_from..manifest.chunks() {
+                 let bytes = self.journal.captured_chunk(&manifest, index)?;
+                 let ack = send_step(
+@@ -299,17 +303,15 @@
+                 if ack.next != index + 1 || ack.installed {
+                     return Err(repair_error("recipient acknowledged a different chunk"));
+                 }
+-                if index == resumed_from || ack.next == manifest.chunks() {
+-                    progress("chunk_staged", ack.next);
+-                }
++                progress("chunk_staged", ack.next, 0);
+             }
+             let installed = send_step(transport, &manifest, RepairStep::Install).await?;
+             if !installed.installed {
+                 return Err(repair_error("recipient did not confirm a durable image"));
+             }
+-            progress("installed", manifest.chunks());
++            progress("installed", manifest.chunks(), version(installed.applied));
+             let plan = transfer.finish(installed.applied, deadline).await?;
+-            progress("activated", manifest.chunks());
++            progress("activated", manifest.chunks(), version(plan.required));
+             if let Some(operations) = &self.operations {
+                 operations.counters.repairs.fetch_add(1, Ordering::Relaxed);
+             }
+--- a/crates/hydracache-server/src/imap_value_snapshot.rs
++++ b/crates/hydracache-server/src/imap_value_snapshot.rs
+@@ -515,10 +515,16 @@
+         required: PartitionValuePrefix,
+         admits_key: impl Fn(&str) -> bool,
+     ) -> CacheResult<([u8; 32], usize, usize)> {
+-        let mut writer = HashWriter(Sha256::new());
++        let mut writer = HashWriter(Sha256::new(), 0);
+         let (rows, outcomes) =
+             self.write_image(required.partition, Some(required), &mut writer, admits_key)?;
+-        Ok((writer.0.finalize().into(), rows, outcomes))
++        let digest: [u8; 32] = writer.0.finalize().into();
++        let image = digest.iter().map(|b| format!("{b:02x}")).collect::<String>();
++        eprintln!(
++            "HYDRACACHE_M3_AUDIT partition={} image={image} bytes={}",
++            required.partition.value(), writer.1
++        );
++        Ok((digest, rows, outcomes))
+     }
+
+     /// Call while holding the source storage lane. The canonical image stays
+@@ -1085,12 +1091,13 @@
+     Ok(object)
+ }
+
+-struct HashWriter(Sha256);
++struct HashWriter(Sha256, usize);
+
+ impl Write for HashWriter {
+     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+         self.0.update(bytes);
++        self.1 += bytes.len();
+         Ok(bytes.len())
+     }
+
+     fn flush(&mut self) -> std::io::Result<()> {

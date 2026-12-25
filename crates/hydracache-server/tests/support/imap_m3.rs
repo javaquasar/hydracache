@@ -7,6 +7,10 @@ use tokio::time::{sleep, Instant};
 use super::*;
 use imap_hc2_campaign::{observe_certified_pair, owner_checkpoint, ReplicaCheckpoint};
 
+#[cfg(target_os = "linux")]
+#[path = "imap_m3_clean.rs"]
+mod clean;
+
 const DRAIN_MS: u64 = 30_000;
 const BLOCKED_CHUNK: u32 = 1;
 const LOG_PREFIXES: &[&str] = &[
@@ -60,6 +64,11 @@ impl Evidence {
 
     fn preserve(&self) -> io::Result<()> {
         let mut files = vec![String::from("timeline.jsonl")];
+        for name in ["writer-1.jsonl", "writer-2.jsonl", "admin-response.body"] {
+            if self.root.join(name).is_file() {
+                files.push(name.to_owned());
+            }
+        }
         for slot in 0..3 {
             let name = format!("member-{slot}.stages.log");
             let raw = self.root.join(format!("processes/member-{slot}.log"));
@@ -402,6 +411,18 @@ async fn imap_m3_drain_diagnostic() {
     assert!(
         !second_timeout || (second_copy && !clear_on_release && matches!(hold, Hold::ReleaseAt(_)))
     );
+    if std::env::var_os("HYDRACACHE_M3_WRITERS").is_some() {
+        let writers = fixture_number("HYDRACACHE_M3_WRITERS", 0, 2);
+        assert!(
+            hold == Hold::None && history == 0 && extra_keys == 0 && !second_copy,
+            "clean M3 requires the fixed single-image fixture"
+        );
+        #[cfg(target_os = "linux")]
+        clean::run(root, writers).await;
+        #[cfg(not(target_os = "linux"))]
+        panic!("the clean M3 fixture with {writers} writers requires Linux fixed owners");
+        return;
+    }
     let mut evidence = Evidence::new(root);
     evidence.record("registration", json!({
         "history": history, "extra_keys": extra_keys, "drain_ms": DRAIN_MS,

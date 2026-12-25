@@ -1,0 +1,84 @@
+--- a/crates/hydracache-server/src/imap_value_plane.rs
++++ b/crates/hydracache-server/src/imap_value_plane.rs
+@@ -1567,6 +1567,9 @@
+             loop {
+                 let snapshot = self.raft.partition_snapshot().ok_or_else(ambiguous)?;
+                 if snapshot.epoch != prefix.epoch {
++                    eprintln!("HYDRACACHE_M3_WRITE outcome=certificate_epoch partition={} epoch={} proposed={} version={} exact_prefix={} applied={:?} committed={:?}",
++                        prefix.partition.value(), snapshot.epoch.value(), prefix.epoch.value(), prefix.version,
++                        snapshot.value_prefixes.get(&prefix.partition) == Some(&prefix), snapshot.applied_index, snapshot.commit_index);
+                     return Err(ambiguous());
+                 }
+                 if snapshot.value_prefixes.get(&prefix.partition) == Some(&prefix) {
+@@ -1735,6 +1738,8 @@
+             return Err(write_error(false, OUTSIDE_IDENTITY_EPOCH));
+         }
+         if cut.is_some() && cut != ready {
++            eprintln!("HYDRACACHE_M3_WRITE outcome=cut_mismatch partition={} epoch={} probe_epoch={:?}",
++                input.partition.value(), snapshot.epoch.value(), ready.as_ref().map(|cut|cut.epoch.value()));
+             return Err(before_apply());
+         }
+         let time = self.replica.time();
+@@ -1950,7 +1955,9 @@
+     )
+ }
+
++#[track_caller]
+ fn before_apply() -> ClientErrorEnvelope {
++    eprintln!("HYDRACACHE_M3_WRITE outcome=before_apply line={}", std::panic::Location::caller().line());
+     write_error(true, "mutation refused before apply")
+ }
+
+@@ -1975,7 +1982,9 @@
+         )
+ }
+
++#[track_caller]
+ fn ambiguous() -> ClientErrorEnvelope {
++    eprintln!("HYDRACACHE_M3_WRITE outcome=ambiguous line={}", std::panic::Location::caller().line());
+     write_error(false, "mutation applied locally, acknowledgement unknown")
+ }
+
+--- a/crates/hydracache-server/src/hc2.rs
++++ b/crates/hydracache-server/src/hc2.rs
+@@ -316,6 +316,8 @@
+                     && record.generation == member.plane.local_member().generation
+             })
+         {
++            eprintln!("HYDRACACHE_M3_WRITE outcome=topology epoch={} applied={:?} committed={:?} members={}",
++                snapshot.epoch.value(),snapshot.applied_index,snapshot.commit_index,snapshot.members.len());
+             ops.counters
+                 .topology_rejected
+                 .fetch_add(1, Ordering::Relaxed);
+@@ -1074,7 +1076,10 @@
+     let _pending = PendingInvocationGuard::new(&service.accounting.pending_invocations);
+     let _admission = match service.admit_public() {
+         Ok(permit) => permit,
+-        Err((code, detail)) => return wire_error(code, detail),
++        Err((code, detail)) => {
++            eprintln!("HYDRACACHE_M3_WRITE outcome=admission id={correlation_id} code={code:?} detail={detail:?}");
++            return wire_error(code, detail);
++        }
+     };
+     let (meta, identity, operation) = match prepare_invocation(peer_id, invocation) {
+         Ok(prepared) => prepared,
+@@ -1382,6 +1387,7 @@
+                 is_dedup_expired, DEDUP_EXPIRED_DETAIL, IDEMPOTENCY_CAPACITY_DETAIL,
+                 SNAPSHOT_CAPACITY_DETAIL,
+             };
++            eprintln!("HYDRACACHE_M3_WRITE outcome=dispatch code={:?} retryable={}", error.code, error.retryable);
+             let detail = if is_dedup_expired(&error) {
+                 DEDUP_EXPIRED_DETAIL
+             } else if error.code == ClientErrorCode::TenantQuota && !error.retryable {
+--- a/crates/hydracache-server/src/imap_owner_read.rs
++++ b/crates/hydracache-server/src/imap_owner_read.rs
+@@ -482,7 +482,9 @@
+     }
+ }
+
++#[track_caller]
+ pub(crate) fn unavailable() -> ClientErrorEnvelope {
++    eprintln!("HYDRACACHE_M3_WRITE outcome=authority caller={}", std::panic::Location::caller());
+     ClientErrorEnvelope::new(
+         ClientErrorCode::BackendUnavailable,
+         true,
