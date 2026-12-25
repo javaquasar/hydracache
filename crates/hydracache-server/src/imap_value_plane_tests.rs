@@ -1106,3 +1106,211 @@ async fn owner_serializes_if_absent_and_replays_mismatch_without_a_second_decisi
         ClientResponse::Value { value: None }
     );
 }
+
+// Exercise the recipient entry point with live metadata, not just the journal
+// cursor. One Raft voter models three data members. A owns P and Q, C has
+// their certified backups, and B is an inactive replacement target.
+#[tokio::test]
+async fn m11_reassigned_partition_stays_fenced_while_recipient_repairs_another() {
+    use crate::imap_value_repair::{bytes_digest, RepairManifest, RepairStep, CHUNK_BYTES};
+    use hydracache::PartitionReplicaRepair;
+
+    let f = Fixture::new(1).await;
+    let raft = &f.transport.raft;
+    let a = &f.owner;
+    let c = &f.transport.replicas[0];
+    let initial = raft.partition_snapshot().unwrap();
+    let b = initial
+        .members
+        .iter()
+        .find(|m| m.node_id != a.local.node && m.node_id != c.local.node)
+        .unwrap();
+    let spare = PartitionMember {
+        node: b.node_id.clone(),
+        generation: b.generation,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let reopen_as = |member: &PartitionMember| {
+        ValueReplica::with_journal(
+            ValueJournal::open(dir.path()).unwrap(),
+            member.clone(),
+            scope(),
+            a.replication,
+        )
+        .unwrap()
+    };
+    let reopen = || reopen_as(&spare);
+    let p = f.partition;
+    let (key, q) = (0..4096)
+        .find_map(|i| {
+            let key = format!("other-{i}");
+            let part = scope().locate(key.as_bytes().to_vec()).unwrap().0;
+            let place = a.placement(&initial, part)?;
+            (part != p && place.primary == a.local && place.backups == [c.local.clone()])
+                .then_some((key, part))
+        })
+        .unwrap();
+    f.put(b"first", "p").await.unwrap();
+    f.command(
+        ClientRequest::Put {
+            ns: parts().0,
+            key: StructuredKey::new(vec![key]).unwrap(),
+            value: b"second".to_vec(),
+            ttl_ms: None,
+            dimensions: Vec::new(),
+        },
+        Some("q"),
+    )
+    .await
+    .unwrap();
+
+    let capture = |source: &ValueReplica, partition, target: &PartitionMember| {
+        let s = raft.partition_snapshot().unwrap();
+        let place = source.placement(&s, partition).unwrap();
+        assert_eq!(place.primary, source.local);
+        let required = s.value_prefixes.get(&partition).copied();
+        let image = source.journal.export_image(partition, required).unwrap();
+        let manifest = RepairManifest {
+            plan: PartitionReplicaRepair {
+                partition,
+                old_epoch: s.epoch,
+                new_epoch: ClusterEpoch::new(s.epoch.value() + 1),
+                owner: source.local.clone(),
+                replaced: place.backups[0].clone(),
+                target: target.clone(),
+                required,
+                snapshot_digest: bytes_digest(&image),
+                prior_backups: (!s.value_promotions.contains_key(&partition))
+                    .then_some(place.backups),
+                wave: None,
+            },
+            scope: source.repair_scope(),
+            image_len: image.len(),
+        };
+        (manifest, image)
+    };
+    let send = |target: &ValueReplica, manifest: &RepairManifest, step| {
+        target.receive_repair(
+            raft,
+            manifest.plan.owner.node.as_str(),
+            manifest.plan.old_epoch.value(),
+            RepairRequest {
+                manifest: manifest.clone(),
+                step,
+            },
+        )
+    };
+    let stage = |target: &ValueReplica, manifest: &RepairManifest, image: &[u8]| {
+        assert_eq!(send(target, manifest, RepairStep::Status).unwrap().next, 0);
+        for (i, data) in image.chunks(CHUNK_BYTES).enumerate() {
+            let ack = send(
+                target,
+                manifest,
+                RepairStep::Chunk {
+                    index: i as u32,
+                    digest: bytes_digest(data),
+                    bytes: data.to_vec(),
+                },
+            )
+            .unwrap();
+            assert_eq!(ack.next, i as u32 + 1);
+        }
+    };
+    let (old_p, bytes) = capture(a, p, &spare);
+    assert!(old_p.plan.required.is_some());
+    {
+        let target = reopen();
+        stage(&target, &old_p, &bytes);
+        target
+            .journal
+            .before_next_flush(|| Err(repair_error("interrupted P")));
+        assert!(send(&target, &old_p, RepairStep::Install)
+            .unwrap_err()
+            .to_string()
+            .contains("interrupted P"));
+        assert!(target.journal.load(p).is_err());
+    }
+    c.promote(raft, &f.backend.raft_transport, p, vec![a.local.clone()])
+        .await
+        .unwrap();
+    // Negative controls only. Reopen the interrupted journal under each
+    // active role for P. A valid transfer of an unrelated empty partition
+    // cannot displace the cursor while this node is still responsible for P.
+    let current = raft.partition_snapshot().unwrap();
+    let placed = c.placement(&current, p).unwrap();
+    assert_eq!(placed.primary, c.local);
+    assert_eq!(placed.backups.as_slice(), std::slice::from_ref(&a.local));
+    for local in [&c.local, &a.local] {
+        let other = (0..D2_PARTITION_COUNT.get())
+            .map(PartitionId::new)
+            .find(|part| {
+                let place = a.placement(&current, *part).unwrap();
+                place.primary != *local && !place.backups.contains(local)
+            })
+            .unwrap();
+        let owner = a.placement(&current, other).unwrap().primary;
+        let source = replica(owner, a.replication, scope);
+        let (manifest, _) = capture(&source, other, local);
+        assert!(manifest.plan.required.is_none());
+        let target = reopen_as(local);
+        assert!(send(&target, &manifest, RepairStep::Status)
+            .unwrap_err()
+            .to_string()
+            .contains("interrupted snapshot install"));
+        assert!(target.journal.load(p).is_err());
+        let cursor = target
+            .journal
+            .receive_admitted_image(
+                RepairRequest {
+                    manifest: old_p.clone(),
+                    step: RepairStep::Status,
+                },
+                |_| true,
+                |_| false,
+            )
+            .unwrap();
+        assert_eq!(cursor.next, old_p.chunks());
+        assert!(!cursor.installed);
+    }
+    let (new_q, q_bytes) = capture(a, q, &spare);
+    assert!(new_q.plan.required.is_some());
+    assert!(new_q.plan.old_epoch > old_p.plan.old_epoch);
+    {
+        let target = reopen();
+        assert!(target.journal.load(p).is_err());
+        assert!(send(&target, &old_p, RepairStep::Install).is_err());
+        let mut wrong = new_q.clone();
+        wrong.scope[0] ^= 1;
+        assert!(send(&target, &wrong, RepairStep::Status).is_err());
+        stage(&target, &new_q, &q_bytes);
+        assert!(
+            send(&target, &new_q, RepairStep::Install)
+                .unwrap()
+                .installed
+        );
+        assert!(target.journal.load(p).is_err());
+        assert!(send(&target, &old_p, RepairStep::Status).is_err());
+    }
+    let target = reopen();
+    assert!(target.journal.load(p).is_err());
+    let (new_p, p_bytes) = capture(c, p, &spare);
+    assert_eq!(p_bytes, bytes);
+    stage(&target, &new_p, &p_bytes);
+    assert!(
+        send(&target, &new_p, RepairStep::Install)
+            .unwrap()
+            .installed
+    );
+    drop(target);
+    let restored = reopen();
+    for (manifest, expected) in [(new_p, p_bytes), (new_q, q_bytes)] {
+        let plan = manifest.plan;
+        assert_eq!(
+            restored
+                .journal
+                .export_image(plan.partition, plan.required)
+                .unwrap(),
+            expected
+        );
+    }
+}

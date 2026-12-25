@@ -70,8 +70,20 @@ impl ValueReplica {
                 }
                 _ => {}
             }
-            self.journal
-                .receive_image(request, |key| self.scope.admits_storage_key(key, partition))
+            self.journal.receive_admitted_image(
+                request,
+                |key| self.scope.admits_storage_key(key, partition),
+                |previous_partition| {
+                    self.placement(&snapshot, previous_partition)
+                        .is_some_and(|placement| {
+                            placement.primary.node != self.local.node
+                                && placement
+                                    .backups
+                                    .iter()
+                                    .all(|backup| backup.node != self.local.node)
+                        })
+                },
+            )
         };
         let received = if touches_partition {
             let _storage = lane

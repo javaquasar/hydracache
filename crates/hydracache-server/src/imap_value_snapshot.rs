@@ -132,12 +132,22 @@ impl ValueJournal {
         Ok((count, meta.retained_decision_count()))
     }
 
-    /// Receive under the staging and partition locks. The caller validates
-    /// the current placement before publishing or acknowledging an image.
-    pub(crate) fn receive_image(
+    #[cfg(test)]
+    fn receive_image(
         &self,
         request: RepairRequest,
         admits_key: impl Fn(&str) -> bool,
+    ) -> CacheResult<RepairReceipt> {
+        self.receive_admitted_image(request, admits_key, |_| false)
+    }
+
+    /// Receive under the staging lock. Install, delta and seal also take the
+    /// partition lock. The caller validates the transfer against an applied placement.
+    pub(crate) fn receive_admitted_image(
+        &self,
+        request: RepairRequest,
+        admits_key: impl Fn(&str) -> bool,
+        outside_placement: impl FnOnce(PartitionId) -> bool,
     ) -> CacheResult<RepairReceipt> {
         let RepairRequest { manifest, step } = request;
         if !manifest.is_bounded() {
@@ -183,12 +193,18 @@ impl ValueJournal {
                             .map_err(storage_error)?
                             .as_deref()
                             == Some(INSTALLING)
+                        && (prior.installed
+                            || prior.manifest.plan.old_epoch >= manifest.plan.old_epoch
+                            || prior.manifest.scope != manifest.scope
+                            || !outside_placement(old_partition))
                     {
                         return Err(repair_error(
                             "interrupted snapshot install must be recovered first",
                         ));
                     }
                 }
+                // Replacing staging leaves any previous partition fenced until
+                // a validated image is installed there.
                 clear_chunks = true;
                 RepairReceipt {
                     manifest,
@@ -752,6 +768,7 @@ mod tests {
         let mut prefix = None;
         for row in 1..=rows {
             prefix = Some(write_row(
+                stale_prefix.partition,
                 &source,
                 prefix,
                 &format!("row-{row:04}"),
@@ -980,15 +997,6 @@ mod tests {
         drop(target);
 
         let target = ValueJournal::open(directory.path()).unwrap();
-        let mut newer = manifest.clone();
-        newer.plan.partition = PartitionId::new(8);
-        newer.plan.old_epoch = manifest.plan.new_epoch;
-        newer.plan.new_epoch = ClusterEpoch::new(newer.plan.old_epoch.value() + 1);
-        assert!(target
-            .receive_image(request(&newer, RepairStep::Status), |_| true)
-            .unwrap_err()
-            .to_string()
-            .contains("interrupted snapshot install"));
         assert!(target.load(prefix.partition).is_err());
         assert!(target.audit_image(prefix, |_| true).is_err());
         assert!(target
@@ -1020,6 +1028,159 @@ mod tests {
                 .unwrap()
                 .value(),
             Some(b"value".as_slice())
+        );
+    }
+
+    #[test]
+    fn interrupted_install_does_not_block_another_partition_in_a_new_epoch() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = ValueJournal::temporary();
+        let prefix = write(&source, None, "canonical", Some(b"value".to_vec()), None);
+        let image = source.export_image(prefix.partition, Some(prefix)).unwrap();
+        let interrupted = manifest(Some(prefix), &image);
+        let target = ValueJournal::open(directory.path()).unwrap();
+        target
+            .receive_image(request(&interrupted, RepairStep::Status), |_| true)
+            .unwrap();
+        target
+            .receive_image(request(&interrupted, chunk(0, &image)), |_| true)
+            .unwrap();
+        target.before_next_flush(|| Err(repair_error("injected snapshot interruption")));
+        assert!(target
+            .receive_image(request(&interrupted, RepairStep::Install), |_| true)
+            .unwrap_err()
+            .to_string()
+            .contains("injected snapshot interruption"));
+        target.0.flush().unwrap();
+        drop(target);
+
+        let target = ValueJournal::open(directory.path()).unwrap();
+        assert!(target.load(prefix.partition).is_err());
+
+        let other_partition = PartitionId::new(8);
+        let other_prefix = write_row(
+            other_partition,
+            &source,
+            None,
+            "other",
+            Some(b"independent".to_vec()),
+            None,
+            true,
+        );
+        let other_image = source
+            .export_image(other_partition, Some(other_prefix))
+            .unwrap();
+        let mut newer = manifest(Some(other_prefix), &other_image);
+        newer.plan.owner = member("new-owner");
+        assert!(target
+            .receive_admitted_image(request(&newer, RepairStep::Status), |_| true, |_| true)
+            .is_err());
+        newer.plan.old_epoch = interrupted.plan.new_epoch;
+        newer.plan.new_epoch = ClusterEpoch::new(newer.plan.old_epoch.value() + 1);
+        let mut other_scope = newer.clone();
+        other_scope.scope = [3; 32];
+        assert!(target
+            .receive_admitted_image(
+                request(&other_scope, RepairStep::Status),
+                |_| true,
+                |_| true,
+            )
+            .is_err());
+        assert!(target
+            .receive_image(request(&newer, RepairStep::Status), |_| true)
+            .unwrap_err()
+            .to_string()
+            .contains("interrupted snapshot install"));
+        let receipt = target
+            .receive_image(request(&interrupted, RepairStep::Status), |_| true)
+            .unwrap();
+        assert_eq!(receipt.next, interrupted.chunks());
+        let contradictory = RepairReceipt {
+            installed: true,
+            applied: Some(prefix),
+            ..receipt.clone()
+        };
+        target
+            .0
+            .insert(TRANSFER_KEY, serde_json::to_vec(&contradictory).unwrap())
+            .unwrap();
+        assert!(target
+            .receive_admitted_image(request(&newer, RepairStep::Status), |_| true, |_| true)
+            .is_err());
+        target
+            .0
+            .insert(TRANSFER_KEY, serde_json::to_vec(&receipt).unwrap())
+            .unwrap();
+        assert_eq!(
+            target
+                .receive_admitted_image(
+                    request(&newer, RepairStep::Status),
+                    |_| true,
+                    |partition| partition == prefix.partition,
+                )
+                .unwrap()
+                .next,
+            0
+        );
+        assert!(target.0.get(chunk_key(0)).unwrap().is_none());
+        for step in [RepairStep::Status, RepairStep::Install] {
+            assert!(target
+                .receive_admitted_image(request(&interrupted, step), |_| true, |_| true)
+                .is_err());
+        }
+        assert!(target
+            .receive_image(request(&newer, RepairStep::Install), |_| true)
+            .is_err());
+        target
+            .receive_image(request(&newer, chunk(0, &other_image)), |_| true)
+            .unwrap();
+        assert!(
+            target
+                .receive_image(request(&newer, RepairStep::Install), |_| true)
+                .unwrap()
+                .installed
+        );
+        assert_eq!(
+            target.audit_image(other_prefix, |_| true).unwrap(),
+            (bytes_digest(&other_image), 1, 1)
+        );
+        drop(target);
+
+        let target = ValueJournal::open(directory.path()).unwrap();
+        assert!(target.load(prefix.partition).is_err());
+        assert!(target.audit_image(prefix, |_| true).is_err());
+
+        let mut returning = interrupted.clone();
+        returning.plan.owner = newer.plan.owner;
+        returning.plan.old_epoch = newer.plan.new_epoch;
+        returning.plan.new_epoch = ClusterEpoch::new(returning.plan.old_epoch.value() + 1);
+        assert_eq!(
+            target
+                .receive_image(request(&returning, RepairStep::Status), |_| true)
+                .unwrap()
+                .next,
+            0
+        );
+        assert!(target
+            .receive_image(request(&returning, RepairStep::Install), |_| true)
+            .is_err());
+        assert!(target.load(prefix.partition).is_err());
+        target
+            .receive_image(request(&returning, chunk(0, &image)), |_| true)
+            .unwrap();
+        assert!(
+            target
+                .receive_image(request(&returning, RepairStep::Install), |_| true)
+                .unwrap()
+                .installed
+        );
+        assert_eq!(
+            target.audit_image(prefix, |_| true).unwrap(),
+            (bytes_digest(&image), 1, 1)
+        );
+        assert_eq!(
+            target.audit_image(other_prefix, |_| true).unwrap(),
+            (bytes_digest(&other_image), 1, 1)
         );
     }
 
@@ -1124,10 +1285,19 @@ mod tests {
         value: Option<Vec<u8>>,
         deadline: Option<u64>,
     ) -> PartitionValuePrefix {
-        write_row(journal, required, key, value, deadline, true)
+        write_row(
+            PartitionId::new(7),
+            journal,
+            required,
+            key,
+            value,
+            deadline,
+            true,
+        )
     }
 
     fn write_row(
+        partition: PartitionId,
         journal: &ValueJournal,
         required: Option<PartitionValuePrefix>,
         key: &str,
@@ -1136,7 +1306,7 @@ mod tests {
         retain_identity: bool,
     ) -> PartitionValuePrefix {
         let epoch = ClusterEpoch::new(2);
-        let record = next_record(PartitionId::new(7), epoch, required, value).unwrap();
+        let record = next_record(partition, epoch, required, value).unwrap();
         let mutation = Mutation {
             owner: member("owner"),
             backups: vec![member("old")],
@@ -1164,7 +1334,7 @@ mod tests {
     fn manifest(required: Option<PartitionValuePrefix>, bytes: &[u8]) -> RepairManifest {
         RepairManifest {
             plan: PartitionReplicaRepair {
-                partition: PartitionId::new(7),
+                partition: required.map_or(PartitionId::new(7), |prefix| prefix.partition),
                 old_epoch: ClusterEpoch::new(3),
                 new_epoch: ClusterEpoch::new(4),
                 owner: member("owner"),
