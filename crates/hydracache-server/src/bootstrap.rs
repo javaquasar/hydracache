@@ -325,12 +325,14 @@ pub(crate) struct ClientLifecycleDiagnostics {
 }
 
 pub(crate) enum IMapDrainStart {
-    Run(String, IMapDrainWork),
+    Run(String, Box<IMapDrainWork>),
     Finished(DrainOutcome),
     Busy,
 }
 
 pub(crate) struct IMapDrainWork {
+    started: Instant,
+    progress: Option<(ManagementOperationJournal, String)>,
     timeout: std::time::Duration,
     cache: HydraCache,
     cluster: Arc<dyn ClusterStatusProvider>,
@@ -339,11 +341,19 @@ pub(crate) struct IMapDrainWork {
 }
 
 impl IMapDrainWork {
-    pub fn run(self) -> (bool, std::time::Duration) {
+    pub fn run(self) -> (bool, Instant, std::time::Duration) {
         use std::sync::atomic::Ordering;
-        let started = Instant::now();
+        let started = self.started;
         let remaining = || self.timeout.saturating_sub(started.elapsed());
-        let leave_only = || (false, remaining());
+        let leave_only = || (false, started, self.timeout);
+        if remaining().is_zero() {
+            return leave_only();
+        }
+        let progress = |count| {
+            if let Some((journal, operation)) = &self.progress {
+                let _ = journal.drain_progress(operation, count);
+            }
+        };
         let mut stage_started = started;
         let mut record = |stage: &str, complete: bool| {
             let now = Instant::now();
@@ -367,6 +377,7 @@ impl IMapDrainWork {
             }
             ops.ownership_evacuated.store(true, Ordering::Release);
         }
+        progress(1);
         while !self.service.accounting().live_resources_zero() {
             if remaining().is_zero() {
                 record("hc2_resources", false);
@@ -375,6 +386,7 @@ impl IMapDrainWork {
             std::thread::sleep(remaining().min(std::time::Duration::from_millis(10)));
         }
         record("hc2_resources", true);
+        progress(2);
         if !ops.membership_left.load(Ordering::Acquire) {
             let left = !remaining().is_zero()
                 && block_on_cluster_leave_bounded(&self.cache, Some(remaining())).is_ok();
@@ -384,6 +396,7 @@ impl IMapDrainWork {
             }
             ops.membership_left.store(true, Ordering::Release);
         }
+        progress(3);
         if remaining().is_zero() {
             record("readiness", false);
             return leave_only();
@@ -391,7 +404,10 @@ impl IMapDrainWork {
         self.cluster.begin_drain();
         let completed = self.cluster.wait_for_drain_ready(remaining());
         record("readiness", completed);
-        (completed, remaining())
+        if completed {
+            progress(4);
+        }
+        (completed && !remaining().is_zero(), started, self.timeout)
     }
 }
 
@@ -971,6 +987,8 @@ impl ServerRuntime {
 
     fn imap_drain_work(&self, timeout: std::time::Duration) -> Option<IMapDrainWork> {
         Some(IMapDrainWork {
+            started: Instant::now(),
+            progress: None,
             timeout,
             cache: self.cache.clone(),
             cluster: self.cluster_status.clone(),
@@ -986,6 +1004,8 @@ impl ServerRuntime {
         if let Some(outcome) = self.last_drain.filter(|outcome| !outcome.timed_out) {
             return IMapDrainStart::Finished(outcome);
         }
+        // Include dispatch, worker queueing and reacquiring the runtime.
+        let started = Instant::now();
         let operation = self
             .management_operations
             .request(ManagementOperationKind::Drain, "node");
@@ -999,20 +1019,23 @@ impl ServerRuntime {
         }
         self.imap_drain_running = true;
         self.begin_local_drain();
-        IMapDrainStart::Run(
-            operation,
-            self.imap_drain_work(self.config.drain_timeout())
-                .expect("distributed IMap grid"),
-        )
+        let mut work = self
+            .imap_drain_work(self.config.drain_timeout())
+            .expect("distributed IMap grid");
+        let _ = self.management_operations.drain_progress(&operation, 0);
+        work.started = started;
+        work.progress = Some((self.management_operations.clone(), operation.clone()));
+        IMapDrainStart::Run(operation, Box::new(work))
     }
 
     pub(crate) fn finish_imap_admin_drain(
         &mut self,
         operation: &str,
-        (complete, remaining): (bool, std::time::Duration),
+        (complete, started, timeout): (bool, Instant, std::time::Duration),
     ) -> DrainOutcome {
         self.imap_drain_running = false;
         let services_started = Instant::now();
+        let remaining = timeout.saturating_sub(services_started.duration_since(started));
         let mut outcome = GracefulShutdown::new(remaining).drain(&mut self.services);
         eprintln!(
             "HYDRACACHE_IMAP_DRAIN stage=services complete={} stage_ms={} budget_ms={} remaining_services={}",
@@ -1021,7 +1044,10 @@ impl ServerRuntime {
             remaining.as_millis(),
             outcome.remaining
         );
-        outcome.timed_out |= !complete;
+        outcome.timed_out |= !complete || started.elapsed() >= timeout;
+        if !outcome.timed_out {
+            let _ = self.management_operations.drain_progress(operation, 5);
+        }
         self.last_drain = Some(outcome);
         let state = if outcome.timed_out {
             ManagementOperationState::Failed
@@ -1617,6 +1643,27 @@ mod shutdown_budget_tests {
         assert_eq!(runtime.services.in_flight(), 1);
         assert!(!runtime.flushed());
         assert_ne!(runtime.health().state, ServerState::Stopped);
+    }
+
+    #[test]
+    fn late_admin_completion_preserves_four_stages_even_with_empty_services() {
+        let mut runtime = ServerRuntime::new(ServerConfig::default()).unwrap();
+        let journal = runtime.management_operations.clone();
+        let id = journal.request(ManagementOperationKind::Drain, "node");
+        for state in [
+            ManagementOperationState::Accepted,
+            ManagementOperationState::Running,
+        ] {
+            journal.transition(&id, state, None, None).unwrap();
+        }
+        journal.drain_progress(&id, 4).unwrap();
+        let budget = Duration::from_millis(5);
+        let result = runtime.finish_imap_admin_drain(&id, (true, Instant::now() - budget, budget));
+        assert!(result.timed_out);
+        assert_eq!(result.remaining, 0);
+        let record = &journal.snapshot().items[0];
+        assert_eq!(record.state, ManagementOperationState::Failed);
+        assert_eq!(record.progress_current, Some(4));
     }
 
     #[test]

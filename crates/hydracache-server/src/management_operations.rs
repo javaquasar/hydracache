@@ -256,6 +256,36 @@ impl ManagementOperationJournal {
         Ok(())
     }
 
+    /// Record completed drain stages. Progress is advisory and does not
+    /// itself complete a request or create additional audit transitions.
+    pub(crate) fn drain_progress(
+        &self,
+        operation_id: &str,
+        completed: u64,
+    ) -> Result<(), ManagementOperationError> {
+        const STAGES: u64 = 5;
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("management operation journal mutex");
+        let record = inner
+            .records
+            .iter_mut()
+            .find(|r| r.operation_id == operation_id)
+            .ok_or(ManagementOperationError::NotFound)?;
+        if record.state != ManagementOperationState::Running
+            || record.kind != ManagementOperationKind::Drain
+            || completed > STAGES
+            || completed < record.progress_current.unwrap_or(0)
+        {
+            return Err(ManagementOperationError::IllegalTransition);
+        }
+        record.progress_current = Some(completed);
+        record.progress_total = Some(STAGES);
+        record.progress_unit = Some("stages");
+        Ok(())
+    }
+
     /// Return newest-first records from the current process generation.
     pub fn snapshot(&self) -> ManagementOperationSnapshot {
         let inner = self
@@ -337,6 +367,39 @@ fn now_unix_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drain_progress_cannot_complete_or_rewind_an_operation() {
+        use ManagementOperationState::{Accepted, Failed, Running};
+        let j = ManagementOperationJournal::new(7);
+        let id = j.request(ManagementOperationKind::Drain, "node");
+        assert!(j.drain_progress(&id, 0).is_err());
+        assert_eq!(
+            j.drain_progress("missing", 0),
+            Err(ManagementOperationError::NotFound)
+        );
+        j.transition(&id, Accepted, None, None).unwrap();
+        j.transition(&id, Running, None, None).unwrap();
+        let before = j.audit_snapshot();
+        j.drain_progress(&id, 0).unwrap();
+        j.drain_progress(&id, 2).unwrap();
+        assert!(j.drain_progress(&id, 1).is_err());
+        assert!(j.drain_progress(&id, 6).is_err());
+        let record = &j.snapshot().items[0];
+        assert_eq!(
+            (
+                record.progress_current,
+                record.progress_total,
+                record.progress_unit
+            ),
+            (Some(2), Some(5), Some("stages"))
+        );
+        assert_eq!(record.state, Running);
+        assert_eq!(j.audit_snapshot(), before);
+        j.transition(&id, Failed, Some("timeout"), None).unwrap();
+        assert!(j.drain_progress(&id, 5).is_err());
+        assert_eq!(j.snapshot().items[0].progress_current, Some(2));
+    }
 
     #[test]
     fn accepted_is_not_completed_and_transitions_are_monotone() {
