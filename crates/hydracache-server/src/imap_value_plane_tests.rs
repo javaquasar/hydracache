@@ -1314,3 +1314,149 @@ async fn m11_reassigned_partition_stays_fenced_while_recipient_repairs_another()
         );
     }
 }
+
+// Pause on the first key of the validation pass. A fresh ReadIndex and a
+// promotion must both make progress before the receiver can start publication.
+#[tokio::test]
+async fn m12_validation_allows_read_index_but_cannot_publish_across_promotion() {
+    use crate::imap_value_repair::{bytes_digest, RepairManifest, RepairStep, CHUNK_BYTES};
+    use hydracache::PartitionReplicaRepair;
+
+    let f = Fixture::new(1).await;
+    f.put(b"source", "m12").await.unwrap();
+    let raft = &f.transport.raft;
+    let s = raft.partition_snapshot().unwrap();
+    let owner = &f.owner.local;
+    let backup = &f.transport.replicas[0].local;
+    let spare = s
+        .members
+        .iter()
+        .find(|m| m.node_id != owner.node && m.node_id != backup.node)
+        .unwrap();
+    let target = replica(
+        PartitionMember {
+            node: spare.node_id.clone(),
+            generation: spare.generation,
+        },
+        f.owner.replication,
+        scope,
+    );
+    let p = f.partition;
+    let required = Some(s.value_prefixes[&p]);
+    let bytes = f.owner.journal.export_image(p, required).unwrap();
+    let manifest = RepairManifest {
+        plan: PartitionReplicaRepair {
+            partition: p,
+            old_epoch: s.epoch,
+            new_epoch: ClusterEpoch::new(s.epoch.value() + 1),
+            owner: owner.clone(),
+            replaced: backup.clone(),
+            target: target.local.clone(),
+            required,
+            snapshot_digest: bytes_digest(&bytes),
+            prior_backups: Some(vec![backup.clone()]),
+            wave: None,
+        },
+        scope: target.repair_scope(),
+        image_len: bytes.len(),
+    };
+    let send = |step| {
+        target.receive_repair(
+            raft,
+            owner.node.as_str(),
+            s.epoch.value(),
+            RepairRequest {
+                manifest: manifest.clone(),
+                step,
+            },
+        )
+    };
+    send(RepairStep::Status).unwrap();
+    for (i, data) in bytes.chunks(CHUNK_BYTES).enumerate() {
+        send(RepairStep::Chunk {
+            index: i as u32,
+            bytes: data.to_vec(),
+            digest: bytes_digest(data),
+        })
+        .unwrap();
+    }
+    let before = target.journal.export_image(p, None).unwrap();
+    {
+        let _held = target.lane(p).unwrap().storage.try_lock().unwrap();
+        assert!(send(RepairStep::Install)
+            .unwrap_err()
+            .to_string()
+            .contains("recipient lane busy"));
+    }
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    let worker = {
+        let target = target.clone();
+        let raft = raft.clone();
+        let manifest = manifest.clone();
+        tokio::task::spawn_blocking(move || {
+            let plan = manifest.plan.clone();
+            target.receive_repair_at_cut(
+                &raft,
+                plan.owner.node.as_str(),
+                plan.old_epoch.value(),
+                RepairRequest {
+                    manifest,
+                    step: RepairStep::Install,
+                },
+                || {
+                    entered.send(()).unwrap();
+                    paused.recv_timeout(Duration::from_secs(10)).unwrap();
+                },
+            )
+        })
+    };
+    waiting.await.unwrap();
+    assert!(send(RepairStep::Status)
+        .unwrap_err()
+        .to_string()
+        .contains("recipient busy"));
+    let (read, messages) = raft.begin_read_index().unwrap();
+    assert!(messages.is_empty());
+    read.complete()
+        .await
+        .unwrap()
+        .with_snapshot(|snap, idx| assert!(snap.applied_index >= idx.get()))
+        .unwrap();
+    raft.propose_value_promotion(PartitionPromotion {
+        partition: p,
+        old_epoch: s.epoch,
+        new_epoch: manifest.plan.new_epoch,
+        old_owner: owner.clone(),
+        new_owner: backup.clone(),
+        backups: vec![owner.clone()],
+        required,
+        wave: None,
+    })
+    .unwrap();
+    let promoted = raft.partition_snapshot().unwrap();
+    assert_eq!(promoted.value_promotions[&p].new_owner, *backup);
+    resume.send(()).unwrap();
+    assert!(worker
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string()
+        .contains("no matching applied cut"));
+    assert_eq!(target.journal.export_image(p, None).unwrap(), before);
+    assert!(target.journal.export_image(p, required).is_err());
+    // The failed authority check must leave the complete staging receipt intact.
+    let receipt = target
+        .journal
+        .receive_admitted_image(
+            RepairRequest {
+                manifest: manifest.clone(),
+                step: RepairStep::Status,
+            },
+            |_| true,
+            |_| false,
+        )
+        .unwrap();
+    assert!(!receipt.installed);
+    assert_eq!(receipt.next, manifest.chunks());
+}

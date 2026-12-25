@@ -15,6 +15,24 @@ impl ValueReplica {
         epoch: u64,
         request: RepairRequest,
     ) -> CacheResult<RepairReceipt> {
+        self.receive_repair_at_cut(
+            raft,
+            source,
+            epoch,
+            request,
+            #[cfg(test)]
+            || {},
+        )
+    }
+
+    pub(super) fn receive_repair_at_cut<S: RaftLogStore>(
+        &self,
+        raft: &RaftMetadataRuntime<S>,
+        source: &str,
+        epoch: u64,
+        request: RepairRequest,
+        #[cfg(test)] during_scan: impl FnOnce(),
+    ) -> CacheResult<RepairReceipt> {
         let plan = &request.manifest.plan;
         let partition = plan.partition;
         if self.local != plan.target
@@ -33,22 +51,38 @@ impl ValueReplica {
         let lane = self
             .lane(partition)
             .ok_or_else(|| repair_error("unknown partition"))?;
+        if matches!(request.step, RepairStep::Install) {
+            let _storage = lane
+                .storage
+                .try_lock()
+                .map_err(|_| repair_error("recipient lane busy"))?;
+            // Keep exclusive staging ownership across both cuts. Validation
+            // reads only staged bytes and confers no right to publish them.
+            let manifest = &request.manifest;
+            raft.with_applied_partition_snapshot(|snapshot| admit_image(&snapshot, manifest))
+                .ok_or_else(|| repair_error("recipient Raft view unavailable"))??;
+            #[cfg(test)]
+            let hook = std::cell::Cell::new(Some(during_scan));
+            let prepared = self.journal.prepare_snapshot_install(manifest, |key| {
+                #[cfg(test)]
+                if let Some(hook) = hook.take() {
+                    hook();
+                }
+                self.scope.admits_storage_key(key, partition)
+            })?;
+            return raft
+                .with_applied_partition_snapshot(|snapshot| {
+                    admit_image(&snapshot, manifest)?;
+                    prepared.install()
+                })
+                .ok_or_else(|| repair_error("recipient Raft view unavailable"))?;
+        }
         let touches_partition = matches!(
             request.step,
-            RepairStep::Install | RepairStep::Delta { .. } | RepairStep::Seal { .. }
+            RepairStep::Delta { .. } | RepairStep::Seal { .. }
         );
         let receive = |snapshot: RaftPartitionSnapshot| {
-            if !admits_transfer(&snapshot, &request.manifest.plan) {
-                return Err(repair_error("recipient has no matching applied cut"));
-            }
-            if request.manifest.plan.wave.is_some()
-                && snapshot
-                    .primary_rebalance
-                    .as_ref()
-                    .is_none_or(|wave| wave.scope != request.manifest.scope)
-            {
-                return Err(repair_error("primary wave has a different value scope"));
-            }
+            admit_image(&snapshot, &request.manifest)?;
             let latest = snapshot.value_prefixes.get(&partition).copied();
             match &request.step {
                 RepairStep::Delta { mutation } => {
@@ -326,6 +360,21 @@ impl ValueReplica {
         let (tenant, namespace, generation) = self.scope.identity();
         hash((1u16, tenant, namespace.as_str(), generation.get()))
     }
+}
+
+fn admit_image(snapshot: &RaftPartitionSnapshot, manifest: &RepairManifest) -> CacheResult<()> {
+    if !admits_transfer(snapshot, &manifest.plan) {
+        return Err(repair_error("recipient has no matching applied cut"));
+    }
+    if manifest.plan.wave.is_some()
+        && snapshot
+            .primary_rebalance
+            .as_ref()
+            .is_none_or(|wave| wave.scope != manifest.scope)
+    {
+        return Err(repair_error("primary wave has a different value scope"));
+    }
+    Ok(())
 }
 
 fn matches_slot(left: &PartitionReplicaRepair, right: &PartitionReplicaRepair) -> bool {

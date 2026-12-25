@@ -19,6 +19,50 @@ struct ImageRow {
     value: JournalRecord,
 }
 
+pub(crate) struct PreparedSnapshotInstall<'a, F> {
+    journal: &'a ValueJournal,
+    state: RepairReceipt,
+    admits_key: F,
+}
+
+impl<F: Fn(&str) -> bool> PreparedSnapshotInstall<'_, F> {
+    /// Call with the staging and partition locks held, after admission under Raft.
+    pub(crate) fn install(self) -> CacheResult<RepairReceipt> {
+        if self.journal.received_cursor()?.as_ref() != Some(&self.state) {
+            return Err(repair_error("snapshot cursor changed after preparation"));
+        }
+        if !self.state.installed {
+            // Recheck the staged bytes before fencing the partition. The cursor
+            // alone cannot establish that the stored chunks still match the root.
+            self.journal.verify_snapshot_root(&self.state.manifest)?;
+        }
+        self.publish()
+    }
+
+    fn publish(self) -> CacheResult<RepairReceipt> {
+        let Self {
+            journal,
+            mut state,
+            admits_key,
+        } = self;
+        let mut batch = sled::Batch::default();
+        let clear_chunks = !state.installed;
+        if clear_chunks {
+            let partition = state.manifest.plan.partition;
+            let (meta, row_bytes) = journal.install_snapshot(&state.manifest, &admits_key)?;
+            batch.insert(
+                meta_key(partition).as_slice(),
+                serde_json::to_vec(&meta).map_err(storage_error)?,
+            );
+            stage_snapshot_budget(&mut batch, partition, meta.visible, row_bytes)?;
+            state.installed = true;
+            state.applied = state.manifest.plan.required;
+        }
+        journal.persist_received_cursor(&state, batch, clear_chunks)?;
+        Ok(state)
+    }
+}
+
 impl ValueJournal {
     #[cfg(test)]
     pub(crate) fn export_image(
@@ -138,11 +182,44 @@ impl ValueJournal {
         request: RepairRequest,
         admits_key: impl Fn(&str) -> bool,
     ) -> CacheResult<RepairReceipt> {
-        self.receive_admitted_image(request, admits_key, |_| false)
+        if matches!(request.step, RepairStep::Install) {
+            self.prepare_snapshot_install(&request.manifest, admits_key)?
+                .install()
+        } else {
+            self.receive_admitted_image(request, admits_key, |_| false)
+        }
     }
 
-    /// Receive under the staging lock. Install, delta and seal also take the
-    /// partition lock. The caller validates the transfer against an applied placement.
+    /// Validate the complete staged image without writing to the journal. Keep
+    /// the staging lock from preparation until the installation attempt ends.
+    pub(crate) fn prepare_snapshot_install<F: Fn(&str) -> bool>(
+        &self,
+        manifest: &RepairManifest,
+        admits_key: F,
+    ) -> CacheResult<PreparedSnapshotInstall<'_, F>> {
+        if !manifest.is_bounded() {
+            return Err(repair_error("invalid snapshot size"));
+        }
+        let state = self
+            .received_cursor()?
+            .filter(|prior| prior.manifest == *manifest)
+            .ok_or_else(|| repair_error("conflicting or missing staged manifest"))?;
+        if state.next != manifest.chunks() {
+            return Err(repair_error("snapshot is incomplete"));
+        }
+        if !state.installed {
+            self.verify_snapshot_root(manifest)?;
+            self.scan_snapshot(manifest, &admits_key, |_, _, _| Ok(()))?;
+        }
+        Ok(PreparedSnapshotInstall {
+            journal: self,
+            state,
+            admits_key,
+        })
+    }
+
+    /// Receive under the staging lock. Delta and seal also take the partition
+    /// lock. The caller validates the transfer against an applied placement.
     pub(crate) fn receive_admitted_image(
         &self,
         request: RepairRequest,
@@ -153,27 +230,7 @@ impl ValueJournal {
         if !manifest.is_bounded() {
             return Err(repair_error("invalid snapshot size"));
         }
-        let chunks = manifest.chunks();
-        let mut previous = self
-            .0
-            .get(TRANSFER_KEY)
-            .map_err(storage_error)?
-            .map(|bytes| serde_json::from_slice::<RepairReceipt>(&bytes).map_err(storage_error))
-            .transpose()?;
-        if let Some(prior) = previous.as_mut().filter(|prior| prior.installed) {
-            // Snapshot-only receipts have no separate delta cursor.
-            prior.applied = prior.applied.or(prior.manifest.plan.required);
-        }
-        if previous.as_ref().is_some_and(|prior| {
-            !prior.manifest.is_bounded()
-                || prior.next > prior.manifest.chunks()
-                || (prior.installed && prior.next != prior.manifest.chunks())
-                || (prior.installed
-                    && !is_prefix_at_most(prior.manifest.plan.required, prior.applied))
-                || (!prior.installed && prior.applied.is_some())
-        }) {
-            return Err(repair_error("invalid persisted transfer cursor"));
-        }
+        let previous = self.received_cursor()?;
         let mut batch = sled::Batch::default();
         let mut clear_chunks = false;
         let mut state = match previous {
@@ -240,21 +297,7 @@ impl ValueJournal {
                 }
             }
             RepairStep::Install => {
-                if state.next != chunks {
-                    return Err(repair_error("snapshot is incomplete"));
-                }
-                if !state.installed {
-                    let (meta, row_bytes) = self.install_snapshot(&state.manifest, &admits_key)?;
-                    let partition = state.manifest.plan.partition;
-                    batch.insert(
-                        meta_key(partition).as_slice(),
-                        serde_json::to_vec(&meta).map_err(storage_error)?,
-                    );
-                    stage_snapshot_budget(&mut batch, partition, meta.visible, row_bytes)?;
-                    clear_chunks = true;
-                    state.installed = true;
-                    state.applied = state.manifest.plan.required;
-                }
+                return Err(repair_error("snapshot install must be prepared"));
             }
             RepairStep::Delta { mutation } => {
                 let plan = &state.manifest.plan;
@@ -300,16 +343,61 @@ impl ValueJournal {
                 }
             }
         }
+        self.persist_received_cursor(&state, batch, clear_chunks)?;
+        Ok(state)
+    }
+
+    fn received_cursor(&self) -> CacheResult<Option<RepairReceipt>> {
+        let mut previous = self
+            .0
+            .get(TRANSFER_KEY)
+            .map_err(storage_error)?
+            .map(|bytes| serde_json::from_slice::<RepairReceipt>(&bytes).map_err(storage_error))
+            .transpose()?;
+        if let Some(prior) = previous.as_mut().filter(|prior| prior.installed) {
+            // Snapshot-only receipts have no separate delta cursor.
+            prior.applied = prior.applied.or(prior.manifest.plan.required);
+        }
+        if previous.as_ref().is_some_and(|prior| {
+            !prior.manifest.is_bounded()
+                || prior.next > prior.manifest.chunks()
+                || (prior.installed && prior.next != prior.manifest.chunks())
+                || (prior.installed
+                    && !is_prefix_at_most(prior.manifest.plan.required, prior.applied))
+                || (!prior.installed && prior.applied.is_some())
+        }) {
+            return Err(repair_error("invalid persisted transfer cursor"));
+        }
+        Ok(previous)
+    }
+
+    fn persist_received_cursor(
+        &self,
+        state: &RepairReceipt,
+        mut batch: sled::Batch,
+        clear_chunks: bool,
+    ) -> CacheResult<()> {
         batch.insert(
             TRANSFER_KEY,
-            serde_json::to_vec(&state).map_err(storage_error)?,
+            serde_json::to_vec(state).map_err(storage_error)?,
         );
         self.0.apply_batch(batch).map_err(storage_error)?;
         self.0.flush().map_err(storage_error)?;
         if clear_chunks {
             self.remove_received_chunks()?;
         }
-        Ok(state)
+        Ok(())
+    }
+
+    fn verify_snapshot_root(&self, manifest: &RepairManifest) -> CacheResult<()> {
+        let mut digest = Sha256::new();
+        for index in 0..manifest.chunks() {
+            digest.update(self.received_chunk(manifest, index)?);
+        }
+        if <[u8; 32]>::from(digest.finalize()) != manifest.plan.snapshot_digest {
+            return Err(repair_error("snapshot root checksum mismatch"));
+        }
+        Ok(())
     }
 
     fn install_snapshot(
@@ -318,16 +406,6 @@ impl ValueJournal {
         admits_key: &impl Fn(&str) -> bool,
     ) -> CacheResult<(PartitionJournal, usize)> {
         let partition = manifest.plan.partition;
-        let mut digest = Sha256::new();
-        for index in 0..manifest.chunks() {
-            digest.update(self.received_chunk(manifest, index)?);
-        }
-        if <[u8; 32]>::from(digest.finalize()) != manifest.plan.snapshot_digest {
-            return Err(repair_error("snapshot root checksum mismatch"));
-        }
-        // Validate the entire certified image before changing any live row.
-        self.scan_snapshot(manifest, admits_key, |_, _, _| Ok(()))?;
-
         // The target is inactive. Make the metadata unreadable before
         // replacing rows and keep it fenced even across cancellation or crash.
         // Old binaries also reject this sentinel as invalid metadata.
@@ -1123,11 +1201,16 @@ mod tests {
             0
         );
         assert!(target.0.get(chunk_key(0)).unwrap().is_none());
-        for step in [RepairStep::Status, RepairStep::Install] {
-            assert!(target
-                .receive_admitted_image(request(&interrupted, step), |_| true, |_| true)
-                .is_err());
-        }
+        assert!(target
+            .receive_admitted_image(
+                request(&interrupted, RepairStep::Status),
+                |_| true,
+                |_| true
+            )
+            .is_err());
+        assert!(target
+            .prepare_snapshot_install(&interrupted, |_| true)
+            .is_err());
         assert!(target
             .receive_image(request(&newer, RepairStep::Install), |_| true)
             .is_err());
@@ -1543,6 +1626,128 @@ mod tests {
     }
 
     #[test]
+    fn m12_prepared_install_rejects_replaced_cursor_before_touching_rows() {
+        let source = ValueJournal::temporary();
+        let target = ValueJournal::temporary();
+        let stale = write(&target, None, "old", Some(b"previous".to_vec()), Some(90));
+        let previous_image = target.audit_image(stale, |_| true).unwrap();
+        let prefix = write(&source, None, "new", Some(b"incoming".to_vec()), None);
+        let image = source.export_image(prefix.partition, Some(prefix)).unwrap();
+        let manifest = manifest(Some(prefix), &image);
+        target
+            .receive_image(request(&manifest, RepairStep::Status), |_| true)
+            .unwrap();
+        let original_cursor = target
+            .receive_image(request(&manifest, chunk(0, &image)), |_| true)
+            .unwrap();
+        let prepared = target
+            .prepare_snapshot_install(&manifest, |_| true)
+            .unwrap();
+
+        let mut newer = manifest.clone();
+        newer.plan.old_epoch = manifest.plan.new_epoch;
+        newer.plan.new_epoch = ClusterEpoch::new(newer.plan.old_epoch.value() + 1);
+        target
+            .receive_image(request(&newer, RepairStep::Status), |_| true)
+            .unwrap();
+        let new_cursor = target
+            .receive_image(request(&newer, chunk(0, &image)), |_| true)
+            .unwrap();
+        assert_eq!(new_cursor.next, original_cursor.next);
+        assert!(prepared
+            .install()
+            .unwrap_err()
+            .to_string()
+            .contains("snapshot cursor changed after preparation"));
+        assert_eq!(target.received_cursor().unwrap(), Some(new_cursor));
+        assert_eq!(target.audit_image(stale, |_| true).unwrap(), previous_image);
+    }
+
+    #[test]
+    fn m12_prepared_install_rejects_changed_chunk_with_same_cursor() {
+        let source = ValueJournal::temporary();
+        let target = ValueJournal::temporary();
+        let stale = write(&target, None, "old", Some(b"previous".to_vec()), Some(90));
+        let previous_image = target.audit_image(stale, |_| true).unwrap();
+        let prefix = write(&source, None, "new", Some(b"incoming".to_vec()), None);
+        let image = source.export_image(prefix.partition, Some(prefix)).unwrap();
+        let manifest = manifest(Some(prefix), &image);
+        target
+            .receive_image(request(&manifest, RepairStep::Status), |_| true)
+            .unwrap();
+        let cursor = target
+            .receive_image(request(&manifest, chunk(0, &image)), |_| true)
+            .unwrap();
+        let prepared = target
+            .prepare_snapshot_install(&manifest, |_| true)
+            .unwrap();
+        let mut wrong = image.clone();
+        wrong[0] ^= 1;
+        target.0.insert(chunk_key(0), wrong).unwrap();
+        assert!(prepared
+            .install()
+            .unwrap_err()
+            .to_string()
+            .contains("snapshot root checksum mismatch"));
+        assert_eq!(target.received_cursor().unwrap(), Some(cursor));
+        assert_eq!(target.audit_image(stale, |_| true).unwrap(), previous_image);
+
+        target.0.insert(chunk_key(0), image).unwrap();
+        let receipt = target
+            .prepare_snapshot_install(&manifest, |key| key == "new")
+            .unwrap()
+            .install()
+            .unwrap();
+        assert!(receipt.installed);
+        assert_eq!(receipt.applied, Some(prefix));
+        assert_eq!(
+            target.audit_image(prefix, |_| true).unwrap(),
+            source.audit_image(prefix, |_| true).unwrap()
+        );
+        assert!(target.0.get(chunk_key(0)).unwrap().is_none());
+        assert_eq!(
+            target
+                .prepare_snapshot_install(&manifest, |_| true)
+                .unwrap()
+                .install()
+                .unwrap(),
+            receipt
+        );
+    }
+
+    #[test]
+    fn m12_rejected_or_cancelled_preparation_preserves_the_installed_image() {
+        let source = ValueJournal::temporary();
+        let target = ValueJournal::temporary();
+        let stale = write(&target, None, "old", Some(b"previous".to_vec()), Some(90));
+        let previous_image = target.audit_image(stale, |_| true).unwrap();
+        let first = write(&source, None, "allowed", Some(b"incoming".to_vec()), None);
+        let prefix = write(&source, Some(first), "wrong-scope", Some(vec![1]), None);
+        let image = source.export_image(prefix.partition, Some(prefix)).unwrap();
+        let manifest = manifest(Some(prefix), &image);
+        target
+            .receive_image(request(&manifest, RepairStep::Status), |_| true)
+            .unwrap();
+        let cursor = target
+            .receive_image(request(&manifest, chunk(0, &image)), |_| true)
+            .unwrap();
+
+        let Err(error) = target.prepare_snapshot_install(&manifest, |key| key == "allowed") else {
+            panic!("accepted a snapshot with an out-of-scope key");
+        };
+        assert!(error
+            .to_string()
+            .contains("invalid snapshot key order or scope"));
+        {
+            let _cancelled = target
+                .prepare_snapshot_install(&manifest, |_| true)
+                .unwrap();
+        }
+        assert_eq!(target.received_cursor().unwrap(), Some(cursor));
+        assert_eq!(target.audit_image(stale, |_| true).unwrap(), previous_image);
+    }
+
+    #[test]
     fn a_new_epoch_replaces_the_cursor_and_an_oversized_transfer_leaves_it_intact() {
         let journal = ValueJournal::temporary();
         let image = journal.export_image(PartitionId::new(7), None).unwrap();
@@ -1793,4 +1998,6 @@ mod tests {
             ApplyResult::Flushed
         );
     }
+
+    include!("imap_snapshot_cost_tests.rs");
 }
