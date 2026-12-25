@@ -17,6 +17,9 @@ use crate::imap_topology::PartitionMember;
 
 #[path = "imap_value_delta.rs"]
 mod delta;
+#[cfg(test)]
+#[path = "imap_journal_cost_tests.rs"]
+mod journal_cost_tests;
 #[path = "imap_value_snapshot.rs"]
 mod snapshot;
 pub(crate) use delta::CapturedTransfer;
