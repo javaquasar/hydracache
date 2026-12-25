@@ -476,8 +476,8 @@ pub fn expected_producer(kind: &str) -> String {
 }
 pub fn required_coverage(kind: &str) -> Vec<String> {
     let labels: Vec<&str> = match kind {
-        "compatibility" => crate::imap_contract::REQUIRED_OPERATIONS.to_vec(),
-        "sdk_interop" => crate::imap_contract::REQUIRED_OPERATIONS
+        "compatibility" => crate::imap_contract::required_operations().to_vec(),
+        "sdk_interop" => crate::imap_contract::required_operations()
             .into_iter()
             .chain(["rust_consumer", "java_17_consumer", "java_21_consumer"])
             .collect(),

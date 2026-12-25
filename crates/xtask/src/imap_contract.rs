@@ -7,59 +7,131 @@ use std::path::{Path, PathBuf};
 
 const RELEASE: &str = "0.75";
 const SURFACES: [&str; 5] = ["resp", "hc1", "hc2-rust", "hc2-java", "hazelcast-facade"];
-const MUTATION_STAGES: [&str; 10] = [
-    "received",
-    "admitted",
-    "routed",
-    "owner_decided",
-    "owner_applied",
-    "visible_owner",
-    "replica_proved",
-    "acknowledged",
-    "responded",
-    "outcome_unknown",
+const REQUIRED_OPERATION_RETRY_CLASSES: [(&str, &str); 40] = [
+    ("get", "safe_read"),
+    ("put", "same_identity_only_after_admission"),
+    ("delete", "same_identity_only_after_admission"),
+    ("conditional_replace", "same_identity_only_after_admission"),
+    ("conditional_remove", "same_identity_only_after_admission"),
+    ("contains_key", "safe_read"),
+    ("put_if_absent", "same_identity_only_after_admission"),
+    ("replace_if_present", "same_identity_only_after_admission"),
+    ("get_and_remove", "same_identity_only_after_admission"),
+    ("get_and_put", "same_identity_only_after_admission"),
+    ("get_all", "safe_read"),
+    ("put_all_detailed", "per_item_same_identity_only"),
+    ("remove_all_detailed", "per_item_same_identity_only"),
+    ("set_ttl", "same_identity_only_after_admission"),
+    ("remaining_ttl", "safe_read"),
+    ("entry_listener", "repair_then_resubscribe"),
+    ("size", "safe_snapshot_read"),
+    ("is_empty", "safe_snapshot_read"),
+    ("contains_value_bounded", "resume_same_snapshot_or_restart"),
+    ("clear_detailed", "per_partition_same_identity_only"),
+    ("destroy", "same_generation_identity_only"),
+    ("evict", "same_identity_only_after_admission"),
+    ("evict_all_detailed", "per_partition_same_identity_only"),
+    ("key_set_page", "resume_same_snapshot_or_restart"),
+    ("values_page", "resume_same_snapshot_or_restart"),
+    ("entry_set_page", "resume_same_snapshot_or_restart"),
+    ("get_or_default", "safe_read"),
+    ("contains_entry", "safe_read"),
+    ("set", "same_identity_only_after_admission"),
+    ("get_entry_view", "safe_read"),
+    ("try_put", "same_retained_identity_only"),
+    ("try_remove", "same_retained_identity_only"),
+    ("replace_all_detailed", "same_retained_identity_only"),
+    ("remove_entry_listener", "same_registration_generation_only"),
+    ("capability_descriptor", "safe_local_read"),
+    ("replace_if_version", "same_retained_identity_only"),
+    ("remove_if_version", "same_retained_identity_only"),
+    ("set_ttl_if_version", "same_retained_identity_only"),
+    ("query_operation_outcome", "safe_local_read"),
+    ("local_statistics", "safe_local_read"),
 ];
-pub(crate) const REQUIRED_OPERATIONS: [&str; 40] = [
-    "get",
-    "put",
-    "delete",
-    "conditional_replace",
-    "conditional_remove",
-    "contains_key",
-    "put_if_absent",
-    "replace_if_present",
-    "get_and_remove",
-    "get_and_put",
-    "get_all",
-    "put_all_detailed",
-    "remove_all_detailed",
-    "set_ttl",
-    "remaining_ttl",
-    "entry_listener",
-    "size",
-    "is_empty",
-    "contains_value_bounded",
-    "clear_detailed",
-    "destroy",
-    "evict",
-    "evict_all_detailed",
-    "key_set_page",
-    "values_page",
-    "entry_set_page",
-    "get_or_default",
-    "contains_entry",
-    "set",
-    "get_entry_view",
-    "try_put",
-    "try_remove",
-    "replace_all_detailed",
-    "remove_entry_listener",
-    "capability_descriptor",
-    "replace_if_version",
-    "remove_if_version",
-    "set_ttl_if_version",
-    "query_operation_outcome",
-    "local_statistics",
+
+pub(crate) fn required_operations() -> [&'static str; 40] {
+    REQUIRED_OPERATION_RETRY_CLASSES.map(|(id, _)| id)
+}
+
+const RETRY_RULES: [(&str, bool, &str, &str, &str); 4] = [
+    (
+        "pre_admission_failure",
+        false,
+        "no; the request is proven not applied",
+        "a new or existing identity may be used after correcting the admission failure",
+        "original admission error",
+    ),
+    (
+        "ambiguous_with_retained_identity",
+        true,
+        "yes until the retained outcome is found",
+        "query or retry the exact operation with the same tenant namespace operation and request identity",
+        "outcome_unknown if certainty cannot be restored before the deadline",
+    ),
+    (
+        "ambiguous_without_identity",
+        false,
+        "yes and cannot be converted into success",
+        "automatic mutation retry is forbidden; reconcile with an authoritative read",
+        "outcome_unknown",
+    ),
+    (
+        "dedup_evicted",
+        true,
+        "yes because absence of a bounded dedup record is not proof of non-application",
+        "automatic mutation retry is forbidden; reconcile explicitly",
+        "outcome_unknown_dedup_expired",
+    ),
+];
+
+const MUTATION_RETRY_BOUNDARIES: [(&str, &str, &str); 10] = [
+    (
+        "received",
+        "safe with a new identity because admission has not occurred",
+        "not_applied",
+    ),
+    (
+        "admitted",
+        "same identity only",
+        "outcome_unknown until retained dedup record is queried",
+    ),
+    (
+        "routed",
+        "refresh topology and retry the same identity",
+        "not_applied or deduplicated outcome",
+    ),
+    (
+        "owner_decided",
+        "same identity only; never compose another mutation",
+        "outcome_unknown",
+    ),
+    ("owner_applied", "same identity only", "outcome_unknown"),
+    (
+        "visible_owner",
+        "same identity only",
+        "outcome_unknown; visibility is not acknowledgement",
+    ),
+    (
+        "replica_proved",
+        "same identity only",
+        "outcome_unknown until acknowledgement record is proven",
+    ),
+    (
+        "acknowledged",
+        "same identity returns retained outcome",
+        "applied_acknowledged_response_not_yet_proven",
+    ),
+    (
+        "responded",
+        "not required; duplicate same identity returns the same outcome",
+        "success_with_response",
+    ),
+    (
+        "outcome_unknown",
+        "only query or retry with a still-retained identity",
+        "explicit_outcome_unknown",
+    ),
 ];
 const FAILURE_SCENARIOS: [&str; 9] = [
     "ready_owner",
@@ -983,7 +1055,7 @@ fn validate_bounds(bounds: &BoundsContract, problems: &mut Vec<String>) -> BTree
         require_text("bound error", &bound.error, problems);
         require_test("bound", &bound.id, &bound.test_id, problems);
     }
-    require_exact_ids("bounds", &ids, REQUIRED_BOUNDS, problems);
+    require_required_ids("bounds", &ids, REQUIRED_BOUNDS, problems);
     ids
 }
 
@@ -1021,7 +1093,7 @@ fn validate_operations(
         "statistics",
     ];
     let outcomes: BTreeSet<_> = contract.result_outcomes.iter().cloned().collect();
-    require_exact_ids("result outcomes", &outcomes, required_outcomes, problems);
+    require_required_ids("result outcomes", &outcomes, required_outcomes, problems);
 
     let mut error_ids = BTreeSet::new();
     for error in &contract.errors {
@@ -1054,7 +1126,7 @@ fn validate_operations(
             problems.push("expire_after must reject zero duration".into());
         }
     }
-    require_exact_ids(
+    require_required_ids(
         "TTL directives",
         &ttl_ids,
         ["preserve", "eternal", "expire_after"],
@@ -1105,7 +1177,6 @@ fn validate_operations(
                 ));
             }
         }
-        require_text("operation retry_class", &operation.retry_class, problems);
         if operation.bound_ids.is_empty() {
             problems.push(format!("operation {} has no bounds", operation.id));
         }
@@ -1122,7 +1193,24 @@ fn validate_operations(
             problems.push(format!("operation {} has a missing test id", operation.id));
         }
     }
-    require_exact_ids("operations", &operation_ids, REQUIRED_OPERATIONS, problems);
+    require_exact_ids(
+        "operations",
+        &operation_ids,
+        required_operations(),
+        problems,
+    );
+    let expected_retry_classes = BTreeMap::from(REQUIRED_OPERATION_RETRY_CLASSES);
+    for operation in &contract.operations {
+        let Some(expected) = expected_retry_classes.get(operation.id.as_str()) else {
+            continue;
+        };
+        if operation.retry_class != *expected {
+            problems.push(format!(
+                "operation {} retry_class must be {expected}, found {}",
+                operation.id, operation.retry_class
+            ));
+        }
+    }
     validate_api_extensions(contract, problems);
     validate_local_service(&contract.api_extensions.local_service, problems);
     validate_local_lifecycle(&contract.api_extensions.local_lifecycle, problems);
@@ -1659,7 +1747,7 @@ fn validate_local_service(service: &LocalServiceContract, problems: &mut Vec<Str
 fn validate_api_extensions(contract: &OperationContract, problems: &mut Vec<String>) {
     let extension = &contract.api_extensions;
     let outcomes = extension.deadline_outcomes.iter().cloned().collect();
-    require_exact_ids(
+    require_required_ids(
         "deadline certainty outcomes",
         &outcomes,
         ["applied", "not_applied", "outcome_unknown"],
@@ -1725,7 +1813,7 @@ fn validate_api_extensions(contract: &OperationContract, problems: &mut Vec<Stri
             ));
         }
     }
-    require_exact_ids(
+    require_required_ids(
         "API interface features",
         &features,
         [
@@ -1736,7 +1824,7 @@ fn validate_api_extensions(contract: &OperationContract, problems: &mut Vec<Stri
         problems,
     );
     let unsupported = extension.unsupported_families.iter().cloned().collect();
-    require_exact_ids(
+    require_required_ids(
         "API unsupported families",
         &unsupported,
         [
@@ -1886,6 +1974,22 @@ fn validate_mutation(contract: &MutationContract, problems: &mut Vec<String>) {
         }
         require_text("mutation client_retry", &stage.client_retry, problems);
         require_text("mutation failure_outcome", &stage.failure_outcome, problems);
+        if let Some((_, retry, outcome)) = MUTATION_RETRY_BOUNDARIES
+            .iter()
+            .find(|(id, _, _)| *id == stage.id)
+        {
+            for (field, actual, expected) in [
+                ("client_retry", stage.client_retry.as_str(), *retry),
+                ("failure_outcome", stage.failure_outcome.as_str(), *outcome),
+            ] {
+                if actual != expected {
+                    problems.push(format!(
+                        "mutation stage {} {field} must be {expected}",
+                        stage.id
+                    ));
+                }
+            }
+        }
         require_text(
             "mutation promoted_owner_proof_id",
             &stage.promoted_owner_proof_id,
@@ -1896,18 +2000,22 @@ fn validate_mutation(contract: &MutationContract, problems: &mut Vec<String>) {
             problems.push("outcome_unknown must allow that reads may observe the mutation".into());
         }
     }
-    require_exact_ids("mutation stages", &stages, MUTATION_STAGES, problems);
+    let expected_order = MUTATION_RETRY_BOUNDARIES.map(|(id, ..)| id);
+    require_required_ids("mutation stages", &stages, expected_order, problems);
     let actual_order: Vec<_> = contract
         .stages
         .iter()
         .map(|stage| stage.id.as_str())
         .collect();
-    if actual_order != MUTATION_STAGES {
+    if actual_order != expected_order {
         problems.push("mutation stages must retain the canonical received-to-outcome order".into());
     }
 }
 
 fn validate_retry(contract: &RetryContract, bounds: &BTreeSet<String>, problems: &mut Vec<String>) {
+    if contract.dedup_bound_id != "dedup_entries_per_tenant" {
+        problems.push("retry dedup_bound_id must be dedup_entries_per_tenant".into());
+    }
     if !bounds.contains(&contract.dedup_bound_id) {
         problems.push(format!(
             "retry dedup_bound_id {} is not declared",
@@ -1919,24 +2027,36 @@ fn validate_retry(contract: &RetryContract, bounds: &BTreeSet<String>, problems:
         if !ids.insert(rule.id.clone()) {
             problems.push(format!("duplicate retry rule {}", rule.id));
         }
-        require_text("retry ambiguous_outcome", &rule.ambiguous_outcome, problems);
-        require_text("retry advice", &rule.retry, problems);
-        require_text("retry terminal_error", &rule.terminal_error, problems);
         require_text("retry proof_id", &rule.proof_id, problems);
         require_test("retry rule", &rule.id, &rule.test_id, problems);
-        if rule.id == "ambiguous_without_identity" && rule.idempotency_identity_required {
-            problems.push("ambiguous_without_identity must describe the no-identity case".into());
+        if let Some((_, identity_required, outcome, advice, error)) =
+            RETRY_RULES.iter().find(|(id, ..)| *id == rule.id)
+        {
+            if rule.idempotency_identity_required != *identity_required {
+                problems.push(format!(
+                    "retry rule {} idempotency_identity_required must be {identity_required}",
+                    rule.id
+                ));
+            }
+            for (field, actual, expected) in [
+                (
+                    "ambiguous_outcome",
+                    rule.ambiguous_outcome.as_str(),
+                    *outcome,
+                ),
+                ("retry", rule.retry.as_str(), *advice),
+                ("terminal_error", rule.terminal_error.as_str(), *error),
+            ] {
+                if actual != expected {
+                    problems.push(format!("retry rule {} {field} must be {expected}", rule.id));
+                }
+            }
         }
     }
     require_exact_ids(
         "retry rules",
         &ids,
-        [
-            "pre_admission_failure",
-            "ambiguous_with_retained_identity",
-            "ambiguous_without_identity",
-            "dedup_evicted",
-        ],
+        RETRY_RULES.map(|(id, ..)| id),
         problems,
     );
 }
@@ -1964,7 +2084,7 @@ fn validate_failure(contract: &FailureContract, problems: &mut Vec<String>) {
         }
         require_test("failure cell", &cell.scenario, &cell.test_id, problems);
     }
-    require_exact_ids("failure scenarios", &scenarios, FAILURE_SCENARIOS, problems);
+    require_required_ids("failure scenarios", &scenarios, FAILURE_SCENARIOS, problems);
 }
 
 fn validate_rpo_rto(contract: &RpoRtoContract, problems: &mut Vec<String>) {
@@ -2021,7 +2141,7 @@ fn validate_security(contract: &SecurityContract, problems: &mut Vec<String>) {
         }
         require_test("security threat", &threat.id, &threat.test_id, problems);
     }
-    require_exact_ids("security threats", &ids, REQUIRED_THREATS, problems);
+    require_required_ids("security threats", &ids, REQUIRED_THREATS, problems);
 }
 
 fn validate_canonical_key(contract: &CanonicalKeyContract, problems: &mut Vec<String>) {
@@ -2071,7 +2191,7 @@ fn validate_canonical_key(contract: &CanonicalKeyContract, problems: &mut Vec<St
             ));
         }
     }
-    require_exact_ids(
+    require_required_ids(
         "canonical key vectors",
         &ids,
         ["ascii-empty-key", "unicode-composed", "unicode-decomposed"],
@@ -2080,6 +2200,20 @@ fn validate_canonical_key(contract: &CanonicalKeyContract, problems: &mut Vec<St
 }
 
 fn require_exact_ids<const N: usize>(
+    label: &str,
+    actual: &BTreeSet<String>,
+    required: [&str; N],
+    problems: &mut Vec<String>,
+) {
+    require_required_ids(label, actual, required, problems);
+    for id in actual {
+        if !required.contains(&id.as_str()) {
+            problems.push(format!("{label} unexpected id {id}"));
+        }
+    }
+}
+
+fn require_required_ids<const N: usize>(
     label: &str,
     actual: &BTreeSet<String>,
     required: [&str; N],

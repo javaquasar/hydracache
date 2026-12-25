@@ -63,6 +63,181 @@ fn command_accepts_release_075_contracts() {
 }
 
 #[test]
+fn canonical_id_sets_reject_a_forty_first_operation() {
+    let temp = fixture();
+    edit(&temp.path().join("operation-contract.json"), |value| {
+        let operations = value["operations"].as_array_mut().unwrap();
+        let mut extra = operations
+            .iter()
+            .find(|operation| operation["id"] == "get")
+            .unwrap()
+            .clone();
+        extra["id"] = serde_json::json!("unregistered_operation");
+        extra["retry_class"] = serde_json::json!("unregistered_retry_class");
+        operations.push(extra);
+    });
+    edit(&temp.path().join("surface-equivalence.json"), |value| {
+        for surface in value["surfaces"].as_array_mut().unwrap() {
+            let cells = surface["cells"].as_array_mut().unwrap();
+            let mut extra = cells
+                .iter()
+                .find(|cell| cell["operation"] == "get")
+                .unwrap()
+                .clone();
+            extra["operation"] = serde_json::json!("unregistered_operation");
+            cells.push(extra);
+        }
+    });
+    assert_eq!(
+        problems(&temp),
+        vec!["operations unexpected id unregistered_operation".to_owned()]
+    );
+}
+
+#[test]
+fn canonical_id_sets_reject_a_fifth_retry_rule() {
+    let temp = fixture();
+    edit(&temp.path().join("retry-idempotency.json"), |value| {
+        let rules = value["rules"].as_array_mut().unwrap();
+        let mut extra = rules[0].clone();
+        extra["id"] = serde_json::json!("unregistered_retry_rule");
+        extra["retry"] = serde_json::json!("replay with a fresh identity");
+        rules.push(extra);
+    });
+    assert_eq!(
+        problems(&temp),
+        vec!["retry rules unexpected id unregistered_retry_rule".to_owned()]
+    );
+}
+
+#[test]
+fn canonical_id_sets_reject_a_sixth_surface() {
+    let temp = fixture();
+    edit(&temp.path().join("surface-equivalence.json"), |value| {
+        let surfaces = value["surfaces"].as_array_mut().unwrap();
+        let mut extra = surfaces[0].clone();
+        extra["id"] = serde_json::json!("unregistered_surface");
+        surfaces.push(extra);
+    });
+    assert_eq!(
+        problems(&temp),
+        vec!["surfaces unexpected id unregistered_surface".to_owned()]
+    );
+}
+
+#[test]
+fn retry_contract_rejects_reclassifying_put_as_a_safe_read() {
+    let temp = fixture();
+    edit(&temp.path().join("operation-contract.json"), |value| {
+        let put = value["operations"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|operation| operation["id"] == "put")
+            .unwrap();
+        put["retry_class"] = serde_json::json!("safe_read");
+    });
+    assert!(problems(&temp).iter().any(|problem| {
+        problem.contains("operation put retry_class must be same_identity_only_after_admission")
+    }));
+}
+
+#[test]
+fn retry_contract_checks_every_operation_against_its_declared_policy() {
+    let temp = fixture();
+    let mut ids = Vec::new();
+    edit(&temp.path().join("operation-contract.json"), |value| {
+        let operations = value["operations"].as_array_mut().unwrap();
+        assert_eq!(operations.len(), 40);
+        for operation in operations {
+            ids.push(operation["id"].as_str().unwrap().to_owned());
+            operation["retry_class"] = if operation["retry_class"] == "safe_read" {
+                serde_json::json!("safe_local_read")
+            } else {
+                serde_json::json!("safe_read")
+            };
+        }
+    });
+    let actual = problems(&temp);
+    for id in ids {
+        assert!(
+            actual.iter().any(|problem| {
+                problem.starts_with(&format!("operation {id} retry_class must be "))
+            }),
+            "{id}: {actual:?}"
+        );
+    }
+}
+
+#[test]
+fn retry_contract_rejects_weakened_identity_certainty_and_dedup_rules() {
+    let temp = fixture();
+    edit(&temp.path().join("retry-idempotency.json"), |value| {
+        value["dedup_bound_id"] = serde_json::json!("request_entries");
+        for rule in value["rules"].as_array_mut().unwrap() {
+            match rule["id"].as_str().unwrap() {
+                "pre_admission_failure" => {
+                    rule["ambiguous_outcome"] = serde_json::json!("may have applied");
+                }
+                "ambiguous_with_retained_identity" => {
+                    rule["idempotency_identity_required"] = serde_json::json!(false);
+                    rule["retry"] = serde_json::json!("retry with a new identity");
+                }
+                "ambiguous_without_identity" => {
+                    rule["retry"] = serde_json::json!("retry any mutation automatically");
+                    rule["terminal_error"] = serde_json::json!("success");
+                }
+                "dedup_evicted" => {
+                    rule["retry"] = serde_json::json!("retry when no prior outcome is found");
+                    rule["terminal_error"] = serde_json::json!("not_applied");
+                }
+                id => panic!("unclassified retry rule {id}"),
+            }
+        }
+    });
+    let actual = problems(&temp);
+    for expected in [
+        "retry dedup_bound_id must be dedup_entries_per_tenant",
+        "retry rule pre_admission_failure ambiguous_outcome",
+        "retry rule ambiguous_with_retained_identity idempotency_identity_required",
+        "retry rule ambiguous_with_retained_identity retry",
+        "retry rule ambiguous_without_identity retry",
+        "retry rule ambiguous_without_identity terminal_error",
+        "retry rule dedup_evicted retry",
+        "retry rule dedup_evicted terminal_error",
+    ] {
+        assert!(
+            actual.iter().any(|problem| problem.starts_with(expected)),
+            "{expected}: {actual:?}"
+        );
+    }
+}
+
+#[test]
+fn retry_contract_rejects_unconditional_replay_and_invented_success_at_every_mutation_stage() {
+    let temp = fixture();
+    let mut ids = Vec::new();
+    edit(&temp.path().join("mutation-stages.json"), |value| {
+        for stage in value["stages"].as_array_mut().unwrap() {
+            ids.push(stage["id"].as_str().unwrap().to_owned());
+            stage["client_retry"] = serde_json::json!("always replay");
+            stage["failure_outcome"] = serde_json::json!("success");
+        }
+    });
+    assert_eq!(ids.len(), 10);
+    let actual = problems(&temp);
+    for id in ids {
+        for field in ["client_retry", "failure_outcome"] {
+            let expected = format!("mutation stage {id} {field} must");
+            assert!(
+                actual.iter().any(|problem| problem.starts_with(&expected)),
+                "{expected}: {actual:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn canary_missing_test_id_fails_closed() {
     let temp = fixture();
     edit(&temp.path().join("operation-contract.json"), |value| {
