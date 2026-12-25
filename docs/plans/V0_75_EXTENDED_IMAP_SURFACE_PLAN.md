@@ -1,6 +1,10 @@
 # HydraCache 0.75.0 Extended IMap Surface Plan
 
-**25 December 2026 · [Current execution plan 003](0.75/PLAN-003.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan003-status).**
+**26 December 2026 · [Current execution plan 004](0.75/PLAN-004.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan004-status).**
+
+### Execution order after V4.7g
+
+[Plan 004 evidence](../testing/imap/0.75/od7-read-refusal-analysis.md#plan004-evidence) supersedes the next M3 action below. Nine short departures completed within 30 seconds. All six writer arms stopped on SDK errors, including certified writes with no successful client acknowledgement. Keep M3 open. Test ReadIndex failures and the exact-prefix decision across epoch advancement under controlled ordering before sustained writes, recovery and W10i. Keep the existing safety checks. No post-install capture exhaustion was established. The gates for OD-3, I5 and multi-host evidence remain open.
 
 ### Execution order after V4.7f
 

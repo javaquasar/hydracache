@@ -1,0 +1,10 @@
+run,slot,partition,sent,ack,last_end_us,error,final_version,prefix_epoch,last_value,marks,proposed_epoch,observed_epoch,exact_prefix
+w1c,1,149,2,1,20270,Unavailable,2,3,prior,-,-,-,-
+w2c,1,149,1,0,80679,Unavailable,2,3,visible,-,-,-,-
+w2c,2,78,1,0,85381,Unavailable,2,3,visible,-,-,-,-
+w1d,1,149,10,9,389895,Unavailable,11,4,visible,"certificate_epoch,ambiguous,dispatch",4,5,-
+w2d,1,149,2,1,34035,Unavailable,2,3,prior,dispatch,-,-,-
+w2d,2,78,1,0,38839,Unavailable,2,3,visible,"certificate_epoch,ambiguous,dispatch",3,4,-
+w1e,1,149,2,1,20369,Unavailable,2,3,prior,"authority,dispatch",-,-,-
+w2e,1,149,2,2,113776,-,3,4,ack,-,-,-,-
+w2e,2,78,1,0,34135,Unavailable,2,3,visible,"certificate_epoch,ambiguous,dispatch",3,4,true
