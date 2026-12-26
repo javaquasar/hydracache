@@ -7399,3 +7399,38 @@ There was one installation per copy in each branch. After obtaining a fresh proo
 Even a fresh proof with both members admitted left the old explicit epoch invalid at the real prepare fence. Both journals matched their pre-call images, with no owner or replica application and no replica request. [Direct HC/2 routing](../../../../crates/hydracache-server/src/imap_hc2_route.rs#L397) also supplies an epoch. This test entered the backend below that transport. The old w1e failure still lacks a correlated authority record.
 
 **Next.** Reproduce the identical proposal at the server boundary, including pending reuse and loss of the first reply. Separate a leader-local append witness from the forwarded case. Evaluate recomputing a direct internal route before installation without changing explicit epochs, identity, proxy hops or deadlines. Require a separate COMPAT decision for any new wire or persistent identity. Keep the four-pair ±5% A/A rule, latency budget, ADR-0024, 500 ms read cap, 750 ms readiness period, 30 s departure deadline and 64 MiB free-space floor unchanged. Sustained M3, recovery, K5 and W10i remain open. No external load or qualification ran.
+
+<a id="plan007-evidence"></a>
+### V4.7j. Server PUT attribution and a bounded local route refresh
+
+26 December 2026 · [PLAN-007](../../../plans/0.75/PLAN-007.md) · [Local evidence, replay and archive hashes](od7-local-plan007/README.md) · [Status](od7-pipeline-status.md#plan007-status)
+
+**Decision.** Keep M3 open. Preserve the existing epoch error and SDK retry policy. A forwarded command can match an earlier invocation even in the server fixture. The local leader can bind a fresh proposal to a specific append. This is diagnostic evidence only. No product success path, wire field or persistent format was added.
+
+#### One proposal delivered after two calls
+
+The [server fixture](../../../../crates/hydracache-server/src/imap_put_probe_tests.rs) ran the actual write backend with three Raft voters, a controlled message sink, two value journals and paused Tokio time. Voter 2 owned the partition and initially forwarded to voter 1. The first anonymous PUT with no TTL timed out after installation on both copies. A separate call with a different request ID submitted the same operation. The test recorded the actual pending-retry branch in prepare. Both attempts emitted equal proposals. Only the first reached the leader.
+
+| Initial version | Other partition changed epoch | Applied index and version | Second result | PLAN-006 match | Version of next fresh PUT |
+|---|---|---|---|---|---|
+| Empty | No | 6, v1 | Stored | No scan | v2 |
+| Empty | Yes | 6, v1 | Ambiguous | 6 | v2 |
+| v1 | Yes | 7, v2 | Ambiguous | No scan | v3 |
+
+Each attempted pair performed two installations per copy above its baseline. Both carried the same pending mutation and left equal per-partition metadata between attempts. Every voter applied the same certificate. The fixture checked the two images, admission and both generations across the unrelated wave. Certification excluded that pending mutation from further reuse. The next fresh call advanced the version. The old observer only scans on epoch rejection with no prior certificate. Its match at 6 belongs to the earlier delivery. It cannot authorize the second invocation, and the absence of a scan at 7 says nothing about a missing version. These results establish neither an automatic client retry nor a linearizability violation. The historical five v1 to v2 failures remain a separate sample.
+
+#### Local leader
+
+The [append check](../../../../crates/hydracache-cluster-raft/src/put_epoch_probe.rs#L85) holds the proposal lock from the clean-tail check through the exact stored envelope comparison. Applied, committed and both last indices must initially agree. The fence validates authority, prior and readiness. One new normal entry must match index, term and bytes. A duplicate ID, follower, pending reuse and an earlier uncommitted suffix yielded no such witness. The [Raft controls](../../../../crates/hydracache-cluster-raft/tests/support/plan007_leader.rs) bound index 6 from 5 before quorum. A fresh proof matched it after application and an unrelated departure only when leadership was retained.
+
+In the integrated test the owner first obtained a v1 certificate and became leader. A fresh PUT installed v2 on both copies and appended at 8 before quorum. All voters then applied 8 and the unrelated transition at 9. With a fresh quorum proof the observer matched 8. Isolation before the proof left no match by the original deadline. Both returned ambiguous. A separate transfer after a timed-out forwarded PUT reused the pending image and refused the diagnostic proposal, leaving the last index at 7. The test independently inspected the journals. The reply observer did not obtain a new acknowledgement from the backup.
+
+The [Raft HTTP sink](../../../../crates/hydracache-server/src/grid_host.rs#L2387) does not return the leader's append index to the originating invocation. A changed acknowledgement or proposal identity needs COMPAT review. Never retry a write on a failed post-proposal observation.
+
+#### Before installation
+
+The [local route fixture](../../../../crates/hydracache-server/src/imap_put_route_tests.rs) explicitly enabled the candidate for a verified local dispatch. It kept the writer lane, ignored a late reply, used one new ReadIndex context and rechecked the route under the proof within the original 100 ms test deadline. The request produced one v1 installation on each copy in the new epoch. Unarmed dispatch, explicit owner epoch, forwarded receive, old scoped identity, another transition, deadline expiry and changed owner or backup generation all failed with zero installations, no replica write and byte-identical key/value rows in each database. Forwarded receive used its own 2 s budget. The fixture did not exercise an ACL change.
+
+The [SDK](../../../../crates/hydracache-client-hc2/src/client.rs#L1644) supplies its topology epoch. [HC/2 normalization](../../../../crates/hydracache-server/src/hc2.rs#L1154) does not carry that field into this dispatch. Local placement alone cannot establish that recomputation is permitted. The observed route result cannot be generalized to incoming network requests or used to assign a cause to the original uncorrelated ReadIndex failure.
+
+**Checks and next steps.** The final focused sets passed 10 Raft, 9 server and 8 initial ReadIndex tests. Server library totals were 257 with tracing and 237 by default, with five ignored in each. See the [method](od7-h3-fixture-and-h2-process-plan.md#plan007-method) and [hypotheses](od7-hypothesis-verification-plan.md#plan007-hypotheses). Test a fresh [backup prefix proof](../../../../crates/hydracache-server/src/imap_value_plane.rs#L620) and trace epoch provenance independently. Require review before a product change. Sustained M3 with one and two writers, recovery, W10i and release qualification remain open. No external load ran.

@@ -1,6 +1,10 @@
 # HydraCache 0.75.0 Extended IMap Surface Plan
 
-**26 December 2026 · [Current execution plan 006](0.75/PLAN-006.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan006-status).**
+**26 December 2026 · [Current execution plan 007](0.75/PLAN-007.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan007-status).**
+
+### Execution order after V4.7j
+
+[Plan 007 evidence](../testing/imap/0.75/od7-read-refusal-analysis.md#plan007-evidence) rules out attributing a forwarded PUT by matching the command. Keep ambiguous replies and the current retry policy. For local leaders, test a fresh backup prefix check alongside the bound append and a fresh quorum proof. Separately trace the origin of the HC/2 epoch through normalization before considering route renewal. See the [acceptance criteria](../testing/imap/0.75/od7-h3-fixture-and-h2-process-plan.md#plan007-method). A different acknowledgement contract or wire identity requires COMPAT review. M3, recovery, W10i and the release gates remain open.
 
 ### Execution order after V4.7i
 
