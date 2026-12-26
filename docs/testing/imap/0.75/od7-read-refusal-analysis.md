@@ -7473,3 +7473,37 @@ Only the positive control matched index 8. All 18 fault variants returned no mat
 The [failure mapping](../../../plans/V0_75_EXTENDED_IMAP_SURFACE_PLAN.md#imap-failure-mapping) requires proof of a retained outcome across an epoch change. The [wire result](../../../../crates/hydracache-client-hc2/proto/hc2_contract.proto#L130) exposes an applied flag. Neither alone proves that the leader received a particular forwarded packet. Test first effective application inside a fresh invocation on either role, excluding pending reuse and duplicate commands without effect. Require a recovery argument and a compatibility decision before accepting this as sufficient. If the contract requires attribution, evaluate a correlated leader receipt or a versioned attempt token. Do not silently change command IDs, the log or the meaning of [topology metadata](../../../architecture/HC2_SCHEMA_REGISTRY.md#L21).
 
 The [next checks](od7-h3-fixture-and-h2-process-plan.md#plan008-method) and [hypotheses](od7-hypothesis-verification-plan.md#plan008-hypotheses) retain sustained M3, recovery and W10i. No external load or qualification ran.
+
+<a id="plan009-evidence"></a>
+### V4.7l. First effective PUT application, overlapping reads and journal recovery (26 December 2026)
+
+[Plan 009](../../../plans/0.75/PLAN-009.md) · [Local evidence and reproduction](od7-local-plan009/README.md) · [Status](od7-pipeline-status.md#plan009-status)
+
+**Decision.** Preserve the ambiguous reply after the epoch change. A first change observed during an anonymous PUT can come from an earlier submission. The application index identifies the change. It cannot establish the origin of a forwarded proposal. M3 remains open.
+
+#### What the observer measures
+
+In the diagnostic build, the [server test hook](../../../../crates/hydracache-server/src/imap_value_plane.rs#L1642) arms a [partition observer](../../../../crates/hydracache-cluster-raft/src/put_epoch_probe.rs#L177) after the owner flush and original backup receipt, before proposing under the Raft lock. Coverage starts at registration. The [apply path](../../../../crates/hydracache-cluster-raft/src/lib.rs#L2781) already excludes duplicate command IDs. The observer retains the first effective predecessor, resulting prefix, authority and index and checks the applied Start of a disjoint primary wave. [Final validation](../../../../crates/hydracache-cluster-raft/src/put_epoch_probe.rs#L335) requires a fresh proof and current prefix without scanning log history. The [server](../../../../crates/hydracache-server/src/imap_put_backup_tests.rs#L19) separately checks the original backup echo, owner journal, placement, authority and deadline. The echo describes the backup at proof time. A later loss of that disk remains possible. The existing leader append witness stays separate. No change to public replies, retries, command identity or persistent formats.
+
+| Local controlled history | Observed outcome |
+|---|---|
+| Owner also leads | The positive match was index 8. An independent GET observed v2 after apply with PUT still paused. A pre-delivery leader GET was omitted because its traffic could release the append. |
+| Owner forwards | Holding MsgPropose allowed a separate GET of v1. After application GET saw v2 before PUT completed. The positive match was index 7. |
+| [Fault matrix](../../../../crates/hydracache-server/src/imap_put_backup_tests.rs#L609) | 18 faults per role, zero matches in 36 negatives. Every one of the 38 histories returned the existing ambiguous error, including both positive observations. |
+| [Continuous owner history](../../../../crates/hydracache-server/src/imap_put_probe_tests.rs#L757) | A timed out with its forward held. A different B failed before application with the same two pending A images. An identical retry after leadership transfer reused pending and added no entry in this diagnostic path. |
+| [Earlier identical proposal](../../../../crates/hydracache-cluster-raft/tests/support/plan009_effect.rs#L111) | Delivery of the earlier message alone supplied the observed change. In a separate two-entry history the first index materialized the value once. |
+| [Injected owner rollback](../../../../crates/hydracache-server/src/imap_put_backup_tests.rs#L288) | Run A on a separate owner image seeded from v1. Resume with the untouched v1 owner and the same backup holding A. The fresh call reported no pending reuse, its own forward was discarded, and the earlier forward alone produced index 7. The two independent reads saw v1 then v2. This deliberately violates owner storage continuity. No ordinary rollback at unchanged authority is inferred. |
+
+#### What survives reopening
+
+[Two recovery tests](../../../../crates/hydracache-server/src/imap_put_recovery_tests.rs#L21) used file-backed owner and backup journals and a live in-memory Raft group. Each role recovered the certified value and events v1 and v2 after closing and reopening both stores. Replacing the owner with an empty store caused the read to fail. Replacing the backup with an empty store caused its prefix proof to fail. Copying the surviving closed store offline restored the missing side in each direction. Five distinct read contexts per role covered the initial reopen, two loss cases and two restorations. This does not exercise process death, cluster restart, promotion or online repair.
+
+The audit found one row and zero retained outcomes per image. [Outcome materialization](../../../../crates/hydracache-server/src/imap_value_journal.rs#L416) depends on identity. An anonymous value and its events cannot be used as a retained response under the [failure mapping](../../../plans/V0_75_EXTENDED_IMAP_SURFACE_PLAN.md#imap-failure-mapping).
+
+#### Independent check of the initial ReadIndex refusal
+
+The [PLAN-004 archive](od7-local-plan004/README.md) contains one w1e writer-1 SDK error at sequence 2, partition 149, 18,071–20,369 µs, Unavailable/Never. The authority event in the member-1 log points to archived imap_owner_read.rs:452, the error from completing an already issued request. In that source, read_index.rs:180–190 maps a closed receiver to Unavailable and lines 507–561 remove pending requests when authority disappears or differs. See the [current completion](../../../../crates/hydracache-cluster-raft/src/read_index.rs#L202) and [authority check](../../../../crates/hydracache-cluster-raft/src/read_index.rs#L539). This narrows the failure class. Neither a shared request ID nor the changed authority field was recorded. Do not assign that event to this particular PUT or infer a specific epoch transition.
+
+#### Next decision
+
+The [reply loop](../../../../crates/hydracache-server/src/imap_value_plane.rs#L1686) checks the epoch before recognizing the prefix and sleeps 5 ms between polls. A disjoint Start could therefore pass the observation point before the writer samples v2. Model the original-epoch decision at apply with separate and same-batch entries, deadlines, lost replies, prior identical proposals and recovery. Independently bind initial ReadIndex cancellation to a call and changed fields. See the [method](od7-h3-fixture-and-h2-process-plan.md#plan009-method) and [hypotheses](od7-hypothesis-verification-plan.md#plan009-hypotheses). Review semantics before changing success criteria and require COMPAT review for new identity or format. Sustained M3, recovery, W10i and I5 remain outstanding. No external run or qualification.

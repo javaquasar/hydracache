@@ -1,6 +1,10 @@
 # HydraCache 0.75.0 Extended IMap Surface Plan
 
-**26 December 2026 · [Current execution plan 008](0.75/PLAN-008.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan008-status).**
+**26 December 2026 · [Current execution plan 009](0.75/PLAN-009.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan009-status).**
+
+### Execution order after V4.7l
+
+[Plan 009](0.75/PLAN-009.md) records [first application on both roles](../testing/imap/0.75/od7-read-refusal-analysis.md#plan009-evidence). An earlier identical proposal can supply that change. Two reopened journals establish local value recovery in the fixture. They carry no retained anonymous outcome. Preserve the current ambiguous reply and retry policy. Next, model the original-epoch decision at apply, including a disjoint Start in the same batch, and separately correlate initial ReadIndex cancellation with the invocation and authority fields. Require [failure mapping](#imap-failure-mapping) review before changing acknowledgement semantics and COMPAT review before changing identity or formats. Keep sustained M3, recovery and W10i open.
 
 ### Execution order after V4.7k
 
