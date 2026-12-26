@@ -7551,3 +7551,44 @@ The [request-local observer](../../../../crates/hydracache-cluster-raft/src/read
 #### Next gate
 
 Test a strict check against the original deadline at the final decision, then separately evaluate notification after successful Raft processing. Preserve unknown outcomes after possible application and reject automatic replay. Carry request-to-context attribution into the M3 fixture before drawing conclusions about live cancellations. See the [method](od7-h3-fixture-and-h2-process-plan.md#plan010-method), [hypotheses](od7-hypothesis-verification-plan.md#plan010-hypotheses) and [failure mapping](../../../plans/V0_75_EXTENDED_IMAP_SURFACE_PLAN.md#imap-failure-mapping). No external run, sustained M3 or qualification was performed.
+
+<a id="plan011-evidence"></a>
+### V4.7n. PUT decision time, Raft progress and correlated M3 refusals
+
+26 December 2026 · [PLAN-011](../../../plans/0.75/PLAN-011.md) · [Local reproduction and checks](od7-local-plan011/README.md) · [Status](od7-pipeline-status.md#plan011-status)
+
+**Decision.** Keep M3 open. All three live PUT refusals followed successful completion of the initial owner ReadIndex. Two of them left their values readable. The live process fixture used the existing reply policy. The strict deadline and notification alternatives ran only in tests. No change to public acknowledgement or retry semantics is approved by these results.
+
+#### Decision boundary under virtual time
+
+The HC/2 dispatcher ran against a real local owner and two journals. The owner capped a 4,000 ms client budget at 2,000 ms. The shorter 500 ms case used the observed monotonic deadline. The control returned a positive mutation result for a ready certificate one millisecond before, exactly at and one millisecond after either deadline. The strict variant checked the original deadline after the final wait and allowed only the first case. A still-pending decision at the boundary failed in both variants. All eight refusals across the 16 dispatch histories carried Unavailable, no result and Never. All 16 read back v2 with matching journal images and events v1 and v2. Both pre-install expiry controls retained a single installation per copy and GET v1. The dispatcher result measures formation of a reply. Delivery remains a separate event.
+
+#### Paired waits after Raft processing
+
+The guarded timer and signal variants subscribed before proposal and ran the same checks on success. A test adapter queried the backup locally. The owner checked its pending mutation and revalidated the original authority, placement, commit/apply, exact prefix and time under the Raft lock. Six Raft regressions cover progress before subscription, registration before a wait, a pending waiter, epoch invalidation and errors in mark-applied and final processing. A wakeup is only a reason to check state.
+
+| Schedule per owner role | Guarded 5 ms poll | Guarded notification |
+| --- | --- | --- |
+| Apply at 1 ms, Start at 6 ms, with and without local reply loss | Stored at 5 ms | Stored at 1 ms |
+| Apply at 1 ms, run the task at 1 ms, Start at 2 ms | Unknown at 5 ms | Stored at 1 ms |
+| Joint commit, or task deferred until Start | Unknown | Unknown |
+| Transfer or missing backup evidence | Unknown | Unknown |
+| Resume at 20 or 21 ms on a 20 ms budget, or apply after timeout | Unknown | Unknown |
+
+For both leader and follower owners, the timer allowed two of ten decisions and notification three. All 40 histories read v2. When commit was withheld, the read followed late application. The same executor schedule distinguishes one intervening observation opportunity. These counts cannot estimate production probabilities or latency. Reply loss closes a local receiver. The missing-backup case substitutes an empty journal of the same identity for the probe and preserves the original for audit. Neither proves freshness across a subsequent remote failure.
+
+#### Local M3 process evidence
+
+A preliminary zero-writer control passed. On the final instrumented binaries all three fresh groups used the same pinned 296,056-byte image. All returned HTTP 200, finished their drain stages and exited within 30 seconds. Elapsed times below are relative to the administrative POST.
+
+| Active writers | HTTP body / exit, ms | Calls and owner ReadIndex | Post-drain evidence | Clean M3 |
+| --- | --- | --- | --- | --- |
+| 0 | 4512.515 / 4535.379 | No writer calls | Four verified pairs | Pass |
+| 1 | 4707.555 / 4750.819 | Nine successes, then call 10 refused after ReadIndex 21 | Both copies v10, two reads of the ninth writer value | Fail |
+| 2 | 4416.146 / 4439.584 | Both first calls refused after ReadIndex 11 | Both pairs v2, each returned its refused value | Fail |
+
+All 12 writer calls joined by sequence, observed HC/2 generation and correlation, expected owner and Raft context. Each showed completed caller and applied delivery. No change was recorded at retirement. This excludes initial ReadIndex cancellation in those calls only. All three SDK errors were Unavailable with Never. A decoded refusal exits through the error channel before the SDK records invoke_done. See [SDK receive](../../../../crates/hydracache-client-hc2/src/client.rs#L836) and [response handling](../../../../crates/hydracache-client-hc2/src/client.rs#L1125).
+
+The two calls overlapped for 40.777 ms. The fixture's [overlap criterion](../../../../crates/hydracache-server/tests/support/imap_m3_clean.rs#L282) requires a positive acknowledgement per active writer during the POST. Neither obtained one. The expected version stayed at 1. Across both ingress paths 211 and 206 successful GETs matched the respective refused values, with two read timeouts per writer. Two consecutive verification windows account for most of the 43.91 s test duration. The drain itself finished in time. Across all twelve inspected partition pairs, the primary and backup certificates and image hashes matched. This is a digest and readback check, without independent byte-for-byte reconstruction or a restart. Matching copies do not override the failed writer criterion.
+
+**Next.** Instrument the same calls from proof consumption through both installations, proposal, certification, decision and response mapping. Require explicit evidence for each early exit and cancellation. Separate the last acknowledged value from any later readable but unacknowledged effect. Keep the existing clean criterion. The current trace cannot select the exact branch after ReadIndex or retroactively classify PLAN-004. Resolve the decision point, lifetime of backup evidence and recovery of an operation outcome before changing the product. See the [method](od7-h3-fixture-and-h2-process-plan.md#plan011-method), [hypotheses](od7-hypothesis-verification-plan.md#plan011-hypotheses) and [failure mapping](../../../plans/V0_75_EXTENDED_IMAP_SURFACE_PLAN.md#imap-failure-mapping). No external run or qualification.

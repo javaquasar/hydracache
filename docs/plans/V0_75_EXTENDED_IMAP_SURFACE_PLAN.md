@@ -1,6 +1,10 @@
 # HydraCache 0.75.0 Extended IMap Surface Plan
 
-**26 December 2026 · [Current execution plan 010](0.75/PLAN-010.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan010-status).**
+**26 December 2026 · [Current execution plan 011](0.75/PLAN-011.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan011-status).**
+
+### Execution order after V4.7n
+
+[Plan 011](0.75/PLAN-011.md) and [evidence](../testing/imap/0.75/od7-read-refusal-analysis.md#plan011-evidence) compare the guard at the original deadline and a notification after a successful Ready cycle. Both are test variants. A wakeup cannot establish a timely success across a joint apply or a delayed resumption. Match live writer calls by their SDK and Raft identities. Keep [failure mapping](#imap-failure-mapping), retry and durability rules unchanged. Before a production change, settle the decision boundary, lifetime of backup evidence and recovery of an exact operation outcome. M3 still requires sustained independent departures and recovery checks.
 
 ### Execution order after V4.7m
 
