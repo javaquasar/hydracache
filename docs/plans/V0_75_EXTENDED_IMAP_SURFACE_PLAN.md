@@ -1,6 +1,10 @@
 # HydraCache 0.75.0 Extended IMap Surface Plan
 
-**26 December 2026 · [Current execution plan 012](0.75/PLAN-012.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan012-status).**
+**26 December 2026 · [Current execution plan 013](0.75/PLAN-013.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan013-status).**
+
+### Execution order after V4.7p
+
+[Plan 013](0.75/PLAN-013.md) and [evidence](../testing/imap/0.75/od7-read-refusal-analysis.md#plan013-evidence) establish the benefit of waiting for both owners under controlled ordering. A cancelled call can leave a proposal in flight. Next identify the actual command, source and applied index of each epoch transition during local M3. Evaluate short pauses before routing for individual planned changes. Keep replica traffic and Raft progress available. No production gate or ACK change is approved. A distributed design must address cancelled and forwarded operations, autonomous repair, crash recovery, time bounds and COMPAT. Retain the [failure mapping](#imap-failure-mapping). M3 and W10i remain open.
 
 ### Execution order after V4.7o
 
