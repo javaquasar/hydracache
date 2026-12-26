@@ -1,6 +1,10 @@
 # HydraCache 0.75.0 Extended IMap Surface Plan
 
-**26 December 2026 · [Current execution plan 014](0.75/PLAN-014.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan014-status).**
+**26 December 2026 · [Current execution plan 015](0.75/PLAN-015.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan015-status).**
+
+### Execution order after V4.7r
+
+[Plan 015](0.75/PLAN-015.md) and [evidence](../testing/imap/0.75/od7-read-refusal-analysis.md#plan015-evidence) reproduce both writer failures and show a distinct Start response defect. First bind manual and automatic Start outcomes to the intended wave. Require the strict two-order test to pass without the isolated overlay. Preserve legitimate repeats after progress. Then address stale authority at application, unresolved cancelled requests and restart before a distributed pause. No protocol change is approved. M3, W10i and I5 remain open.
 
 ### Execution order after V4.7q
 
