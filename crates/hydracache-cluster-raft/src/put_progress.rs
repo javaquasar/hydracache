@@ -167,6 +167,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plan012_fence_separates_configuration_from_epoch_and_term() {
+        let (runtime, _) = fixture().await;
+        let proof = runtime
+            .begin_read_index()
+            .unwrap()
+            .0
+            .complete()
+            .await
+            .unwrap();
+        let trace = proof.trace_fence_checks();
+        let original = proof.trace_authority();
+        // Isolate exactly one comparison without conducting a membership change.
+        runtime.raft.lock().unwrap().reads.configuration_index += 1;
+        assert!(matches!(
+            proof.with_value_write_fence(|_, _| panic!("stale configuration")),
+            Err(RaftReadIndexError::Unavailable)
+        ));
+        assert_eq!(trace.last_refusal(), Some(original));
+        assert_eq!(
+            trace.refusal(),
+            Some(crate::RaftFenceRefusal {
+                configuration_changed: true,
+                ..Default::default()
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn plan012_fence_retains_the_refusing_epoch_across_a_second_change() {
+        let (runtime, _) = fixture().await;
+        let proof = runtime
+            .begin_read_index()
+            .unwrap()
+            .0
+            .complete()
+            .await
+            .unwrap();
+        let trace = proof.trace_fence_checks();
+        let (_, issued) = proof.trace_authority();
+        assert_eq!(trace.last_refusal(), None);
+        runtime
+            .join_member(ClusterCandidate::member("second"))
+            .await
+            .unwrap();
+        let refused = runtime.partition_snapshot().unwrap();
+        assert_ne!(issued, refused.epoch.value());
+        assert!(matches!(
+            proof.with_value_write_fence(|_, _| panic!("stale install")),
+            Err(RaftReadIndexError::Unavailable)
+        ));
+        runtime
+            .join_member(ClusterCandidate::member("third"))
+            .await
+            .unwrap();
+        assert_ne!(runtime.partition_snapshot().unwrap().epoch, refused.epoch);
+        assert_eq!(
+            trace.last_refusal(),
+            Some((refused.term, refused.epoch.value()))
+        );
+    }
+
+    #[tokio::test]
+    async fn plan012_fence_distinguishes_pre_proposal_check_from_failed_ready() {
+        let (runtime, prefix) = fixture().await;
+        let rejected = fence(&runtime).await;
+        let trace = rejected.0.trace_fence_checks();
+        let stamp = rejected.0.trace_authority();
+        assert!(matches!(
+            rejected.propose(prefix, None, |_| false),
+            Err(RaftReadIndexError::Unavailable)
+        ));
+        assert_eq!(trace.last_refusal(), Some(stamp));
+        assert_eq!(
+            trace.refusal(),
+            Some(crate::RaftFenceRefusal {
+                precondition: true,
+                ..Default::default()
+            })
+        );
+        assert!(!runtime
+            .partition_snapshot()
+            .unwrap()
+            .value_prefixes
+            .contains_key(&prefix.partition));
+        let admitted = fence(&runtime).await;
+        let trace = admitted.0.trace_fence_checks();
+        runtime
+            .raft
+            .lock()
+            .unwrap()
+            .raw_node
+            .raft
+            .raft_log
+            .store
+            .fail_next_mark_applied();
+        assert!(matches!(
+            admitted.propose(prefix, None, |_| true),
+            Err(RaftReadIndexError::Runtime(_))
+        ));
+        assert_eq!(trace.last_refusal(), None);
+        assert_eq!(
+            runtime.raft.lock().unwrap().value_prefixes[&prefix.partition],
+            prefix
+        );
+        assert!(runtime.partition_snapshot().is_none());
+    }
+
+    #[tokio::test]
     async fn put_progress_sees_ready_completed_before_subscribing() {
         let (runtime, prefix) = fixture().await;
         let fence = fence(&runtime).await;

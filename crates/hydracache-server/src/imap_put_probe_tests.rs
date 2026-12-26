@@ -170,7 +170,7 @@ async fn plan006_fresh_proof_cannot_rewrite_the_direct_call_epoch() {
                 [fixture.transport.replicas[0].local.clone()]
             );
             assert!(admitted(&view, &placement.primary) && admitted(&view, &placement.backups[0]));
-            backend.prepare(input, &view, ready)
+            backend.prepare(input, &view, ready, None)
         })
         .unwrap();
     assert_eq!(prepared.err(), Some(before_apply()));

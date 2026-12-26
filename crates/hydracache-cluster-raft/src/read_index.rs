@@ -91,6 +91,55 @@ pub struct RaftReadIndexProof<'a, S: RaftLogStore> {
     index: NonZeroU64,
     #[cfg(feature = "od7-read-trace")]
     context: ReadContext,
+    #[cfg(feature = "od7-read-trace")]
+    fence_trace: std::sync::OnceLock<RaftFenceTrace>,
+}
+
+/// One diagnostic PUT stops at its first refused check. Capture the term and
+/// epoch at that cut, never by querying the runtime after releasing its lock.
+#[cfg(feature = "od7-read-trace")]
+#[derive(Clone, Default)]
+pub struct RaftFenceTrace(Arc<std::sync::OnceLock<FenceFailure>>);
+
+#[cfg(feature = "od7-read-trace")]
+struct FenceFailure {
+    stamp: (u64, u64),
+    reason: RaftFenceRefusal,
+}
+
+/// Diagnostic facts from the same critical section as a refused write check.
+#[cfg(feature = "od7-read-trace")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RaftFenceRefusal {
+    /// The term differs from the original proof.
+    pub term_changed: bool,
+    /// The placement epoch differs from the original proof.
+    pub epoch_changed: bool,
+    /// The known leader changed or disappeared.
+    pub leader_changed: bool,
+    /// The applied configuration differs from the original proof.
+    pub configuration_changed: bool,
+    /// The local runtime cannot currently authorize a safe read.
+    pub ineligible: bool,
+    /// Local application is behind the proof watermark.
+    pub behind: bool,
+    /// Authority passed but the proposal prerequisites failed.
+    pub precondition: bool,
+}
+
+#[cfg(feature = "od7-read-trace")]
+impl RaftFenceTrace {
+    /// Only a stamp. A leader, configuration or eligibility change can also
+    /// invalidate the proof without changing either of these fields.
+    pub fn last_refusal(&self) -> Option<(u64, u64)> {
+        self.0.get().map(|record| record.stamp)
+    }
+
+    /// The first refused check of the tracked invocation, if any.
+    pub fn refusal(&self) -> Option<RaftFenceRefusal> {
+        self.0.get().map(|record| record.reason)
+    }
 }
 
 /// Local authority for an owner write across a durability wait. It retains
@@ -271,6 +320,8 @@ impl<'a, S: RaftLogStore> RaftReadIndexRequest<'a, S> {
             index,
             #[cfg(feature = "od7-read-trace")]
             context: self.context,
+            #[cfg(feature = "od7-read-trace")]
+            fence_trace: std::sync::OnceLock::new(),
         })
     }
 }
@@ -301,6 +352,42 @@ impl<'a, S: RaftLogStore> RaftReadIndexProof<'a, S> {
         self.context
     }
 
+    #[cfg(feature = "od7-read-trace")]
+    #[doc(hidden)]
+    pub fn trace_authority(&self) -> (u64, u64) {
+        (self.authority.term, self.authority.epoch.value())
+    }
+
+    #[cfg(feature = "od7-read-trace")]
+    #[doc(hidden)]
+    pub fn trace_fence_checks(&self) -> RaftFenceTrace {
+        self.fence_trace
+            .get_or_init(RaftFenceTrace::default)
+            .clone()
+    }
+
+    #[cfg(feature = "od7-read-trace")]
+    fn record_refusal(&self, state: &RaftRuntimeState<S>, precondition: bool) {
+        if let Some(trace) = self.fence_trace.get() {
+            let raft = &state.raw_node.raft;
+            let epoch = state.cluster.epoch();
+            let reason = RaftFenceRefusal {
+                term_changed: raft.term != self.authority.term,
+                epoch_changed: epoch != self.authority.epoch,
+                leader_changed: raft.leader_id != self.authority.leader,
+                configuration_changed: state.reads.configuration_index
+                    != self.authority.configuration_index,
+                ineligible: state.read_authority().is_none(),
+                behind: state.applied_index < self.index.get(),
+                precondition,
+            };
+            let _ = trace.0.set(FenceFailure {
+                stamp: (raft.term, epoch.value()),
+                reason,
+            });
+        }
+    }
+
     /// Check the authority again and consume the proof under the Raft apply lock.
     /// The caller holds the value lane and supplies a short synchronous callback
     /// that does not reenter this runtime.
@@ -324,6 +411,8 @@ impl<'a, S: RaftLogStore> RaftReadIndexProof<'a, S> {
     fn check_authority(&self, state: &RaftRuntimeState<S>) -> Result<(), RaftReadIndexError> {
         if state.read_authority() != Some(self.authority) || state.applied_index < self.index.get()
         {
+            #[cfg(feature = "od7-read-trace")]
+            self.record_refusal(state, false);
             return Err(RaftReadIndexError::Unavailable);
         }
         Ok(())
@@ -412,6 +501,8 @@ impl<S: RaftLogStore> RaftValueWriteFence<'_, S> {
             || prior.map_or([0; 32], |p| p.digest) != prefix.previous
             || !ready(&snapshot)
         {
+            #[cfg(feature = "od7-read-trace")]
+            self.0.record_refusal(state, true);
             return Err(RaftReadIndexError::Unavailable);
         }
         let command = RaftMetadataCommand::CommitValuePrefix(prefix);

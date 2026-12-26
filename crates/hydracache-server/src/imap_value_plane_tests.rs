@@ -16,6 +16,9 @@ use super::*;
 pub(super) mod contention;
 #[path = "imap_value_epoch_reply_tests.rs"]
 pub(super) mod epoch_reply;
+#[cfg(feature = "od7-read-trace")]
+#[path = "imap_put_path_tests.rs"]
+mod put_path_tests;
 #[allow(dead_code)]
 #[path = "../../hydracache/tests/support/fault_injector.rs"]
 mod repair_faults;

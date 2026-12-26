@@ -47,6 +47,12 @@ use crate::value_plane_subscription::{
 #[path = "hc2_bulk.rs"]
 mod bulk;
 
+#[cfg(feature = "od7-read-trace")]
+#[path = "hc2_m3_reply.rs"]
+mod m3_reply;
+#[cfg(feature = "od7-read-trace")]
+pub(crate) use m3_reply::m3_writer_invocation;
+
 #[cfg(any(test, feature = "od7-p3"))]
 #[path = "hc2_p3.rs"]
 pub(crate) mod p3;
@@ -734,6 +740,11 @@ async fn serve_connection(
                     .is_none()
                     .then(|| mutation_event(&invocation))
                     .flatten();
+                #[cfg(feature = "od7-read-trace")]
+                let writer_put = matches!(
+                    invocation.operation.as_ref(),
+                    Some(invocation_request::Operation::Put(_))
+                );
                 let dispatch = dispatch_invocation_until_closed(
                     service,
                     peer_id,
@@ -746,7 +757,11 @@ async fn serve_connection(
                     (identity.connection_generation, envelope.correlation_id),
                     async {
                         od7_invocation_stage("hc2_dispatch", format_args!(""));
+                        let reply = m3_reply::Reply::begin(writer_put);
                         let response = dispatch.await;
+                        if let Some(reply) = reply {
+                            reply.finish(response.as_ref().ok());
+                        }
                         od7_invocation_stage("hc2_dispatch_done", format_args!(""));
                         response
                     },

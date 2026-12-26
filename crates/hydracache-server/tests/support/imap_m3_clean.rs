@@ -228,6 +228,14 @@ where
         let started = Instant::now();
         let reply = timeout_at((started + PUT_TIMEOUT).min(stop), put(seq, value.clone())).await;
         let finished_us = posted.elapsed().as_micros();
+        #[cfg(feature = "od7-read-trace")]
+        let sdk_peer_rejected = matches!(
+            &reply,
+            Ok(Err(error)) if matches!(
+                error.safe_detail(),
+                "peer rejected HC/2 operation" | "snapshot_capacity_exhausted"
+            )
+        );
         let (outcome, error_code, retry, error) = match reply {
             Ok(Ok(reply)) if reply.applied => {
                 result.acknowledged += 1;
@@ -243,12 +251,19 @@ where
             ),
             Err(error) => ("local_timeout", None, None, Some(error.to_string())),
         };
-        result.attempts.push(json!({
+        let attempt = json!({
             "writer_slot":slot, "partition":partition, "seq":seq,
             "started_us":started.duration_since(posted).as_micros(), "finished_us":finished_us,
             "outcome":outcome, "error_code":error_code, "retry_advice":retry, "error":error,
             "value_sha256":sha256_hex(&value)
-        }));
+        });
+        #[cfg(feature = "od7-read-trace")]
+        let attempt = {
+            let mut attempt = attempt;
+            attempt["sdk_peer_rejected"] = json!(sdk_peer_rejected);
+            attempt
+        };
+        result.attempts.push(attempt);
         if outcome != "applied" && failure.get().is_none() {
             failure.set(Some(WriterFailure {
                 slot,

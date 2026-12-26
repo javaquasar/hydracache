@@ -120,6 +120,9 @@ pub use read_index::put_epoch_probe::{
 #[cfg(feature = "od7-read-trace")]
 #[doc(hidden)]
 pub use read_index::put_progress::RaftPutProgress;
+#[cfg(feature = "od7-read-trace")]
+#[doc(hidden)]
+pub use read_index::{RaftFenceRefusal, RaftFenceTrace};
 
 pub use read_index::{
     RaftReadIndexError, RaftReadIndexProof, RaftReadIndexRequest, RaftValueWriteFence,

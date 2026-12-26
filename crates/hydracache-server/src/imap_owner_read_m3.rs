@@ -1,7 +1,6 @@
 //! Initial owner ReadIndex evidence for the clean process fixture.
 
 use std::io::Write;
-use std::sync::OnceLock;
 
 use hydracache_cluster_raft::{
     ReadIndexCallerOutcome, ReadIndexObservation, ReadIndexRetirementReason,
@@ -9,8 +8,6 @@ use hydracache_cluster_raft::{
 use serde_json::{json, Value};
 
 use super::{RaftReadIndexError, ReadIndexAttemptError};
-
-static ENABLED: OnceLock<bool> = OnceLock::new();
 
 pub(super) struct Attempt {
     generation: u64,
@@ -22,20 +19,7 @@ pub(super) struct Attempt {
 
 impl Attempt {
     pub(super) fn start() -> Option<Self> {
-        if !*ENABLED.get_or_init(|| {
-            std::env::var("HYDRACACHE_RUN_DAEMON_PROCESS_E2E").as_deref() == Ok("1")
-                && std::env::var("HYDRACACHE_M3_WRITERS")
-                    .ok()
-                    .and_then(|writers| writers.parse::<u8>().ok())
-                    .is_some_and(|writers| (1..=2).contains(&writers))
-        }) {
-            return None;
-        }
-        let (generation, correlation) = crate::hc2::od7_invocation_identity()?;
-        // The clean fixture reserves these generations for its overlapping SDK writers.
-        if !matches!(generation, 75101 | 75102) {
-            return None;
-        }
+        let (generation, correlation) = crate::hc2::m3_writer_invocation()?;
         let attempt = Self {
             generation,
             correlation,

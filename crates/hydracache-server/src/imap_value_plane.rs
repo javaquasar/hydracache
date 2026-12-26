@@ -58,6 +58,9 @@ pub(crate) mod od7_lane_extension;
 mod primary;
 #[path = "imap_primary_policy.rs"]
 mod primary_policy;
+#[cfg(feature = "od7-read-trace")]
+#[path = "imap_put_path.rs"]
+mod put_path;
 #[path = "imap_value_rebalance.rs"]
 mod rebalance;
 #[path = "imap_value_repair_owner.rs"]
@@ -81,7 +84,20 @@ const EXPIRY_TICK: Duration = Duration::from_millis(75);
 pub(crate) const IDEMPOTENCY_CAPACITY_DETAIL: &str = "idempotency_capacity_exhausted";
 pub(crate) const DEDUP_EXPIRED_DETAIL: &str = "outcome_unknown_dedup_expired";
 const OUTSIDE_IDENTITY_EPOCH: &str = "W10e outcome_unknown";
+const AMBIGUOUS_DETAIL: &str = "mutation applied locally, acknowledgement unknown";
 pub(crate) const SNAPSHOT_CAPACITY_DETAIL: &str = "snapshot_capacity_exhausted";
+
+macro_rules! put_path {
+    ($trace:ident, $stage:literal, $outcome:expr) => {
+        put_path!($trace, $stage, $outcome, None)
+    };
+    ($trace:ident, $stage:literal, $outcome:expr, $authority:expr) => {
+        #[cfg(feature = "od7-read-trace")]
+        if let Some(trace) = $trace.as_deref_mut() {
+            trace.record($stage, $outcome, $authority);
+        }
+    };
+}
 
 /// An explicitly supplied bounded clock. A host without an admitted provider
 /// leaves time-dependent operations unavailable.
@@ -1442,24 +1458,66 @@ impl<S: RaftLogStore> ValueBackend<S> {
         ))
     }
 
+    #[cfg(not(feature = "od7-read-trace"))]
+    fn write_to<'a>(
+        &'a self,
+        input: WriteInput<'a>,
+        deadline: Instant,
+    ) -> impl std::future::Future<Output = Result<AppliedOutcome, ClientErrorEnvelope>> + 'a {
+        self.write_inner(input, deadline)
+    }
+
+    #[cfg(feature = "od7-read-trace")]
     async fn write_to(
         &self,
         input: WriteInput<'_>,
         deadline: Instant,
-        #[cfg(all(test, feature = "od7-read-trace"))] refresh: Option<RouteProbe<'_>>,
+        #[cfg(test)] refresh: Option<RouteProbe<'_>>,
     ) -> Result<AppliedOutcome, ClientErrorEnvelope> {
+        let mut trace =
+            if input.identity.is_none() && matches!(input.operation, WriteOp::Put(_, None)) {
+                put_path::Trace::start(deadline)
+            } else {
+                None
+            };
+        let result = self
+            .write_inner(
+                input,
+                deadline,
+                #[cfg(test)]
+                refresh,
+                trace.as_mut(),
+            )
+            .await;
+        if let Some(trace) = &mut trace {
+            trace.finish(&result);
+        }
+        result
+    }
+
+    async fn write_inner(
+        &self,
+        input: WriteInput<'_>,
+        deadline: Instant,
+        #[cfg(all(test, feature = "od7-read-trace"))] refresh: Option<RouteProbe<'_>>,
+        #[cfg(feature = "od7-read-trace")] mut trace: Option<&mut put_path::Trace>,
+    ) -> Result<AppliedOutcome, ClientErrorEnvelope> {
+        put_path!(trace, "owner", "entered");
         #[cfg(feature = "od7-read-trace")]
         crate::imap_od7_lane_probe::deadline("h2_write_effective_deadline", deadline);
-        let _write = self
-            .replica
-            .writes
-            .try_acquire()
-            .map_err(|_| before_apply())?;
-        let lane = self
-            .replica
-            .lane(input.partition)
-            .ok_or_else(before_apply)?;
-        let _partition = lane.writer.try_acquire().map_err(|_| before_apply())?;
+        let _write = self.replica.writes.try_acquire().map_err(|_| {
+            put_path!(trace, "owner", "write_busy");
+            before_apply()
+        })?;
+        let lane = self.replica.lane(input.partition).ok_or_else(|| {
+            put_path!(trace, "owner", "partition_missing");
+            before_apply()
+        })?;
+        let _partition = lane.writer.try_acquire().map_err(|_| {
+            put_path!(trace, "owner", "partition_busy");
+            before_apply()
+        })?;
+        put_path!(trace, "read_index", "started");
         #[cfg(feature = "od7-read-trace")]
         let anonymous_put =
             input.identity.is_none() && matches!(input.operation, WriteOp::Put(_, None));
@@ -1476,7 +1534,9 @@ impl<S: RaftLogStore> ValueBackend<S> {
         #[cfg(not(feature = "od7-read-trace"))]
         let proof = request_read_index(&self.raft, &self.raft_transport, deadline).await?;
         #[cfg(all(not(test), feature = "od7-read-trace"))]
-        let proof = initial_read_index.await?;
+        let proof = initial_read_index.await.inspect_err(|_| {
+            put_path!(trace, "read_index", "refused");
+        })?;
         #[cfg(all(test, feature = "od7-read-trace"))]
         let (proof, input, renewed) = if let Some(check) = refresh {
             let mut input = input;
@@ -1502,16 +1562,34 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     true
                 },
             )
-            .await?;
+            .await
+            .inspect_err(|_| {
+                put_path!(trace, "read_index", "refused");
+            })?;
             (proof, input, renewed)
         } else {
-            (initial_read_index.await?, input, false)
+            let proof = initial_read_index.await.inspect_err(|_| {
+                put_path!(trace, "read_index", "refused");
+            })?;
+            (proof, input, false)
         };
+        #[cfg(feature = "od7-read-trace")]
+        let fence_checks = trace.as_deref_mut().map(|trace| {
+            trace.read_index_completed(proof.trace_authority());
+            let checks = proof.trace_fence_checks();
+            trace.track_fence(checks.clone());
+            checks
+        });
+        put_path!(trace, "readiness", "started");
         let ready = self.ready_to_write(lane, &input, deadline).await;
+        put_path!(trace, "readiness", "checked");
         #[cfg(feature = "od7-read-trace")]
         crate::imap_od7_lane_probe::barrier("h2_before_install")
             .await
-            .map_err(|_| before_apply())?;
+            .map_err(|_| {
+                put_path!(trace, "prepare", "gate_refused");
+                before_apply()
+            })?;
         let wait_for_proposal = matches!(input.operation, WriteOp::Put(..));
         #[cfg(all(test, feature = "od7-read-trace"))]
         let strict = STRICT_PUT
@@ -1524,19 +1602,46 @@ impl<S: RaftLogStore> ValueBackend<S> {
             })
             .unwrap_or(false);
         let (mutation, prior, cut, outcome, fence) = {
-            let _guard = lane.storage.try_lock().map_err(|_| before_apply())?;
+            let _guard = lane.storage.try_lock().map_err(|_| {
+                put_path!(trace, "prepare", "storage_busy");
+                before_apply()
+            })?;
             let (prepared, fence) = proof
                 .with_value_write_fence(|snapshot, _| {
+                    put_path!(
+                        trace,
+                        "authority",
+                        "accepted",
+                        Some(put_path::stamp(&snapshot))
+                    );
                     #[cfg(all(test, feature = "od7-read-trace"))]
                     if renewed && refresh.and_then(|check| check(&snapshot)) != input.routed_epoch {
+                        put_path!(trace, "prepare", "refreshed_route_refused");
                         return Err(before_apply());
                     }
                     if Instant::now() >= deadline {
+                        put_path!(trace, "prepare", "deadline_expired");
                         return Err(before_apply());
                     }
-                    self.prepare(input, &snapshot, ready)
+                    self.prepare(
+                        input,
+                        &snapshot,
+                        ready,
+                        #[cfg(feature = "od7-read-trace")]
+                        trace.as_deref_mut(),
+                    )
                 })
-                .map_err(|_| before_apply())?;
+                .map_err(|_| {
+                    put_path!(
+                        trace,
+                        "authority",
+                        "refused",
+                        fence_checks
+                            .as_ref()
+                            .and_then(|checks| checks.last_refusal())
+                    );
+                    before_apply()
+                })?;
             let (installed, outcome) = prepared?;
             let Some(InstalledWrite {
                 mutation,
@@ -1545,6 +1650,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 pending,
             }) = installed
             else {
+                put_path!(trace, "local_install", "no_install");
                 return Ok(outcome);
             };
             // The partition lane still protects the pending image. Raft can
@@ -1558,21 +1664,49 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 );
                 crate::imap_od7_lane_probe::barrier("h2_before_flush")
                     .await
-                    .map_err(|_| ambiguous())?;
+                    .map_err(|_| {
+                        put_path!(trace, "local_flush", "gate_refused");
+                        ambiguous()
+                    })?;
                 crate::imap_od7_lane_probe::prefix(
                     "h2_owner_flush_start",
                     mutation.certificate(),
                     true,
                 );
             }
-            pending.flush().map_err(|_| ambiguous())?;
+            put_path!(trace, "local_flush", "started");
+            pending.flush().map_err(|_| {
+                put_path!(trace, "local_flush", "failed");
+                ambiguous()
+            })?;
+            put_path!(trace, "local_flush", "durable");
             #[cfg(feature = "od7-read-trace")]
             crate::imap_od7_lane_probe::prefix("h2_owner_durable", mutation.certificate(), true);
             self.replica.owner_applies.fetch_add(1, Ordering::Relaxed);
-            self.check_installed(&mutation)?;
+            self.check_installed(&mutation).inspect_err(|_| {
+                put_path!(trace, "local_authority", "image_unverified");
+            })?;
+            #[cfg(feature = "od7-read-trace")]
+            let mut observed = None;
             let authority = fence.check(|snapshot| {
+                #[cfg(feature = "od7-read-trace")]
+                if trace.is_some() {
+                    observed = Some(put_path::stamp(snapshot));
+                }
                 self.allows_installed(snapshot, &mutation, prior, cut.as_ref(), deadline)
             });
+            put_path!(
+                trace,
+                "local_authority",
+                if authority.is_ok() {
+                    "accepted"
+                } else {
+                    "refused"
+                },
+                observed.or_else(|| fence_checks
+                    .as_ref()
+                    .and_then(|checks| checks.last_refusal()))
+            );
             #[cfg(feature = "od7-read-trace")]
             if authority.is_err() {
                 crate::imap_od7_lane_probe::deadline("h2_prepare_fenced", deadline);
@@ -1593,7 +1727,10 @@ impl<S: RaftLogStore> ValueBackend<S> {
         stage("value_local_flushed");
         let result = timeout_at(deadline, async {
             for target in &mutation.backups {
-                let transport = self.value_transport.as_ref().ok_or_else(ambiguous)?;
+                let transport = self.value_transport.as_ref().ok_or_else(|| {
+                    put_path!(trace, "backup", "transport_missing");
+                    ambiguous()
+                })?;
                 let observation = self
                     .replica
                     .operations
@@ -1601,6 +1738,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     .map(|ops| ops.replica_ack());
                 #[cfg(feature = "od7-read-trace")]
                 stage("value_backup_apply");
+                put_path!(trace, "backup", "started");
                 let ack = transport
                     .apply(ReplicaApply {
                         version: wire_version,
@@ -1608,12 +1746,25 @@ impl<S: RaftLogStore> ValueBackend<S> {
                         mutation: mutation.clone(),
                     })
                     .await;
+                #[cfg(feature = "od7-read-trace")]
+                let transport_failed = ack.is_err();
                 let expected = ReplicaApplyAck {
                     version: wire_version,
                     replica: target.clone(),
                     prefix,
                 };
                 let confirmed = ack.is_ok_and(|ack| ack == expected);
+                put_path!(
+                    trace,
+                    "backup",
+                    if confirmed {
+                        "confirmed"
+                    } else if transport_failed {
+                        "failed"
+                    } else {
+                        "mismatch"
+                    }
+                );
                 if let Some(observation) = observation {
                     observation.confirmed(confirmed);
                 }
@@ -1636,9 +1787,13 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     );
                     let released = crate::imap_od7_lane_probe::barrier("h2_after_ack").await;
                     cancellation.complete();
-                    released.map_err(|_| ambiguous())?;
+                    released.map_err(|_| {
+                        put_path!(trace, "backup", "gate_refused");
+                        ambiguous()
+                    })?;
                 }
             }
+            put_path!(trace, "proposal", "started");
             #[cfg(feature = "od7-read-trace")]
             stage("value_prefix_proposal");
             #[cfg(feature = "od7-read-trace")]
@@ -1654,7 +1809,10 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     fence
                         .subscribe_put_progress()
                         .map(|p| (signal, p))
-                        .map_err(|_| ambiguous())
+                        .map_err(|_| {
+                            put_path!(trace, "proposal", "subscription_refused");
+                            ambiguous()
+                        })
                 })
                 .transpose()?;
             {
@@ -1665,14 +1823,28 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 } else {
                     lane.storage.try_lock()
                 }
-                .map_err(|_| ambiguous())?;
+                .map_err(|_| {
+                    put_path!(trace, "proposal", "storage_unavailable");
+                    ambiguous()
+                })?;
                 #[cfg(feature = "od7-read-trace")]
                 crate::imap_od7_lane_probe::deadline("h2_proposal_lane_remaining", deadline);
                 if Instant::now() >= deadline {
+                    put_path!(trace, "proposal", "deadline_expired");
                     return Err(ambiguous());
                 }
-                self.check_installed(&mutation)?;
+                self.check_installed(&mutation).inspect_err(|_| {
+                    put_path!(trace, "proposal", "image_unverified");
+                })?;
+                #[cfg(feature = "od7-read-trace")]
+                let mut observed = None;
+                #[cfg(feature = "od7-read-trace")]
+                let trace_active = trace.is_some();
                 let ready = |snapshot: &RaftPartitionSnapshot| {
+                    #[cfg(feature = "od7-read-trace")]
+                    if trace_active {
+                        observed = Some(put_path::stamp(snapshot));
+                    }
                     self.allows_installed(snapshot, &mutation, prior, cut.as_ref(), deadline)
                 };
                 #[cfg(all(test, feature = "od7-read-trace"))]
@@ -1702,6 +1874,19 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 };
                 #[cfg(not(all(test, feature = "od7-read-trace")))]
                 let admission = fence.propose(prefix, prior, ready);
+                put_path!(
+                    trace,
+                    "proposal",
+                    match &admission {
+                        Ok(()) => "admitted",
+                        Err(hydracache_cluster_raft::RaftReadIndexError::Runtime(_)) =>
+                            "runtime_unknown",
+                        Err(_) => "refused",
+                    },
+                    observed.or_else(|| fence_checks
+                        .as_ref()
+                        .and_then(|checks| checks.last_refusal()))
+                );
                 #[cfg(feature = "od7-read-trace")]
                 if admission.is_err() {
                     crate::imap_od7_lane_probe::deadline("h2_proposal_fenced", deadline);
@@ -1715,14 +1900,35 @@ impl<S: RaftLogStore> ValueBackend<S> {
             #[cfg(feature = "od7-read-trace")]
             crate::imap_od7_lane_probe::barrier("h2_after_proposal")
                 .await
-                .map_err(|_| ambiguous())?;
+                .map_err(|_| {
+                    put_path!(trace, "proposal", "gate_refused");
+                    ambiguous()
+                })?;
             let outbound = self.raft.take_outbound_messages();
             let _ = send_raft_messages_with_diagnostics(&self.raft_transport, outbound, None).await;
+            put_path!(trace, "certificate", "waiting");
             loop {
-                let snapshot = self.raft.partition_snapshot().ok_or_else(ambiguous)?;
+                let snapshot = self.raft.partition_snapshot().ok_or_else(|| {
+                    put_path!(trace, "certificate", "snapshot_unavailable");
+                    ambiguous()
+                })?;
+                #[cfg(feature = "od7-read-trace")]
+                if let Some(trace) = trace.as_deref_mut() {
+                    trace.observe_reply_term(put_path::stamp(&snapshot));
+                }
                 #[cfg(all(test, feature = "od7-read-trace"))]
                 tests::epoch_reply::probe::polling::sample(&snapshot, prefix);
                 if snapshot.epoch != prefix.epoch {
+                    put_path!(
+                        trace,
+                        "certificate",
+                        if snapshot.value_prefixes.get(&prefix.partition) == Some(&prefix) {
+                            "epoch_changed_exact"
+                        } else {
+                            "epoch_changed_without_exact"
+                        },
+                        Some(put_path::stamp(&snapshot))
+                    );
                     #[cfg(all(test, feature = "od7-read-trace"))]
                     if let Some(probe) = probe {
                         tests::epoch_reply::probe::observe(self, probe, &mutation, deadline).await;
@@ -1730,27 +1936,44 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     return Err(ambiguous());
                 }
                 if snapshot.value_prefixes.get(&prefix.partition) == Some(&prefix) {
+                    put_path!(
+                        trace,
+                        "certificate",
+                        "observed",
+                        Some(put_path::stamp(&snapshot))
+                    );
                     #[cfg(feature = "od7-read-trace")]
                     {
                         stage("value_prefix_certified");
                         crate::imap_od7_lane_probe::prefix("h2_certificate_found", prefix, true);
                         crate::imap_od7_lane_probe::barrier("h2_before_reply")
                             .await
-                            .map_err(|_| ambiguous())?;
+                            .map_err(|_| {
+                                put_path!(trace, "certificate", "gate_refused");
+                                ambiguous()
+                            })?;
                     }
                     #[cfg(all(test, feature = "od7-read-trace"))]
                     if let Some((_, monitor)) = &mut progress {
-                        polling::validate(self, monitor, &mutation, deadline)?;
+                        polling::validate(self, monitor, &mutation, deadline).inspect_err(
+                            |_| {
+                                put_path!(trace, "certificate", "validation_refused");
+                            },
+                        )?;
                     }
                     #[cfg(all(test, feature = "od7-read-trace"))]
                     if strict && Instant::now() >= deadline {
+                        put_path!(trace, "certificate", "deadline_expired");
                         return Err(ambiguous());
                     }
                     return Ok(outcome);
                 }
                 #[cfg(all(test, feature = "od7-read-trace"))]
                 if let Some((true, monitor)) = &mut progress {
-                    monitor.changed().await.map_err(|_| ambiguous())?;
+                    monitor.changed().await.map_err(|_| {
+                        put_path!(trace, "certificate", "progress_closed");
+                        ambiguous()
+                    })?;
                     continue;
                 }
                 sleep(Duration::from_millis(5)).await;
@@ -1759,6 +1982,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
         .await;
         #[cfg(feature = "od7-read-trace")]
         if result.is_err() {
+            put_path!(trace, "deadline", "expired");
             stage("value_write_deadline");
             crate::imap_od7_lane_probe::deadline("h2_outer_write_expired", deadline);
         }
@@ -1851,27 +2075,39 @@ impl<S: RaftLogStore> ValueBackend<S> {
         input: WriteInput<'_>,
         snapshot: &RaftPartitionSnapshot,
         ready: Option<PromotionWriteCut>,
+        #[cfg(feature = "od7-read-trace")] mut trace: Option<&mut put_path::Trace>,
     ) -> Result<(Option<InstalledWrite<'_>>, AppliedOutcome), ClientErrorEnvelope> {
+        put_path!(trace, "prepare", "started");
         if !self.replica.roster_compatible(snapshot) {
+            put_path!(trace, "prepare", "roster_refused");
             return Err(before_apply());
         }
         if input
             .routed_epoch
             .is_some_and(|epoch| epoch != snapshot.epoch)
         {
+            put_path!(trace, "prepare", "route_epoch_refused");
             return Err(before_apply());
         }
         let placement = self
             .replica
             .placement(snapshot, input.partition)
-            .ok_or_else(before_apply)?;
+            .ok_or_else(|| {
+                put_path!(trace, "prepare", "placement_missing");
+                before_apply()
+            })?;
         if placement.primary != self.replica.local {
+            put_path!(trace, "prepare", "owner_refused");
             return Err(before_apply());
         }
         let prior = snapshot.value_prefixes.get(&input.partition).copied();
         let journal = &self.replica.journal;
-        let meta = journal.peek(input.partition).map_err(|_| before_apply())?;
+        let meta = journal.peek(input.partition).map_err(|_| {
+            put_path!(trace, "prepare", "journal_unavailable");
+            before_apply()
+        })?;
         if !meta.covers(prior) {
+            put_path!(trace, "prepare", "prior_unverified");
             return Err(before_apply());
         }
         if let Some((retained, prefix)) = input
@@ -1903,11 +2139,13 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 || !snapshot.value_repairs.is_empty()
                 || snapshot.primary_rebalance.is_some(),
         ) {
+            put_path!(trace, "prepare", "identity_epoch_refused");
             #[cfg(feature = "od7-read-trace")]
             crate::imap_od7_lane_probe::point("h2_stale_mutation_unknown");
             return Err(write_error(false, OUTSIDE_IDENTITY_EPOCH));
         }
         if cut.is_some() && cut != ready {
+            put_path!(trace, "prepare", "promotion_unready");
             return Err(before_apply());
         }
         let time = self.replica.time();
@@ -1933,18 +2171,25 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 let current = if input.operation.needs_current() {
                     journal
                         .read_entry(input.partition, &input.key, &meta, prior)
-                        .map_err(|_| before_apply())?
+                        .map_err(|_| {
+                            put_path!(trace, "prepare", "prior_read_failed");
+                            before_apply()
+                        })?
                 } else {
                     None
                 };
                 let version = prior
                     .map_or(0, |prefix| prefix.version)
                     .checked_add(1)
-                    .ok_or_else(before_apply)?;
+                    .ok_or_else(|| {
+                        put_path!(trace, "prepare", "version_exhausted");
+                        before_apply()
+                    })?;
                 let decision = input
                     .operation
                     .decide(current.as_ref(), time, version)
                     .ok_or_else(|| {
+                        put_path!(trace, "prepare", "clock_refused");
                         write_error(true, "clock observation cannot authorize this decision")
                     })?;
                 let outcome_only = decision.change.is_none();
@@ -1963,7 +2208,10 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     key: input.key,
                     identity: input.identity,
                     record: next_record(input.partition, snapshot.epoch, prior, change.value)
-                        .ok_or_else(before_apply)?,
+                        .ok_or_else(|| {
+                            put_path!(trace, "prepare", "record_refused");
+                            before_apply()
+                        })?,
                     expires_not_before_ms: change.expiry,
                     decision: Some(CachedDecision {
                         request: input.fingerprint,
@@ -1975,10 +2223,27 @@ impl<S: RaftLogStore> ValueBackend<S> {
             }
         };
         let applied = mutation.certificate().into();
-        match journal
+        put_path!(trace, "local_install", "started");
+        let installed = journal
             .install(prior, mutation.clone(), true)
-            .map_err(|_| ambiguous())?
-        {
+            .map_err(|_| {
+                put_path!(trace, "local_install", "failed");
+                ambiguous()
+            })?;
+        put_path!(
+            trace,
+            "local_install",
+            match &installed {
+                InstallResult::Pending(_) => "pending",
+                InstallResult::Replay => "replayed",
+                InstallResult::Busy => "busy",
+                InstallResult::Conflict => "conflict",
+                InstallResult::IdentityCapacity => "identity_capacity",
+                InstallResult::IdentityRetired => "identity_retired",
+                InstallResult::SnapshotCapacity => "snapshot_capacity",
+            }
+        );
+        match installed {
             InstallResult::Pending(pending) => Ok((
                 Some(InstalledWrite {
                     mutation,
@@ -2153,7 +2418,7 @@ pub(crate) fn is_fenced_outcome(error: &ClientErrorEnvelope) -> bool {
 }
 
 fn ambiguous() -> ClientErrorEnvelope {
-    write_error(false, "mutation applied locally, acknowledgement unknown")
+    write_error(false, AMBIGUOUS_DETAIL)
 }
 
 fn write_error(retry: bool, detail: &str) -> ClientErrorEnvelope {
