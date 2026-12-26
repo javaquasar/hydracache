@@ -1,6 +1,10 @@
 # HydraCache 0.75.0 Extended IMap Surface Plan
 
-**26 December 2026 · [Current execution plan 016](0.75/PLAN-016.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan016-status).**
+**26 December 2026 · [Current execution plan 017](0.75/PLAN-017.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan017-status).**
+
+### Execution order after V4.7t
+
+[Plan 017](0.75/PLAN-017.md) and [evidence](../testing/imap/0.75/od7-read-refusal-analysis.md#plan017-evidence) distinguish current quorum approval from consent obtained before forwarding. Current Start can activate after a term or voter change. An epoch consumed by generation replacement or independent repair prevents activation. Reopened ingress can lose track of a late PUT even with two valid copies and a fresh read proof. Decide whether to bind protected Start to the original authority and review COMPAT before changing formats. Verify the separate promotion decision and durable disposition of outstanding operations before a distributed pause. M3, W10i and I5 remain open.
 
 ### Execution order after V4.7s
 
