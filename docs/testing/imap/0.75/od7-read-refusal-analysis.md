@@ -7507,3 +7507,47 @@ The [PLAN-004 archive](od7-local-plan004/README.md) contains one w1e writer-1 SD
 #### Next decision
 
 The [reply loop](../../../../crates/hydracache-server/src/imap_value_plane.rs#L1686) checks the epoch before recognizing the prefix and sleeps 5 ms between polls. A disjoint Start could therefore pass the observation point before the writer samples v2. Model the original-epoch decision at apply with separate and same-batch entries, deadlines, lost replies, prior identical proposals and recovery. Independently bind initial ReadIndex cancellation to a call and changed fields. See the [method](od7-h3-fixture-and-h2-process-plan.md#plan009-method) and [hypotheses](od7-hypothesis-verification-plan.md#plan009-hypotheses). Review semantics before changing success criteria and require COMPAT review for new identity or format. Sustained M3, recovery, W10i and I5 remain outstanding. No external run or qualification.
+
+<a id="plan010-evidence"></a>
+### V4.7m. PUT observation order, the owner deadline and ReadIndex retirement (26 December 2026)
+
+[Plan 010](../../../plans/0.75/PLAN-010.md) · [Local checks](od7-local-plan010/README.md) · [Status](od7-pipeline-status.md#plan010-status)
+
+**Decision.** M3 stays open. Two local mechanisms are reproducible. The writer can miss the original epoch even though v2 is readable. A ready continuation can also return success at or past the internal owner deadline. The tests characterize both behaviors. They do not approve late acknowledgements or change production outcomes, retries or wire formats.
+
+#### Controlled PUT histories
+
+The [server fixture](../../../../crates/hydracache-server/src/imap_put_poll_tests.rs#L33) records samples from the [actual reply loop](../../../../crates/hydracache-server/src/imap_value_plane.rs#L1685). All times here are paused Tokio time. On both roles the first sample saw v1. In the first three schedules below the exact v2 was installed on both copies and readable with a separate ReadIndex at 1 ms. The writer was polled at 4 ms and was still asleep.
+
+| Schedule, independently on each role | Result |
+|---|---|
+| Second sample at 5 ms, disjoint Start afterwards | Stored with v2 |
+| Disjoint Start at 2 ms, second sample at 5 ms | Ambiguous with v2 still readable |
+| One acknowledgement covering PUT and disjoint Start, second sample at 5 ms | Ambiguous with v2 still readable |
+| Hold the proposal past expiry and deliver it afterwards | Ambiguous followed by a successful v2 GET |
+| Drop the receiver of an already formed success | The local test channel rejected the send. This models reply loss without closing an HC/2 stream. |
+| Resume the ready writer at 21 ms for a 20 ms budget | Stored on both roles, outside the strict internal decision window |
+
+The [Raft fixture](../../../../crates/hydracache-cluster-raft/tests/support/plan010_apply.rs#L6) independently checks the [batch boundaries](../../../../crates/hydracache-cluster-raft/src/lib.rs#L2763). In term 1 on each role, PUT at index 7 changed the prefix in epoch 3 and Start at index 8 advanced to epoch 4. For separate applications their batch-first indices were 7 and 8, with a successful fresh read between them. For the shared call both were 7. Both histories ended at commit and applied index 8. An [in-memory observation](../../../../crates/hydracache-cluster-raft/src/put_epoch_probe.rs#L384) precedes completion of Raft processing. It cannot authorize an ACK on its own. Waking a waiter after successful processing might reduce missed observations across separate calls. It cannot expose an intermediate epoch from inside one locked call.
+
+A [completed follower GET](../../../../crates/hydracache-server/src/imap_put_poll_tests.rs#L215) saw v2 after the ambiguous earlier proposal. A subsequent fresh anonymous PUT of the same bytes produced v3 with v2 as its predecessor. The [earlier-forward counterexample](#plan009-evidence) still applies.
+
+#### The owner deadline is distinct from client delivery
+
+The [HC/2 test](../../../../crates/hydracache-server/src/hc2_plan010_tests.rs#L23) invokes the real dispatcher and local [owner route](../../../../crates/hydracache-server/src/imap_hc2_route.rs#L441) with a 4 s request timestamp, a 2 s owner cap, one Raft voter and two file-backed value journals. After v2 was already certified, the test suspended polling of the whole dispatch future, including its timeout. Releasing the checkpoint before resumption produced [applied=true](../../../../crates/hydracache-server/src/hc2.rs#L1346) at 1,999, 2,000 and 2,001 ms. Leaving it blocked at 2,000 ms produced Unavailable with no mutation result. In that log row applied=false denotes the absence of a positive response. Each independent GET found v2 with two total installations per side including the seed.
+
+This fails the strict decision-time criterion while preserving the value. Only monotonic time was advanced. The experiment did not transmit a frame, run the SDK, exhaust its four-second budget or measure a scheduling delay in a live workload. The [M3 writer](../../../../crates/hydracache-server/tests/support/imap_m3_clean.rs#L164) and [SDK waiting path](../../../../crates/hydracache-client-hc2/src/client.rs#L795) have separate boundaries.
+
+#### What closed the ReadIndex channel
+
+The [request-local observer](../../../../crates/hydracache-cluster-raft/src/read_index_diagnostics.rs#L1) records the authority at issuance and removal, first observed index when available, removal reason and caller disposition. The [server test](../../../../crates/hydracache-server/src/imap_put_poll_tests.rs#L254) associates the synthetic PUT ID with the actual outbound context. A second GET on the same runtime completed independently before removal. All four PUT controls left both journals unchanged and installed nothing. Late delivery changed neither observation.
+
+- Epoch 3 to 4 alone closed the outstanding request. Leader, term, configuration and eligibility were unchanged.
+- During transfer, the first removal saw a lost leader, a new term and lost eligibility. It cannot be assigned to just one field.
+- Timeout and explicit cancellation both removed a pending reservation by dropping the caller. Only the timeout path marked the caller as timed out.
+
+[Raft tests](../../../../crates/hydracache-cluster-raft/tests/support/plan010_read.rs#L21) distinguish an isolated term change, configuration change, epoch change with a held response, quorum completion and caller drop. Independent field combinations are also checked in a model. These new histories do not identify the old PLAN-004 request or explain the frequency of historical failures.
+
+#### Next gate
+
+Test a strict check against the original deadline at the final decision, then separately evaluate notification after successful Raft processing. Preserve unknown outcomes after possible application and reject automatic replay. Carry request-to-context attribution into the M3 fixture before drawing conclusions about live cancellations. See the [method](od7-h3-fixture-and-h2-process-plan.md#plan010-method), [hypotheses](od7-hypothesis-verification-plan.md#plan010-hypotheses) and [failure mapping](../../../plans/V0_75_EXTENDED_IMAP_SURFACE_PLAN.md#imap-failure-mapping). No external run, sustained M3 or qualification was performed.

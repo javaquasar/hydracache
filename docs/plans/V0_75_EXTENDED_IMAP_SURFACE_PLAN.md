@@ -1,6 +1,10 @@
 # HydraCache 0.75.0 Extended IMap Surface Plan
 
-**26 December 2026 · [Current execution plan 009](0.75/PLAN-009.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan009-status).**
+**26 December 2026 · [Current execution plan 010](0.75/PLAN-010.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan010-status).**
+
+### Execution order after V4.7m
+
+[Plan 010](0.75/PLAN-010.md) and its [controlled histories](../testing/imap/0.75/od7-read-refusal-analysis.md#plan010-evidence) separate an applied value from a timely acknowledgement. A disjoint Start can precede the next observation of the value. ReadIndex termination is attributable to a request in the fixture. The original archive lacks that join. A local HC/2 dispatch can also produce a success after the internal owner deadline. Keep M3 open. Check a strict deadline at the final decision before testing notification after successful Raft processing. Neither mechanism alone covers an epoch change in the same apply call. Keep unknown outcomes, identity, retry and budget rules intact pending [contract review](#imap-failure-mapping).
 
 ### Execution order after V4.7l
 
