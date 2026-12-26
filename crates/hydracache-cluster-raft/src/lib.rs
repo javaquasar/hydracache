@@ -101,6 +101,9 @@ use hydracache::{
 mod log_store;
 #[cfg(feature = "od7-read-trace")]
 #[doc(hidden)]
+pub mod od7_epoch_trace;
+#[cfg(feature = "od7-read-trace")]
+#[doc(hidden)]
 pub mod od7_read_trace;
 mod primary_rebalance;
 mod read_index;
@@ -1476,7 +1479,14 @@ where
         #[cfg(feature = "od7-read-trace")]
         let step_started = read_message.and_then(|_| od7_read_trace::start());
         let reservation = reserve(&state, &message)?;
-        let accepted = state.step_with_read_index_validation(message)?;
+        #[cfg(feature = "od7-read-trace")]
+        let incoming = od7_epoch_trace::Proposal::incoming(&state, &message);
+        let accepted = state.step_with_read_index_validation(message);
+        #[cfg(feature = "od7-read-trace")]
+        if let Some(proposal) = incoming {
+            proposal.finish(&state, matches!(accepted, Ok(true)));
+        }
+        let accepted = accepted?;
         #[cfg(feature = "od7-read-trace")]
         let step_ns = od7_read_trace::elapsed_ns(step_started);
         #[cfg(feature = "od7-read-trace")]
@@ -2461,9 +2471,14 @@ where
             ..ConfChange::default()
         };
         change.set_change_type(change_type);
-        self.raw_node
-            .propose_conf_change(Vec::new(), change)
-            .map_err(to_cache_error)?;
+        #[cfg(feature = "od7-read-trace")]
+        let trace = od7_epoch_trace::Proposal::config(self, &change, "propose_voter");
+        let submitted = self.raw_node.propose_conf_change(Vec::new(), change);
+        #[cfg(feature = "od7-read-trace")]
+        if let Some(proposal) = trace {
+            proposal.finish(self, submitted.is_ok());
+        }
+        submitted.map_err(to_cache_error)?;
         self.drain_ready()
     }
 
@@ -2484,9 +2499,14 @@ where
             ..ConfChange::default()
         };
         change.set_change_type(change_type);
-        self.raw_node
-            .propose_conf_change(Vec::new(), change)
-            .map_err(to_cache_error)?;
+        #[cfg(feature = "od7-read-trace")]
+        let trace = od7_epoch_trace::Proposal::config(self, &change, "request_voter");
+        let submitted = self.raw_node.propose_conf_change(Vec::new(), change);
+        #[cfg(feature = "od7-read-trace")]
+        if let Some(proposal) = trace {
+            proposal.finish(self, submitted.is_ok());
+        }
+        submitted.map_err(to_cache_error)?;
         self.drain_ready()
     }
 
@@ -2494,7 +2514,13 @@ where
         &mut self,
         envelope: RaftMetadataCommandEnvelope,
     ) -> CacheResult<RaftCommandResult> {
+        #[cfg(feature = "od7-read-trace")]
+        let trace = od7_epoch_trace::Proposal::local(self, &envelope);
         if self.applied_command_ids.contains(&envelope.command_id) {
+            #[cfg(feature = "od7-read-trace")]
+            if let Some(proposal) = trace {
+                proposal.duplicate();
+            }
             let result = RaftCommandResult {
                 command_id: envelope.command_id,
                 status: RaftCommandStatus::Duplicate,
@@ -2506,6 +2532,10 @@ where
         #[cfg(test)]
         if self.fail_next_proposal {
             self.fail_next_proposal = false;
+            #[cfg(feature = "od7-read-trace")]
+            if let Some(proposal) = trace {
+                proposal.finish(self, false);
+            }
             return Err(CacheError::Backend(
                 "forced raft proposal failure".to_owned(),
             ));
@@ -2514,13 +2544,20 @@ where
         if self.raw_node.raft.state != StateRole::Leader
             && known_leader_id(self.raw_node.raft.leader_id).is_none()
         {
+            #[cfg(feature = "od7-read-trace")]
+            if let Some(proposal) = trace {
+                proposal.finish(self, false);
+            }
             return Err(CacheError::Backend(
                 "no raft leader; retry metadata proposal after election".to_owned(),
             ));
         }
-        self.raw_node
-            .propose(vec![], encode_envelope(&envelope))
-            .map_err(to_cache_error)?;
+        let submitted = self.raw_node.propose(vec![], encode_envelope(&envelope));
+        #[cfg(feature = "od7-read-trace")]
+        if let Some(proposal) = trace {
+            proposal.finish(self, submitted.is_ok());
+        }
+        submitted.map_err(to_cache_error)?;
         let outbound = self.drain_ready()?;
         self.outbound_messages.extend(outbound);
         let status = if self.applied_command_ids.contains(&command_id) {
@@ -2689,6 +2726,8 @@ where
                 });
                 self.install_metadata_snapshot(ready.snapshot())?;
                 self.reads.configuration_index = ready.snapshot().get_metadata().index;
+                #[cfg(feature = "od7-read-trace")]
+                od7_epoch_trace::snapshot(self, ready.snapshot());
             }
 
             self.record_read_states(ready.take_read_states());
@@ -2698,6 +2737,8 @@ where
 
             if !ready.entries().is_empty() {
                 store.append(ready.entries()).map_err(to_cache_error)?;
+                #[cfg(feature = "od7-read-trace")]
+                od7_epoch_trace::append(self, ready.entries());
                 #[cfg(feature = "od7-read-trace")]
                 if od7_read_trace::lane_test_active() {
                     for entry in ready.entries().iter().filter(|entry| {
@@ -2796,7 +2837,13 @@ where
                 );
             }
             self.applied_index = self.applied_index.max(entry.index);
+            #[cfg(feature = "od7-read-trace")]
+            let observation = od7_epoch_trace::Apply::start(self, &entry);
             if entry.data.is_empty() {
+                #[cfg(feature = "od7-read-trace")]
+                if let Some(event) = observation {
+                    event.finish(self);
+                }
                 continue;
             }
             match entry.get_entry_type() {
@@ -2910,6 +2957,10 @@ where
                         .save_conf_state(&conf_state)
                         .map_err(to_cache_error)?;
                 }
+            }
+            #[cfg(feature = "od7-read-trace")]
+            if let Some(event) = observation {
+                event.finish(self);
             }
         }
         Ok(())

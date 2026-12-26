@@ -1,6 +1,8 @@
 //! Primary movements sequenced by the head of a committed Raft wave.
 
 use hydracache::{PrimaryRebalanceCommand, PrimaryRebalanceWave, PrimaryTransferTask};
+#[cfg(feature = "od7-read-trace")]
+use hydracache_cluster_raft::od7_epoch_trace::with_origin;
 
 use super::repair_owner::acquire_writer;
 use super::*;
@@ -18,6 +20,8 @@ pub(super) struct PrimaryWaveRequest<'a> {
     pub targets: &'a [(PartitionId, PartitionMember)],
     pub epoch: Option<ClusterEpoch>,
     pub recovery: bool,
+    #[cfg(feature = "od7-read-trace")]
+    pub origin: &'static str,
 }
 
 impl ValueReplica {
@@ -34,6 +38,8 @@ impl ValueReplica {
                 targets,
                 epoch: None,
                 recovery: false,
+                #[cfg(feature = "od7-read-trace")]
+                origin: "manual_start",
             },
         )
         .await
@@ -128,12 +134,16 @@ impl ValueReplica {
             StartDecision::Submit { id, tasks } => (id, tasks),
             StartDecision::Existing(existing) => return Ok(existing),
         };
-        raft.propose_primary_rebalance(PrimaryRebalanceCommand::Start {
+        let command = PrimaryRebalanceCommand::Start {
             id,
             scope,
             sync_backups: self.replication.sync_backups,
             tasks,
-        })?;
+        };
+        let propose = || raft.propose_primary_rebalance(command);
+        #[cfg(feature = "od7-read-trace")]
+        let propose = || with_origin(request.origin, propose);
+        propose()?;
         wait_for_wave(raft, sink, deadline, |wave| wave.id == id).await
     }
 
@@ -160,10 +170,14 @@ impl ValueReplica {
         if wave.head().is_none() {
             return Ok(wave);
         }
-        raft.propose_primary_rebalance(PrimaryRebalanceCommand::Cancel {
+        let command = PrimaryRebalanceCommand::Cancel {
             id,
             at_epoch: epoch,
-        })?;
+        };
+        let propose = || raft.propose_primary_rebalance(command);
+        #[cfg(feature = "od7-read-trace")]
+        let propose = || with_origin("manual_cancel", propose);
+        propose()?;
         wait_for_wave(raft, sink, deadline, |wave| {
             wave.id == id && wave.head().is_none()
         })
@@ -351,7 +365,10 @@ impl ValueReplica {
                     "primary handoff changed after the prefix proof",
                 ));
             }
-            raft.propose_value_promotion(plan.clone())?;
+            let propose = || raft.propose_value_promotion(plan.clone());
+            #[cfg(feature = "od7-read-trace")]
+            let propose = || with_origin("wave_promote", propose);
+            propose()?;
             let _ = send_raft_messages_with_diagnostics(sink, raft.take_outbound_messages(), None)
                 .await;
             loop {

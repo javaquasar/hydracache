@@ -81,6 +81,8 @@ impl ValueReplica {
                 targets: &targets,
                 epoch: Some(snapshot.epoch),
                 recovery: false,
+                #[cfg(feature = "od7-read-trace")]
+                origin: "drain_start",
             },
         )
         .await
@@ -177,6 +179,8 @@ impl ValueReplica {
                     targets: &targets,
                     epoch: Some(snapshot.epoch),
                     recovery: true,
+                    #[cfg(feature = "od7-read-trace")]
+                    origin: "recovery_start",
                 },
             )
             .await?;

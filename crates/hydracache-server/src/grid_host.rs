@@ -3600,6 +3600,8 @@ impl MemberReadHost {
                             )
                             .await
                     };
+                    #[cfg(feature = "od7-read-trace")]
+                    let pass = hydracache_cluster_raft::od7_epoch_trace::in_path("automatic", pass);
                     tokio::select! {
                         _ = shutdown.changed() => return,
                         _ = pass => {}

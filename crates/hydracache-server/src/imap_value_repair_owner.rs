@@ -531,7 +531,19 @@ impl<S: RaftLogStore> LiveRepair<'_, S> {
                 "certified placement changed before activation",
             ));
         }
-        self.raft.propose_value_repair(plan.clone())?;
+        let propose = || self.raft.propose_value_repair(plan.clone());
+        #[cfg(feature = "od7-read-trace")]
+        let propose = || {
+            let origin = if plan.wave.is_some() {
+                "wave_seed"
+            } else if plan.replaced.node == plan.target.node {
+                "same_node_repair"
+            } else {
+                "backup_replace"
+            };
+            hydracache_cluster_raft::od7_epoch_trace::with_origin(origin, propose)
+        };
+        propose()?;
         let _ = send_raft_messages_with_diagnostics(
             self.raft_transport,
             self.raft.take_outbound_messages(),

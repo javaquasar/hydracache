@@ -11,6 +11,10 @@ use imap_hc2_campaign::{observe_certified_pair, owner_checkpoint, ReplicaCheckpo
 #[path = "imap_m3_clean.rs"]
 mod clean;
 
+#[cfg(feature = "od7-read-trace")]
+#[path = "imap_m3_epoch_store.rs"]
+mod epoch_store;
+
 const DRAIN_MS: u64 = 30_000;
 const BLOCKED_CHUNK: u32 = 1;
 const LOG_PREFIXES: &[&str] = &[

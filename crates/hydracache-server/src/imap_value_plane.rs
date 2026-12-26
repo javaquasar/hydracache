@@ -760,7 +760,11 @@ impl ValueReplica {
         if already_active {
             return Ok(plan);
         }
-        raft.propose_value_promotion(plan.clone())?;
+        let propose = || raft.propose_value_promotion(plan.clone());
+        #[cfg(feature = "od7-read-trace")]
+        let propose =
+            || hydracache_cluster_raft::od7_epoch_trace::with_origin("manual_promote", propose);
+        propose()?;
         timeout_at(deadline, async {
             let _ =
                 send_raft_messages_with_diagnostics(transport, raft.take_outbound_messages(), None)
@@ -1240,7 +1244,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
                                 .collect(),
                             suspect: Default::default(),
                         };
-                        let _ = self
+                        let proposal = self
                             .replica
                             .plan_primary_drain(
                                 &self.raft,
@@ -1251,8 +1255,10 @@ impl<S: RaftLogStore> ValueBackend<S> {
                                     drained: &drained,
                                     health: &health,
                                 },
-                            )
-                            .await;
+                            );
+                        #[cfg(feature = "od7-read-trace")]
+                        let proposal = hydracache_cluster_raft::od7_epoch_trace::in_path("evacuation", proposal);
+                        let _ = proposal.await;
                     }
                 }
                 sleep(Duration::from_millis(100)).await;

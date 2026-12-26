@@ -13,7 +13,7 @@ default = ["durable-log"]
 durable-log = []
 sled-log-store = ["dep:sled"]
 test-failpoints = ["dep:fail", "fail/failpoints"]
-od7-read-trace = []
+od7-read-trace = ["dep:sha2"]
 
 [dependencies]
 async-trait.workspace = true
@@ -23,6 +23,7 @@ hydracache.workspace = true
 raft.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = { workspace = true, optional = true }
 sled = { workspace = true, optional = true }
 slog.workspace = true
 tokio.workspace = true
