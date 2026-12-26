@@ -1,6 +1,10 @@
 # HydraCache 0.75.0 Extended IMap Surface Plan
 
-**26 December 2026 · [Current execution plan 015](0.75/PLAN-015.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan015-status).**
+**26 December 2026 · [Current execution plan 016](0.75/PLAN-016.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan016-status).**
+
+### Execution order after V4.7s
+
+[Plan 016](0.75/PLAN-016.md) and [evidence](../testing/imap/0.75/od7-read-refusal-analysis.md#plan016-evidence) bind manual and automatic Start replies to their own tasks. Two local W10f process scenarios passed under writes. Next, establish how to reject outdated authority at ordered application. A forwarded Start still applied after voter removal. Resolve late proposals and cancelled operations across restart before admitting a distributed pause. Take any new durable identity or command through COMPAT and owner review. M3, W10i and I5 remain open.
 
 ### Execution order after V4.7r
 
