@@ -1,6 +1,10 @@
 # HydraCache 0.75.0 Extended IMap Surface Plan
 
-**26 December 2026 · [Current execution plan 013](0.75/PLAN-013.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan013-status).**
+**26 December 2026 · [Current execution plan 014](0.75/PLAN-014.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan014-status).**
+
+### Execution order after V4.7q
+
+[Plan 014](0.75/PLAN-014.md) and [evidence](../testing/imap/0.75/od7-read-refusal-analysis.md#plan014-evidence) identify Start on the departing member as the first transition in three local groups. A survivor later initiates a separate backup replacement. Both writer runs failed M3. First test bounded coordination around Start on two owners with delayed messages, cancellation and competing changes. Preserve the caller deadline, old replica paths and Raft progress. Check the final prefix before moving a role. No whole-departure pause, production protocol or ACK change. M3, W10i and I5 remain open.
 
 ### Execution order after V4.7p
 
