@@ -14,6 +14,8 @@ use super::*;
 
 #[path = "imap_lane_contention_tests.rs"]
 pub(super) mod contention;
+#[path = "imap_value_epoch_reply_tests.rs"]
+pub(super) mod epoch_reply;
 #[allow(dead_code)]
 #[path = "../../hydracache/tests/support/fault_injector.rs"]
 mod repair_faults;

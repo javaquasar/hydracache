@@ -1,0 +1,137 @@
+--- a/crates/hydracache-cluster-raft/src/read_index.rs
++++ b/crates/hydracache-cluster-raft/src/read_index.rs
+@@ -170,7 +170,6 @@
+ }
+
+ impl<'a, S: RaftLogStore> RaftReadIndexRequest<'a, S> {
+-    #[cfg(feature = "od7-read-trace")]
+     #[doc(hidden)]
+     pub fn trace_context(&self) -> ReadContext {
+         self.context
+@@ -187,7 +186,10 @@
+             self.context,
+             format_args!("{}", index.is_ok()),
+         );
+-        let index = index.map_err(|_| RaftReadIndexError::Unavailable)?;
++        let index = index.map_err(|_| {
++            eprintln!("M3_P5 stage=closed ctx={:032x}", u128::from_be_bytes(self.context));
++            RaftReadIndexError::Unavailable
++        })?;
+         Ok(RaftReadIndexProof {
+             runtime: self.runtime,
+             authority: self.authority,
+@@ -516,6 +518,15 @@
+             .iter()
+             .filter_map(|(context, pending)| {
+                 if authority != Some(pending.authority) {
++                    let old = pending.authority;
++                    let ctx = u128::from_be_bytes(*context);
++                    if let Some(new) = authority {
++                        eprintln!("M3_P5 stage=cancel ctx={ctx:032x} available=true old_epoch={} new_epoch={} old_term={} new_term={} old_leader={} new_leader={} old_conf={} new_conf={} indexed={}",
++                            old.epoch.value(), new.epoch.value(), old.term, new.term, old.leader, new.leader,
++                            old.configuration_index, new.configuration_index, pending.index.is_some());
++                    } else {
++                        eprintln!("M3_P5 stage=cancel ctx={ctx:032x} available=false");
++                    }
+                     return Some((*context, None));
+                 }
+                 pending
+--- a/crates/hydracache-server/src/imap_owner_read.rs
++++ b/crates/hydracache-server/src/imap_owner_read.rs
+@@ -406,6 +406,8 @@
+     }
+ }
+
++tokio::task_local! { pub(crate) static M3_TAG: (u32, String); }
++
+ pub(crate) async fn request_read_index<'a, S: RaftLogStore>(
+     raft: &'a RaftMetadataRuntime<S>,
+     transport: &Arc<dyn RaftMessageSink>,
+@@ -419,6 +421,9 @@
+         #[cfg(feature = "od7-read-trace")]
+         let request_started = trace::h6::now();
+         let (pending, outbound) = raft.begin_read_index().map_err(|_| unavailable())?;
++        let _ = M3_TAG.try_with(|(p, tag)| {
++            eprintln!("M3_P5 stage=issued p={p} tag={tag} ctx={:032x}", u128::from_be_bytes(pending.trace_context()));
++        });
+         #[cfg(feature = "od7-read-trace")]
+         {
+             let pending_context = pending.trace_context();
+--- a/crates/hydracache-server/src/imap_value_plane.rs
++++ b/crates/hydracache-server/src/imap_value_plane.rs
+@@ -1409,7 +1409,16 @@
+             .lane(input.partition)
+             .ok_or_else(before_apply)?;
+         let _partition = lane.writer.try_acquire().map_err(|_| before_apply())?;
+-        let proof = request_read_index(&self.raft, &self.raft_transport, deadline).await?;
++        use sha2::{Digest, Sha256};
++        let p = input.partition.value();
++        let tag = match input.operation {
++            WriteOp::Put(bytes, _) => Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect::<String>(),
++            _ => String::from("other"),
++        };
++        let request = request_read_index(&self.raft, &self.raft_transport, deadline);
++        let proof = crate::imap_owner_read::M3_TAG.scope((p, tag.clone()), request).await;
++        eprintln!("M3_P5 stage=proof p={p} tag={tag} ok={}", proof.is_ok());
++        let proof = proof?;
+         let ready = self.ready_to_write(lane, &input, deadline).await;
+         #[cfg(feature = "od7-read-trace")]
+         crate::imap_od7_lane_probe::barrier("h2_before_install")
+@@ -1455,6 +1464,11 @@
+                 );
+             }
+             pending.flush().map_err(|_| ambiguous())?;
++            let cert = mutation.certificate();
++            eprintln!("M3_P5 stage=flushed p={p} tag={tag} v={} epoch={} replicas={} owner_gen={} digest={} previous={}",
++                cert.version, cert.epoch.value(), mutation.backups.len(), mutation.owner.generation.value(),
++                cert.digest.iter().map(|b| format!("{b:02x}")).collect::<String>(),
++                cert.previous.iter().map(|b| format!("{b:02x}")).collect::<String>());
+             #[cfg(feature = "od7-read-trace")]
+             crate::imap_od7_lane_probe::prefix("h2_owner_durable", mutation.certificate(), true);
+             self.replica.owner_applies.fetch_add(1, Ordering::Relaxed);
+@@ -1470,6 +1484,9 @@
+             (mutation, prior, cut, outcome, fence)
+         };
+         let prefix = mutation.certificate();
++        let trace_prefix = format!("epoch={} digest={} previous={}", prefix.epoch.value(),
++            prefix.digest.iter().map(|b| format!("{b:02x}")).collect::<String>(),
++            prefix.previous.iter().map(|b| format!("{b:02x}")).collect::<String>());
+         let wire_version = mutation.wire_version();
+         #[cfg(feature = "od7-read-trace")]
+         let stage = |name| {
+@@ -1503,6 +1520,7 @@
+                     prefix,
+                 };
+                 let confirmed = ack.is_ok_and(|ack| ack == expected);
++                eprintln!("M3_P5 stage=backup p={p} tag={tag} exact={confirmed} v={} backup_gen={} {trace_prefix}", prefix.version, target.generation.value());
+                 if let Some(observation) = observation {
+                     observation.confirmed(confirmed);
+                 }
+@@ -1554,6 +1572,7 @@
+                 if admission.is_err() {
+                     crate::imap_od7_lane_probe::deadline("h2_proposal_fenced", deadline);
+                 }
++                eprintln!("M3_P5 stage=propose p={p} tag={tag} admitted={} v={} {trace_prefix}", admission.is_ok(), prefix.version);
+                 admission.map_err(|_| ambiguous())?;
+                 #[cfg(feature = "od7-read-trace")]
+                 crate::imap_od7_lane_probe::prefix("h2_proposal_admitted", prefix, true);
+@@ -1567,9 +1586,19 @@
+             loop {
+                 let snapshot = self.raft.partition_snapshot().ok_or_else(ambiguous)?;
+                 if snapshot.epoch != prefix.epoch {
++                    let same = self.replica.placement(&snapshot, prefix.partition)
++                        .is_some_and(|x| x.primary == mutation.owner && x.backups == mutation.backups);
++                    let members = admitted(&snapshot, &mutation.owner)
++                        && mutation.backups.iter().all(|b| admitted(&snapshot, b));
++                    eprintln!("M3_P5 stage=epoch_refusal p={p} tag={tag} v={} old={} new={} exact={} applied={} committed={} term={} roles={} members={} live={} digest={}",
++                        prefix.version, prefix.epoch.value(), snapshot.epoch.value(),
++                        snapshot.value_prefixes.get(&prefix.partition) == Some(&prefix),
++                        snapshot.applied_index, snapshot.commit_index, snapshot.term, same, members,
++                        Instant::now() < deadline, prefix.digest.iter().map(|b| format!("{b:02x}")).collect::<String>());
+                     return Err(ambiguous());
+                 }
+                 if snapshot.value_prefixes.get(&prefix.partition) == Some(&prefix) {
++                    eprintln!("M3_P5 stage=certified p={p} tag={tag} v={} {trace_prefix}", prefix.version);
+                     #[cfg(feature = "od7-read-trace")]
+                     {
+                         stage("value_prefix_certified");

@@ -178,6 +178,8 @@ pub struct ValueReplica {
     lookups: AtomicU64,
     #[cfg(test)]
     read_hooks: tests::contention::ReadHooks,
+    #[cfg(test)]
+    reply_checkpoint: tests::epoch_reply::ReplyCheckpoint,
     applies: AtomicU64,
     owner_applies: AtomicU64,
     clock: Option<ReplicaClock>,
@@ -233,6 +235,8 @@ impl ValueReplica {
             lookups: AtomicU64::new(0),
             #[cfg(test)]
             read_hooks: Default::default(),
+            #[cfg(test)]
+            reply_checkpoint: Default::default(),
             applies: AtomicU64::new(0),
             owner_applies: AtomicU64::new(0),
             clock: None,
@@ -1558,6 +1562,8 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 #[cfg(feature = "od7-read-trace")]
                 crate::imap_od7_lane_probe::prefix("h2_proposal_admitted", prefix, true);
             }
+            #[cfg(test)]
+            self.replica.reply_checkpoint.after_proposal(prefix).await;
             #[cfg(feature = "od7-read-trace")]
             crate::imap_od7_lane_probe::barrier("h2_after_proposal")
                 .await

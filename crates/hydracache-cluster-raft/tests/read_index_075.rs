@@ -2,7 +2,7 @@ use std::future::{ready, Future};
 use std::pin::pin;
 use std::time::Duration;
 
-use hydracache::{ClusterCandidate, ClusterControlPlane};
+use hydracache::{ClusterCandidate, ClusterControlPlane, ClusterGeneration, ClusterNodeId};
 use hydracache_cluster_raft::{RaftReadIndexError, RaftWireMessage};
 use hydracache_cluster_testkit::{RaftFilterAction, RaftPacketFilter, RuntimeRaftCluster};
 use raft::eraftpb::MessageType;
@@ -120,6 +120,84 @@ async fn follower_requires_its_own_current_leader_response_and_applied_metadata(
 }
 
 #[tokio::test]
+async fn a_pending_follower_read_is_cancelled_when_placement_epoch_advances() {
+    let mut cluster = RuntimeRaftCluster::three_node();
+    cluster.campaign(1);
+    let leader = cluster.node(1);
+    let follower = cluster.node(2);
+    cluster.join_member(1, "departing").await.unwrap();
+    let before = follower.partition_snapshot().unwrap();
+    let voters = follower.voter_ids().unwrap();
+    let (ready, messages) = follower.begin_read_index().unwrap();
+    cluster.drain_until_idle(messages);
+    let proof = timeout(Duration::from_secs(2), ready.complete())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let filters = cluster.filters();
+    filters.add_filter(
+        RaftPacketFilter::new()
+            .from(1)
+            .to(2)
+            .message_type(MessageType::MsgReadIndexResp)
+            .action(RaftFilterAction::Hold),
+    );
+    let (pending, messages) = follower.begin_read_index().unwrap();
+    let mut pending = pin!(pending.complete());
+    cluster.drain_until_idle(messages);
+    let held = filters.held();
+    assert_eq!(held.len(), 1);
+    let response = held[0].decode().unwrap();
+    assert_eq!(response.term, before.term);
+    assert_eq!(response.index, before.applied_index);
+    assert_pending(pending.as_mut()).await;
+
+    // Apply the departure on the requester while its real quorum reply is held.
+    let departing = ClusterNodeId::from("departing");
+    let mut leave = pin!(leader.leave(&departing, ClusterGeneration::new(1)));
+    assert_pending(leave.as_mut()).await;
+    cluster.drain_until_idle(leader.take_outbound_messages());
+    timeout(Duration::from_secs(2), leave.as_mut())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let after = follower.partition_snapshot().unwrap();
+    assert!(after.epoch > before.epoch);
+    assert_eq!(after.term, before.term);
+    assert_eq!(cluster.leader_id(), Some(1));
+    assert_eq!(follower.voter_ids().unwrap(), voters);
+    assert!(matches!(
+        proof.with_snapshot(|_, _| panic!("proof from an old epoch reached lookup")),
+        Err(RaftReadIndexError::Unavailable)
+    ));
+    assert!(matches!(
+        timeout(Duration::from_secs(2), pending.as_mut())
+            .await
+            .unwrap(),
+        Err(RaftReadIndexError::Unavailable)
+    ));
+
+    filters.recover();
+    let (fresh, messages) = follower.begin_read_index().unwrap();
+    let mut fresh = pin!(fresh.complete());
+    cluster.drain_until_idle(filters.release_held());
+    assert_pending(fresh.as_mut()).await;
+    cluster.drain_until_idle(messages);
+    timeout(Duration::from_secs(2), fresh.as_mut())
+        .await
+        .unwrap()
+        .unwrap()
+        .with_snapshot(|snapshot, index| {
+            assert_eq!(snapshot.epoch, after.epoch);
+            assert!(index.get() >= after.applied_index);
+            assert!(snapshot.applied_index >= index.get());
+        })
+        .unwrap();
+}
+
+#[tokio::test]
 async fn isolated_leader_bounds_waiters_and_releases_cancelled_contexts() {
     let mut cluster = RuntimeRaftCluster::three_node();
     cluster.campaign(1);
@@ -140,6 +218,13 @@ async fn isolated_leader_bounds_waiters_and_releases_cancelled_contexts() {
     ));
     {
         let mut cancelled = pin!(pending.pop().unwrap().complete());
+        let term = leader.snapshot().term;
+        // Missing quorum acknowledgements stall requests while authority stays valid.
+        for _ in 0..10 {
+            cluster.tick_node(1);
+        }
+        assert_eq!(leader.snapshot().term, term);
+        assert_eq!(cluster.leader_id(), Some(1));
         assert_pending(cancelled.as_mut()).await;
     }
     // The in-flight future released both local and leader-side capacity.
@@ -200,7 +285,7 @@ async fn forwarded_reads_expire_at_the_leader_after_the_requester_cancels() {
 }
 
 #[tokio::test]
-async fn a_completed_proof_cannot_cross_leadership_transition() {
+async fn read_indexes_cannot_cross_leadership_transition() {
     let mut cluster = RuntimeRaftCluster::three_node();
     cluster.campaign(1);
     let leader = cluster.node(1);
@@ -210,8 +295,21 @@ async fn a_completed_proof_cannot_cross_leadership_transition() {
         .await
         .unwrap()
         .unwrap();
+    let before = leader.partition_snapshot().unwrap();
+    let (pending, _) = leader.begin_read_index().unwrap();
+    let mut pending = pin!(pending.complete());
+    assert_pending(pending.as_mut()).await;
     cluster.request_leadership_transfer(1, 2).unwrap();
     assert_eq!(cluster.leader_id(), Some(2));
+    let after = leader.partition_snapshot().unwrap();
+    assert!(after.term > before.term);
+    assert_eq!(after.epoch, before.epoch);
+    assert!(matches!(
+        timeout(Duration::from_secs(2), pending.as_mut())
+            .await
+            .unwrap(),
+        Err(RaftReadIndexError::Unavailable)
+    ));
     assert!(matches!(
         proof.with_snapshot(|_, _| panic!("stale proof reached the lookup")),
         Err(RaftReadIndexError::Unavailable)
@@ -219,7 +317,7 @@ async fn a_completed_proof_cannot_cross_leadership_transition() {
 }
 
 #[tokio::test]
-async fn a_completed_proof_cannot_cross_a_voter_change_in_the_same_term() {
+async fn read_indexes_cannot_cross_a_voter_change_in_the_same_term() {
     let mut cluster = RuntimeRaftCluster::three_node();
     cluster.campaign(1);
     let leader = cluster.node(1);
@@ -230,10 +328,19 @@ async fn a_completed_proof_cannot_cross_a_voter_change_in_the_same_term() {
         .await
         .unwrap()
         .unwrap();
+    let (pending, _) = leader.begin_read_index().unwrap();
+    let mut pending = pin!(pending.complete());
+    assert_pending(pending.as_mut()).await;
     cluster.drain_until_idle(leader.propose_remove_voter(3).unwrap());
     assert_eq!(leader.voter_ids().unwrap(), vec![1, 2]);
     let after = leader.partition_snapshot().unwrap();
     assert_eq!((before.term, before.epoch), (after.term, after.epoch));
+    assert!(matches!(
+        timeout(Duration::from_secs(2), pending.as_mut())
+            .await
+            .unwrap(),
+        Err(RaftReadIndexError::Unavailable)
+    ));
     assert!(matches!(
         proof.with_snapshot(|_, _| panic!("proof from the previous voter set reached lookup")),
         Err(RaftReadIndexError::Unavailable)
