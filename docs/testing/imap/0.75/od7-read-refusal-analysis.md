@@ -7366,3 +7366,36 @@ For each refusal the acknowledgement-only expectation was version 1. Both final 
 - The final local run passed 11 Raft tests, four barrier tests, the SDK unsafe-retry test and 237 server library tests including all six new PUT cases. Five opt-in diagnostics were ignored. The independent reader passed 14 controls. Corrupting a final digest in two disposable copies separately triggered manifest rejection and replica disagreement after rehashing. Review added checks for impossible authority outcomes, context reuse outside the writer cohort and consumption of stale proofs.
 
 **Next decision.** Test the original reply on multiple voters across admission, append, commit, apply and authority changes. Endpoint role equality alone cannot establish continuity. Require proof for that call, both durable witnesses and valid authority before considering a narrower success rule. Separately test reacquiring a fresh ReadIndex only before installation with route checks and the original deadline. Preserve ambiguity on insufficient proof. Keep K4 deferred pending evidence of delta exhaustion. Sustained M3, recovery and W10i remain open. No production behavior, ADR-0024, latency budget, 500 ms read cap, 30 s departure deadline, 750 ms readiness period, 64 MiB free-space floor or four-pair ±5% A/A rule changed. No external load or qualification ran.
+
+<a id="plan006-evidence"></a>
+### V4.7i. Which PUT did the quorum certify? 26 December 2026
+
+[Plan 006](../../../plans/0.75/PLAN-006.md) · [Method](od7-h3-fixture-and-h2-process-plan.md#plan006-method) · [Hypotheses](od7-hypothesis-verification-plan.md#plan006-hypotheses) · [Status](od7-pipeline-status.md#plan006-status) · [Test record and hashes](od7-local-plan006/README.md)
+
+**Decision.** Preserve the ambiguous response across the epoch fence and the single production ReadIndex attempt. A log entry and the applied prefix can establish the effect of a command. Without evidence excluding an earlier identical proposal, that match alone cannot identify the invocation that delivered it. A new ReadIndex can prove current authority but cannot authorize an old route. M3 remains open.
+
+#### After installation
+
+[The Raft controls](../../../../crates/hydracache-cluster-raft/tests/plan006_put.rs) use three in-memory voters. Holding replication responses separated append from majority commit. Holding delivery of the commit separated leader application from owner application. An uncommitted suffix on an isolated leader was displaced. In another case the old proposal actually reached the committed history after a departure. It failed the epoch check during materialization and left the prior prefix intact. Counting commands or applied command IDs would misclassify that case.
+
+[The diagnostic lookup](../../../../crates/hydracache-cluster-raft/src/put_epoch_probe.rs) captures the prior applied index inside proposal admission, then requires a fresh proof on that runtime, the same term, leader and configuration index, one epoch increment and a fully applied view. It checks a contiguous retained suffix of 2–32 entries, the full prefix before the transition, a departure or disjoint wave start, and a caller-supplied role check. The scan is deliberately bounded for the experiment. Compaction, two transitions, a different prefix or a failed role check give no match. A pinned backup can retain its assignment after leaving membership, so the caller must check generation-aware admission for each copy.
+
+[The server test](../../../../crates/hydracache-server/src/imap_put_probe_tests.rs) ran the anonymous, no-TTL owner write with an explicit route epoch, two separate value journals, owner voter 2 and backup voter 3. Each checked its own Raft snapshot. Both journals held the same mutation before the forwarded proposal reached the leader. All three voters then applied partition 167, version 1 at index 6 in epoch 3. A real primary wave start advanced the epoch to 4. The following observations came from a test-only check before returning the existing ambiguous outcome.
+
+| Wave target | Fresh quorum | Matching index | Actual response |
+|---|---|---:|---|
+| Other partition | available | 6 | ambiguous |
+| Written partition | available | none | ambiguous |
+| Other partition | isolated owner | none by deadline | ambiguous |
+
+There was one installation per copy in each branch. After obtaining a fresh proof the observer rechecked the local pending image. The test independently checked each pending mutation against the sent mutation before and after the probe, then audited the two images. The observer itself did not fetch a second backup acknowledgement. The other partition used a metadata seed. These are controlled orderings with paused Tokio time. The residual virtual deadline is not a measurement of CPU or latency. This exercise did not run networked HC/2 daemons or a sustained drain.
+
+**Counterexample.** In `identical_earlier_proposal_is_indistinguishable_in_the_log`, the follower created two proposals with the same predecessor and exact same command. Only the earlier proposal was delivered. The observer for the discarded proposal still found the matching index. This refutes attribution by log equality alone under that input. It establishes neither a server retry nor a linearizability violation. The next check must determine whether [pending reuse](../../../../crates/hydracache-server/src/imap_value_plane.rs) and actual forwarding can produce that sequence.
+
+#### Before installation
+
+[The cancellation witness](../../../../crates/hydracache-cluster-raft/src/read_index.rs) records only a one-step epoch advance with unchanged leader, term and configuration when the pending request loses authority. The optional permit is consumed on the same runtime and the renewed authority and different context are checked under the issue lock. No witness is issued for a generic error. [Eight controls](../../../../crates/hydracache-server/src/imap_owner_read_initial_put_tests.rs) covered late replies, second cancellation, leadership or voter changes, a change between grant and issue, route refusal, quorum loss, deadline and cancellation cleanup. The candidate kept the original deadline and issued at most one replacement.
+
+Even a fresh proof with both members admitted left the old explicit epoch invalid at the real prepare fence. Both journals matched their pre-call images, with no owner or replica application and no replica request. [Direct HC/2 routing](../../../../crates/hydracache-server/src/imap_hc2_route.rs#L397) also supplies an epoch. This test entered the backend below that transport. The old w1e failure still lacks a correlated authority record.
+
+**Next.** Reproduce the identical proposal at the server boundary, including pending reuse and loss of the first reply. Separate a leader-local append witness from the forwarded case. Evaluate recomputing a direct internal route before installation without changing explicit epochs, identity, proxy hops or deadlines. Require a separate COMPAT decision for any new wire or persistent identity. Keep the four-pair ±5% A/A rule, latency budget, ADR-0024, 500 ms read cap, 750 ms readiness period, 30 s departure deadline and 64 MiB free-space floor unchanged. Sustained M3, recovery, K5 and W10i remain open. No external load or qualification ran.

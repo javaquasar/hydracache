@@ -1,6 +1,10 @@
 # HydraCache 0.75.0 Extended IMap Surface Plan
 
-**26 December 2026 · [Current execution plan 005](0.75/PLAN-005.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan005-status).**
+**26 December 2026 · [Current execution plan 006](0.75/PLAN-006.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan006-status).**
+
+### Execution order after V4.7i
+
+[Plan 006 evidence](../testing/imap/0.75/od7-read-refusal-analysis.md#plan006-evidence) leaves M3 open. Preserve the existing reply and route fences. Reproduce the identical earlier proposal through the server and examine whether a particular invocation can be tied to the committed entry. Separate owner-leader append evidence from forwarded proposals. Independently check whether the direct internal route can be safely recomputed before installation. Require an explicit COMPAT decision for any new wire or persistent identity. Sustained M3, recovery, W10i, OD-3, I5 and multi-host evidence remain pending.
 
 ### Execution order after V4.7h
 
