@@ -2030,6 +2030,80 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn plan008_put_epoch_tracks_topology_frames_and_ignores_response_epochs() {
+        let (runtime, mut outgoing) = runtime_for_retained_state();
+        let client = Hc2Client {
+            handle: Arc::new(ClientHandle {
+                runtime: runtime.clone(),
+            }),
+            cluster_id: "plan008".into(),
+            transport: TransportKind::GrpcBidirectional,
+            negotiated_generation_deprecated: false,
+            preferred_protocol_generation: runtime.config.protocol_generation,
+        };
+        let deliver = |correlation_id, message| {
+            runtime.accept(ServerEnvelope {
+                generation: runtime.config.protocol_generation,
+                connection_generation: runtime.config.connection_generation,
+                correlation_id,
+                message: Some(message),
+            })
+        };
+        for (frame, expected) in [
+            (None, 0),
+            (None, 0),
+            (Some(7), 7),
+            (Some(6), 7),
+            (Some(8), 8),
+        ] {
+            if let Some(epoch) = frame {
+                deliver(
+                    0,
+                    server_envelope::Message::Topology(crate::wire::TopologyUpdate {
+                        epoch,
+                        nodes: Vec::new(),
+                    }),
+                );
+            }
+            let put = client.put(
+                Bytes::from_static(b"k"),
+                Bytes::from_static(b"v"),
+                None,
+                None,
+            );
+            tokio::pin!(put);
+            let call = tokio::select! {
+                Some(call) = outgoing.recv() => call,
+                result = &mut put => panic!("early PUT completion {result:?}"),
+            };
+            let Some(client_envelope::Message::Invocation(request)) = call.message else {
+                panic!("expected invocation");
+            };
+            assert!(matches!(
+                request.operation,
+                Some(crate::wire::invocation_request::Operation::Put(_))
+            ));
+            let meta = request.meta.unwrap();
+            assert_eq!(meta.tenant, runtime.config.tenant);
+            assert_eq!(meta.topology_epoch, expected);
+            let mut reply = response(0, crate::wire::RetryDirective::Never.into());
+            reply.meta.as_mut().unwrap().topology_epoch = 99;
+            reply.result = Some(crate::wire::invocation_response::Result::Mutation(
+                crate::wire::MutationResult { applied: true },
+            ));
+            deliver(
+                call.correlation_id,
+                server_envelope::Message::Invocation(reply),
+            );
+            assert!(put.await.unwrap().applied);
+            assert_eq!(client.topology().epoch, expected);
+            eprintln!(
+                "PLAN008 sdk update={frame:?} sent={expected} response=99 retained={expected}"
+            );
+        }
+    }
+
     fn response(error: i32, retry: i32) -> InvocationResponse {
         InvocationResponse {
             meta: Some(crate::wire::ResponseMeta {

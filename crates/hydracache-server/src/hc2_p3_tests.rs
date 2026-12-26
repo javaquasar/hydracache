@@ -24,6 +24,9 @@ use hydracache_cluster_raft::{
 use rustls::pki_types::{pem::PemObject, CertificateDer};
 use tonic::transport::{ClientTlsConfig, Endpoint};
 
+#[path = "hc2_plan008_tests.rs"]
+mod plan008;
+
 #[derive(Debug)]
 struct Grid(Arc<RaftMetadataRuntime<SledRaftLogStore>>);
 impl GridControlPlaneHandle for Grid {

@@ -11,6 +11,9 @@ use hydracache_cluster_raft::{InMemoryRaftLogStore, RaftPutReplyProbe};
 use hydracache_cluster_testkit::RuntimeRaftCluster;
 use tokio::sync::mpsc::UnboundedReceiver;
 
+#[path = "imap_put_backup_tests.rs"]
+mod backup;
+
 tokio::task_local! { static OBSERVED: std::cell::Cell<Option<u64>>; }
 tokio::task_local! { static PENDING_RETRY: Cell<Option<bool>>; }
 
@@ -50,6 +53,11 @@ pub(in crate::imap_value_plane) async fn observe<S: RaftLogStore>(
     mutation: &Mutation,
     deadline: Instant,
 ) {
+    if backup::armed() {
+        let index = backup::matching_backup(backend, probe, mutation, deadline).await;
+        OBSERVED.with(|result| result.set(index));
+        return;
+    }
     let Ok(fresh) = request_read_index(&backend.raft, &backend.raft_transport, deadline).await
     else {
         return;
@@ -392,6 +400,48 @@ where
     unreachable!("PUT must forward a proposal");
 }
 
+fn read_context(message: &RaftWireMessage, leader: bool) -> Vec<u8> {
+    let wire = message.decode().unwrap();
+    assert_eq!(message.from, 2);
+    let context = if leader {
+        assert_eq!(wire.get_msg_type(), MessageType::MsgHeartbeat);
+        wire.context.to_vec()
+    } else {
+        assert_eq!(wire.get_msg_type(), MessageType::MsgReadIndex);
+        assert_eq!(message.to, 1);
+        assert_eq!(wire.entries.len(), 1);
+        wire.entries[0].data.to_vec()
+    };
+    assert!(!context.is_empty());
+    context
+}
+
+async fn drive_initial_leader_read<F: Future>(
+    mut attempt: Pin<&mut F>,
+    cluster: &mut RuntimeRaftCluster,
+    messages: &mut UnboundedReceiver<RaftWireMessage>,
+) -> Vec<u8>
+where
+    F::Output: Debug,
+{
+    // Collect both sends before returning quorum evidence. Delivering any
+    // initial heartbeat once the proposal is appended can also flush that proposal.
+    let mut heartbeats = Vec::new();
+    for _ in 0..2 {
+        heartbeats.push(tokio::select! {
+            early = &mut attempt => panic!("write finished before initial ReadIndex: {early:?}"),
+            message = messages.recv() => message.expect("Raft probe sender alive"),
+        });
+    }
+    let first = read_context(&heartbeats[0], true);
+    assert_eq!(first, read_context(&heartbeats[1], true));
+    let mut targets = [heartbeats[0].to, heartbeats[1].to];
+    targets.sort_unstable();
+    assert_eq!(targets, [1, 3]);
+    cluster.drain_until_idle(heartbeats);
+    first
+}
+
 fn assert_prefix_on_voters(
     cluster: &RuntimeRaftCluster,
     partition: PartitionId,
@@ -689,6 +739,10 @@ async fn certify_earlier_put(
 
 #[tokio::test(start_paused = true)]
 async fn plan007_new_leader_cannot_attribute_the_old_pending_image() {
+    new_leader_cannot_attribute_the_old_pending_image().await;
+}
+
+async fn new_leader_cannot_attribute_the_old_pending_image() {
     let mut group = Group::new().await;
     let seed = certify_new_put(
         &mut group,
@@ -808,12 +862,11 @@ async fn plan007_owner_leader_binds_the_seeded_put_but_never_overrides_the_error
             }),
         );
         tokio::pin!(attempt);
-        let prefix = loop {
-            tokio::select! {
-                early = &mut attempt => panic!("early PUT completion {early:?}"),
-                result = &mut proposed => break result.unwrap(),
-                Some(message) = messages.recv() => cluster.drain_until_idle([message]),
-            }
+        drive_initial_leader_read(attempt.as_mut(), &mut cluster, &mut messages).await;
+        let prefix = tokio::select! {
+            early = &mut attempt => panic!("early PUT completion {early:?}"),
+            result = &mut proposed => result.unwrap(),
+            message = messages.recv() => panic!("unexpected send before proposal release: {message:?}"),
         };
         assert_eq!((prefix.version, prefix.previous), (2, seed.digest));
         assert_eq!(install_counts(&fixture), (2, 2));

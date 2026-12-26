@@ -33,6 +33,13 @@ tokio::task_local! {
     pub(crate) static RECOMPUTE_LOCAL_PUT_ROUTE: ();
 }
 
+// The deployed profile is immutable. Exercise revocation at both test-only
+// checkpoints using a replacement backend with the same authorization method.
+#[cfg(all(test, feature = "od7-read-trace"))]
+tokio::task_local! {
+    pub(crate) static ROUTE_PROFILE: tokio::sync::watch::Receiver<Arc<RoutedValueBackend<hydracache_cluster_raft::InMemoryRaftLogStore>>>;
+}
+
 #[path = "imap_hc2_bulk_route.rs"]
 mod bulk;
 pub(crate) use bulk::{BatchExecution, BatchState, OwnerBatchCall, OwnerBatchReply};
@@ -302,6 +309,9 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
                 || call.source != *self.local_member()
                 || call.target != call.source
                 || self.authorize(&call.principal, &call.tenant).is_err()
+                || ROUTE_PROFILE
+                    .try_with(|current| current.borrow().authorize(&call.principal, &call.tenant))
+                    .is_ok_and(|result| result.is_err())
                 || self.event_scope() != scope
                 || view.term != term
                 || call.epoch.value().checked_add(1) != Some(view.epoch.value())

@@ -13,6 +13,121 @@ use crate::imap_hc2_route::{OwnerCall, RoutedValueBackend, RECOMPUTE_LOCAL_PUT_R
 
 const BUDGET: Duration = Duration::from_millis(100);
 
+#[tokio::test(start_paused = true)]
+async fn plan008_direct_dispatch_rejects_an_unadmitted_principal_or_tenant_before_read_index() {
+    for wrong_tenant in [false, true] {
+        let Group {
+            fixture,
+            backend,
+            mut messages,
+            ..
+        } = Group::new().await;
+        let original = journal_images(&fixture);
+        let mut entry = Entry::new(backend);
+        let placement = entry.placement(fixture.partition);
+        let principal = if wrong_tenant {
+            entry.identity.client_id()
+        } else {
+            "other"
+        };
+        let tenant = if wrong_tenant {
+            "other"
+        } else {
+            entry.identity.tenant()
+        };
+        entry.identity = ClientIdentity::new(principal, tenant).unwrap();
+        let reply = entry
+            .dispatch(
+                Origin::Local,
+                &placement,
+                ClientRequestEnvelope::new("denied", put(b"first")),
+                Instant::now() + BUDGET,
+            )
+            .await;
+        assert_eq!(reply.unwrap_err().code, ClientErrorCode::Unauthorized);
+        assert!(matches!(messages.try_recv(), Err(TryRecvError::Empty)));
+        assert_untouched(&fixture, &original);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan008_recheck_access_and_raft_authority_before_the_first_install() {
+    use crate::imap_hc2_route::ROUTE_PROFILE;
+    for fault in [
+        "principal_before_refresh",
+        "principal_after_refresh",
+        "tenant_after_refresh",
+        "leader_after_refresh",
+    ] {
+        let Group {
+            mut cluster,
+            fixture,
+            backend,
+            mut messages,
+            unrelated,
+        } = Group::new().await;
+        let original = journal_images(&fixture);
+        let entry = Entry::new(backend);
+        let placement = entry.placement(fixture.partition);
+        let deadline = Instant::now() + BUDGET;
+        let (replace, profile) = tokio::sync::watch::channel(entry.routed.clone());
+        let revoke = || {
+            let tenant = fault == "tenant_after_refresh";
+            let changed = DistributedHc2Config {
+                tenant: if tenant { "other" } else { "tenant" }.into(),
+                client_cert_sha256: if tenant { "a" } else { "b" }.repeat(64),
+                value_plane: Default::default(),
+                chrony: None,
+            };
+            let replacement = Arc::new(RoutedValueBackend::new(entry.owner.clone(), changed, 1024));
+            assert!(replacement
+                .authorize(entry.identity.client_id(), entry.identity.tenant())
+                .is_err());
+            replace.send_replace(replacement);
+        };
+        let envelope = ClientRequestEnvelope::new("revoke", put(b"first"));
+        let mut attempt = std::pin::pin!(ROUTE_PROFILE.scope(
+            profile,
+            entry.dispatch(Origin::Local, &placement, envelope, deadline)
+        ));
+        let initial = next_read_index(attempt.as_mut(), &mut messages).await;
+        let late = hold_response(&mut cluster, initial);
+        start_wave(&mut cluster, &fixture.owner, unrelated);
+        tokio::time::advance(BUDGET / 2).await;
+        if fault == "principal_before_refresh" {
+            revoke();
+            cluster.drain_until_idle([late]);
+            assert_eq!(attempt.await, Err(crate::imap_owner_read::unavailable()));
+        } else {
+            let renewed = next_read_index(attempt.as_mut(), &mut messages).await;
+            let fresh = hold_response(&mut cluster, renewed);
+            assert_ne!(
+                late.decode().unwrap().entries,
+                fresh.decode().unwrap().entries
+            );
+            assert_held_lane(&fixture);
+            assert_untouched(&fixture, &original);
+            let expected = if fault == "leader_after_refresh" {
+                let old = entry.owner.raft.snapshot().term;
+                cluster.request_leadership_transfer(1, 3).unwrap();
+                cluster.tick_node(3);
+                assert_eq!(entry.owner.raft.leader_id(), Some(3));
+                assert!(entry.owner.raft.snapshot().term > old);
+                crate::imap_owner_read::unavailable()
+            } else {
+                revoke();
+                before_apply()
+            };
+            cluster.drain_until_idle([late, fresh]);
+            assert_eq!(attempt.await, Err(expected), "{fault}");
+        }
+        assert!(Instant::now() < deadline);
+        assert!(matches!(messages.try_recv(), Err(TryRecvError::Empty)));
+        assert_untouched(&fixture, &original);
+        eprintln!("PLAN008 route fault={fault} installs=0 backup_calls=0 unchanged=true");
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Origin {
     Unarmed,

@@ -34,6 +34,7 @@ struct ScriptState {
     fail_connects_remaining: AtomicUsize,
     received_generations: Mutex<Vec<u64>>,
     received_puts: Mutex<Vec<(PutRequest, Bytes)>>,
+    put_epochs: Mutex<Vec<u64>>,
 }
 
 impl ScriptState {
@@ -124,6 +125,7 @@ impl TransportAdapter for ScriptedAdapter {
                             Some(client_envelope::Message::Invocation(invocation)) => {
                                 if let Some(invocation_request::Operation::Put(put)) = &invocation.operation {
                                     let meta = invocation.meta.as_ref().expect("PUT metadata");
+                                    state.put_epochs.lock().unwrap().push(meta.topology_epoch);
                                     state.received_puts.lock().unwrap()
                                         .push((put.clone(), meta.idempotency_key.clone()));
                                 }
@@ -352,6 +354,38 @@ async fn initial_handshake_reset_selects_the_next_endpoint_without_operation_rep
     assert_eq!(client.recovery_metrics().reconnect_attempts, 0);
     assert_eq!(reset.connections.load(Ordering::Acquire), 1);
     assert_eq!(healthy.connections.load(Ordering::Acquire), 1);
+    client.close();
+}
+
+#[tokio::test]
+async fn plan008_handshake_and_response_do_not_install_a_topology_snapshot() {
+    let state = Arc::new(ScriptState::new());
+    let adapter = ScriptedAdapter {
+        state: state.clone(),
+    };
+    let client = hydracache_client_hc2::Hc2Client::connect(
+        &adapter,
+        ClientConfig::new("epoch-origin", "tenant-a"),
+    )
+    .await
+    .unwrap();
+    // Both the handshake and normal responses above advertise epoch 1.
+    // Neither contains a TopologyUpdate.
+    for _ in 0..2 {
+        assert_eq!(client.topology().epoch, 0);
+        let result = client
+            .put(
+                Bytes::from_static(b"k"),
+                Bytes::from_static(b"v"),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(result.applied);
+    }
+    assert_eq!(*state.put_epochs.lock().unwrap(), [0, 0]);
+    assert_eq!(state.connections.load(Ordering::Acquire), 1);
     client.close();
 }
 
