@@ -26,6 +26,9 @@ use tonic::transport::{ClientTlsConfig, Endpoint};
 
 #[path = "hc2_plan008_tests.rs"]
 mod plan008;
+#[cfg(feature = "od7-read-trace")]
+#[path = "hc2_plan010_tests.rs"]
+mod plan010;
 
 #[derive(Debug)]
 struct Grid(Arc<RaftMetadataRuntime<SledRaftLogStore>>);
@@ -153,6 +156,8 @@ impl ReplicaTransport for Backup {
 }
 
 struct Fixture {
+    #[cfg(feature = "od7-read-trace")]
+    owner: Arc<ValueReplica>,
     backup: Arc<Backup>,
     raft: Arc<RaftMetadataRuntime<SledRaftLogStore>>,
     topology: PartitionTopology,
@@ -236,6 +241,8 @@ impl Fixture {
             D2_PARTITION_COUNT,
             replication,
         );
+        #[cfg(feature = "od7-read-trace")]
+        let owner = replica.clone();
         let backend = Arc::new(ValueBackend {
             raft: raft.clone(),
             raft_transport: sink,
@@ -259,6 +266,8 @@ impl Fixture {
         let (window, events) = Window::for_test(paired, hold);
         service.p3 = Some(Arc::new(window));
         Self {
+            #[cfg(feature = "od7-read-trace")]
+            owner,
             backup: transport,
             raft,
             service,

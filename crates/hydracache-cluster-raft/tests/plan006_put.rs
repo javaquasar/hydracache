@@ -22,6 +22,9 @@ mod plan007;
 #[cfg(feature = "od7-read-trace")]
 #[path = "support/plan009_effect.rs"]
 mod plan009;
+#[cfg(feature = "od7-read-trace")]
+#[path = "support/plan010_apply.rs"]
+mod plan010;
 type Roles = (PartitionReplicaIdentity, PartitionReplicaIdentity);
 
 #[cfg(feature = "od7-read-trace")]

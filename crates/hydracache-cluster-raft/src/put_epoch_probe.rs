@@ -79,6 +79,25 @@ pub struct RaftPutReplyProbe<'a, S: RaftLogStore> {
     effect: Option<EffectRegistration<'a, S>>,
 }
 
+/// In-memory observation of the exact prefix change in the original authority.
+/// Indices identify the entry and the first entry in its apply invocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RaftPutEffectApplyObservation {
+    pub term: u64,
+    pub epoch: ClusterEpoch,
+    pub index: u64,
+    pub batch_first_index: u64,
+    pub start: Option<RaftPutStartApplyObservation>,
+}
+
+/// The following disjoint Start, recorded in its own apply position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RaftPutStartApplyObservation {
+    pub epoch: ClusterEpoch,
+    pub index: u64,
+    pub batch_first_index: u64,
+}
+
 impl<'a, S: RaftLogStore> RaftValueWriteFence<'a, S> {
     /// Diagnostic only. The caller must attest that prepare did not reuse a pending
     /// mutation. An error after propose is ambiguous and must never trigger replay.
@@ -337,7 +356,6 @@ impl<S: RaftLogStore> RaftPutReplyProbe<'_, S> {
         proof: RaftReadIndexProof<'_, S>,
         validate: impl FnOnce(&RaftPartitionSnapshot) -> bool,
     ) -> Option<u64> {
-        let effect = self.effect.as_ref()?;
         if !std::ptr::eq(self.runtime, proof.runtime)
             || !one_epoch_later(self.authority, proof.authority)
         {
@@ -345,34 +363,77 @@ impl<S: RaftLogStore> RaftPutReplyProbe<'_, S> {
         }
         let mut state = self.runtime.raft.lock().ok()?;
         proof.check_authority(&state).ok()?;
-        let first = state.put_effects.first(effect.partition, &effect.token)?;
-        let start = state.put_effects.start?;
-        if first.authority != self.authority
-            || first.before != effect.prior
-            || first.after != self.prefix
-            || first.index <= self.after
-            || first.index >= start.index
-            || start.index > proof.index.get()
-            || start.before != self.authority
-            || start.after != proof.authority
-        {
+        let first = self.exact_first_effect(&state.put_effects)?;
+        let start = self.following_disjoint_start(&state, first, proof.authority)?;
+        if start.index > proof.index.get() {
             return None;
         }
         let view = state.cached_partition_snapshot()?;
         if view.applied_index != view.commit_index
             || proof.index.get() != view.applied_index
-            || view.value_prefixes.get(&effect.partition) != Some(&self.prefix)
-            || !view.primary_rebalance.as_ref().is_some_and(|wave| {
-                wave.id == view.epoch
-                    && wave
-                        .tasks
-                        .iter()
-                        .all(|task| task.partition != effect.partition)
-            })
+            || view.value_prefixes.get(&self.prefix.partition) != Some(&self.prefix)
         {
             return None;
         }
         validate(&view).then_some(first.index)
+    }
+
+    /// Inspect the local apply observation while it is still current. This
+    /// diagnostic witness supplies neither a quorum proof nor an ACK decision.
+    #[doc(hidden)]
+    pub fn effect_apply_observation(&self) -> Option<RaftPutEffectApplyObservation> {
+        let state = self.runtime.raft.lock().ok()?;
+        let first = self.exact_first_effect(&state.put_effects)?;
+        let current = state.read_authority()?;
+        if state.value_prefixes.get(&self.prefix.partition) != Some(&self.prefix) {
+            return None;
+        }
+        let start = if current == first.authority {
+            None
+        } else {
+            let start = self.following_disjoint_start(&state, first, current)?;
+            Some(RaftPutStartApplyObservation {
+                epoch: start.after.epoch,
+                index: start.index,
+                batch_first_index: start.batch_first_index,
+            })
+        };
+        Some(RaftPutEffectApplyObservation {
+            term: first.authority.term,
+            epoch: first.authority.epoch,
+            index: first.index,
+            batch_first_index: first.batch_first_index,
+            start,
+        })
+    }
+
+    fn exact_first_effect(&self, effects: &PutEffects) -> Option<ObservedPrefix> {
+        let effect = self.effect.as_ref()?;
+        let first = effects.first(effect.partition, &effect.token)?;
+        (first.authority == self.authority
+            && first.before == effect.prior
+            && first.after == self.prefix
+            && first.index > self.after)
+            .then_some(first)
+    }
+
+    fn following_disjoint_start(
+        &self,
+        state: &RaftRuntimeState<S>,
+        first: ObservedPrefix,
+        current: Authority,
+    ) -> Option<ObservedStart> {
+        let start = state.put_effects.start?;
+        let wave = state.primary_rebalance.as_ref()?;
+        (start.index > first.index
+            && start.before == first.authority
+            && start.after == current
+            && wave.id == current.epoch
+            && wave
+                .tasks
+                .iter()
+                .all(|task| task.partition != self.prefix.partition))
+        .then_some(start)
     }
 }
 
@@ -432,6 +493,7 @@ struct WatchedPrefix {
 struct ObservedPrefix {
     authority: Authority,
     index: u64,
+    batch_first_index: u64,
     before: Option<PartitionValuePrefix>,
     after: PartitionValuePrefix,
 }
@@ -439,6 +501,7 @@ struct ObservedPrefix {
 #[derive(Clone, Copy)]
 struct ObservedStart {
     index: u64,
+    batch_first_index: u64,
     before: Authority,
     after: Authority,
 }
@@ -499,6 +562,7 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
         before: Option<PutEffectBeforeApply>,
         term: u64,
         index: u64,
+        batch_first_index: u64,
     ) {
         let Some(PutEffectBeforeApply(authority, before)) = before else {
             return;
@@ -508,12 +572,16 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
         }
         match before {
             BeforeApply::Prefix(partition, before) => {
+                if self.read_authority() != Some(authority) {
+                    return;
+                }
                 if let Some(after) = self.value_prefixes.get(&partition).copied() {
                     if before != Some(after) {
                         if let Some(watched) = self.put_effects.prefixes.get_mut(&partition) {
                             watched.first = Some(ObservedPrefix {
                                 authority,
                                 index,
+                                batch_first_index,
                                 before,
                                 after,
                             });
@@ -526,6 +594,7 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
                     if id == after.epoch && one_epoch_later(authority, after) {
                         self.put_effects.start = Some(ObservedStart {
                             index,
+                            batch_first_index,
                             before: authority,
                             after,
                         });

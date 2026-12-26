@@ -107,7 +107,16 @@ mod read_index;
 
 #[cfg(feature = "od7-read-trace")]
 #[doc(hidden)]
-pub use read_index::put_epoch_probe::{RaftPutReplyProbe, RaftReadIndexRefresh};
+pub use read_index::diagnostics::{
+    ReadIndexAuthority, ReadIndexAuthorityChanges, ReadIndexCallerOutcome, ReadIndexDiagnostic,
+    ReadIndexObservation, ReadIndexRetirement, ReadIndexRetirementReason,
+};
+#[cfg(feature = "od7-read-trace")]
+#[doc(hidden)]
+pub use read_index::put_epoch_probe::{
+    RaftPutEffectApplyObservation, RaftPutReplyProbe, RaftPutStartApplyObservation,
+    RaftReadIndexRefresh,
+};
 
 pub use read_index::{
     RaftReadIndexError, RaftReadIndexProof, RaftReadIndexRequest, RaftValueWriteFence,
@@ -2752,9 +2761,12 @@ where
     }
 
     fn apply_committed_entries(&mut self, entries: Vec<Entry>) -> CacheResult<()> {
-        if !entries.is_empty() {
-            self.cached_partition_snapshot = None;
+        if entries.is_empty() {
+            return Ok(());
         }
+        self.cached_partition_snapshot = None;
+        #[cfg(feature = "od7-read-trace")]
+        let batch_first_index = entries[0].index;
         for entry in entries {
             #[cfg(feature = "od7-read-trace")]
             if od7_read_trace::lane_test_active() {
@@ -2822,7 +2834,12 @@ where
                             &envelope.command,
                         );
                         #[cfg(feature = "od7-read-trace")]
-                        self.observe_put_effect(before_effect, entry.term, entry.index);
+                        self.observe_put_effect(
+                            before_effect,
+                            entry.term,
+                            entry.index,
+                            batch_first_index,
+                        );
                         #[cfg(feature = "od7-read-trace")]
                         if let Some(prefix) = prefix {
                             if self.value_prefixes.get(&prefix.partition) == Some(&prefix) {

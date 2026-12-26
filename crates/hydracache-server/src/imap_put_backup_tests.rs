@@ -251,7 +251,7 @@ fn replace_owner_pending(fixture: &Fixture, original: &Mutation, epoch: ClusterE
         .unwrap());
 }
 
-async fn read_visible(
+pub(super) async fn read_visible(
     backend: &ValueBackend<InMemoryRaftLogStore>,
     cluster: &mut RuntimeRaftCluster,
     messages: &mut UnboundedReceiver<RaftWireMessage>,

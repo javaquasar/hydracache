@@ -8,6 +8,10 @@ use hydracache_cluster_testkit::{RaftFilterAction, RaftPacketFilter, RuntimeRaft
 use raft::eraftpb::MessageType;
 use tokio::time::timeout;
 
+#[cfg(feature = "od7-read-trace")]
+#[path = "support/plan010_read.rs"]
+mod plan010_read;
+
 async fn assert_pending<T>(future: std::pin::Pin<&mut impl Future<Output = T>>) {
     tokio::select! {
         biased;

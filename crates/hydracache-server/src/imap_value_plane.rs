@@ -1684,6 +1684,8 @@ impl<S: RaftLogStore> ValueBackend<S> {
             let _ = send_raft_messages_with_diagnostics(&self.raft_transport, outbound, None).await;
             loop {
                 let snapshot = self.raft.partition_snapshot().ok_or_else(ambiguous)?;
+                #[cfg(all(test, feature = "od7-read-trace"))]
+                tests::epoch_reply::probe::polling::sample(&snapshot, prefix);
                 if snapshot.epoch != prefix.epoch {
                     #[cfg(all(test, feature = "od7-read-trace"))]
                     if let Some(probe) = probe {

@@ -13,6 +13,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 #[path = "imap_put_backup_tests.rs"]
 mod backup;
+#[path = "imap_put_poll_tests.rs"]
+pub(in crate::imap_value_plane) mod polling;
 #[path = "imap_put_recovery_tests.rs"]
 mod recovery;
 
@@ -267,8 +269,29 @@ pub(super) fn start_wave(
     owner: &ValueReplica,
     partition: PartitionId,
 ) {
-    let leader_id = cluster.leader_id().unwrap();
-    let leader = cluster.node(leader_id);
+    let id = propose_wave(cluster, owner, partition);
+    cluster.tick_node(cluster.leader_id().unwrap());
+    for id_node in 1..=3 {
+        let snapshot = cluster.node(id_node).partition_snapshot().unwrap();
+        assert_eq!(snapshot.epoch, id);
+        assert_eq!(
+            snapshot
+                .primary_rebalance
+                .unwrap()
+                .head()
+                .unwrap()
+                .partition,
+            partition
+        );
+    }
+}
+
+fn propose_wave(
+    cluster: &mut RuntimeRaftCluster,
+    owner: &ValueReplica,
+    partition: PartitionId,
+) -> ClusterEpoch {
+    let leader = cluster.node(cluster.leader_id().unwrap());
     let view = leader.partition_snapshot().unwrap();
     let placement = owner.placement(&view, partition).unwrap();
     let id = ClusterEpoch::new(view.epoch.value() + 1);
@@ -286,20 +309,7 @@ pub(super) fn start_wave(
         })
         .unwrap();
     cluster.drain_until_idle(leader.take_outbound_messages());
-    cluster.tick_node(leader_id);
-    for id_node in 1..=3 {
-        let snapshot = cluster.node(id_node).partition_snapshot().unwrap();
-        assert_eq!(snapshot.epoch, id);
-        assert_eq!(
-            snapshot
-                .primary_rebalance
-                .unwrap()
-                .head()
-                .unwrap()
-                .partition,
-            partition
-        );
-    }
+    id
 }
 
 #[tokio::test(start_paused = true)]

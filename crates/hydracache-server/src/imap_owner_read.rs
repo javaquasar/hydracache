@@ -410,19 +410,40 @@ impl<S: RaftLogStore, V: OwnerReadValues> RaftOwnerReadBackend<S, V> {
     }
 }
 
+#[cfg(all(test, feature = "od7-read-trace"))]
+tokio::task_local! {
+    pub(crate) static CAPTURE_INITIAL: std::sync::Arc<std::sync::OnceLock<hydracache_cluster_raft::ReadIndexObservation>>;
+}
+
 pub(crate) async fn request_read_index<'a, S: RaftLogStore>(
     raft: &'a RaftMetadataRuntime<S>,
     transport: &Arc<dyn RaftMessageSink>,
     deadline: Instant,
 ) -> Result<RaftReadIndexProof<'a, S>, ClientErrorEnvelope> {
-    read_index_attempt(
+    #[cfg(all(test, feature = "od7-read-trace"))]
+    let capture = CAPTURE_INITIAL.try_with(Arc::clone).ok();
+    let result = read_index_attempt(
         transport,
         deadline,
-        || raft.begin_read_index(),
+        || {
+            #[cfg(all(test, feature = "od7-read-trace"))]
+            if let Some(slot) = &capture {
+                let (request, outbound) = raft.begin_read_index_observed()?;
+                assert!(slot.set(request.trace_observation().unwrap()).is_ok());
+                return Ok((request, outbound));
+            }
+            raft.begin_read_index()
+        },
         RaftReadIndexRequest::complete,
     )
-    .await
-    .map_err(Into::into)
+    .await;
+    #[cfg(all(test, feature = "od7-read-trace"))]
+    if matches!(result, Err(ReadIndexAttemptError::Deadline)) {
+        if let Some(observation) = capture.as_ref().and_then(|slot| slot.get()) {
+            observation.mark_caller_timeout();
+        }
+    }
+    result.map_err(Into::into)
 }
 
 /// Candidate for the initial unconditional PUT before local installation.

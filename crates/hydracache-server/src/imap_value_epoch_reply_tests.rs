@@ -19,6 +19,15 @@ struct CheckpointWaiter {
 #[derive(Default)]
 pub(in crate::imap_value_plane) struct ReplyCheckpoint(Mutex<Option<CheckpointWaiter>>);
 
+#[cfg(feature = "od7-read-trace")]
+impl ValueReplica {
+    pub(crate) fn pause_put_reply(
+        &self,
+    ) -> (oneshot::Receiver<PartitionValuePrefix>, oneshot::Sender<()>) {
+        self.reply_checkpoint.pause()
+    }
+}
+
 impl ReplyCheckpoint {
     fn pause(&self) -> (oneshot::Receiver<PartitionValuePrefix>, oneshot::Sender<()>) {
         let (proposed, observed) = oneshot::channel();
