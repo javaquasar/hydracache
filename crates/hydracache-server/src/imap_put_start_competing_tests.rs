@@ -1,7 +1,12 @@
-//! Competing manual Starts at the same applied epoch.
+//! Competing primary Starts at the same applied epoch.
 use super::*;
 use hydracache::{PrimaryRebalanceWave, RaftMetadataCommand};
 use hydracache_cluster_raft::RaftMetadataCommandEnvelope;
+
+#[path = "imap_put_start_repeat_tests.rs"]
+mod repeat;
+#[path = "imap_put_start_send_tests.rs"]
+mod send;
 
 async fn next_packet<F: Future>(
     attempt: Pin<&mut F>,
@@ -23,16 +28,14 @@ fn assert_applied_starts(
     cluster: &RuntimeRaftCluster,
     before: &RaftPartitionSnapshot,
     envelope_count: usize,
+    entries: u64,
     applied: &[RaftMetadataCommandEnvelope],
     active: Option<&PrimaryRebalanceWave>,
 ) {
     for voter in 1..=3 {
         let raft = cluster.node(voter);
         let view = raft.partition_snapshot().unwrap();
-        assert_eq!(
-            view.applied_index,
-            before.applied_index + applied.len() as u64
-        );
+        assert_eq!(view.applied_index, before.applied_index + entries);
         assert_eq!(view.commit_index, view.applied_index);
         assert_eq!(view.epoch, active.map_or(before.epoch, |wave| wave.id));
         assert_eq!(view.primary_rebalance.as_ref(), active);
@@ -41,22 +44,20 @@ fn assert_applied_starts(
     }
 }
 
-async fn run_starts(order: &[usize]) {
+fn prepare_requested(group: &mut Group) -> [PrimaryRebalanceWave; 2] {
     let Group {
-        mut cluster,
+        cluster,
         fixture,
         unrelated,
         ..
-    } = Group::new().await;
+    } = group;
     let replicas = [&fixture.owner, &fixture.transport.replicas[0]];
-    let voters = [2, 3];
-    let raft = voters.map(|voter| cluster.node(voter));
     let leader = cluster.node(1);
     let initial = leader.partition_snapshot().unwrap();
 
-    let first = replicas[0].placement(&initial, unrelated).unwrap();
+    let first = replicas[0].placement(&initial, *unrelated).unwrap();
     let second = (0..D2_PARTITION_COUNT.get())
-        .filter(|&part| PartitionId::new(part) != unrelated)
+        .filter(|&part| PartitionId::new(part) != *unrelated)
         .filter_map(|part| replicas[1].placement(&initial, PartitionId::new(part)))
         .find(|placement| placement.backups[0] != first.backups[0])
         .expect("second partition with a different synchronous backup");
@@ -78,8 +79,6 @@ async fn run_starts(order: &[usize]) {
     let before = leader.partition_snapshot().unwrap();
     assert_eq!(before.epoch, ClusterEpoch::new(3));
     let id = ClusterEpoch::new(before.epoch.value() + 1);
-    let envelope_count = leader.command_envelopes().len();
-    assert_applied_starts(&cluster, &before, envelope_count, &[], None);
     let tasks = layouts.map(|placement| {
         assert_eq!(before.value_prefixes[&placement.partition].version, 1);
         assert!(admitted(&before, &placement.primary));
@@ -91,17 +90,75 @@ async fn run_starts(order: &[usize]) {
             recovery: false,
         }
     });
-    let targets = tasks
-        .each_ref()
-        .map(|task| [(task.partition, task.target.clone())]);
-    let requested = std::array::from_fn::<_, 2, _>(|index| PrimaryRebalanceWave {
+    std::array::from_fn(|index| PrimaryRebalanceWave {
         id,
         scope: replicas[index].repair_scope(),
         sync_backups: replicas[index].replication.sync_backups,
         tasks: vec![tasks[index].clone()],
         completed: 0,
         cancelled: false,
-    });
+    })
+}
+
+fn targets_of(wave: &PrimaryRebalanceWave) -> Vec<(PartitionId, PartitionMember)> {
+    wave.tasks
+        .iter()
+        .map(|task| (task.partition, task.target.clone()))
+        .collect()
+}
+
+fn assert_start_refused<T: Debug>(result: CacheResult<T>, reason: &str) {
+    let error = result.expect_err("Start must refuse this request");
+    let CacheError::Backend(message) = error else {
+        panic!("expected a primary wave refusal, got {error:?}");
+    };
+    assert_eq!(message, format!("W10f replica repair: {reason}"));
+}
+
+async fn capture_start<F: Future>(
+    mut attempt: Pin<&mut F>,
+    incoming: &mut UnboundedReceiver<RaftWireMessage>,
+    cluster: &mut RuntimeRaftCluster,
+    voter: u64,
+    wanted: &PrimaryRebalanceWave,
+) -> (RaftWireMessage, RaftMetadataCommandEnvelope) {
+    let read = next_packet(attempt.as_mut(), incoming, voter, MessageType::MsgReadIndex).await;
+    cluster.drain_until_idle([read]);
+    let proposal = next_packet(attempt, incoming, voter, MessageType::MsgPropose).await;
+    let decoded = proposal.decode().unwrap();
+    assert_eq!(decoded.entries.len(), 1);
+    let envelope = RaftMetadataCommandEnvelope::decode(decoded.entries[0].data.as_ref()).unwrap();
+    assert_eq!(
+        envelope.command,
+        RaftMetadataCommand::PrimaryRebalance(PrimaryRebalanceCommand::Start {
+            id: wanted.id,
+            scope: wanted.scope,
+            sync_backups: wanted.sync_backups,
+            tasks: wanted.tasks.clone(),
+        })
+    );
+    (proposal, envelope)
+}
+
+async fn run_starts(order: &[usize], identical: bool) {
+    let mut group = Group::new().await;
+    let mut requested = prepare_requested(&mut group);
+    if identical {
+        requested[1] = requested[0].clone();
+    }
+    let Group {
+        mut cluster,
+        fixture,
+        ..
+    } = group;
+    let replicas = [&fixture.owner, &fixture.transport.replicas[0]];
+    let voters = [2, 3];
+    let raft = voters.map(|voter| cluster.node(voter));
+    let leader = cluster.node(1);
+    let before = leader.partition_snapshot().unwrap();
+    let envelope_count = leader.command_envelopes().len();
+    assert_applied_starts(&cluster, &before, envelope_count, 0, &[], None);
+    let targets = requested.each_ref().map(targets_of);
     assert_eq!(requested[0].scope, requested[1].scope);
     assert_eq!(
         [requested[0].sync_backups, requested[1].sync_backups],
@@ -116,97 +173,77 @@ async fn run_starts(order: &[usize]) {
     let mut held = [None, None];
 
     // Issue the same reads in both cases. Vary only the delivery order of Starts.
-    for index in 0..2 {
-        if !order.contains(&index) {
-            continue;
+    for (index, attempt) in attempts.iter_mut().enumerate() {
+        if order.contains(&index) {
+            held[index] = Some(
+                capture_start(
+                    attempt.as_mut(),
+                    &mut incoming[index],
+                    &mut cluster,
+                    voters[index],
+                    &requested[index],
+                )
+                .await,
+            );
+            assert_applied_starts(&cluster, &before, envelope_count, 0, &[], None);
         }
-        let read = next_packet(
-            attempts[index].as_mut(),
-            &mut incoming[index],
-            voters[index],
-            MessageType::MsgReadIndex,
-        )
-        .await;
-        cluster.drain_until_idle([read]);
-        let proposal = next_packet(
-            attempts[index].as_mut(),
-            &mut incoming[index],
-            voters[index],
-            MessageType::MsgPropose,
-        )
-        .await;
-        let decoded = proposal.decode().unwrap();
-        assert_eq!(decoded.entries.len(), 1);
-        let envelope =
-            RaftMetadataCommandEnvelope::decode(decoded.entries[0].data.as_ref()).unwrap();
-        let wanted = &requested[index];
-        assert_eq!(
-            envelope.command,
-            RaftMetadataCommand::PrimaryRebalance(PrimaryRebalanceCommand::Start {
-                id: wanted.id,
-                scope: wanted.scope,
-                sync_backups: wanted.sync_backups,
-                tasks: wanted.tasks.clone(),
-            })
-        );
-        assert_applied_starts(&cluster, &before, envelope_count, &[], None);
-        held[index] = Some((proposal, envelope));
     }
 
     if let [Some((_, a)), Some((_, b))] = &held {
-        assert_ne!(a.command_id, b.command_id);
+        assert_eq!(a.command_id == b.command_id, identical);
     }
     let winner = order[0];
     let mut applied = Vec::new();
-    for &index in order {
+    for (offset, &index) in order.iter().enumerate() {
         let (packet, envelope) = held[index].take().unwrap();
         cluster.drain_until_idle([packet]);
         cluster.tick_node(1);
-        applied.push(envelope);
+        if !identical || index == winner {
+            applied.push(envelope);
+        }
         assert_applied_starts(
             &cluster,
             &before,
             envelope_count,
+            offset as u64 + 1,
             &applied,
             Some(&requested[winner]),
         );
     }
 
     for &index in order {
-        let reply = attempts[index]
-            .as_mut()
-            .await
-            .expect("Start returned success");
-        assert_eq!(reply, requested[winner]);
-        if index != winner {
-            // Current behavior, a false acknowledgement of a different Start.
-            assert_ne!(reply, requested[index]);
+        let issued = Instant::now();
+        let reply = attempts[index].as_mut().await;
+        if index == winner || identical {
+            assert_eq!(reply.expect("own Start succeeded"), requested[index]);
+        } else {
+            assert_start_refused(reply, "primary wave conflicts with the requested tasks");
         }
+        assert!(Instant::now() - issued < WRITE_WAIT);
         assert!(incoming[index].try_recv().is_err());
-        eprintln!(
-            "PLAN015 Start delivery={order:?} caller={} submitted={:?} reply={:?} matches_request={}",
-            voters[index],
-            requested[index],
-            reply,
-            reply == requested[index],
-        );
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn plan015_each_manual_start_applies_when_alone() {
-    run_starts(&[0]).await;
-    run_starts(&[1]).await;
+    run_starts(&[0], false).await;
+    run_starts(&[1], false).await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn plan015_competing_manual_starts_acknowledge_first_when_a_arrives_first() {
-    run_starts(&[0, 1]).await;
+async fn plan016_competing_manual_starts_refuse_b_when_a_arrives_first() {
+    run_starts(&[0, 1], false).await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn plan015_competing_manual_starts_acknowledge_first_when_b_arrives_first() {
-    run_starts(&[1, 0]).await;
+async fn plan016_competing_manual_starts_refuse_a_when_b_arrives_first() {
+    run_starts(&[1, 0], false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan016_identical_concurrent_starts_acknowledge_one_wave() {
+    run_starts(&[0, 1], true).await;
+    run_starts(&[1, 0], true).await;
 }
 
 // Shift the configuration *after* the submitter consumed its ReadIndex proof.

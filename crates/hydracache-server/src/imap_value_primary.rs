@@ -8,6 +8,10 @@ use super::repair_owner::acquire_writer;
 use super::*;
 use crate::imap_value_repair::{BackupTransfer, FINAL_CUT_WAIT};
 
+#[cfg(test)]
+#[path = "imap_value_primary_start_tests.rs"]
+mod start_tests;
+
 enum StartDecision {
     Existing(PrimaryRebalanceWave),
     Submit {
@@ -59,6 +63,7 @@ impl ValueReplica {
             return Err(repair_error("primary wave size is outside its bounds"));
         }
         let scope = self.repair_scope();
+        let sync_backups = self.replication.sync_backups;
         let deadline = Instant::now() + WRITE_WAIT;
         let proof = request_read_index(raft, sink, deadline)
             .await
@@ -72,24 +77,10 @@ impl ValueReplica {
                     return Err(repair_error("primary selection epoch changed"));
                 }
                 if let Some(wave) = snapshot.primary_rebalance.as_ref() {
-                    let same_request = wave.scope == scope
-                        && !wave.cancelled
-                        && wave.tasks.len() == targets.len()
-                        && wave
-                            .tasks
-                            .iter()
-                            .zip(targets)
-                            .all(|(task, (partition, target))| {
-                                task.partition == *partition
-                                    && task.target == *target
-                                    && task.recovery == request.recovery
-                            });
-                    if same_request
-                        && (wave.head().is_some()
-                            || wave.tasks.iter().all(|task| {
-                                self.placement(&snapshot, task.partition)
-                                    .is_some_and(|placement| placement.primary == task.target)
-                            }))
+                    if matches_start_targets(wave, scope, sync_backups, &request)
+                        && current_start_placements(&snapshot, wave, |partition, recovery| {
+                            self.primary_placement(&snapshot, partition, recovery)
+                        })
                     {
                         return Ok(StartDecision::Existing(wave.clone()));
                     }
@@ -109,8 +100,7 @@ impl ValueReplica {
                             || placement.primary.node == target.node
                             || !admitted(&snapshot, target)
                             || (request.recovery
-                                && (self.replication.sync_backups != 1
-                                    || !placement.backups.contains(target)))
+                                && (sync_backups != 1 || !placement.backups.contains(target)))
                         {
                             return Err(repair_error(
                                 "primary wave target is invalid or duplicated",
@@ -137,14 +127,38 @@ impl ValueReplica {
         let command = PrimaryRebalanceCommand::Start {
             id,
             scope,
-            sync_backups: self.replication.sync_backups,
-            tasks,
+            sync_backups,
+            tasks: tasks.clone(),
         };
         let propose = || raft.propose_primary_rebalance(command);
         #[cfg(feature = "od7-read-trace")]
         let propose = || with_origin(request.origin, propose);
         propose()?;
-        wait_for_wave(raft, sink, deadline, |wave| wave.id == id).await
+        // A leader can commit a Start before the HTTP send returns. Keep
+        // observing the local decision while the original batch is sent.
+        let messages = raft.take_outbound_messages();
+        let mut sends = tokio::task::JoinSet::new();
+        if !messages.is_empty() {
+            let sink = Arc::clone(sink);
+            sends.spawn(async move {
+                let _ = timeout_at(
+                    deadline,
+                    send_raft_messages_with_diagnostics(&sink, messages, None),
+                )
+                .await;
+            });
+        }
+        wait_for_wave(raft, deadline, sends, |snapshot| {
+            submitted_start_result(
+                &snapshot,
+                id,
+                scope,
+                sync_backups,
+                &tasks,
+                |partition, recovery| self.primary_placement(&snapshot, partition, recovery),
+            )
+        })
+        .await
     }
 
     pub(crate) async fn cancel_primary_wave<S: RaftLogStore>(
@@ -178,8 +192,17 @@ impl ValueReplica {
         #[cfg(feature = "od7-read-trace")]
         let propose = || with_origin("manual_cancel", propose);
         propose()?;
-        wait_for_wave(raft, sink, deadline, |wave| {
-            wave.id == id && wave.head().is_none()
+        let _ = timeout_at(
+            deadline,
+            send_raft_messages_with_diagnostics(sink, raft.take_outbound_messages(), None),
+        )
+        .await
+        .map_err(|_| repair_error("primary wave decision timed out"))?;
+        wait_for_wave(raft, deadline, tokio::task::JoinSet::new(), |snapshot| {
+            snapshot
+                .primary_rebalance
+                .filter(|wave| wave.id == id && wave.head().is_none())
+                .map(Ok)
         })
         .await
     }
@@ -389,6 +412,94 @@ impl ValueReplica {
     }
 }
 
+fn matches_start_targets(
+    wave: &PrimaryRebalanceWave,
+    scope: [u8; 32],
+    sync_backups: usize,
+    request: &PrimaryWaveRequest<'_>,
+) -> bool {
+    !wave.cancelled
+        && wave.scope == scope
+        && wave.sync_backups == sync_backups
+        && wave.tasks.len() == request.targets.len()
+        && wave
+            .tasks
+            .iter()
+            .zip(request.targets)
+            .all(|(task, (partition, target))| {
+                task.partition == *partition
+                    && task.target == *target
+                    && task.recovery == request.recovery
+            })
+}
+
+fn current_start_placements(
+    snapshot: &RaftPartitionSnapshot,
+    wave: &PrimaryRebalanceWave,
+    mut placement: impl FnMut(PartitionId, bool) -> Option<PartitionPlacement>,
+) -> bool {
+    wave.completed <= wave.tasks.len()
+        && wave.tasks.iter().enumerate().all(|(index, task)| {
+            let completed = index < wave.completed;
+            let recovery = !completed && task.recovery;
+            let Some(current) = placement(task.partition, recovery) else {
+                return false;
+            };
+            if completed {
+                // While a wave is ongoing, its completed tasks are still witnessed by
+                // their promotions. A finished wave can outlive those records.
+                return current.primary == task.target
+                    && (wave.completed == wave.tasks.len()
+                        || snapshot.value_promotions.get(&task.partition).is_some_and(
+                            |promotion| {
+                                promotion.wave == Some(wave.id)
+                                    && promotion.old_owner == task.source
+                                    && promotion.new_owner == task.target
+                            },
+                        ));
+            }
+            current.primary == task.source
+                && snapshot.value_prefixes.contains_key(&task.partition)
+                && admitted(snapshot, &task.target)
+                && (!recovery || current.backups.contains(&task.target))
+        })
+}
+
+fn submitted_start_result(
+    snapshot: &RaftPartitionSnapshot,
+    id: ClusterEpoch,
+    scope: [u8; 32],
+    sync_backups: usize,
+    tasks: &[PrimaryTransferTask],
+    placement: impl FnMut(PartitionId, bool) -> Option<PartitionPlacement>,
+) -> Option<CacheResult<PrimaryRebalanceWave>> {
+    let Some(wave) = snapshot
+        .primary_rebalance
+        .as_ref()
+        .filter(|wave| wave.id == id)
+    else {
+        // A Start can only apply as the immediate successor of the applied epoch.
+        return (snapshot.epoch >= id)
+            .then(|| Err(repair_error("primary wave start epoch was superseded")));
+    };
+    if wave.scope != scope || wave.sync_backups != sync_backups || wave.tasks.as_slice() != tasks {
+        return Some(Err(repair_error(
+            "primary wave conflicts with the requested tasks",
+        )));
+    }
+    if wave.cancelled {
+        return Some(Err(repair_error("primary wave was cancelled")));
+    }
+    if snapshot.applied_index != snapshot.commit_index {
+        return None;
+    }
+    Some(if current_start_placements(snapshot, wave, placement) {
+        Ok(wave.clone())
+    } else {
+        Err(repair_error("primary wave placement changed"))
+    })
+}
+
 fn current_task(
     snapshot: &RaftPartitionSnapshot,
     id: ClusterEpoch,
@@ -410,24 +521,28 @@ fn next_epoch(epoch: ClusterEpoch) -> CacheResult<ClusterEpoch> {
 
 async fn wait_for_wave<S: RaftLogStore>(
     raft: &RaftMetadataRuntime<S>,
-    sink: &Arc<dyn RaftMessageSink>,
     deadline: Instant,
-    predicate: impl Fn(&PrimaryRebalanceWave) -> bool,
+    mut sends: tokio::task::JoinSet<()>,
+    decide: impl Fn(RaftPartitionSnapshot) -> Option<CacheResult<PrimaryRebalanceWave>>,
 ) -> CacheResult<PrimaryRebalanceWave> {
     timeout_at(deadline, async {
-        let _ =
-            send_raft_messages_with_diagnostics(sink, raft.take_outbound_messages(), None).await;
         loop {
-            if let Some(wave) = raft
-                .partition_snapshot()
-                .and_then(|view| view.primary_rebalance)
-                .filter(&predicate)
-            {
-                return wave;
+            if Instant::now() >= deadline {
+                return Err(repair_error("primary wave decision timed out"));
             }
-            sleep(Duration::from_millis(5)).await;
+            if let Some(result) = raft.partition_snapshot().and_then(&decide) {
+                // Publication is terminal. Do not truncate unrelated Raft
+                // traffic in the same batch. Its original deadline still
+                // applies. Cancellation before a decision drops the set.
+                sends.detach_all();
+                return result;
+            }
+            tokio::select! {
+                _ = sends.join_next(), if !sends.is_empty() => {},
+                _ = sleep(Duration::from_millis(5)) => {},
+            }
         }
     })
     .await
-    .map_err(|_| repair_error("primary wave decision timed out"))
+    .map_err(|_| repair_error("primary wave decision timed out"))?
 }

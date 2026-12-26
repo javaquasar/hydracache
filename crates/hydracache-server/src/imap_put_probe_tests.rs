@@ -13,6 +13,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 #[path = "imap_put_admission_tests.rs"]
 mod admission;
+#[path = "imap_put_start_authority_tests.rs"]
+mod authority;
 #[path = "imap_put_backup_tests.rs"]
 mod backup;
 #[path = "imap_put_start_competing_tests.rs"]
