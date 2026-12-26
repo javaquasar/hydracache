@@ -15,6 +15,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 mod admission;
 #[path = "imap_put_backup_tests.rs"]
 mod backup;
+#[path = "imap_put_start_competing_tests.rs"]
+mod competing;
 #[path = "imap_put_poll_tests.rs"]
 pub(in crate::imap_value_plane) mod polling;
 #[path = "imap_put_recovery_tests.rs"]

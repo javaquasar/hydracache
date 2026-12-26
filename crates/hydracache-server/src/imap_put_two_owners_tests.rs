@@ -1,6 +1,11 @@
 //! Two active owners share one replicated log and serve as each other's backup.
 use super::*;
 
+#[path = "imap_put_start_pause_tests.rs"]
+mod start_pause;
+#[path = "imap_put_start_race_tests.rs"]
+mod start_race;
+
 struct Peer {
     backend: ValueBackend<InMemoryRaftLogStore>,
     fixture: Fixture,
