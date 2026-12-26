@@ -1,6 +1,10 @@
 # HydraCache 0.75.0 Extended IMap Surface Plan
 
-**26 December 2026 · [Current execution plan 004](0.75/PLAN-004.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan004-status).**
+**26 December 2026 · [Current execution plan 005](0.75/PLAN-005.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan005-status).**
+
+### Execution order after V4.7h
+
+[Plan 005 evidence](../testing/imap/0.75/od7-read-refusal-analysis.md#plan005-evidence) updates the M3 action below. All five failed PUTs in this sample already had exact applied certificates at epoch rejection. The pre-install ReadIndex cancellation is reproducible in controlled Raft tests. Keep both fences in production. First test multi-voter orderings and loss of authority around commit and reply. Separately test acquisition of fresh authority before installation within the original deadline. Preserve ambiguous outcomes on insufficient evidence and never resend anonymous writes automatically. Require sustained clean writes, recovery and W10i before closing M3. The OD-3, I5 and multi-host gates remain open.
 
 ### Execution order after V4.7g
 

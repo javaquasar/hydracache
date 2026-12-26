@@ -1,6 +1,6 @@
-# HydraCache 0.75 · план выпуска после V4.7g
+# HydraCache 0.75 · план выпуска после V4.7h
 
-26.12.2026 · [План 004](../../../plans/0.75/PLAN-004.md) · [Основной план](../../../plans/V0_75_EXTENDED_IMAP_SURFACE_PLAN.md) · [Реестр версий](../../../plans/V0_75_RELEASE_READINESS.md#plan-versions) · [Состояние OD-7](od7-pipeline-status.md#plan004-status)
+26.12.2026 · [План 005](../../../plans/0.75/PLAN-005.md) · [Основной план](../../../plans/V0_75_EXTENDED_IMAP_SURFACE_PLAN.md) · [Реестр версий](../../../plans/V0_75_RELEASE_READINESS.md#plan-versions) · [Состояние OD-7](od7-pipeline-status.md#plan005-status)
 
 Стрелка обозначает зависимость. Внутри четырёх направлений порядок проверок определяет основной план. Встречная диагностика P3 требует отдельного разрешения. Выбор P3 и X5 не является условием выпуска.
 
@@ -18,7 +18,10 @@ flowchart TD
     Sled --> Storage["Проверки выпуска движка и решение о зависимости"]
     Sled -.-> Drain
     Volume --> Short["M3. Вывод в срок 9/9, фоновая запись 0/6"]
-    Short --> Receipt["ReadIndex и подтверждение PUT при смене эпохи"]
+    Short --> Epoch["005. При 5 из 5 отказов PUT сертификат уже применён"]
+    Epoch --> Receipt["Подтверждение исходного PUT при нескольких голосующих"]
+    Epoch --> Proof["Новый ReadIndex до установки в исходный срок"]
+    Proof --> Drain
     Receipt --> Drain["M3. Устойчивая запись, восстановление и W10i"]
     Drain -.-> K4["K4 только при исчерпании дельт после установки и после COMPAT"]
     Drain --> Repair["Восстановление, лимит арендатора, TTL и время OD-2/3"]
