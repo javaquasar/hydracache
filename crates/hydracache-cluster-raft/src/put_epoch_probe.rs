@@ -1,6 +1,6 @@
-//! PLAN-006 diagnostic witnesses. No production reply or automatic retry.
+//! Diagnostic witnesses for PUT proposals and their applied effects.
 use super::*;
-use hydracache::PrimaryRebalanceCommand;
+use hydracache::{PartitionId, PrimaryRebalanceCommand};
 use raft::storage::GetEntriesContext;
 use std::sync::OnceLock;
 
@@ -76,6 +76,7 @@ pub struct RaftPutReplyProbe<'a, S: RaftLogStore> {
     after: u64,
     appended: Option<u64>,
     prefix: PartitionValuePrefix,
+    effect: Option<EffectRegistration<'a, S>>,
 }
 
 impl<'a, S: RaftLogStore> RaftValueWriteFence<'a, S> {
@@ -141,6 +142,7 @@ impl<'a, S: RaftLogStore> RaftValueWriteFence<'a, S> {
             after,
             appended: Some(index),
             prefix,
+            effect: None,
         })
     }
 
@@ -164,6 +166,63 @@ impl<'a, S: RaftLogStore> RaftValueWriteFence<'a, S> {
             after: after.ok_or(RaftReadIndexError::Unavailable)?,
             appended: None,
             prefix,
+            effect: None,
+        })
+    }
+
+    /// Register the predecessor before proposing under the same apply lock.
+    /// A witness describes an interval in this runtime. Another call can have
+    /// proposed the command that actually changed the prefix in that interval.
+    #[doc(hidden)]
+    pub fn propose_for_effect_probe(
+        self,
+        prefix: PartitionValuePrefix,
+        prior: Option<PartitionValuePrefix>,
+        reused_pending: bool,
+        ready: impl FnOnce(&RaftPartitionSnapshot) -> bool,
+    ) -> Result<RaftPutReplyProbe<'a, S>, RaftReadIndexError> {
+        use RaftReadIndexError::Unavailable;
+        let runtime = self.0.runtime;
+        let authority = self.0.authority;
+        let mut state = runtime.raft.lock().expect("raft metadata state poisoned");
+        let after = state.applied_index;
+        self.0.check_authority(&state)?;
+        if reused_pending
+            || prefix.partition.value() >= 271
+            || state.raw_node.raft.hard_state().commit != after
+            || state.put_effects.prefixes.contains_key(&prefix.partition)
+            || state.applied_command_ids.contains(&command_id_for(
+                &RaftMetadataCommand::CommitValuePrefix(prefix),
+            ))
+        {
+            return Err(Unavailable);
+        }
+
+        let token = Arc::new(());
+        state.put_effects.authority = Some(authority);
+        state.put_effects.prefixes.insert(
+            prefix.partition,
+            WatchedPrefix {
+                token: Arc::clone(&token),
+                first: None,
+            },
+        );
+        if let Err(error) = self.propose_locked(&mut state, prefix, prior, ready) {
+            state.put_effects.remove(prefix.partition, &token);
+            return Err(error);
+        }
+        Ok(RaftPutReplyProbe {
+            runtime,
+            authority,
+            after,
+            appended: None,
+            prefix,
+            effect: Some(EffectRegistration {
+                runtime,
+                partition: prefix.partition,
+                token,
+                prior,
+            }),
         })
     }
 }
@@ -192,7 +251,8 @@ impl<S: RaftLogStore> RaftPutReplyProbe<'_, S> {
         proof: RaftReadIndexProof<'_, S>,
         validate: impl FnOnce(&RaftPartitionSnapshot) -> bool,
     ) -> Option<u64> {
-        if !std::ptr::eq(self.runtime, proof.runtime)
+        if self.effect.is_some()
+            || !std::ptr::eq(self.runtime, proof.runtime)
             || !one_epoch_later(self.authority, proof.authority)
         {
             return None;
@@ -265,6 +325,213 @@ impl<S: RaftLogStore> RaftPutReplyProbe<'_, S> {
             exact
         } else {
             None
+        }
+    }
+
+    /// Return the first effective application in this observation interval.
+    /// The caller checks the durable images, deadline and placement using a
+    /// synchronous callback that must not reenter this runtime.
+    #[doc(hidden)]
+    pub fn matching_effect(
+        self,
+        proof: RaftReadIndexProof<'_, S>,
+        validate: impl FnOnce(&RaftPartitionSnapshot) -> bool,
+    ) -> Option<u64> {
+        let effect = self.effect.as_ref()?;
+        if !std::ptr::eq(self.runtime, proof.runtime)
+            || !one_epoch_later(self.authority, proof.authority)
+        {
+            return None;
+        }
+        let mut state = self.runtime.raft.lock().ok()?;
+        proof.check_authority(&state).ok()?;
+        let first = state.put_effects.first(effect.partition, &effect.token)?;
+        let start = state.put_effects.start?;
+        if first.authority != self.authority
+            || first.before != effect.prior
+            || first.after != self.prefix
+            || first.index <= self.after
+            || first.index >= start.index
+            || start.index > proof.index.get()
+            || start.before != self.authority
+            || start.after != proof.authority
+        {
+            return None;
+        }
+        let view = state.cached_partition_snapshot()?;
+        if view.applied_index != view.commit_index
+            || proof.index.get() != view.applied_index
+            || view.value_prefixes.get(&effect.partition) != Some(&self.prefix)
+            || !view.primary_rebalance.as_ref().is_some_and(|wave| {
+                wave.id == view.epoch
+                    && wave
+                        .tasks
+                        .iter()
+                        .all(|task| task.partition != effect.partition)
+            })
+        {
+            return None;
+        }
+        validate(&view).then_some(first.index)
+    }
+}
+
+struct EffectRegistration<'a, S: RaftLogStore> {
+    runtime: &'a RaftMetadataRuntime<S>,
+    partition: PartitionId,
+    token: Arc<()>,
+    prior: Option<PartitionValuePrefix>,
+}
+
+impl<S: RaftLogStore> Drop for EffectRegistration<'_, S> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.runtime.raft.lock() {
+            state.put_effects.remove(self.partition, &self.token);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PutEffects {
+    prefixes: BTreeMap<PartitionId, WatchedPrefix>,
+    start: Option<ObservedStart>,
+    authority: Option<Authority>,
+}
+
+impl PutEffects {
+    fn first(&self, partition: PartitionId, token: &Arc<()>) -> Option<ObservedPrefix> {
+        let watched = self.prefixes.get(&partition)?;
+        if Arc::ptr_eq(&watched.token, token) {
+            watched.first
+        } else {
+            None
+        }
+    }
+
+    fn remove(&mut self, partition: PartitionId, token: &Arc<()>) {
+        if self
+            .prefixes
+            .get(&partition)
+            .is_some_and(|watched| Arc::ptr_eq(&watched.token, token))
+        {
+            self.prefixes.remove(&partition);
+        }
+        if self.prefixes.is_empty() {
+            self.start = None;
+            self.authority = None;
+        }
+    }
+}
+
+struct WatchedPrefix {
+    token: Arc<()>,
+    first: Option<ObservedPrefix>,
+}
+
+#[derive(Clone, Copy)]
+struct ObservedPrefix {
+    authority: Authority,
+    index: u64,
+    before: Option<PartitionValuePrefix>,
+    after: PartitionValuePrefix,
+}
+
+#[derive(Clone, Copy)]
+struct ObservedStart {
+    index: u64,
+    before: Authority,
+    after: Authority,
+}
+
+enum BeforeApply {
+    Prefix(PartitionId, Option<PartitionValuePrefix>),
+    Start(ClusterEpoch),
+}
+
+pub(crate) struct PutEffectBeforeApply(Authority, BeforeApply);
+
+impl<S: RaftLogStore> RaftRuntimeState<S> {
+    pub(crate) fn clear_put_effects(&mut self) {
+        self.put_effects = PutEffects::default();
+    }
+
+    pub(crate) fn finish_put_effects(&mut self) {
+        if let Some(previous) = self.put_effects.authority {
+            if !self.read_authority().is_some_and(|current| {
+                Authority {
+                    epoch: previous.epoch,
+                    ..current
+                } == previous
+            }) {
+                self.clear_put_effects();
+            }
+        }
+    }
+
+    pub(crate) fn before_put_effect(
+        &self,
+        command: &RaftMetadataCommand,
+    ) -> Option<PutEffectBeforeApply> {
+        if self.put_effects.prefixes.is_empty() {
+            return None;
+        }
+        let kind = match command {
+            RaftMetadataCommand::CommitValuePrefix(prefix) => {
+                let watched = self.put_effects.prefixes.get(&prefix.partition)?;
+                if watched.first.is_some() {
+                    return None;
+                }
+                BeforeApply::Prefix(
+                    prefix.partition,
+                    self.value_prefixes.get(&prefix.partition).copied(),
+                )
+            }
+            RaftMetadataCommand::PrimaryRebalance(PrimaryRebalanceCommand::Start {
+                id, ..
+            }) => BeforeApply::Start(*id),
+            _ => return None,
+        };
+        Some(PutEffectBeforeApply(self.read_authority()?, kind))
+    }
+
+    pub(crate) fn observe_put_effect(
+        &mut self,
+        before: Option<PutEffectBeforeApply>,
+        term: u64,
+        index: u64,
+    ) {
+        let Some(PutEffectBeforeApply(authority, before)) = before else {
+            return;
+        };
+        if term != authority.term {
+            return;
+        }
+        match before {
+            BeforeApply::Prefix(partition, before) => {
+                if let Some(after) = self.value_prefixes.get(&partition).copied() {
+                    if before != Some(after) {
+                        if let Some(watched) = self.put_effects.prefixes.get_mut(&partition) {
+                            watched.first = Some(ObservedPrefix {
+                                authority,
+                                index,
+                                before,
+                                after,
+                            });
+                        }
+                    }
+                }
+            }
+            BeforeApply::Start(id) => {
+                if let Some(after) = self.read_authority() {
+                    if id == after.epoch && one_epoch_later(authority, after) {
+                        self.put_effects.start = Some(ObservedStart {
+                            index,
+                            before: authority,
+                            after,
+                        });
+                    }
+                }
+            }
         }
     }
 }

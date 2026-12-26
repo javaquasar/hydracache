@@ -888,6 +888,8 @@ where
     value_prefixes: BTreeMap<hydracache::PartitionId, hydracache::PartitionValuePrefix>,
     value_promotions: BTreeMap<hydracache::PartitionId, hydracache::PartitionPromotion>,
     reads: read_index::ReadIndexes,
+    #[cfg(feature = "od7-read-trace")]
+    put_effects: read_index::put_epoch_probe::PutEffects,
     value_repairs: BTreeMap<hydracache::PartitionId, hydracache::PartitionReplicaRepair>,
     primary_rebalance: Option<hydracache::PrimaryRebalanceWave>,
     snapshot_installs: u64,
@@ -1175,6 +1177,8 @@ where
             value_repairs: BTreeMap::new(),
             primary_rebalance: None,
             reads: read_index::ReadIndexes::default(),
+            #[cfg(feature = "od7-read-trace")]
+            put_effects: read_index::put_epoch_probe::PutEffects::default(),
             snapshot_installs: 0,
             max_wire_bytes,
             #[cfg(test)]
@@ -2404,6 +2408,8 @@ where
         }
 
         self.cached_partition_snapshot = None;
+        #[cfg(feature = "od7-read-trace")]
+        self.clear_put_effects();
         self.commands = staged.commands;
         self.applied_command_ids = staged.applied_command_ids;
         self.value_prefixes = staged.value_prefixes;
@@ -2612,6 +2618,8 @@ where
         if result.is_err() {
             self.fence_partition_view();
         }
+        #[cfg(feature = "od7-read-trace")]
+        self.finish_put_effects();
         self.finish_read_indexes();
         result
     }
@@ -2619,6 +2627,8 @@ where
     fn fence_partition_view(&mut self) {
         self.partition_view_fenced = true;
         self.cached_partition_snapshot = None;
+        #[cfg(feature = "od7-read-trace")]
+        self.clear_put_effects();
     }
 
     fn apply_ready(&mut self) -> CacheResult<Vec<RaftMessage>> {
@@ -2770,6 +2780,8 @@ where
                     let envelope = decode_envelope(entry.data.as_ref())?;
                     if self.applied_command_ids.insert(envelope.command_id.clone()) {
                         #[cfg(feature = "od7-read-trace")]
+                        let before_effect = self.before_put_effect(&envelope.command);
+                        #[cfg(feature = "od7-read-trace")]
                         let prefix = match &envelope.command {
                             RaftMetadataCommand::CommitValuePrefix(prefix) => Some(*prefix),
                             _ => None,
@@ -2809,6 +2821,8 @@ where
                             &mut self.primary_rebalance,
                             &envelope.command,
                         );
+                        #[cfg(feature = "od7-read-trace")]
+                        self.observe_put_effect(before_effect, entry.term, entry.index);
                         #[cfg(feature = "od7-read-trace")]
                         if let Some(prefix) = prefix {
                             if self.value_prefixes.get(&prefix.partition) == Some(&prefix) {

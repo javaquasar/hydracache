@@ -13,6 +13,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 #[path = "imap_put_backup_tests.rs"]
 mod backup;
+#[path = "imap_put_recovery_tests.rs"]
+mod recovery;
 
 tokio::task_local! { static OBSERVED: std::cell::Cell<Option<u64>>; }
 tokio::task_local! { static PENDING_RETRY: Cell<Option<bool>>; }
@@ -23,6 +25,10 @@ pub(in crate::imap_value_plane) fn leader_reuse() -> Option<bool> {
     LEADER_APPEND
         .try_with(|_| PENDING_RETRY.with(|slot| slot.get().expect("prepared")))
         .ok()
+}
+
+pub(in crate::imap_value_plane) fn effect_armed() -> bool {
+    backup::effect_role().is_some()
 }
 
 pub(in crate::imap_value_plane) fn appended(index: u64) {
@@ -175,6 +181,12 @@ async fn plan006_fresh_proof_cannot_rewrite_the_direct_call_epoch() {
 
 impl Group {
     pub(super) async fn new() -> Self {
+        Self::with_replicas(|member, replication| replica(member, replication, scope)).await
+    }
+
+    async fn with_replicas(
+        mut open: impl FnMut(PartitionMember, ReplicationConfig) -> Arc<ValueReplica>,
+    ) -> Self {
         let mut cluster = RuntimeRaftCluster::three_node();
         cluster.campaign(1);
         for id in ["a", "b", "c"] {
@@ -213,8 +225,8 @@ impl Group {
         .unwrap();
         let fixture = Fixture::assemble(
             cluster.node(3),
-            replica(roles.primary, replication, scope),
-            vec![replica(roles.backups[0].clone(), replication, scope)],
+            open(roles.primary, replication),
+            vec![open(roles.backups[0].clone(), replication)],
             partition,
             Arc::new(ManualClock::default()),
         );
@@ -768,6 +780,33 @@ async fn new_leader_cannot_attribute_the_old_pending_image() {
     let held = capture_forward(attempt.as_mut(), &mut cluster, &mut messages).await;
     assert_eq!(attempt.await, (Err(ambiguous()), false));
     let pending = last_mutation(&fixture);
+    if effect_armed() {
+        // A timed out while forwarded. A different B must not evict pending A
+        // in this epoch just because it misses the retry fingerprint filter.
+        let other = ClientRequestEnvelope::new("other", put(b"different"));
+        let before = install_counts(&fixture);
+        let write_b = record_pending_retry(backend.write_at_proven(
+            "tenant",
+            &other,
+            MAX_VALUE_BYTES,
+            Instant::now() + WRITE_WAIT,
+            Some(seed.epoch),
+        ));
+        tokio::pin!(write_b);
+        recovery::drive_read_index(write_b.as_mut(), &mut cluster, &mut messages, false).await;
+        assert_eq!(write_b.await, (Err(before_apply()), false));
+        assert_eq!(install_counts(&fixture), before);
+        assert!(fixture.owner.journal.has_pending(&pending).unwrap());
+        assert!(fixture.transport.replicas[0]
+            .journal
+            .has_pending(&pending)
+            .unwrap());
+        assert_eq!(
+            backend.raft.partition_snapshot().unwrap().value_prefixes[&fixture.partition],
+            seed
+        );
+        eprintln!("PLAN009 held_a=ambiguous different_b=before_apply pending_copies=2");
+    }
     cluster.request_leadership_transfer(1, 2).unwrap();
     cluster.tick_node(2);
     assert_eq!(cluster.leader_id(), Some(2));

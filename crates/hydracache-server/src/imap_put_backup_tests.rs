@@ -1,10 +1,16 @@
-//! Test-only witness for a newly appended leader PUT across an epoch change.
+//! Test-only checks for leader append attribution and role-independent PUT effects.
 
 use super::*;
 use hydracache::ClusterGeneration;
 use tokio::sync::{mpsc, oneshot};
 
 tokio::task_local! { static BACKUP_WITNESS: (); }
+
+tokio::task_local! { static EFFECT_OWNER_LEADER: bool; }
+
+pub(super) fn effect_role() -> Option<bool> {
+    EFFECT_OWNER_LEADER.try_with(|role| *role).ok()
+}
 
 pub(super) fn armed() -> bool {
     BACKUP_WITNESS.try_with(|_| ()).is_ok()
@@ -16,7 +22,9 @@ pub(super) async fn matching_backup<S: RaftLogStore>(
     mutation: &Mutation,
     deadline: Instant,
 ) -> Option<u64> {
-    probe.leader_append_index()?;
+    if effect_role().is_none() {
+        probe.leader_append_index()?;
+    }
     let [backup] = mutation.backups.as_slice() else {
         return None;
     };
@@ -59,7 +67,12 @@ pub(super) async fn matching_backup<S: RaftLogStore>(
     let lane = backend.replica.lane(prefix.partition)?;
     let _guard = lane.storage.try_lock().ok()?;
     backend.check_installed(mutation).ok()?;
-    probe.matching_leader_entry(fresh, |view| valid(view) && Instant::now() < deadline)
+    let validate = |view: &RaftPartitionSnapshot| valid(view) && Instant::now() < deadline;
+    if effect_role().is_some() {
+        probe.matching_effect(fresh, validate)
+    } else {
+        probe.matching_leader_entry(fresh, validate)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,7 +187,8 @@ fn next_generation(member: &PartitionMember) -> ClusterGeneration {
 }
 
 async fn replace_backup(cluster: &mut RuntimeRaftCluster, backup: &ValueReplica) {
-    let leader = cluster.node(2);
+    let id = cluster.leader_id().unwrap();
+    let leader = cluster.node(id);
     let generation = next_generation(&backup.local);
     let candidate = ClusterCandidate::member(backup.local.node.clone()).generation(generation);
     let join = leader.join_member(candidate);
@@ -188,7 +202,7 @@ async fn replace_backup(cluster: &mut RuntimeRaftCluster, backup: &ValueReplica)
             assert_eq!(join.await.unwrap().generation, generation);
         }
     }
-    cluster.tick_node(2);
+    cluster.tick_node(id);
     assert!(!admitted(
         &cluster.node(3).partition_snapshot().unwrap(),
         &backup.local
@@ -196,9 +210,11 @@ async fn replace_backup(cluster: &mut RuntimeRaftCluster, backup: &ValueReplica)
 }
 
 fn change_leader(cluster: &mut RuntimeRaftCluster) {
-    cluster.request_leadership_transfer(2, 1).unwrap();
-    cluster.tick_node(1);
-    assert_eq!(cluster.leader_id(), Some(1));
+    let old = cluster.leader_id().unwrap();
+    let new = if old == 2 { 1 } else { 2 };
+    cluster.request_leadership_transfer(old, new).unwrap();
+    cluster.tick_node(new);
+    assert_eq!(cluster.leader_id(), Some(new));
 }
 
 fn next_mutation(original: &Mutation, epoch: ClusterEpoch) -> Mutation {
@@ -235,13 +251,104 @@ fn replace_owner_pending(fixture: &Fixture, original: &Mutation, epoch: ClusterE
         .unwrap());
 }
 
+async fn read_visible(
+    backend: &ValueBackend<InMemoryRaftLogStore>,
+    cluster: &mut RuntimeRaftCluster,
+    messages: &mut UnboundedReceiver<RaftWireMessage>,
+    expected: PartitionValuePrefix,
+    value: &[u8],
+) -> Vec<u8> {
+    let (ns, key) = parts();
+    let request = ClientRequest::Get { ns, key };
+    let epoch = backend.raft.partition_snapshot().unwrap().epoch;
+    let read = backend.read.read_at_proven(
+        "tenant",
+        &request,
+        Instant::now() + Duration::from_millis(500),
+        Some(epoch),
+    );
+    tokio::pin!(read);
+    let leader = cluster.leader_id() == Some(2);
+    let context = recovery::drive_read_index(read.as_mut(), cluster, messages, leader).await;
+    assert_eq!(
+        read.await,
+        Ok((
+            ClientResponse::Value {
+                value: Some(value.to_vec())
+            },
+            expected.into()
+        ))
+    );
+    context
+}
+
+// Artificial rollback only. Run A on a separate owner image seeded from v1,
+// then resume from the untouched v1 owner with the same authority and backup.
+// This deliberately violates continuity of the owner's durable journal.
+async fn hold_earlier(group: &mut Group, seed: PartitionValuePrefix) -> RaftWireMessage {
+    let owner = &group.fixture.owner;
+    let copy = replica(owner.local.clone(), owner.replication, scope);
+    let prior = last_mutation(&group.fixture);
+    assert_eq!(prior.certificate(), seed);
+    assert_eq!(
+        copy.journal.apply(None, prior, true).unwrap(),
+        ApplyResult::Flushed
+    );
+    let (transport, mut requests) = record_requests();
+    let raft = group.cluster.node(2);
+    let backend = ValueBackend {
+        read: RaftOwnerReadBackend::new(
+            raft.clone(),
+            transport.clone(),
+            copy.clone(),
+            copy.local.clone(),
+            D2_PARTITION_COUNT,
+            copy.replication,
+        ),
+        raft,
+        raft_transport: transport,
+        replica: copy.clone(),
+        value_transport: Some(group.fixture.transport.clone()),
+    };
+    let envelope = ClientRequestEnvelope::new("earlier", put(b"version two"));
+    let attempt = record_pending_retry(backend.write_at_proven(
+        "tenant",
+        &envelope,
+        MAX_VALUE_BYTES,
+        Instant::now() + WRITE_WAIT,
+        Some(seed.epoch),
+    ));
+    tokio::pin!(attempt);
+    let held = capture_forward(attempt.as_mut(), &mut group.cluster, &mut requests).await;
+    assert_eq!(attempt.await, (Err(ambiguous()), false));
+    let pending = last_mutation(&group.fixture);
+    assert!(copy.journal.has_pending(&pending).unwrap());
+    assert!(group.fixture.transport.replicas[0]
+        .journal
+        .has_pending(&pending)
+        .unwrap());
+    assert!(!owner.journal.has_pending(&pending).unwrap());
+    held
+}
+
 async fn check_backup(fault: Fault) {
+    check_history(fault, false).await;
+}
+
+async fn check_history(fault: Fault, rewind: bool) {
     let mut group = Group::new().await;
     let seed = certify_new_put(
         &mut group,
         &ClientRequestEnvelope::new("seed", put(b"seed")),
     )
     .await;
+    let earlier = if rewind {
+        assert_eq!(effect_role(), Some(false));
+        Some(hold_earlier(&mut group, seed).await)
+    } else {
+        None
+    };
+    let expected_installs = (2, if rewind { 3 } else { 2 });
     let Group {
         mut cluster,
         fixture,
@@ -249,9 +356,14 @@ async fn check_backup(fault: Fault) {
         mut messages,
         unrelated,
     } = group;
-    cluster.request_leadership_transfer(1, 2).unwrap();
-    cluster.tick_node(2);
-    assert_eq!(cluster.leader_id(), Some(2));
+    let role = effect_role();
+    let leader = role.unwrap_or(true);
+    let leader_id = if leader { 2 } else { 1 };
+    if leader {
+        cluster.request_leadership_transfer(1, 2).unwrap();
+        cluster.tick_node(2);
+    }
+    assert_eq!(cluster.leader_id(), Some(leader_id));
     let (exchanges, mut probes) = mpsc::unbounded_channel();
     backend.value_transport = Some(Arc::new(BackupTransport {
         peer: fixture.transport.clone(),
@@ -286,7 +398,8 @@ async fn check_backup(fault: Fault) {
         ),
     );
     tokio::pin!(attempt);
-    let initial = drive_initial_leader_read(attempt.as_mut(), &mut cluster, &mut messages).await;
+    let initial =
+        recovery::drive_read_index(attempt.as_mut(), &mut cluster, &mut messages, leader).await;
     let prefix = tokio::select! {
         early = &mut attempt => panic!("early PUT completion {early:?}"),
         result = &mut proposed => result.unwrap(),
@@ -296,11 +409,42 @@ async fn check_backup(fault: Fault) {
     assert_eq!(before.value_prefixes[&fixture.partition], seed);
     let installed = last_mutation(&fixture);
     assert_eq!(prefix, installed.certificate());
-    assert_eq!(install_counts(&fixture), (2, 2));
+    assert_eq!(install_counts(&fixture), expected_installs);
     assert_eq!(backend.raft.snapshot().commit_index, appended_index - 1);
-    cluster.drain_until_idle(backend.raft.take_outbound_messages());
-    cluster.tick_node(2);
+    let outbound = backend.raft.take_outbound_messages();
+    let mut contexts = std::collections::HashSet::from([initial.clone()]);
+    if !leader {
+        assert_eq!(outbound.len(), 1);
+        assert_eq!(
+            outbound[0].decode().unwrap().get_msg_type(),
+            MessageType::MsgPropose
+        );
+        // Keep the forwarded proposal out of the cluster through this GET.
+        assert!(contexts
+            .insert(read_visible(&backend, &mut cluster, &mut messages, seed, b"seed").await));
+        assert_eq!(backend.raft.snapshot().commit_index, appended_index - 1);
+    }
+    if let Some(held) = earlier {
+        assert_eq!(outbound.as_slice(), std::slice::from_ref(&held));
+        drop(outbound);
+        cluster.drain_until_idle([held]);
+    } else {
+        cluster.drain_until_idle(outbound);
+    }
+    cluster.tick_node(leader_id);
     assert_prefix_on_voters(&cluster, fixture.partition, appended_index, Some(prefix));
+    if role.is_some() {
+        assert!(contexts.insert(
+            read_visible(
+                &backend,
+                &mut cluster,
+                &mut messages,
+                prefix,
+                b"version two"
+            )
+            .await
+        ));
+    }
     start_wave(&mut cluster, &fixture.owner, unrelated);
     assert_prefix_on_voters(
         &cluster,
@@ -377,7 +521,7 @@ async fn check_backup(fault: Fault) {
         let next = next_mutation(&installed, current.epoch).certificate();
         backend.raft.propose_value_prefix(next).unwrap();
         cluster.drain_until_idle(backend.raft.take_outbound_messages());
-        cluster.tick_node(2);
+        cluster.tick_node(leader_id);
         assert_prefix_on_voters(&cluster, fixture.partition, appended_index + 2, Some(next));
         assert!(fixture.owner.journal.has_pending(&installed).unwrap());
         assert!(backup.journal.has_pending(&installed).unwrap());
@@ -391,10 +535,10 @@ async fn check_backup(fault: Fault) {
             result = &mut attempt => break result,
             exchange = probes.recv() => panic!("a second backup exchange was issued: {}", exchange.is_some()),
             Some(message) = messages.recv() => {
-                let context = read_context(&message, fault != Fault::LeaderDuringProbe);
+                let context = read_context(&message, leader != (fault == Fault::LeaderDuringProbe));
                 if fresh.as_ref() != Some(&context) {
                     assert!(fresh.replace(context.clone()).is_none(), "multiple fresh ReadIndexes");
-                    assert_ne!(context, initial);
+                    assert!(contexts.insert(context));
                     drop(owner_lane.storage.try_lock().expect("owner storage during ReadIndex"));
                     assert_eq!(backend.raft.partition_snapshot().unwrap().epoch, current.epoch);
                     match fault {
@@ -428,7 +572,11 @@ async fn check_backup(fault: Fault) {
             | Fault::BusyOwnerLaneAfterEcho
     );
     assert_eq!(fresh.is_some(), expected_fresh, "{fault:?}");
-    assert_eq!(appended, Some(appended_index), "{fault:?}");
+    assert_eq!(
+        appended,
+        role.is_none().then_some(appended_index),
+        "{fault:?}"
+    );
     assert_eq!(
         matched,
         (fault == Fault::None).then_some(appended_index),
@@ -442,11 +590,65 @@ async fn check_backup(fault: Fault) {
         ),
         "{fault:?}"
     );
-    assert_eq!(install_counts(&fixture), (2, 2));
+    assert_eq!(install_counts(&fixture), expected_installs);
     assert_images(&fixture, prefix, 0);
+    if rewind {
+        eprintln!("PLAN009 rollback_injected=true reused=false delivered=earlier_only prior_get=1 applied_get=2 matched={matched:?} reply=ambiguous");
+        return;
+    }
+    if role.is_some() {
+        eprintln!("PLAN009 effect owner_leader={leader} fault={fault:?} prior_get={} applied_get=2 applied={appended_index} matched={matched:?} reply=ambiguous", if leader {"omitted"} else {"1"});
+        return;
+    }
     eprintln!(
         "PLAN008 backup fault={fault:?} appended={appended:?} matched={matched:?} reply=ambiguous"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan009_observe_effect_on_both_roles_with_concurrent_get() {
+    for leader in [true, false] {
+        for fault in [
+            Fault::None,
+            Fault::LostEcho,
+            Fault::OldRequestEpoch,
+            Fault::WrongSource,
+            Fault::WrongWireEpoch,
+            Fault::WrongRequiredPrefix,
+            Fault::MissingBackupImage,
+            Fault::EchoGeneration,
+            Fault::EchoEpoch,
+            Fault::EchoPrefix,
+            Fault::LeaderDuringProbe,
+            Fault::LeaderAfterEcho,
+            Fault::BackupGenerationDuringProbe,
+            Fault::BackupGenerationAfterEcho,
+            Fault::DeadlineAfterEcho,
+            Fault::LostQuorumAfterEcho,
+            Fault::OwnerPendingAfterEcho,
+            Fault::NewPrefixAfterEcho,
+            Fault::BusyOwnerLaneAfterEcho,
+        ] {
+            EFFECT_OWNER_LEADER.scope(leader, check_backup(fault)).await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan009_artificial_owner_rollback_can_hide_an_earlier_forward() {
+    EFFECT_OWNER_LEADER
+        .scope(false, check_history(Fault::None, true))
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan009_old_pending_image_never_counts_as_a_fresh_effect() {
+    EFFECT_OWNER_LEADER
+        .scope(
+            true,
+            BACKUP_WITNESS.scope((), new_leader_cannot_attribute_the_old_pending_image()),
+        )
+        .await;
 }
 
 #[tokio::test(start_paused = true)]

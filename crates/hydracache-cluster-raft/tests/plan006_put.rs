@@ -19,6 +19,9 @@ const VOTERS: [u64; 3] = [1, 2, 3];
 #[cfg(feature = "od7-read-trace")]
 #[path = "support/plan007_leader.rs"]
 mod plan007;
+#[cfg(feature = "od7-read-trace")]
+#[path = "support/plan009_effect.rs"]
+mod plan009;
 type Roles = (PartitionReplicaIdentity, PartitionReplicaIdentity);
 
 #[cfg(feature = "od7-read-trace")]

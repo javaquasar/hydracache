@@ -1643,14 +1643,20 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 let admission = if let Some(reused) = tests::epoch_reply::probe::leader_reuse()
                     .filter(|_| observe_reply && mutation.backups.len() == 1)
                 {
-                    fence
-                        .propose_for_leader_probe(prefix, prior, reused, ready)
-                        .map(|p| {
-                            tests::epoch_reply::probe::appended(
-                                p.leader_append_index().expect("leader append"),
-                            );
-                            probe = Some(p);
-                        })
+                    if tests::epoch_reply::probe::effect_armed() {
+                        fence
+                            .propose_for_effect_probe(prefix, prior, reused, ready)
+                            .map(|p| probe = Some(p))
+                    } else {
+                        fence
+                            .propose_for_leader_probe(prefix, prior, reused, ready)
+                            .map(|p| {
+                                tests::epoch_reply::probe::appended(
+                                    p.leader_append_index().expect("leader append"),
+                                );
+                                probe = Some(p);
+                            })
+                    }
                 } else if observe_reply && prior.is_none() && mutation.backups.len() == 1 {
                     fence
                         .propose_for_put_probe(prefix, prior, ready)
