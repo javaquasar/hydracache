@@ -1,6 +1,10 @@
 # HydraCache 0.75.0 Extended IMap Surface Plan
 
-**26 December 2026 · [Current execution plan 017](0.75/PLAN-017.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan017-status).**
+**26 December 2026 · [Current execution plan 018](0.75/PLAN-018.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan018-status).**
+
+### Execution order after V4.7u
+
+The owner selected StartV2. [PLAN-018](0.75/PLAN-018.md) and [observations](../testing/imap/0.75/od7-read-refusal-analysis.md#plan018-evidence) show that owner transfer is a second decision. A delayed v1 promotion survived a change of term or voting configuration. Even a timeout can precede a transfer. Review the [compatibility proposal](../COMPAT.md#od7-start-v2) for the group barrier, historical authority, a destination receipt tied to the accepted wave and a durable outcome per key. Agree on legacy and recovery handling before preparing disabled v2 readers and vectors. Keep v1 unchanged in use. Prove pending ingress outcomes and both restored value copies before enabling protected transfer. M3, W10i and I5 remain open.
 
 ### Execution order after V4.7t
 
