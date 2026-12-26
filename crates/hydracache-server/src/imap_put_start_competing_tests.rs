@@ -5,6 +5,10 @@ use hydracache_cluster_raft::RaftMetadataCommandEnvelope;
 
 #[path = "imap_put_start_apply_tests.rs"]
 mod apply;
+#[path = "imap_put_handoff_cut_tests.rs"]
+mod cut;
+#[path = "imap_put_promotion_apply_tests.rs"]
+mod promotion;
 #[path = "imap_put_start_repeat_tests.rs"]
 mod repeat;
 #[path = "imap_put_start_restart_tests.rs"]

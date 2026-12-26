@@ -7,6 +7,9 @@ use raft::Storage;
 use std::collections::VecDeque;
 use tokio::sync::mpsc::{self, UnboundedSender};
 
+#[path = "imap_put_promotion_replay_tests.rs"]
+mod promotion_replay;
+
 fn envelope(packet: &RaftWireMessage) -> RaftMetadataCommandEnvelope {
     let message = packet.decode().unwrap();
     assert_eq!(message.get_msg_type(), MessageType::MsgPropose);
@@ -464,6 +467,13 @@ impl SledVoters {
     }
 
     fn reopen_followers(&mut self) -> RaftPartitionSnapshot {
+        self.reopen_followers_inspecting(|_, _| {})
+    }
+
+    fn reopen_followers_inspecting(
+        &mut self,
+        mut inspect: impl FnMut(u64, &SledRaftLogStore),
+    ) -> RaftPartitionSnapshot {
         let before = self.read_current_cut();
         self.nodes.truncate(1);
         for id in 2..=3 {
@@ -522,6 +532,7 @@ impl SledVoters {
                 })
                 .collect();
             assert_eq!(decoded_tail, expected_tail);
+            inspect(id, &store);
             self.nodes
                 .push(DurableRaft::with_storage(Self::config(id), store).unwrap());
         }
