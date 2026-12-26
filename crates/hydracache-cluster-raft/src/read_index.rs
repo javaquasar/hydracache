@@ -21,6 +21,10 @@ type ReadContext = [u8; 16];
 #[cfg(feature = "od7-read-trace")]
 use super::od7_read_trace as trace;
 
+#[cfg(feature = "od7-read-trace")]
+#[path = "put_epoch_probe.rs"]
+pub(super) mod put_epoch_probe;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Authority {
     term: u64,
@@ -33,6 +37,8 @@ struct PendingRead {
     authority: Authority,
     index: Option<NonZeroU64>,
     completed: oneshot::Sender<NonZeroU64>,
+    #[cfg(feature = "od7-read-trace")]
+    refresh: Option<Arc<std::sync::OnceLock<Authority>>>,
     #[cfg(feature = "od7-read-trace")]
     issued_at: Option<std::time::Instant>,
     #[cfg(feature = "od7-read-trace")]
@@ -84,6 +90,16 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
     pub fn begin_read_index(
         &self,
     ) -> Result<(RaftReadIndexRequest<'_, S>, Vec<RaftWireMessage>), RaftReadIndexError> {
+        self.issue_read_index(
+            #[cfg(feature = "od7-read-trace")]
+            None,
+        )
+    }
+
+    fn issue_read_index(
+        &self,
+        #[cfg(feature = "od7-read-trace")] refresh: Option<(Authority, ReadContext)>,
+    ) -> Result<(RaftReadIndexRequest<'_, S>, Vec<RaftWireMessage>), RaftReadIndexError> {
         let mut context = ReadContext::default();
         getrandom::fill(&mut context)
             .map_err(|error| RaftReadIndexError::Runtime(CacheError::Backend(error.to_string())))?;
@@ -95,6 +111,10 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
         let authority = state
             .read_authority()
             .ok_or(RaftReadIndexError::Unavailable)?;
+        #[cfg(feature = "od7-read-trace")]
+        if refresh.is_some_and(|(expected, old)| authority != expected || old == context) {
+            return Err(RaftReadIndexError::Unavailable);
+        }
         if state.reads.pending.len() >= MAX_PENDING_READS
             || state.raw_node.raft.read_only.pending_read_count() >= MAX_PENDING_READS
             || state.reads.pending.contains_key(&context)
@@ -115,6 +135,8 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
                 authority,
                 index: None,
                 completed: sender,
+                #[cfg(feature = "od7-read-trace")]
+                refresh: None,
                 #[cfg(feature = "od7-read-trace")]
                 issued_at: trace::start(),
                 #[cfg(feature = "od7-read-trace")]
@@ -516,6 +538,8 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
             .iter()
             .filter_map(|(context, pending)| {
                 if authority != Some(pending.authority) {
+                    #[cfg(feature = "od7-read-trace")]
+                    pending.record_epoch_change(authority);
                     return Some((*context, None));
                 }
                 pending

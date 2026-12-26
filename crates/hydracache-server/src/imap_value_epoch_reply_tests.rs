@@ -3,6 +3,10 @@ use hydracache::ClusterGeneration;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+#[cfg(feature = "od7-read-trace")]
+#[path = "imap_put_probe_tests.rs"]
+pub(in crate::imap_value_plane) mod probe;
+
 struct CheckpointWaiter {
     proposed: oneshot::Sender<PartitionValuePrefix>,
     resume: oneshot::Receiver<()>,

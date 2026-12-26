@@ -105,6 +105,10 @@ pub mod od7_read_trace;
 mod primary_rebalance;
 mod read_index;
 
+#[cfg(feature = "od7-read-trace")]
+#[doc(hidden)]
+pub use read_index::put_epoch_probe::{RaftPutReplyProbe, RaftReadIndexRefresh};
+
 pub use read_index::{
     RaftReadIndexError, RaftReadIndexProof, RaftReadIndexRequest, RaftValueWriteFence,
 };

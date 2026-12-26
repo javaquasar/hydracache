@@ -1413,6 +1413,10 @@ impl<S: RaftLogStore> ValueBackend<S> {
             .lane(input.partition)
             .ok_or_else(before_apply)?;
         let _partition = lane.writer.try_acquire().map_err(|_| before_apply())?;
+        #[cfg(all(test, feature = "od7-read-trace"))]
+        let observe_reply = tests::epoch_reply::probe::armed()
+            && matches!(input.operation, WriteOp::Put(_, None))
+            && input.identity.is_none();
         let proof = request_read_index(&self.raft, &self.raft_transport, deadline).await?;
         let ready = self.ready_to_write(lane, &input, deadline).await;
         #[cfg(feature = "od7-read-trace")]
@@ -1536,6 +1540,8 @@ impl<S: RaftLogStore> ValueBackend<S> {
             stage("value_prefix_proposal");
             #[cfg(feature = "od7-read-trace")]
             crate::imap_od7_lane_probe::deadline("h2_proposal_remaining", deadline);
+            #[cfg(all(test, feature = "od7-read-trace"))]
+            let mut probe = None;
             {
                 // Both copies may already be durable. Cancellation/expiry
                 // here cannot be reported as a pre-apply retryable error.
@@ -1551,9 +1557,19 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     return Err(ambiguous());
                 }
                 self.check_installed(&mutation)?;
-                let admission = fence.propose(prefix, prior, |snapshot| {
+                let ready = |snapshot: &RaftPartitionSnapshot| {
                     self.allows_installed(snapshot, &mutation, prior, cut.as_ref(), deadline)
-                });
+                };
+                #[cfg(all(test, feature = "od7-read-trace"))]
+                let admission = if observe_reply && prior.is_none() && mutation.backups.len() == 1 {
+                    fence
+                        .propose_for_put_probe(prefix, prior, ready)
+                        .map(|p| probe = Some(p))
+                } else {
+                    fence.propose(prefix, prior, ready)
+                };
+                #[cfg(not(all(test, feature = "od7-read-trace")))]
+                let admission = fence.propose(prefix, prior, ready);
                 #[cfg(feature = "od7-read-trace")]
                 if admission.is_err() {
                     crate::imap_od7_lane_probe::deadline("h2_proposal_fenced", deadline);
@@ -1573,6 +1589,10 @@ impl<S: RaftLogStore> ValueBackend<S> {
             loop {
                 let snapshot = self.raft.partition_snapshot().ok_or_else(ambiguous)?;
                 if snapshot.epoch != prefix.epoch {
+                    #[cfg(all(test, feature = "od7-read-trace"))]
+                    if let Some(probe) = probe {
+                        tests::epoch_reply::probe::observe(self, probe, &mutation, deadline).await;
+                    }
                     return Err(ambiguous());
                 }
                 if snapshot.value_prefixes.get(&prefix.partition) == Some(&prefix) {
