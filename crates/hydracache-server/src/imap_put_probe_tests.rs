@@ -11,12 +11,16 @@ use hydracache_cluster_raft::{InMemoryRaftLogStore, RaftPutReplyProbe};
 use hydracache_cluster_testkit::RuntimeRaftCluster;
 use tokio::sync::mpsc::UnboundedReceiver;
 
+#[path = "imap_put_admission_tests.rs"]
+mod admission;
 #[path = "imap_put_backup_tests.rs"]
 mod backup;
 #[path = "imap_put_poll_tests.rs"]
 pub(in crate::imap_value_plane) mod polling;
 #[path = "imap_put_recovery_tests.rs"]
 mod recovery;
+#[path = "imap_put_two_owners_tests.rs"]
+mod two_owners;
 
 tokio::task_local! { static OBSERVED: std::cell::Cell<Option<u64>>; }
 tokio::task_local! { static PENDING_RETRY: Cell<Option<bool>>; }

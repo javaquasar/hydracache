@@ -2,6 +2,9 @@
 use super::*;
 use tokio::sync::mpsc;
 
+#[path = "imap_put_drain_order_tests.rs"]
+mod drain_order;
+
 type Sample = (Instant, ClusterEpoch, Option<PartitionValuePrefix>);
 
 tokio::task_local! { static POLLS: mpsc::UnboundedSender<Sample>; }
