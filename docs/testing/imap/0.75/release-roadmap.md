@@ -1,6 +1,6 @@
-# HydraCache 0.75 · план выпуска после V4.7n
+# HydraCache 0.75 · план выпуска после V4.7o
 
-26.12.2026 · [План 011](../../../plans/0.75/PLAN-011.md) · [Основной план](../../../plans/V0_75_EXTENDED_IMAP_SURFACE_PLAN.md) · [Реестр версий](../../../plans/V0_75_RELEASE_READINESS.md#plan-versions) · [Состояние OD-7](od7-pipeline-status.md#plan011-status)
+26.12.2026 · [План 012](../../../plans/0.75/PLAN-012.md) · [Основной план](../../../plans/V0_75_EXTENDED_IMAP_SURFACE_PLAN.md) · [Реестр версий](../../../plans/V0_75_RELEASE_READINESS.md#plan-versions) · [Состояние OD-7](od7-pipeline-status.md#plan012-status)
 
 Стрелка обозначает зависимость. Внутри четырёх направлений порядок проверок определяет основной план. Встречная диагностика P3 требует отдельного разрешения. Выбор P3 и X5 не является условием выпуска.
 
@@ -40,7 +40,11 @@ flowchart TD
     Origin --> Waiting["009. Отказ при завершении ReadIndex в архиве"]
     Waiting --> Removal["010. Контекст и причина связаны в локальных тестах"]
     Removal --> Live011["011. Связать SDK, владельца и ReadIndex по ID"]
-    Live011 --> Proof["Разобрать вызовы при выводе и согласовать смысл эпохи"]
+    Live011 --> Before012["012. Два отказа ReadIndex до установки"]
+    Live011 --> After012["012. Три точных префикса уже в новой эпохе"]
+    After012 --> Decision
+    Before012 --> Proof["Проверить порядок допуска PUT и плановой смены эпохи"]
+    After012 --> Proof
     Proof --> Drain
     Policy --> Drain["M3. Устойчивая запись, восстановление и W10i"]
     Drain -.-> K4["K4 только при исчерпании дельт после установки и после COMPAT"]

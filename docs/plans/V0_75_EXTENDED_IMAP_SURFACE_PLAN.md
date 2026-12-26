@@ -1,6 +1,10 @@
 # HydraCache 0.75.0 Extended IMap Surface Plan
 
-**26 December 2026 · [Current execution plan 011](0.75/PLAN-011.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan011-status).**
+**26 December 2026 · [Current execution plan 012](0.75/PLAN-012.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan012-status).**
+
+### Execution order after V4.7o
+
+[Plan 012](0.75/PLAN-012.md) and [evidence](../testing/imap/0.75/od7-read-refusal-analysis.md#plan012-evidence) separate an epoch-only retirement of the initial ReadIndex from a refusal with the exact prefix already present at the changed epoch. Neither is a writer success. Next check whether planned departure can order admission and the epoch transition without a new client contract. Keep fault-driven changes separate. Require the original deadline, proof of two durable copies and an unambiguous operation identity for any success. Keep [failure mapping](#imap-failure-mapping) unchanged pending review. M3, recovery and W10i remain open.
 
 ### Execution order after V4.7n
 
