@@ -195,7 +195,7 @@ impl Group {
     }
 
     async fn with_replicas(
-        mut open: impl FnMut(PartitionMember, ReplicationConfig) -> Arc<ValueReplica>,
+        open: impl FnMut(PartitionMember, ReplicationConfig) -> Arc<ValueReplica>,
     ) -> Self {
         let mut cluster = RuntimeRaftCluster::three_node();
         cluster.campaign(1);
@@ -218,6 +218,20 @@ impl Group {
             .unwrap();
         cluster.drain_until_idle(leader.take_outbound_messages());
         cluster.tick_node(1);
+        for id in 1..=3 {
+            let view = cluster.node(id).partition_snapshot().unwrap();
+            assert!(!view.value_prefixes.contains_key(&partition));
+            assert_eq!(view.value_prefixes[&unrelated].version, 1);
+        }
+        Self::attach(cluster, partition, unrelated, open)
+    }
+
+    fn attach(
+        cluster: RuntimeRaftCluster,
+        partition: PartitionId,
+        unrelated: PartitionId,
+        mut open: impl FnMut(PartitionMember, ReplicationConfig) -> Arc<ValueReplica>,
+    ) -> Self {
         // Bind the owner to voter 2 and its backup to voter 3. Each checks its own applied metadata.
         let raft = cluster.node(2);
         let replication = ReplicationConfig {
@@ -257,11 +271,6 @@ impl Group {
             replica: owner,
             read,
         };
-        for id in 1..=3 {
-            let view = cluster.node(id).partition_snapshot().unwrap();
-            assert!(!view.value_prefixes.contains_key(&fixture.partition));
-            assert_eq!(view.value_prefixes[&unrelated].version, 1);
-        }
         Self {
             cluster,
             fixture,

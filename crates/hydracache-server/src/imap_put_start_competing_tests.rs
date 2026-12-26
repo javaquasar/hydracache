@@ -3,8 +3,12 @@ use super::*;
 use hydracache::{PrimaryRebalanceWave, RaftMetadataCommand};
 use hydracache_cluster_raft::RaftMetadataCommandEnvelope;
 
+#[path = "imap_put_start_apply_tests.rs"]
+mod apply;
 #[path = "imap_put_start_repeat_tests.rs"]
 mod repeat;
+#[path = "imap_put_start_restart_tests.rs"]
+mod restart;
 #[path = "imap_put_start_send_tests.rs"]
 mod send;
 

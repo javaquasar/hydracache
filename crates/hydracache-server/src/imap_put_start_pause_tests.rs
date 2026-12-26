@@ -6,6 +6,9 @@ use crate::imap_ops::IMapOps;
 use std::sync::{atomic::AtomicUsize, OnceLock, Weak};
 use tokio::sync::RwLock;
 
+#[path = "imap_put_late_restart_tests.rs"]
+mod late_restart;
+
 type Route = RoutedValueBackend<InMemoryRaftLogStore>;
 
 // The dispatcher selects the route. An in-memory bridge replaces only the
@@ -128,6 +131,9 @@ async fn setup() -> (Group, Peer) {
         )
     })
     .await;
+    with_roster(g)
+}
+fn with_roster(g: Group) -> (Group, Peer) {
     let snapshot = g.backend.raft.partition_snapshot().unwrap();
     for replica in [&g.fixture.owner, &g.fixture.transport.replicas[0]] {
         replica.operations.as_ref().unwrap().record_compatible(
