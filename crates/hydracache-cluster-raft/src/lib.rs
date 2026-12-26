@@ -117,6 +117,9 @@ pub use read_index::put_epoch_probe::{
     RaftPutEffectApplyObservation, RaftPutReplyProbe, RaftPutStartApplyObservation,
     RaftReadIndexRefresh,
 };
+#[cfg(feature = "od7-read-trace")]
+#[doc(hidden)]
+pub use read_index::put_progress::RaftPutProgress;
 
 pub use read_index::{
     RaftReadIndexError, RaftReadIndexProof, RaftReadIndexRequest, RaftValueWriteFence,
@@ -899,6 +902,8 @@ where
     reads: read_index::ReadIndexes,
     #[cfg(feature = "od7-read-trace")]
     put_effects: read_index::put_epoch_probe::PutEffects,
+    #[cfg(feature = "od7-read-trace")]
+    put_progress: Option<tokio::sync::watch::Sender<read_index::put_progress::PutProgress>>,
     value_repairs: BTreeMap<hydracache::PartitionId, hydracache::PartitionReplicaRepair>,
     primary_rebalance: Option<hydracache::PrimaryRebalanceWave>,
     snapshot_installs: u64,
@@ -1188,6 +1193,8 @@ where
             reads: read_index::ReadIndexes::default(),
             #[cfg(feature = "od7-read-trace")]
             put_effects: read_index::put_epoch_probe::PutEffects::default(),
+            #[cfg(feature = "od7-read-trace")]
+            put_progress: None,
             snapshot_installs: 0,
             max_wire_bytes,
             #[cfg(test)]
@@ -2630,6 +2637,8 @@ where
         #[cfg(feature = "od7-read-trace")]
         self.finish_put_effects();
         self.finish_read_indexes();
+        #[cfg(feature = "od7-read-trace")]
+        self.finish_put_progress();
         result
     }
 

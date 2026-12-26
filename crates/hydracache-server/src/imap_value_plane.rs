@@ -29,6 +29,8 @@ use crate::imap_hc2_route::{
     transport_unavailable, OwnerBatchCall, OwnerBatchReply, OwnerCall, OwnerReply,
 };
 use crate::imap_ops::IMapOps;
+#[cfg(feature = "od7-read-trace")]
+use crate::imap_owner_read::request_owner_put_read_index;
 use crate::imap_owner_read::{
     request_read_index, unavailable, OwnerReadLane, OwnerReadProgress, OwnerReadRoute,
     OwnerReadValues, RaftOwnerReadBackend,
@@ -70,6 +72,11 @@ const MAX_KEY_HEX_BYTES: usize = 64 * 1024;
 const MAX_ID_BYTES: usize = 128;
 const MAX_WRITES: usize = 32;
 const WRITE_WAIT: Duration = Duration::from_secs(2);
+
+#[cfg(all(test, feature = "od7-read-trace"))]
+tokio::task_local! {
+    pub(crate) static STRICT_PUT: (bool, Arc<std::sync::OnceLock<Instant>>);
+}
 const EXPIRY_TICK: Duration = Duration::from_millis(75);
 pub(crate) const IDEMPOTENCY_CAPACITY_DETAIL: &str = "idempotency_capacity_exhausted";
 pub(crate) const DEDUP_EXPIRED_DETAIL: &str = "outcome_unknown_dedup_expired";
@@ -1453,12 +1460,23 @@ impl<S: RaftLogStore> ValueBackend<S> {
             .lane(input.partition)
             .ok_or_else(before_apply)?;
         let _partition = lane.writer.try_acquire().map_err(|_| before_apply())?;
+        #[cfg(feature = "od7-read-trace")]
+        let anonymous_put =
+            input.identity.is_none() && matches!(input.operation, WriteOp::Put(_, None));
         #[cfg(all(test, feature = "od7-read-trace"))]
-        let observe_reply = tests::epoch_reply::probe::armed()
-            && matches!(input.operation, WriteOp::Put(_, None))
-            && input.identity.is_none();
-        #[cfg(not(all(test, feature = "od7-read-trace")))]
+        let observe_reply = tests::epoch_reply::probe::armed() && anonymous_put;
+        #[cfg(feature = "od7-read-trace")]
+        let initial_read_index = async {
+            if anonymous_put {
+                return request_owner_put_read_index(&self.raft, &self.raft_transport, deadline)
+                    .await;
+            }
+            request_read_index(&self.raft, &self.raft_transport, deadline).await
+        };
+        #[cfg(not(feature = "od7-read-trace"))]
         let proof = request_read_index(&self.raft, &self.raft_transport, deadline).await?;
+        #[cfg(all(not(test), feature = "od7-read-trace"))]
+        let proof = initial_read_index.await?;
         #[cfg(all(test, feature = "od7-read-trace"))]
         let (proof, input, renewed) = if let Some(check) = refresh {
             let mut input = input;
@@ -1487,11 +1505,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
             .await?;
             (proof, input, renewed)
         } else {
-            (
-                request_read_index(&self.raft, &self.raft_transport, deadline).await?,
-                input,
-                false,
-            )
+            (initial_read_index.await?, input, false)
         };
         let ready = self.ready_to_write(lane, &input, deadline).await;
         #[cfg(feature = "od7-read-trace")]
@@ -1499,6 +1513,16 @@ impl<S: RaftLogStore> ValueBackend<S> {
             .await
             .map_err(|_| before_apply())?;
         let wait_for_proposal = matches!(input.operation, WriteOp::Put(..));
+        #[cfg(all(test, feature = "od7-read-trace"))]
+        let strict = STRICT_PUT
+            .try_with(|(guard, seen)| {
+                assert!(
+                    matches!(input.operation, WriteOp::Put(_, None)) && input.identity.is_none()
+                );
+                seen.set(deadline).unwrap();
+                *guard
+            })
+            .unwrap_or(false);
         let (mutation, prior, cut, outcome, fence) = {
             let _guard = lane.storage.try_lock().map_err(|_| before_apply())?;
             let (prepared, fence) = proof
@@ -1621,6 +1645,18 @@ impl<S: RaftLogStore> ValueBackend<S> {
             crate::imap_od7_lane_probe::deadline("h2_proposal_remaining", deadline);
             #[cfg(all(test, feature = "od7-read-trace"))]
             let mut probe = None;
+            #[cfg(all(test, feature = "od7-read-trace"))]
+            use tests::epoch_reply::probe::polling;
+            #[cfg(all(test, feature = "od7-read-trace"))]
+            let mut progress = polling::mode()
+                .map(|signal| {
+                    assert!(strict);
+                    fence
+                        .subscribe_put_progress()
+                        .map(|p| (signal, p))
+                        .map_err(|_| ambiguous())
+                })
+                .transpose()?;
             {
                 // Both copies may already be durable. Cancellation/expiry
                 // here cannot be reported as a pre-apply retryable error.
@@ -1702,7 +1738,20 @@ impl<S: RaftLogStore> ValueBackend<S> {
                             .await
                             .map_err(|_| ambiguous())?;
                     }
+                    #[cfg(all(test, feature = "od7-read-trace"))]
+                    if let Some((_, monitor)) = &mut progress {
+                        polling::validate(self, monitor, &mutation, deadline)?;
+                    }
+                    #[cfg(all(test, feature = "od7-read-trace"))]
+                    if strict && Instant::now() >= deadline {
+                        return Err(ambiguous());
+                    }
                     return Ok(outcome);
+                }
+                #[cfg(all(test, feature = "od7-read-trace"))]
+                if let Some((true, monitor)) = &mut progress {
+                    monitor.changed().await.map_err(|_| ambiguous())?;
+                    continue;
                 }
                 sleep(Duration::from_millis(5)).await;
             }

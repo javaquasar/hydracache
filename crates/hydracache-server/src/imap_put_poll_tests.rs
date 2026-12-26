@@ -1,10 +1,79 @@
-//! Observe the real reply loop with paused time, without changing its decisions.
+//! Characterize the real reply loop, then pair two opt-in diagnostic waits.
 use super::*;
 use tokio::sync::mpsc;
 
 type Sample = (Instant, ClusterEpoch, Option<PartitionValuePrefix>);
 
 tokio::task_local! { static POLLS: mpsc::UnboundedSender<Sample>; }
+
+struct Guarded {
+    signal: bool,
+    backup: Arc<ValueReplica>,
+    peer: Arc<PeerTransport>,
+}
+
+tokio::task_local! { static GUARDED: Guarded; }
+
+pub(in crate::imap_value_plane) fn mode() -> Option<bool> {
+    GUARDED.try_with(|g| g.signal).ok()
+}
+
+// Only the test can inspect the backup directly. No assumption about a
+// remote echo staying fresh after this observation is made here.
+pub(in crate::imap_value_plane) fn validate<S: RaftLogStore>(
+    backend: &ValueBackend<S>,
+    progress: &mut hydracache_cluster_raft::RaftPutProgress<'_, S>,
+    mutation: &Mutation,
+    deadline: Instant,
+) -> Result<(), ClientErrorEnvelope> {
+    let prefix = mutation.certificate();
+    let [backup] = mutation.backups.as_slice() else {
+        return Err(ambiguous());
+    };
+    let request = ReplicaPrefix {
+        target: backup.clone(),
+        epoch: prefix.epoch,
+        partition: prefix.partition,
+        required: Some(prefix),
+        wave: None,
+    };
+    let echo = GUARDED.with(|g| {
+        let snapshot = g.peer.raft.partition_snapshot()?;
+        g.backup
+            .prove_replica(
+                &snapshot,
+                mutation.owner.node.as_str(),
+                prefix.epoch.value(),
+                request.clone(),
+            )
+            .ok()
+    });
+    if echo.as_ref() != Some(&request) {
+        return Err(ambiguous());
+    }
+    let lane = backend
+        .replica
+        .lane(prefix.partition)
+        .ok_or_else(ambiguous)?;
+    let _guard = lane.storage.try_lock().map_err(|_| ambiguous())?;
+    backend.check_installed(mutation)?;
+    let valid = progress
+        .with_snapshot(|view| {
+            view.applied_index == view.commit_index
+                && view.epoch == prefix.epoch
+                && view.value_prefixes.get(&prefix.partition) == Some(&prefix)
+                && backend.replica.roster_compatible(view)
+                && admitted(view, &mutation.owner)
+                && admitted(view, backup)
+                && backend
+                    .replica
+                    .placement(view, prefix.partition)
+                    .is_some_and(|p| p.primary == mutation.owner && p.backups == mutation.backups)
+                && Instant::now() < deadline
+        })
+        .map_err(|_| ambiguous())?;
+    valid.then_some(()).ok_or_else(ambiguous)
+}
 
 pub(in crate::imap_value_plane) fn sample(
     view: &RaftPartitionSnapshot,
@@ -27,10 +96,14 @@ enum Schedule {
     JointCommit,
     ExpireWaiting,
     ResumeLate,
+    ResumeAtDeadline,
     DropReply,
+    Deferred,
+    MissingBackup,
+    Transfer,
 }
 
-async fn check_poll(leader: bool, schedule: Schedule) {
+async fn check_poll(leader: bool, schedule: Schedule, signal: Option<bool>) {
     let mut group = Group::new().await;
     let seed = certify_new_put(
         &mut group,
@@ -66,6 +139,27 @@ async fn check_poll(leader: bool, schedule: Schedule) {
             Some(before.epoch),
         )),
     );
+    let attempt = async {
+        if let Some(signal) = signal {
+            let peer = fixture.transport.clone();
+            let original = &peer.replicas[0];
+            let backup = if schedule == Schedule::MissingBackup {
+                replica(original.local.clone(), original.replication, scope)
+            } else {
+                original.clone()
+            };
+            let guarded = Guarded {
+                signal,
+                backup,
+                peer,
+            };
+            STRICT_PUT
+                .scope((true, Default::default()), GUARDED.scope(guarded, attempt))
+                .await
+        } else {
+            attempt.await
+        }
+    };
     tokio::pin!(attempt);
     let initial =
         recovery::drive_read_index(attempt.as_mut(), &mut cluster, &mut messages, leader).await;
@@ -103,7 +197,8 @@ async fn check_poll(leader: bool, schedule: Schedule) {
         assert_prefix_on_voters(&cluster, fixture.partition, index, Some(prefix));
         let ctx = backup::read_visible(&backend, &mut cluster, &mut messages, prefix, b"two").await;
         assert_ne!(ctx, initial);
-        eprintln!("PLAN010 poll leader={leader} schedule={schedule:?} reply=ambiguous applied_after_timeout=true get=2");
+        check_history(&fixture, prefix);
+        eprintln!("{} poll leader={leader} schedule={schedule:?} signal={signal:?} reply=ambiguous applied_after_timeout=true get=2",if signal.is_some() {"PLAN011"} else {"PLAN010"});
         return;
     }
     if schedule == Schedule::JointCommit {
@@ -146,6 +241,87 @@ async fn check_poll(leader: bool, schedule: Schedule) {
     let ctx = backup::read_visible(&backend, &mut cluster, &mut messages, prefix, b"two").await;
     assert_ne!(ctx, initial);
     assert_eq!(Instant::now() - t0, Duration::from_millis(1));
+    if let Some(signal) = signal {
+        if schedule == Schedule::Transfer {
+            cluster.request_leadership_transfer(id, 3).unwrap();
+            cluster.tick_node(3);
+            assert_eq!(cluster.leader_id(), Some(3));
+        }
+        let mut early = None;
+        if !matches!(
+            schedule,
+            Schedule::Deferred | Schedule::ResumeLate | Schedule::ResumeAtDeadline
+        ) {
+            early = tokio::select! {
+                biased;
+                result=&mut attempt=>Some((result,(Instant::now()-t0).as_millis())),
+                ()=std::future::ready(())=>None,
+            };
+            assert_eq!(early.is_some(), signal);
+        }
+        tokio::time::advance(Duration::from_millis(1)).await;
+        if matches!(schedule, Schedule::Deferred | Schedule::StartThenPoll) {
+            start_wave(&mut cluster, &fixture.owner, unrelated);
+        }
+        if matches!(schedule, Schedule::ResumeLate | Schedule::ResumeAtDeadline) {
+            let extra = u64::from(schedule == Schedule::ResumeLate);
+            tokio::time::advance(deadline - Instant::now() + Duration::from_millis(extra)).await;
+        }
+        let ((reply, reused), decision) = match early {
+            Some(measured) => measured,
+            None => {
+                let result = attempt.await;
+                (result, (Instant::now() - t0).as_millis())
+            }
+        };
+        assert!(!reused);
+        let success = matches!(schedule, Schedule::PollThenStart | Schedule::DropReply)
+            || (schedule == Schedule::StartThenPoll && signal);
+        if success {
+            assert_eq!(reply, Ok((ClientResponse::Stored, Some(prefix.into()))));
+            if schedule == Schedule::DropReply {
+                let (send, receive) = oneshot::channel();
+                drop(receive);
+                assert!(send.send(reply.clone()).is_err());
+            }
+        } else {
+            assert_eq!(reply, Err(ambiguous()));
+        }
+        if matches!(schedule, Schedule::ResumeLate | Schedule::ResumeAtDeadline) {
+            assert_eq!(
+                decision,
+                (deadline - t0).as_millis() + u128::from(schedule == Schedule::ResumeLate)
+            );
+        } else {
+            assert_eq!(
+                decision,
+                if !signal {
+                    5
+                } else if schedule == Schedule::Deferred {
+                    2
+                } else {
+                    1
+                }
+            );
+        }
+        if matches!(schedule, Schedule::PollThenStart | Schedule::DropReply) {
+            let start_at = t0 + Duration::from_millis(6);
+            tokio::time::advance(start_at - Instant::now()).await;
+            assert_eq!(Instant::now(), start_at);
+            start_wave(&mut cluster, &fixture.owner, unrelated);
+        }
+        let view = backend.raft.partition_snapshot().unwrap();
+        assert_prefix_on_voters(
+            &cluster,
+            fixture.partition,
+            view.applied_index,
+            Some(prefix),
+        );
+        assert_eq!(install_counts(&fixture), (2, 2));
+        check_history(&fixture, prefix);
+        eprintln!("PLAN011 poll leader={leader} schedule={schedule:?} signal={signal} decision_ms={decision} stored={} commit={} apply={} get=2",reply.is_ok(),view.commit_index,view.applied_index);
+        return;
+    }
     tokio::time::advance(Duration::from_millis(1)).await;
     if schedule == Schedule::StartThenPoll {
         start_wave(&mut cluster, &fixture.owner, unrelated);
@@ -206,9 +382,89 @@ async fn plan010_poll_order_changes_anonymous_put_reply_on_both_roles() {
             Schedule::ExpireWaiting,
             Schedule::ResumeLate,
         ] {
-            check_poll(leader, schedule).await;
+            check_poll(leader, schedule, None).await;
         }
     }
+}
+
+fn check_history(f: &Fixture, prefix: PartitionValuePrefix) {
+    let values: &[&[u8]] = &[b"seed", b"two"];
+    assert_eq!(
+        f.owner.assert_put_history(prefix, values),
+        f.transport.replicas[0].assert_put_history(prefix, values)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan011_paired_waits_on_both_roles() {
+    for leader in [true, false] {
+        for schedule in [
+            Schedule::PollThenStart,
+            Schedule::StartThenPoll,
+            Schedule::JointCommit,
+            Schedule::Deferred,
+            Schedule::DropReply,
+            Schedule::ExpireWaiting,
+            Schedule::ResumeLate,
+            Schedule::MissingBackup,
+            Schedule::ResumeAtDeadline,
+            Schedule::Transfer,
+        ] {
+            for signal in [false, true] {
+                check_poll(leader, schedule, Some(signal)).await;
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan011_expiry_before_install_preserves_seed() {
+    for strict in [false, true] {
+        before_install(strict).await;
+    }
+}
+
+async fn before_install(strict: bool) {
+    let mut group = Group::new().await;
+    let seed = certify_new_put(
+        &mut group,
+        &ClientRequestEnvelope::new("seed", put(b"seed")),
+    )
+    .await;
+    let Group {
+        backend,
+        fixture,
+        mut cluster,
+        mut messages,
+        ..
+    } = group;
+    let request = ClientRequestEnvelope::new("expired", put(b"two"));
+    let deadline = Instant::now() + Duration::from_millis(20);
+    let seen = Arc::new(std::sync::OnceLock::new());
+    let attempt = STRICT_PUT.scope(
+        (strict, seen.clone()),
+        backend.write_at_proven(
+            "tenant",
+            &request,
+            MAX_VALUE_BYTES,
+            deadline,
+            Some(seed.epoch),
+        ),
+    );
+    tokio::pin!(attempt);
+    let initial =
+        recovery::drive_read_index(attempt.as_mut(), &mut cluster, &mut messages, false).await;
+    tokio::time::advance(deadline - Instant::now()).await;
+    assert_eq!(attempt.await, Err(before_apply()));
+    assert_eq!(seen.get(), Some(&deadline));
+    let ctx = backup::read_visible(&backend, &mut cluster, &mut messages, seed, b"seed").await;
+    assert_ne!(ctx, initial);
+    assert_eq!(install_counts(&fixture), (1, 1));
+    assert_eq!(
+        fixture.owner.assert_put_history(seed, &[b"seed"]),
+        fixture.transport.replicas[0].assert_put_history(seed, &[b"seed"])
+    );
+    eprintln!("PLAN011 preinstall strict={strict} deadline=true installs=1,1 get=1");
 }
 
 #[tokio::test(start_paused = true)]

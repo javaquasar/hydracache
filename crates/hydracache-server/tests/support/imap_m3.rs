@@ -64,7 +64,12 @@ impl Evidence {
 
     fn preserve(&self) -> io::Result<()> {
         let mut files = vec![String::from("timeline.jsonl")];
-        for name in ["writer-1.jsonl", "writer-2.jsonl", "admin-response.body"] {
+        for name in [
+            "writer-1.jsonl",
+            "writer-2.jsonl",
+            "admin-response.body",
+            "m3-read-index.json",
+        ] {
             if self.root.join(name).is_file() {
                 files.push(name.to_owned());
             }

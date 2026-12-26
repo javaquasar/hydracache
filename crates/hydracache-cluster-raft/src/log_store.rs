@@ -401,6 +401,8 @@ struct InMemoryRaftLogState {
     snapshot: Snapshot,
     applied_index: u64,
     snapshot_unavailable_once: bool,
+    #[cfg(all(test, feature = "od7-read-trace"))]
+    fail_next_mark_applied: bool,
 }
 
 /// Deterministic in-memory [`RaftLogStore`] used by tests and the default
@@ -465,6 +467,14 @@ impl InMemoryRaftLogStore {
     pub fn mark_applied(&self, index: u64) {
         let mut state = self.state.write().expect("raft log store poisoned");
         state.applied_index = state.applied_index.max(index);
+    }
+
+    #[cfg(all(test, feature = "od7-read-trace"))]
+    pub(crate) fn fail_next_mark_applied(&self) {
+        self.state
+            .write()
+            .expect("raft log store poisoned")
+            .fail_next_mark_applied = true;
     }
 
     /// Return applied index tracked by compaction guards.
@@ -734,6 +744,16 @@ impl RaftLogStore for InMemoryRaftLogStore {
     }
 
     fn mark_applied(&self, index: u64) -> RaftStoreResult<()> {
+        #[cfg(all(test, feature = "od7-read-trace"))]
+        if std::mem::take(
+            &mut self
+                .state
+                .write()
+                .expect("raft log store poisoned")
+                .fail_next_mark_applied,
+        ) {
+            return Err(RaftStoreError::new("forced mark_applied failure"));
+        }
         Self::mark_applied(self, index);
         Ok(())
     }

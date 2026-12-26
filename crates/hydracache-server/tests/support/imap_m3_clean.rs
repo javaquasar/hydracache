@@ -11,6 +11,10 @@ use tokio::time::{timeout, timeout_at};
 
 use super::*;
 
+#[cfg(feature = "od7-read-trace")]
+#[path = "imap_m3_read_index_trace.rs"]
+mod read_index_trace;
+
 const PORTS: [u16; 12] = [
     32610, 32929, 32502, 32613, 32614, 32615, 32616, 32617, 32618, 32619, 32620, 32621,
 ];
@@ -174,8 +178,8 @@ async fn write_during_post(
         post_done,
         failure,
         client.map(|client| {
-            move |value| {
-                client.put(
+            move |_seq, value| async move {
+                let put = client.put(
                     seed.key.clone(),
                     value,
                     None,
@@ -183,7 +187,15 @@ async fn write_during_post(
                         timeout: PUT_TIMEOUT,
                         idempotency_key: Bytes::new(),
                     }),
+                );
+                #[cfg(feature = "od7-read-trace")]
+                return hydracache_client_hc2::od7_pair::within(
+                    read_index_trace::sdk_slot(seed.slot, _seq),
+                    put,
                 )
+                .await;
+                #[cfg(not(feature = "od7-read-trace"))]
+                put.await
             }
         }),
     )
@@ -195,7 +207,7 @@ async fn run_writer<F>(
     posted: Instant,
     post_done: &Cell<bool>,
     failure: &Cell<Option<WriterFailure>>,
-    put: Option<impl FnMut(Bytes) -> F>,
+    put: Option<impl FnMut(u64, Bytes) -> F>,
 ) -> WriterResult
 where
     F: Future<Output = Result<MutationResult, ClientError>>,
@@ -214,7 +226,7 @@ where
         }
         let value = Bytes::from(format!("m3-writer-{slot}-{seq}"));
         let started = Instant::now();
-        let reply = timeout_at((started + PUT_TIMEOUT).min(stop), put(value.clone())).await;
+        let reply = timeout_at((started + PUT_TIMEOUT).min(stop), put(seq, value.clone())).await;
         let finished_us = posted.elapsed().as_micros();
         let (outcome, error_code, retry, error) = match reply {
             Ok(Ok(reply)) if reply.applied => {
@@ -247,6 +259,10 @@ where
     }
     result.hit_attempt_limit = result.attempts.len() as u64 == MAX_ATTEMPTS && !post_done.get();
     result
+}
+
+fn writer_generation(slot: u8) -> u64 {
+    75100 + u64::from(slot)
 }
 
 fn save_writer(
@@ -756,7 +772,7 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
     for writer in &writers[..writer_count] {
         let address = &cluster.spec.addresses[9 + usize::from(writer.slot)];
         let mut config = ClientConfig::new(format!("m3-sdk-writer-{}", writer.slot), "w10i");
-        config.connection_generation = 75100 + u64::from(writer.slot);
+        config.connection_generation = writer_generation(writer.slot);
         config.capabilities = vec![Capability::Data];
         let connected = timeout(
             Duration::from_secs(8),
@@ -787,6 +803,11 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
         json!({"partition":partition,"since_post_us":0}),
     );
     let posted = Instant::now();
+    #[cfg(feature = "od7-read-trace")]
+    let sdk_trace = hydracache_client_hc2::od7_pair::Guard::start(
+        posted.into_std(),
+        writer_count * MAX_ATTEMPTS as usize,
+    );
     let post_done = Cell::new(false);
     let post_status = Cell::new(None);
     let writer_failure = Cell::new(None);
@@ -803,6 +824,8 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
         write_during_post(clients.get(1), &writers[1], posted, &post_done, &writer_failure),
         watch_drain(&mut cluster.daemons[0].0, tails, posted, &post_status),
     );
+    #[cfg(feature = "od7-read-trace")]
+    let sdk_trace = sdk_trace.finish();
     let results = [first, second];
     let body = response.bytes.as_ref().and_then(|bytes| {
         std::fs::write(evidence.root.join("admin-response.body"), bytes).unwrap();
@@ -924,7 +947,21 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
         "drain_body_ok":drain_body_ok,"writers_overlapped":writers_overlapped,"writers_ok":writer_failure.is_none(),
         "stages_ok":stages["passed"]
     }));
+    #[cfg(feature = "od7-read-trace")]
+    let process_root = cluster.spec.root.clone();
     drop(cluster);
+    #[cfg(feature = "od7-read-trace")]
+    {
+        let complete = read_index_trace::save(
+            &mut evidence,
+            &process_root,
+            &writers[..writer_count],
+            &results[..writer_count],
+            sdk_trace,
+        )
+        .expect("preserve M3 ReadIndex trace");
+        assert!(complete, "incomplete M3 ReadIndex trace; see M3 evidence");
+    }
     assert!(
         passed,
         "clean M3 failed; evidence {}",
@@ -944,7 +981,7 @@ async fn first_writer_error_stops_both_after_inflight() {
     let first_calls = Cell::new(0);
     let second_started = tokio::sync::Notify::new();
     let seed = Bytes::from_static(b"seed");
-    let first_put = |_| {
+    let first_put = |_, _| {
         let call = first_calls.get() + 1;
         first_calls.set(call);
         let second_started = &second_started;
@@ -960,7 +997,7 @@ async fn first_writer_error_stops_both_after_inflight() {
             ))
         }
     };
-    let second_put = |_| async {
+    let second_put = |_, _| async {
         second_started.notify_one();
         while failure.get().is_none() {
             sleep(Duration::from_millis(1)).await;

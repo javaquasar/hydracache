@@ -21,6 +21,36 @@ pub(in crate::imap_value_plane) struct ReplyCheckpoint(Mutex<Option<CheckpointWa
 
 #[cfg(feature = "od7-read-trace")]
 impl ValueReplica {
+    pub(crate) fn assert_put_history(
+        &self,
+        prefix: PartitionValuePrefix,
+        expected: &[&[u8]],
+    ) -> [u8; 32] {
+        assert_eq!(prefix.version as usize, expected.len());
+        let (digest, rows, retained) = self
+            .journal
+            .audit_image(prefix, |key| {
+                self.scope.admits_storage_key(key, prefix.partition)
+            })
+            .unwrap();
+        assert_eq!((rows, retained), (1, 0));
+        let mut key = None;
+        for (i, &value) in expected.iter().enumerate() {
+            let version = (i + 1) as u64;
+            let event = self
+                .journal
+                .certified_event(prefix.partition, version, prefix, true)
+                .unwrap()
+                .flatten()
+                .unwrap();
+            assert_eq!(event.version, version);
+            assert!(!event.removed);
+            assert_eq!(event.value.as_deref(), Some(value));
+            assert_eq!(&event.key, key.get_or_insert_with(|| event.key.clone()));
+        }
+        digest
+    }
+
     pub(crate) fn pause_put_reply(
         &self,
     ) -> (oneshot::Receiver<PartitionValuePrefix>, oneshot::Sender<()>) {

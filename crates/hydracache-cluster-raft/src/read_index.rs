@@ -30,6 +30,9 @@ use diagnostics::{ReadIndexCallerOutcome, ReadIndexObservation, ReadIndexRetirem
 #[cfg(feature = "od7-read-trace")]
 #[path = "put_epoch_probe.rs"]
 pub(super) mod put_epoch_probe;
+#[cfg(feature = "od7-read-trace")]
+#[path = "put_progress.rs"]
+pub(super) mod put_progress;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Authority {

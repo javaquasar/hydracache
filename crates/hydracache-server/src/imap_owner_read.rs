@@ -415,21 +415,75 @@ tokio::task_local! {
     pub(crate) static CAPTURE_INITIAL: std::sync::Arc<std::sync::OnceLock<hydracache_cluster_raft::ReadIndexObservation>>;
 }
 
+#[cfg(feature = "od7-read-trace")]
+#[path = "imap_owner_read_m3.rs"]
+mod m3_read_trace;
+
+#[cfg(feature = "od7-read-trace")]
+pub(crate) async fn request_owner_put_read_index<'a, S: RaftLogStore>(
+    raft: &'a RaftMetadataRuntime<S>,
+    transport: &Arc<dyn RaftMessageSink>,
+    deadline: Instant,
+) -> Result<RaftReadIndexProof<'a, S>, ClientErrorEnvelope> {
+    request_read_index_inner(raft, transport, deadline, m3_read_trace::Attempt::start()).await
+}
+
+#[cfg(not(feature = "od7-read-trace"))]
 pub(crate) async fn request_read_index<'a, S: RaftLogStore>(
     raft: &'a RaftMetadataRuntime<S>,
     transport: &Arc<dyn RaftMessageSink>,
     deadline: Instant,
 ) -> Result<RaftReadIndexProof<'a, S>, ClientErrorEnvelope> {
-    #[cfg(all(test, feature = "od7-read-trace"))]
+    read_index_attempt(
+        transport,
+        deadline,
+        || raft.begin_read_index(),
+        RaftReadIndexRequest::complete,
+    )
+    .await
+    .map_err(Into::into)
+}
+
+#[cfg(feature = "od7-read-trace")]
+pub(crate) async fn request_read_index<'a, S: RaftLogStore>(
+    raft: &'a RaftMetadataRuntime<S>,
+    transport: &Arc<dyn RaftMessageSink>,
+    deadline: Instant,
+) -> Result<RaftReadIndexProof<'a, S>, ClientErrorEnvelope> {
+    request_read_index_inner(raft, transport, deadline, None).await
+}
+
+#[cfg(feature = "od7-read-trace")]
+async fn request_read_index_inner<'a, S: RaftLogStore>(
+    raft: &'a RaftMetadataRuntime<S>,
+    transport: &Arc<dyn RaftMessageSink>,
+    deadline: Instant,
+    mut m3: Option<m3_read_trace::Attempt>,
+) -> Result<RaftReadIndexProof<'a, S>, ClientErrorEnvelope> {
+    #[cfg(test)]
     let capture = CAPTURE_INITIAL.try_with(Arc::clone).ok();
+    let observe = m3.is_some();
+    #[cfg(test)]
+    let observe = observe || capture.is_some();
     let result = read_index_attempt(
         transport,
         deadline,
         || {
-            #[cfg(all(test, feature = "od7-read-trace"))]
-            if let Some(slot) = &capture {
-                let (request, outbound) = raft.begin_read_index_observed()?;
-                assert!(slot.set(request.trace_observation().unwrap()).is_ok());
+            if observe {
+                let (request, outbound) =
+                    raft.begin_read_index_observed().inspect_err(|error| {
+                        if let Some(attempt) = &mut m3 {
+                            attempt.begin_failed(error);
+                        }
+                    })?;
+                let observation = request.trace_observation().expect("observed ReadIndex");
+                if let Some(attempt) = &mut m3 {
+                    attempt.issued(observation.clone());
+                }
+                #[cfg(test)]
+                if let Some(slot) = &capture {
+                    assert!(slot.set(observation).is_ok());
+                }
                 return Ok((request, outbound));
             }
             raft.begin_read_index()
@@ -437,7 +491,10 @@ pub(crate) async fn request_read_index<'a, S: RaftLogStore>(
         RaftReadIndexRequest::complete,
     )
     .await;
-    #[cfg(all(test, feature = "od7-read-trace"))]
+    if let Some(attempt) = m3 {
+        attempt.finish(&result);
+    }
+    #[cfg(test)]
     if matches!(result, Err(ReadIndexAttemptError::Deadline)) {
         if let Some(observation) = capture.as_ref().and_then(|slot| slot.get()) {
             observation.mark_caller_timeout();
