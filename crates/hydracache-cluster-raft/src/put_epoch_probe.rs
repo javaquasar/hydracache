@@ -74,10 +74,76 @@ pub struct RaftPutReplyProbe<'a, S: RaftLogStore> {
     runtime: &'a RaftMetadataRuntime<S>,
     authority: Authority,
     after: u64,
+    appended: Option<u64>,
     prefix: PartitionValuePrefix,
 }
 
 impl<'a, S: RaftLogStore> RaftValueWriteFence<'a, S> {
+    /// Diagnostic only. The caller must attest that prepare did not reuse a pending
+    /// mutation. An error after propose is ambiguous and must never trigger replay.
+    #[doc(hidden)]
+    pub fn propose_for_leader_probe(
+        self,
+        prefix: PartitionValuePrefix,
+        prior: Option<PartitionValuePrefix>,
+        reused_pending: bool,
+        ready: impl FnOnce(&RaftPartitionSnapshot) -> bool,
+    ) -> Result<RaftPutReplyProbe<'a, S>, RaftReadIndexError> {
+        use RaftReadIndexError::Unavailable;
+        let runtime = self.0.runtime;
+        let authority = self.0.authority;
+        let mut state = runtime.raft.lock().expect("raft metadata state poisoned");
+        let raft = &state.raw_node.raft;
+        let after = state.applied_index;
+        if reused_pending
+            || raft.state != StateRole::Leader
+            || raft.leader_id != raft.id
+            || raft.hard_state().commit != after
+            || raft.raft_log.last_index() != after
+            || raft.raft_log.store.last_index().ok() != Some(after)
+        {
+            return Err(Unavailable);
+        }
+        let index = after.checked_add(1).ok_or(Unavailable)?;
+        let end = index.checked_add(1).ok_or(Unavailable)?;
+        self.propose_locked(&mut state, prefix, prior, ready)?;
+        let raft = &state.raw_node.raft;
+        if state.read_authority() != Some(authority)
+            || raft.state != StateRole::Leader
+            || raft.raft_log.last_index() != index
+            || raft.raft_log.store.last_index().ok() != Some(index)
+        {
+            return Err(Unavailable);
+        }
+        let entries = raft
+            .raft_log
+            .store
+            .entries(index, end, None, GetEntriesContext::empty(false))
+            .map_err(|_| Unavailable)?;
+        let [entry] = entries.as_slice() else {
+            return Err(Unavailable);
+        };
+        let command = RaftMetadataCommand::CommitValuePrefix(prefix);
+        let encoded = crate::encode_envelope(&RaftMetadataCommandEnvelope {
+            command_id: command_id_for(&command),
+            command,
+        });
+        if entry.term != authority.term
+            || entry.index != index
+            || entry.get_entry_type() != crate::EntryType::EntryNormal
+            || entry.data != encoded
+        {
+            return Err(Unavailable);
+        }
+        Ok(RaftPutReplyProbe {
+            runtime,
+            authority,
+            after,
+            appended: Some(index),
+            prefix,
+        })
+    }
+
     #[doc(hidden)]
     pub fn propose_for_put_probe(
         self,
@@ -96,12 +162,28 @@ impl<'a, S: RaftLogStore> RaftValueWriteFence<'a, S> {
             runtime,
             authority,
             after: after.ok_or(RaftReadIndexError::Unavailable)?,
+            appended: None,
             prefix,
         })
     }
 }
 
 impl<S: RaftLogStore> RaftPutReplyProbe<'_, S> {
+    /// A local append alone implies neither quorum commit nor a safe client ACK.
+    pub fn leader_append_index(&self) -> Option<u64> {
+        self.appended
+    }
+
+    pub fn matching_leader_entry(
+        self,
+        proof: RaftReadIndexProof<'_, S>,
+        validate: impl FnOnce(&RaftPartitionSnapshot) -> bool,
+    ) -> Option<u64> {
+        let expected = self.appended?;
+        self.matching_entry(proof, validate)
+            .filter(|index| *index == expected)
+    }
+
     /// Report a matching command under a fresh quorum proof. An earlier identical
     /// proposal can give the same result. This index cannot authorize a reply.
     /// This small diagnostic scan under the apply lock is unsuitable for a hot path.

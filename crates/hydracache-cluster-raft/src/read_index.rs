@@ -329,7 +329,17 @@ impl<S: RaftLogStore> RaftValueWriteFence<'_, S> {
             .raft
             .lock()
             .expect("raft metadata state poisoned");
-        self.0.check_authority(&state)?;
+        self.propose_locked(&mut state, prefix, prior, ready)
+    }
+
+    fn propose_locked(
+        &self,
+        state: &mut RaftRuntimeState<S>,
+        prefix: PartitionValuePrefix,
+        prior: Option<PartitionValuePrefix>,
+        ready: impl FnOnce(&RaftPartitionSnapshot) -> bool,
+    ) -> Result<(), RaftReadIndexError> {
+        self.0.check_authority(state)?;
         let snapshot = state
             .cached_partition_snapshot()
             .ok_or(RaftReadIndexError::Unavailable)?;

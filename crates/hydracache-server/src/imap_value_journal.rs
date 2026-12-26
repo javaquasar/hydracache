@@ -581,6 +581,17 @@ impl ValueJournal {
         Ok(false)
     }
 
+    #[cfg(all(test, feature = "od7-read-trace"))]
+    pub(crate) fn plan007_image(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.0
+            .iter()
+            .map(|row| {
+                let (key, value) = row.expect("read every value journal row");
+                (key.to_vec(), value.to_vec())
+            })
+            .collect()
+    }
+
     pub fn bind_scope(&self, tenant: &str, namespace: &str, generation: u64) -> CacheResult<()> {
         let expected =
             serde_json::to_vec(&(1u16, tenant, namespace, generation)).map_err(storage_error)?;

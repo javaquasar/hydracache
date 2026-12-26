@@ -7,6 +7,10 @@ use tokio::task::JoinHandle;
 #[path = "imap_put_probe_tests.rs"]
 pub(in crate::imap_value_plane) mod probe;
 
+#[cfg(feature = "od7-read-trace")]
+#[path = "imap_put_route_tests.rs"]
+mod route_tests;
+
 struct CheckpointWaiter {
     proposed: oneshot::Sender<PartitionValuePrefix>,
     resume: oneshot::Receiver<()>,

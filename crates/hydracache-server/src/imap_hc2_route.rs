@@ -27,6 +27,12 @@ use crate::value_plane_subscription::{EventPage, EventPoll, ListenerView};
 const OWNER_CALL_VERSION: u16 = 1;
 const OWNER_BUDGET: Duration = Duration::from_millis(2_000);
 
+#[cfg(all(test, feature = "od7-read-trace"))]
+tokio::task_local! {
+    // Scoped by the unit fixture around verified local dispatch with no explicit epoch.
+    pub(crate) static RECOMPUTE_LOCAL_PUT_ROUTE: ();
+}
+
 #[path = "imap_hc2_bulk_route.rs"]
 mod bulk;
 pub(crate) use bulk::{BatchExecution, BatchState, OwnerBatchCall, OwnerBatchReply};
@@ -281,6 +287,58 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
             .map(|(response, _)| response)
     }
 
+    #[cfg(all(test, feature = "od7-read-trace"))]
+    async fn execute_local_put_route_probe(
+        &self,
+        call: &OwnerCall,
+        original: &PartitionPlacement,
+        term: u64,
+        deadline: Instant,
+    ) -> ClientBackendOutcome {
+        let _admission = self.admit_owner()?;
+        let scope = self.event_scope();
+        let refresh_epoch = |view: &hydracache_cluster_raft::RaftPartitionSnapshot| {
+            if Instant::now() >= deadline
+                || call.source != *self.local_member()
+                || call.target != call.source
+                || self.authorize(&call.principal, &call.tenant).is_err()
+                || self.event_scope() != scope
+                || view.term != term
+                || call.epoch.value().checked_add(1) != Some(view.epoch.value())
+                || !self.owner.replica.roster_compatible(view)
+            {
+                return None;
+            }
+            let (ns, key) = self.operation_key(&call.envelope.request)?;
+            let partition = self.owner.replica.route_partition(&call.tenant, ns, key)?;
+            if partition != call.partition {
+                return None;
+            }
+            let current = self.owner.replica.placement(view, partition)?;
+            (current.primary == original.primary
+                && current.backups == original.backups
+                && std::iter::once(&current.primary)
+                    .chain(&current.backups)
+                    .all(|role| {
+                        view.members.iter().any(|member| {
+                            member.node_id == role.node && member.generation == role.generation
+                        })
+                    }))
+            .then_some(current.epoch)
+        };
+        self.owner
+            .write_at_route_probe(
+                &call.tenant,
+                &call.envelope,
+                self.max_value_bytes,
+                deadline,
+                call.epoch,
+                refresh_epoch,
+            )
+            .await
+            .map(|(response, _)| response)
+    }
+
     async fn execute_proven(
         &self,
         tenant: &str,
@@ -394,6 +452,14 @@ impl<S: RaftLogStore + 'static> ClientDataBackend for RoutedValueBackend<S> {
             if remaining == 0 {
                 return Err(deadline_error());
             }
+            #[cfg(all(test, feature = "od7-read-trace"))]
+            let probe_route = (RECOMPUTE_LOCAL_PUT_ROUTE.try_with(|_| ()).is_ok()
+                && request.envelope().idempotency_key.is_none()
+                && matches!(
+                    request.envelope().request,
+                    ClientRequest::Put { ttl_ms: None, .. }
+                ))
+            .then(|| placement.clone());
             let call = OwnerCall {
                 version: OWNER_CALL_VERSION,
                 target: placement.primary,
@@ -407,6 +473,12 @@ impl<S: RaftLogStore + 'static> ClientDataBackend for RoutedValueBackend<S> {
             };
             self.observe_route(call.target != call.source);
             if call.target == call.source {
+                #[cfg(all(test, feature = "od7-read-trace"))]
+                if let Some(original) = probe_route {
+                    return self
+                        .execute_local_put_route_probe(&call, &original, _term, deadline)
+                        .await;
+                }
                 return self.execute_at_owner(&call, deadline).await;
             }
             let fingerprint = hash(&call);

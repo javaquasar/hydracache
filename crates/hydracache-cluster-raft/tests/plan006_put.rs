@@ -16,6 +16,9 @@ use raft::eraftpb::{Entry, MessageType};
 
 const WAIT: Duration = Duration::from_secs(2);
 const VOTERS: [u64; 3] = [1, 2, 3];
+#[cfg(feature = "od7-read-trace")]
+#[path = "support/plan007_leader.rs"]
+mod plan007;
 type Roles = (PartitionReplicaIdentity, PartitionReplicaIdentity);
 
 #[cfg(feature = "od7-read-trace")]
