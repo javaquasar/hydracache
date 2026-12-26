@@ -1,6 +1,10 @@
 # HydraCache 0.75.0 Extended IMap Surface Plan
 
-**26 December 2026 · [Current execution plan 007](0.75/PLAN-007.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan007-status).**
+**26 December 2026 · [Current execution plan 008](0.75/PLAN-008.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan008-status).**
+
+### Execution order after V4.7k
+
+[Plan 008](0.75/PLAN-008.md) and its [evidence](../testing/imap/0.75/od7-read-refusal-analysis.md#plan008-evidence) cover a fresh backup proof for the leader and separate SDK, HC/2 and routing controls. Two of five historical epoch refusals were on a different owner from the elected leader. A leader-only change would leave those cases open. Keep the current outcome and retry rules. Before changing acknowledgements, test whether the first effective application within the invocation can be proved on either role, including the identical earlier proposal counterexample. Evaluate recovery and compatibility explicitly. Do not assign new semantics to the topology epoch or add proposal identity without review. The [next checks](../testing/imap/0.75/od7-h3-fixture-and-h2-process-plan.md#plan008-method) precede sustained M3, recovery and W10i.
 
 ### Execution order after V4.7j
 
@@ -806,6 +810,8 @@ The partition count matches Hazelcast's common default only to simplify the firs
 comparison audit; HydraCache does not claim Hazelcast partition IDs or hash compatibility. If W0
 selects a different count from measured evidence, it must update the table, registry theme,
 goldens and comparison contract before implementation, and explain the fairness impact.
+
+<a id="imap-failure-mapping"></a>
 
 Stable failure mapping is part of the API contract:
 

@@ -7434,3 +7434,42 @@ The [local route fixture](../../../../crates/hydracache-server/src/imap_put_rout
 The [SDK](../../../../crates/hydracache-client-hc2/src/client.rs#L1644) supplies its topology epoch. [HC/2 normalization](../../../../crates/hydracache-server/src/hc2.rs#L1154) does not carry that field into this dispatch. Local placement alone cannot establish that recomputation is permitted. The observed route result cannot be generalized to incoming network requests or used to assign a cause to the original uncorrelated ReadIndex failure.
 
 **Checks and next steps.** The final focused sets passed 10 Raft, 9 server and 8 initial ReadIndex tests. Server library totals were 257 with tracing and 237 by default, with five ignored in each. See the [method](od7-h3-fixture-and-h2-process-plan.md#plan007-method) and [hypotheses](od7-hypothesis-verification-plan.md#plan007-hypotheses). Test a fresh [backup prefix proof](../../../../crates/hydracache-server/src/imap_value_plane.rs#L620) and trace epoch provenance independently. Require review before a product change. Sustained M3 with one and two writers, recovery, W10i and release qualification remain open. No external load ran.
+
+<a id="plan008-evidence"></a>
+### V4.7k. A fresh backup proof, topology epochs and the two owner roles
+
+26 December 2026 · [PLAN-008](../../../plans/0.75/PLAN-008.md) · [Evidence and replay](od7-local-plan008/README.md) · [Status](od7-pipeline-status.md#plan008-status)
+
+**Decision.** Leave M3 open. Keep the existing ambiguous outcome and the SDK retry policy. A change limited to the elected leader would miss two of the five historical refusals. The new leader witness is diagnostic. It does not establish a right to acknowledge the write after an epoch change.
+
+#### Reconstructing the five PLAN-005 refusals
+
+The [reader](od7-local-plan008/votes.rs) opened disposable copies of all 15 archived Raft stores. [Preparation](od7-local-plan008/prepare.py) bound each persisted voter ID to the original slot registration and checked both input archives. All three stores in each of five runs retained term 1 and a vote for slot 1. The committed histories and the recorded refusal term support the inference that slot 1 was elected in this term. There was no instantaneous role observation at the reply fence. The final two-voter configuration is a post-departure observation.
+
+| Run | Owner slot | Partition | Exact v2 index | Disjoint wave start | Applied at refusal |
+|---|---:|---:|---:|---:|---:|
+| r1a | 1 | 149 | 12 | 13 | 13 |
+| r2a | 2 | 78 | 13 | 14 | 14 |
+| r1b | 1 | 149 | 11 | 12 | 12 |
+| r2b | 1 | 149 | 12 | 14 | 14 |
+| r2b | 2 | 78 | 13 | 14 | 14 |
+
+Each history through the refusal index contained the exact predecessor and matching v2 digest in epoch 3, followed by a wave for epoch 4 whose tasks excluded the affected partition. All three stores agreed on the ordering. In r2b the other partition's PUT occupied index 13 between 12 and 14. The reader's other counter excludes other partitions' prefixes. Slot 0 ended r2b at commit 19, the survivors at 20, all beyond 14. Three refusals involved the elected slot and two a different owner. These observations cannot establish a clean proposal tail, exact invocation attribution, remaining time for another round trip or live quorum at the reply.
+
+#### After installation
+
+The [test-only observer](../../../../crates/hydracache-server/src/imap_put_backup_tests.rs) ran the actual write backend and backup proof handler with three controlled Raft voters, two local journals and paused Tokio time. It preserved the original synchronous installation and the bound leader append at 8. After the unrelated wave at 9 it asked the original backup to prove the exact v2 prefix at the new epoch, without a promotion. It required the entire echo, a fresh ReadIndex in the same deadline, a local pending check under the storage lock and revalidation of the bound entry, roles and generations. Neither Raft nor storage was locked across the exchange.
+
+Only the positive control matched index 8. All 18 fault variants returned no match, including an empty backup with correct Raft metadata, wrong or lost evidence, a changed generation or leader, loss of quorum, deadline expiry, busy storage, replaced owner pending with v2 still certified, and a quorum-committed v3 before the held v2 echo returned. The last two are deliberate fault states. All 19 backend calls returned the ambiguous error. A separate pending reuse control retained the earlier refusal. Disabling each journal check separately in isolated copies made its dedicated negative test fail. A prefix coverage check is weaker than recovery of the data after process loss.
+
+#### Before installation
+
+- The [scripted SDK handshake](../../../../crates/hydracache-client-hc2/tests/reconnect_repair.rs) and replies advertised epoch 1. Both PUTs carried 0. The [runtime test](../../../../crates/hydracache-client-hc2/src/client.rs) injected separate topology updates 7, 6 and 8. The outgoing sequence was 0, 0, 7, 7, 8 despite response epoch 99. The [distributed handshake](../../../../crates/hydracache-server/src/hc2.rs#L662) does not negotiate topology updates. These injections test SDK behavior only.
+- [Fifteen dispatch cases](../../../../crates/hydracache-server/src/hc2_plan008_tests.rs) crossed zero, current and stale RequestMeta epochs with five identity inputs. Normalization dropped the topology field. Valid scoped IDs carried their own epoch to the recording handler, including stale IDs. Arrival at this handler does not prove that the owner would accept a stale ID. Separate controls checked peer, tenant and deadline.
+- The [routing fixture](../../../../crates/hydracache-server/src/imap_put_route_tests.rs) denied initial principal and tenant mismatches. Replacing the authorization profile before refresh or before installation, or changing the leader while waiting for the fresh proof, prevented installation. Both databases retained all key/value pairs and no replica write was issued. Profile replacement was simulated in tests. Production uses an immutable profile. The SDK, HC/2 handler and routing tests were separate. These checks do not assign a cause to the old uncorrelated ReadIndex cancellation.
+
+#### Implications for the release
+
+The [failure mapping](../../../plans/V0_75_EXTENDED_IMAP_SURFACE_PLAN.md#imap-failure-mapping) requires proof of a retained outcome across an epoch change. The [wire result](../../../../crates/hydracache-client-hc2/proto/hc2_contract.proto#L130) exposes an applied flag. Neither alone proves that the leader received a particular forwarded packet. Test first effective application inside a fresh invocation on either role, excluding pending reuse and duplicate commands without effect. Require a recovery argument and a compatibility decision before accepting this as sufficient. If the contract requires attribution, evaluate a correlated leader receipt or a versioned attempt token. Do not silently change command IDs, the log or the meaning of [topology metadata](../../../architecture/HC2_SCHEMA_REGISTRY.md#L21).
+
+The [next checks](od7-h3-fixture-and-h2-process-plan.md#plan008-method) and [hypotheses](od7-hypothesis-verification-plan.md#plan008-hypotheses) retain sustained M3, recovery and W10i. No external load or qualification ran.
