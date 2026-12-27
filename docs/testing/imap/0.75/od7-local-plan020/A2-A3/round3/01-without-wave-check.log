@@ -1,0 +1,27 @@
+   Compiling hydracache-cluster-raft v0.74.1 (C:\Workspace\prj\jq\cashe\hydracache-075-od7\crates\hydracache-cluster-raft)
+   Compiling hydracache-cluster-testkit v0.74.1 (C:\Workspace\prj\jq\cashe\hydracache-075-od7\crates\hydracache-cluster-testkit)
+   Compiling hydracache-sim v0.74.1 (C:\Workspace\prj\jq\cashe\hydracache-075-od7\crates\hydracache-sim)
+   Compiling hydracache-server v0.74.1 (C:\Workspace\prj\jq\cashe\hydracache-075-od7\crates\hydracache-server)
+    Finished `test` profile [unoptimized] target(s) in 38.10s
+     Running unittests src\lib.rs (target\debug\deps\hydracache_server-93468c5a418663c6.exe)
+
+running 1 test
+test imap_value_plane::tests::epoch_reply::put_cutover::plan020_late_controls_after_cancel_and_restart ... FAILED
+
+failures:
+
+---- imap_value_plane::tests::epoch_reply::put_cutover::plan020_late_controls_after_cancel_and_restart stdout ----
+
+thread 'imap_value_plane::tests::epoch_reply::put_cutover::plan020_late_controls_after_cancel_and_restart' (43736) panicked at crates\hydracache-server\src\imap_put_cutover_tests.rs:1209:9:
+assertion `left == right` failed
+  left: ClusterEpoch(7)
+ right: ClusterEpoch(6)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    imap_value_plane::tests::epoch_reply::put_cutover::plan020_late_controls_after_cancel_and_restart
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 278 filtered out; finished in 0.11s
+
+error: test failed, to rerun pass `-p hydracache-server --lib`

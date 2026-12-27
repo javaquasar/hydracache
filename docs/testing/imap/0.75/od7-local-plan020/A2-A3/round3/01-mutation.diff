@@ -1,0 +1,13 @@
+diff --git a/crates/hydracache-cluster-raft/src/primary_rebalance.rs b/crates/hydracache-cluster-raft/src/primary_rebalance.rs
+index 876748865..e82a600da 100644
+--- a/crates/hydracache-cluster-raft/src/primary_rebalance.rs
++++ b/crates/hydracache-cluster-raft/src/primary_rebalance.rs
+@@ -14,7 +14,7 @@ pub(super) fn allows_transfer(
+ ) -> bool {
+     match wave.and_then(|wave| wave.head().map(|head| (wave.id, head))) {
+         Some((active, head)) => {
+-            id == Some(active)
++            id.is_some_and(|id| id.value() <= active.value())
+                 && partition == head.partition
+                 && source == &head.source
+                 && target == &head.target

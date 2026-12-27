@@ -1,0 +1,9 @@
+# PLAN-020, шаги A2 и A3: отчёт тестировщика, четвёртая версия
+
+**ЭТАП ПРОШЁЛ. K3 — PASS, K4 — PASS.** Проверен `bc598e831`. SHA‑256 изменений совпала с `round4/00-diff.sha256` до и после прогонов.
+
+1. **PASS.** `plan020_valid_transfer_survives_voter_change` закрывает замечание K3. В восьми расписаниях проверены действительный seed замены резерва и Promote, выход и возврат голосующего, оба порядка относительно P, с переходом в новый term и без него. После каждого пакета сверяются индекс, эпоха, сертификат и размещение. Seed проверяется на уровне Raft. [imap_put_cutover_tests.rs:1355](../../../../../../crates/hydracache-server/src/imap_put_cutover_tests.rs:1355)
+2. **PASS.** После доставки опоздавшего `MsgPropose` индекс применения растёт ровно на один на всех узлах. В устаревших ветках версия остаётся прежней. Потеря пакета теперь приводит к падению теста. [imap_put_cutover_tests.rs:1288](../../../../../../crates/hydracache-server/src/imap_put_cutover_tests.rs:1288)
+3. **PASS по проверенным утверждениям.** Сохранились проверки состояния волны, размещения, восстановления, GET и обеих копий. Все прежние `plan020_` прошли. Побайтовое сравнение с исходником третьего раунда не подтверждено. [imap_put_cutover_tests.rs:1026](../../../../../../crates/hydracache-server/src/imap_put_cutover_tests.rs:1026) · [imap_put_cutover_tests.rs:1308](../../../../../../crates/hydracache-server/src/imap_put_cutover_tests.rs:1308)
+
+`cargo +1.94.0 test --locked --offline --target-dir target -p hydracache-server --lib -- plan020_ --test-threads=1` выполнена трижды в каждой сборке. Для второй добавлен `--features od7-read-trace`. Ожидалось 12 тестов за запуск, получено **36/36 + 36/36**, пропусков среди выбранных нет. Минимум свободного места — 19,69 ГиБ. [Команды и логи](round4/tester/exits.log)

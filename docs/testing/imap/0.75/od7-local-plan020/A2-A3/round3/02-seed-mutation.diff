@@ -1,0 +1,13 @@
+diff --git a/crates/hydracache-cluster-raft/src/primary_rebalance.rs b/crates/hydracache-cluster-raft/src/primary_rebalance.rs
+index 876748865..84fa60c37 100644
+--- a/crates/hydracache-cluster-raft/src/primary_rebalance.rs
++++ b/crates/hydracache-cluster-raft/src/primary_rebalance.rs
+@@ -32,7 +32,7 @@ pub(super) fn allows_seed(
+         .is_some_and(|head| head.recovery)
+         && allows_transfer(
+             wave,
+-            repair.wave,
++            repair.wave.and(wave.map(|wave| wave.id)),
+             repair.partition,
+             &repair.owner,
+             &repair.target,
