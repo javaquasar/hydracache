@@ -1,6 +1,10 @@
 # HydraCache 0.75.0 Extended IMap Surface Plan
 
-**26 December 2026 · [Current execution plan 018](0.75/PLAN-018.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan018-status).**
+**27 December 2026 · [Current execution plan 019](0.75/PLAN-019.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan019-status).**
+
+### Execution order after PLAN-019
+
+[PLAN-019](0.75/PLAN-019.md) rejects a successful anonymous PUT reply at or after its deadline and lets a direct PUT renew its read proof once before installation. The reply after a later epoch change is unchanged. The owner still has to confirm the [reply rule, the v2 deferral and the M3 limit](../testing/imap/0.75/od7-owner-decisions-20261227/README.md). M3, W10i and I5 remain open.
 
 ### Execution order after V4.7u
 
