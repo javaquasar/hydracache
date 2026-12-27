@@ -1800,14 +1800,14 @@ where
         envelope: RaftMetadataCommandEnvelope,
         index: u64,
     ) -> CacheResult<()> {
-        materialize_committed_command(&self.cluster, &envelope.command)?;
         let mut state = self.raft.lock().expect("raft metadata state poisoned");
         state.cached_partition_snapshot = None;
-        if state
-            .applied_command_ids
-            .insert(envelope.command_id.clone())
-        {
+        if !state.applied_command_ids.contains(&envelope.command_id) {
+            materialize_committed_command(&self.cluster, &envelope.command)?;
             let state = &mut *state;
+            state
+                .applied_command_ids
+                .insert(envelope.command_id.clone());
             apply_partition_metadata(
                 &self.cluster,
                 &mut state.value_prefixes,

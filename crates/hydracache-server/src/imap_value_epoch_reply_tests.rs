@@ -13,6 +13,9 @@ pub(in crate::imap_value_plane) mod probe;
 #[path = "imap_put_route_fixture.rs"]
 mod route_fixture;
 
+#[path = "imap_put_replay_tests.rs"]
+mod put_replay;
+
 #[path = "imap_put_route_tests.rs"]
 mod route_tests;
 
