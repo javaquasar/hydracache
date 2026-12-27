@@ -1,0 +1,208 @@
+use std::time::Duration;
+
+use hydracache::{
+    ClusterEpoch, ClusterReplicationStrategy, PartitionId, PartitionReplicaIdentity,
+    PartitionValuePrefix, PrimaryRebalanceCommand, PrimaryTransferTask, RendezvousClusterOwnership,
+};
+use hydracache_cluster_raft::{RaftPartitionSnapshot, RaftPutCheck, RaftReadIndexError};
+use hydracache_cluster_testkit::{RaftFilterAction, RaftPacketFilter, RuntimeRaftCluster};
+use raft::eraftpb::MessageType;
+use tokio::time::timeout;
+
+const WAIT: Duration = Duration::from_secs(2);
+const P: PartitionId = PartitionId::new(0);
+const Q: PartitionId = PartitionId::new(1);
+
+fn roles(view: &RaftPartitionSnapshot, p: PartitionId) -> [PartitionReplicaIdentity; 2] {
+    let ranked = RendezvousClusterOwnership
+        .replicas_for_key(&format!("partition-{}", p.value()), &view.members, 2)
+        .unwrap();
+    [ranked.primary, ranked.backups[0].clone()].map(|node| {
+        let member = view
+            .members
+            .iter()
+            .find(|member| member.node_id == node)
+            .unwrap();
+        PartitionReplicaIdentity {
+            node,
+            generation: member.generation,
+        }
+    })
+}
+
+fn first(partition: PartitionId, epoch: ClusterEpoch) -> PartitionValuePrefix {
+    PartitionValuePrefix {
+        partition,
+        epoch,
+        version: 1,
+        previous: [0; 32],
+        digest: [1; 32],
+    }
+}
+
+#[tokio::test]
+async fn plan020_first_effect_and_joint_commit() {
+    for (owner_voter, put_first) in [(1, true), (2, true), (1, false), (2, false)] {
+        let mut cluster = RuntimeRaftCluster::three_node();
+        cluster.campaign(1);
+        for node in ["a", "b", "c"] {
+            cluster.join_member(1, node).await.unwrap();
+        }
+        let leader = cluster.node(1);
+        let owner = cluster.node(owner_voter);
+        let epoch = leader.partition_snapshot().unwrap().epoch;
+        leader.propose_value_prefix(first(Q, epoch)).unwrap();
+        cluster.drain_until_idle(leader.take_outbound_messages());
+        cluster.tick_node(1);
+
+        let before = owner.partition_snapshot().unwrap();
+        assert_eq!(before.applied_index, before.commit_index);
+        let [local, _] = roles(&before, P);
+        let (route, watch) = owner.watch_put(P, &local, 1).unwrap();
+        assert_eq!(*route, before);
+        let mut watch = watch.unwrap();
+        let (read, messages) = owner.begin_read_index().unwrap();
+        cluster.drain_until_idle(messages);
+        let (_, fence) = timeout(WAIT, read.complete())
+            .await
+            .unwrap()
+            .unwrap()
+            .with_value_write_fence(|_, _| ())
+            .unwrap();
+
+        let filters = cluster.filters();
+        filters.add_filter(
+            RaftPacketFilter::new()
+                .from(1)
+                .to(3)
+                .action(RaftFilterAction::Drop),
+        );
+        filters.add_filter(
+            RaftPacketFilter::new()
+                .from(2)
+                .to(1)
+                .message_type(MessageType::MsgAppendResponse)
+                .action(RaftFilterAction::Hold),
+        );
+        let p = first(P, epoch);
+        let f = ClusterEpoch::new(epoch.value() + 1);
+        let [source, target] = roles(&before, Q);
+        let start = || {
+            leader
+                .propose_primary_rebalance(PrimaryRebalanceCommand::Start {
+                    id: f,
+                    scope: [1; 32],
+                    sync_backups: 1,
+                    tasks: vec![PrimaryTransferTask {
+                        partition: Q,
+                        source,
+                        target,
+                        recovery: false,
+                    }],
+                })
+                .unwrap()
+        };
+        if put_first {
+            fence
+                .propose_watched(&mut watch, p, None, |_| true)
+                .unwrap();
+            cluster.drain_until_idle(owner.take_outbound_messages());
+            start();
+            cluster.drain_until_idle(leader.take_outbound_messages());
+        } else {
+            start();
+            cluster.drain_until_idle(leader.take_outbound_messages());
+            fence
+                .propose_watched(&mut watch, p, None, |_| true)
+                .unwrap();
+            cluster.drain_until_idle(owner.take_outbound_messages());
+        }
+        assert!(watch.intact());
+        assert!(watch.candidate().is_none());
+        let last = before.applied_index + 2;
+        assert_eq!(leader.snapshot().commit_index, before.commit_index);
+        assert_eq!(owner.snapshot().applied_index, before.applied_index);
+        let ack = filters
+            .release_held()
+            .into_iter()
+            .find(|wire| {
+                let message = wire.decode().unwrap();
+                !message.reject && message.index == last
+            })
+            .expect("one acknowledgement covers both entries");
+        filters.recover();
+        cluster.drain_until_idle([ack]);
+        cluster.tick_node(1);
+        let joint = owner.partition_snapshot().unwrap();
+        assert_eq!(
+            (joint.commit_index, joint.applied_index, joint.epoch),
+            (last, last, f)
+        );
+        assert_eq!(joint.term, before.term);
+        if !put_first {
+            assert!(!watch.intact());
+            assert!(watch.candidate().is_none());
+            assert!(!joint.value_prefixes.contains_key(&P));
+            continue;
+        }
+        assert_eq!(joint.value_prefixes[&P], p);
+        let mut candidate = watch.candidate().unwrap();
+        assert_eq!(candidate.epoch(), f);
+        assert_eq!(candidate.index(), last);
+        assert_eq!(candidate.effect_index(), last - 1);
+        assert_eq!(candidate.transitions(), 1);
+        assert_eq!(candidate.last_transition_index(), last);
+
+        let (pending, _) = watch.begin_confirmation(&mut candidate, false).unwrap();
+        drop(pending);
+        assert!(matches!(
+            watch.begin_confirmation(&mut candidate, true),
+            Err(RaftReadIndexError::Unavailable)
+        ));
+        let mut pending = Vec::new();
+        if owner_voter == 1 {
+            // Withhold the quorum messages so all ReadIndex requests stay pending.
+            for _ in 0..256 {
+                let (read, _) = leader.begin_read_index().unwrap();
+                pending.push(read);
+            }
+            let mut busy = watch.candidate().unwrap();
+            assert!(matches!(
+                watch.begin_confirmation(&mut busy, false),
+                Err(RaftReadIndexError::Busy)
+            ));
+            drop(pending.pop().unwrap());
+            assert!(matches!(
+                watch.begin_confirmation(&mut busy, false),
+                Err(RaftReadIndexError::Unavailable)
+            ));
+        }
+        let mut candidate = watch.candidate().unwrap();
+        let (read, messages) = watch.begin_confirmation(&mut candidate, true).unwrap();
+        drop(pending);
+        cluster.drain_until_idle(messages);
+        let proof = timeout(WAIT, read.complete()).await.unwrap().unwrap();
+        leader
+            .propose_value_prefix(PartitionValuePrefix {
+                partition: Q,
+                epoch: f,
+                version: 2,
+                previous: [1; 32],
+                digest: [2; 32],
+            })
+            .unwrap();
+        cluster.drain_until_idle(leader.take_outbound_messages());
+        cluster.tick_node(1);
+        assert_eq!(
+            watch.confirm(candidate, proof, |view, index| {
+                assert_eq!(index.get(), last);
+                assert_eq!(view.applied_index, last + 1);
+                assert_eq!(view.value_prefixes[&P], p);
+                true
+            }),
+            RaftPutCheck::Confirmed
+        );
+        drop(watch);
+        assert!(owner.watch_put(P, &local, 1).unwrap().1.is_some());
+    }
+}

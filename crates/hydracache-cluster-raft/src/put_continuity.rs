@@ -1,0 +1,1568 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use hydracache::{
+    ClusterMember, PartitionId, PartitionPromotion, PartitionReplicaIdentity,
+    PartitionReplicaRepair, PrimaryRebalanceCommand, PrimaryRebalanceWave,
+};
+
+use super::{
+    one_epoch_later, Arc, Authority, ClusterEpoch, NonZeroU64, PartitionValuePrefix, RaftLogStore,
+    RaftMetadataCommand, RaftMetadataRuntime, RaftPartitionSnapshot, RaftReadIndexError,
+    RaftReadIndexProof, RaftReadIndexRequest, RaftRuntimeState, RaftValueWriteFence,
+    RaftWireMessage, ReadContext, ReadIndexMode,
+};
+use crate::primary_rebalance;
+
+type Placement = (PartitionReplicaIdentity, Vec<PartitionReplicaIdentity>);
+
+#[derive(Default)]
+pub(crate) struct PutWatches {
+    // All live slots share these current Raft coordinates.
+    authority: Option<Authority>,
+    slots: BTreeMap<PartitionId, Slot>,
+}
+
+struct Slot {
+    token: Arc<()>,
+    initial_epoch: ClusterEpoch,
+    placement: Placement,
+    prior: Option<PartitionValuePrefix>,
+    phase: Phase,
+    attempt: u64,
+    transitions: u64,
+    last_transition_index: u64,
+}
+
+enum Phase {
+    Watching,
+    Proposed(PartitionValuePrefix),
+    Applied(PartitionValuePrefix, u64),
+    Revoked,
+}
+
+pub(super) struct PutAttempt {
+    token: Arc<()>,
+    number: u64,
+}
+
+impl PutAttempt {
+    fn matches(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.token, &other.token) && self.number == other.number
+    }
+}
+
+/// A registration for one live PUT. Dropping it releases its partition slot.
+pub struct RaftPutWatch<'a, S: RaftLogStore> {
+    runtime: &'a RaftMetadataRuntime<S>,
+    partition: PartitionId,
+    token: Arc<()>,
+}
+
+/// One attempt to confirm a PUT at an applied cut after its installation epoch.
+pub struct RaftPutCandidate {
+    partition: PartitionId,
+    attempt: PutAttempt,
+    authority: Authority,
+    index: u64,
+    effect_index: u64,
+    transitions: u64,
+    last_transition_index: u64,
+    begin_attempted: bool,
+    context: Option<ReadContext>,
+}
+
+/// Result of consuming one candidate and its ReadIndex proof.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RaftPutCheck {
+    /// The proof and local image matched under the Raft apply lock.
+    Confirmed,
+    /// The applied cut has moved or is behind. A new attempt is required.
+    Retry,
+    /// Continuity or the evidence for this attempt failed.
+    Rejected,
+}
+
+impl<S: RaftLogStore> RaftMetadataRuntime<S> {
+    /// Capture the route and, if eligible, register a PUT at the same applied cut.
+    pub fn watch_put(
+        &self,
+        p: PartitionId,
+        local: &PartitionReplicaIdentity,
+        sync_backups: usize,
+    ) -> Option<(Arc<RaftPartitionSnapshot>, Option<RaftPutWatch<'_, S>>)> {
+        let mut state = self.raft.lock().expect("raft metadata state poisoned");
+        let snapshot = state.cached_partition_snapshot()?;
+        state.check_put_authority();
+        let watch = state.read_authority().and_then(|authority| {
+            if snapshot.applied_index != snapshot.commit_index
+                || state.put_watches.slots.contains_key(&p)
+                || active_task(snapshot.primary_rebalance.as_ref(), p)
+                || !valid_roster(&snapshot.members, snapshot.epoch)
+            {
+                return None;
+            }
+            let placement = snapshot_placement(&snapshot, p, sync_backups)?;
+            if &placement.0 != local {
+                return None;
+            }
+            let token = Arc::new(());
+            state.put_watches.authority = Some(authority);
+            state.put_watches.slots.insert(
+                p,
+                Slot {
+                    token: token.clone(),
+                    initial_epoch: snapshot.epoch,
+                    placement,
+                    prior: snapshot.value_prefixes.get(&p).copied(),
+                    phase: Phase::Watching,
+                    attempt: 0,
+                    transitions: 0,
+                    last_transition_index: 0,
+                },
+            );
+            Some(RaftPutWatch {
+                runtime: self,
+                partition: p,
+                token,
+            })
+        });
+        Some((snapshot, watch))
+    }
+}
+
+impl<'a, S: RaftLogStore> RaftValueWriteFence<'a, S> {
+    /// Make the ordinary proposal, binding an eligible watch before it can apply.
+    pub fn propose_watched(
+        self,
+        watch: &mut RaftPutWatch<'a, S>,
+        prefix: PartitionValuePrefix,
+        prior: Option<PartitionValuePrefix>,
+        ready: impl FnOnce(&RaftPartitionSnapshot) -> bool,
+    ) -> Result<(), RaftReadIndexError> {
+        if !std::ptr::eq(self.0.runtime, watch.runtime) {
+            watch.revoke();
+            return self.propose(prefix, prior, ready);
+        }
+        let mut state = watch
+            .runtime
+            .raft
+            .lock()
+            .expect("raft metadata state poisoned");
+        state.check_put_authority();
+        let result = self.propose_with(&mut state, prefix, prior, ready, |state, snapshot| {
+            if let Some(slot) = watch.slot_mut(&mut state.put_watches) {
+                let eligible = watch.partition == prefix.partition
+                    && matches!(slot.phase, Phase::Watching)
+                    && slot.prior == prior
+                    && snapshot.applied_index == snapshot.commit_index
+                    && slot.matches_snapshot(snapshot, prefix.partition);
+                slot.phase = if eligible {
+                    Phase::Proposed(prefix)
+                } else {
+                    Phase::Revoked
+                };
+            }
+        });
+        if result.is_err() {
+            if let Some(slot) = watch.slot_mut(&mut state.put_watches) {
+                slot.phase = Phase::Revoked;
+            }
+        }
+        result
+    }
+}
+
+impl<'a, S: RaftLogStore> RaftPutWatch<'a, S> {
+    fn slot_mut<'w>(&self, watches: &'w mut PutWatches) -> Option<&'w mut Slot> {
+        watches.slots.get_mut(&self.partition).filter(|slot| {
+            Arc::ptr_eq(&slot.token, &self.token) && !matches!(slot.phase, Phase::Revoked)
+        })
+    }
+
+    fn revoke(&self) {
+        let mut state = self
+            .runtime
+            .raft
+            .lock()
+            .expect("raft metadata state poisoned");
+        if let Some(slot) = self.slot_mut(&mut state.put_watches) {
+            slot.phase = Phase::Revoked;
+        }
+    }
+
+    /// Whether this registration can still establish continuity.
+    pub fn intact(&self) -> bool {
+        let mut state = self
+            .runtime
+            .raft
+            .lock()
+            .expect("raft metadata state poisoned");
+        state.check_put_authority();
+        self.slot_mut(&mut state.put_watches).is_some()
+    }
+
+    /// Issue a new candidate and retire every previous attempt for this watch.
+    pub fn candidate(&mut self) -> Option<RaftPutCandidate> {
+        let mut state = self
+            .runtime
+            .raft
+            .lock()
+            .expect("raft metadata state poisoned");
+        state.check_put_authority();
+        let authority = state.read_authority()?;
+        let snapshot = state.cached_partition_snapshot()?;
+        let slot = self.slot_mut(&mut state.put_watches)?;
+        let Phase::Applied(prefix, effect_index) = slot.phase else {
+            return None;
+        };
+        if snapshot.applied_index != snapshot.commit_index
+            || snapshot.applied_index < effect_index
+            || snapshot.epoch <= prefix.epoch
+        {
+            return None;
+        }
+        if !slot.matches_effect(&snapshot, prefix) {
+            slot.phase = Phase::Revoked;
+            return None;
+        }
+        let Some(attempt) = slot.attempt.checked_add(1) else {
+            slot.phase = Phase::Revoked;
+            return None;
+        };
+        slot.attempt = attempt;
+        Some(RaftPutCandidate {
+            partition: self.partition,
+            attempt: PutAttempt {
+                token: self.token.clone(),
+                number: slot.attempt,
+            },
+            authority,
+            index: snapshot.applied_index,
+            effect_index,
+            transitions: slot.transitions,
+            last_transition_index: slot.last_transition_index,
+            begin_attempted: false,
+            context: None,
+        })
+    }
+
+    /// Issue the Safe ReadIndex for this attempt after the caller's replica checks.
+    /// The candidate can be used to begin confirmation only once, even on error.
+    pub fn begin_confirmation(
+        &self,
+        candidate: &mut RaftPutCandidate,
+        observe: bool,
+    ) -> Result<(RaftReadIndexRequest<'a, S>, Vec<RaftWireMessage>), RaftReadIndexError> {
+        if std::mem::replace(&mut candidate.begin_attempted, true)
+            || self.partition != candidate.partition
+            || !Arc::ptr_eq(&self.token, &candidate.attempt.token)
+        {
+            return Err(RaftReadIndexError::Unavailable);
+        }
+        #[cfg(not(feature = "od7-read-trace"))]
+        let _ = observe;
+        self.runtime.issue_read_index_inner(
+            ReadIndexMode::ConfirmPut(candidate),
+            #[cfg(feature = "od7-read-trace")]
+            observe,
+        )
+    }
+
+    /// Consume both pieces of evidence. The final callback must not reenter Raft.
+    pub fn confirm(
+        &mut self,
+        candidate: RaftPutCandidate,
+        proof: RaftReadIndexProof<'a, S>,
+        validate: impl FnOnce(&RaftPartitionSnapshot, NonZeroU64) -> bool,
+    ) -> RaftPutCheck {
+        use RaftPutCheck::{Confirmed, Rejected, Retry};
+        if !std::ptr::eq(self.runtime, proof.runtime)
+            || self.partition != candidate.partition
+            || !Arc::ptr_eq(&self.token, &candidate.attempt.token)
+            || candidate.context != Some(proof.context)
+            || !proof
+                .put_attempt
+                .as_ref()
+                .is_some_and(|tag| tag.matches(&candidate.attempt))
+            || proof.authority != candidate.authority
+            || candidate.effect_index > candidate.index
+            || candidate.index > proof.index.get()
+        {
+            return Rejected;
+        }
+
+        let mut state = self
+            .runtime
+            .raft
+            .lock()
+            .expect("raft metadata state poisoned");
+        state.check_put_authority();
+        let Some(authority) = state.read_authority() else {
+            return Rejected;
+        };
+        let Some(snapshot) = state.cached_partition_snapshot() else {
+            return Rejected;
+        };
+        let Some(slot) = self.slot_mut(&mut state.put_watches) else {
+            return Rejected;
+        };
+        let Phase::Applied(prefix, index) = slot.phase else {
+            return Rejected;
+        };
+        if slot.attempt != candidate.attempt.number
+            || index != candidate.effect_index
+            || !slot.matches_effect(&snapshot, prefix)
+        {
+            return Rejected;
+        }
+        if authority != candidate.authority
+            || snapshot.applied_index != snapshot.commit_index
+            || proof.index.get() > snapshot.applied_index
+        {
+            return Retry;
+        }
+        slot.phase = Phase::Revoked;
+        if validate(&snapshot, proof.index) {
+            Confirmed
+        } else {
+            Rejected
+        }
+    }
+}
+
+impl<S: RaftLogStore> Drop for RaftPutWatch<'_, S> {
+    fn drop(&mut self) {
+        let mut state = self
+            .runtime
+            .raft
+            .lock()
+            .expect("raft metadata state poisoned");
+        let watches = &mut state.put_watches;
+        if watches
+            .slots
+            .get(&self.partition)
+            .is_some_and(|slot| Arc::ptr_eq(&slot.token, &self.token))
+        {
+            watches.slots.remove(&self.partition);
+            if watches.slots.is_empty() {
+                watches.authority = None;
+            }
+        }
+    }
+}
+
+impl RaftPutCandidate {
+    /// Epoch the replica checks must prove.
+    pub fn epoch(&self) -> ClusterEpoch {
+        self.authority.epoch
+    }
+
+    /// Applied index of the candidate cut.
+    pub fn index(&self) -> u64 {
+        self.index
+    }
+
+    /// Index of the first actual application of the watched prefix.
+    pub fn effect_index(&self) -> u64 {
+        self.effect_index
+    }
+
+    /// Number of placement epoch transitions since registration.
+    pub fn transitions(&self) -> u64 {
+        self.transitions
+    }
+
+    /// Index of the last transition since registration.
+    pub fn last_transition_index(&self) -> u64 {
+        self.last_transition_index
+    }
+
+    pub(super) fn can_begin<S: RaftLogStore>(
+        &self,
+        state: &RaftRuntimeState<S>,
+        authority: Authority,
+    ) -> bool {
+        self.authority == authority
+            && state.put_watches.authority == Some(authority)
+            && state
+                .put_watches
+                .slots
+                .get(&self.partition)
+                .is_some_and(|slot| {
+                    Arc::ptr_eq(&self.attempt.token, &slot.token)
+                        && self.attempt.number == slot.attempt
+                        && matches!(slot.phase, Phase::Applied(_, _))
+                })
+    }
+
+    pub(super) fn bind_context(&mut self, context: ReadContext) -> PutAttempt {
+        self.context = Some(context);
+        PutAttempt {
+            token: self.attempt.token.clone(),
+            number: self.attempt.number,
+        }
+    }
+}
+
+impl Slot {
+    fn matches_snapshot(&self, snapshot: &RaftPartitionSnapshot, p: PartitionId) -> bool {
+        self.initial_epoch.value().checked_add(self.transitions) == Some(snapshot.epoch.value())
+            && !active_task(snapshot.primary_rebalance.as_ref(), p)
+            && valid_roster(&snapshot.members, snapshot.epoch)
+            && snapshot_placement(snapshot, p, self.placement.1.len()).as_ref()
+                == Some(&self.placement)
+    }
+
+    fn matches_effect(
+        &self,
+        snapshot: &RaftPartitionSnapshot,
+        prefix: PartitionValuePrefix,
+    ) -> bool {
+        snapshot.value_prefixes.get(&prefix.partition) == Some(&prefix)
+            && self.matches_snapshot(snapshot, prefix.partition)
+    }
+}
+
+fn active_task(wave: Option<&PrimaryRebalanceWave>, p: PartitionId) -> bool {
+    wave.is_some_and(|wave| {
+        !wave.cancelled
+            && wave
+                .tasks
+                .iter()
+                .skip(wave.completed)
+                .any(|task| task.partition == p)
+    })
+}
+
+fn valid_roster(members: &[ClusterMember], epoch: ClusterEpoch) -> bool {
+    let mut nodes = BTreeSet::new();
+    members
+        .iter()
+        .all(|member| member.is_member() && member.epoch <= epoch && nodes.insert(&member.node_id))
+}
+
+fn snapshot_placement(
+    snapshot: &RaftPartitionSnapshot,
+    p: PartitionId,
+    backups: usize,
+) -> Option<Placement> {
+    admitted_placement(
+        p,
+        backups,
+        &snapshot.members,
+        snapshot.value_promotions.get(&p),
+        snapshot.value_repairs.get(&p),
+    )
+}
+
+fn admitted_placement(
+    p: PartitionId,
+    backups: usize,
+    members: &[ClusterMember],
+    promotion: Option<&PartitionPromotion>,
+    repair: Option<&PartitionReplicaRepair>,
+) -> Option<Placement> {
+    if members.len() <= backups {
+        return None;
+    }
+    let placement = primary_rebalance::placement(p, backups, members, promotion, repair)?;
+    let mut nodes = BTreeSet::new();
+    std::iter::once(&placement.0)
+        .chain(&placement.1)
+        .all(|id| {
+            nodes.insert(&id.node)
+                && members
+                    .iter()
+                    .any(|member| member.node_id == id.node && member.generation == id.generation)
+        })
+        .then_some(placement)
+}
+
+pub(crate) struct PutBefore {
+    epoch: ClusterEpoch,
+    prefix: Option<PartitionValuePrefix>,
+}
+
+impl<S: RaftLogStore> RaftRuntimeState<S> {
+    pub(crate) fn clear_put_watches(&mut self) {
+        self.put_watches = PutWatches::default();
+    }
+
+    pub(crate) fn check_put_authority(&mut self) {
+        if !self.put_watches.slots.is_empty() && self.read_authority() != self.put_watches.authority
+        {
+            self.clear_put_watches();
+        }
+    }
+
+    pub(crate) fn before_put_entry(&self, command: &RaftMetadataCommand) -> Option<PutBefore> {
+        (!self.put_watches.slots.is_empty()).then(|| PutBefore {
+            epoch: self.cluster.epoch(),
+            prefix: match command {
+                RaftMetadataCommand::CommitValuePrefix(prefix)
+                    if self.put_watches.slots.contains_key(&prefix.partition) =>
+                {
+                    self.value_prefixes.get(&prefix.partition).copied()
+                }
+                _ => None,
+            },
+        })
+    }
+
+    pub(crate) fn observe_put_entry(
+        &mut self,
+        before: Option<PutBefore>,
+        command: &RaftMetadataCommand,
+        membership_changed: bool,
+        index: u64,
+    ) {
+        use RaftMetadataCommand::*;
+        let Some(before) = before else {
+            return;
+        };
+        let epoch = self.cluster.epoch();
+        let transitioned = before.epoch != epoch;
+        match command {
+            CommitValuePrefix(prefix) => {
+                if let Some(slot) = self.put_watches.slots.get_mut(&prefix.partition) {
+                    let after = self.value_prefixes.get(&prefix.partition).copied();
+                    if after != before.prefix {
+                        slot.phase = match slot.phase {
+                            Phase::Proposed(expected)
+                                if before.prefix == slot.prior && after == Some(expected) =>
+                            {
+                                Phase::Applied(expected, index)
+                            }
+                            _ => Phase::Revoked,
+                        };
+                    }
+                }
+                self.check_put_authority();
+                return;
+            }
+            ClientUpsert { .. } | CommitTopology { .. } => {
+                self.check_put_authority();
+                return;
+            }
+            MemberUpsert { .. } | NodeLeft { .. } if transitioned != membership_changed => {
+                self.clear_put_watches();
+                return;
+            }
+            MemberUpsert { .. }
+            | NodeLeft { .. }
+            | PromoteValuePartition(_)
+            | ReplaceValueReplica(_)
+            | PrimaryRebalance(_) => {}
+        }
+        if !transitioned {
+            return;
+        }
+        let (Some(old), Some(new)) = (self.put_watches.authority, self.read_authority()) else {
+            self.clear_put_watches();
+            return;
+        };
+        if old.epoch != before.epoch || !one_epoch_later(old, new) {
+            self.clear_put_watches();
+            return;
+        }
+        self.put_watches.authority = Some(new);
+
+        let members = membership_changed.then(|| self.cluster.members());
+        if members
+            .as_ref()
+            .is_some_and(|members| !valid_roster(members, epoch))
+        {
+            self.clear_put_watches();
+            return;
+        }
+        for (&p, slot) in &mut self.put_watches.slots {
+            if matches!(slot.phase, Phase::Revoked) {
+                continue;
+            }
+            let affected = match command {
+                PrimaryRebalance(PrimaryRebalanceCommand::Start { tasks, .. }) => {
+                    tasks.iter().any(|task| task.partition == p)
+                }
+                PromoteValuePartition(plan) => plan.partition == p,
+                ReplaceValueReplica(repair) => repair.partition == p,
+                MemberUpsert { .. } | NodeLeft { .. } => members.as_ref().is_some_and(|members| {
+                    admitted_placement(
+                        p,
+                        slot.placement.1.len(),
+                        members,
+                        self.value_promotions.get(&p),
+                        self.value_repairs.get(&p),
+                    )
+                    .as_ref()
+                        != Some(&slot.placement)
+                }),
+                PrimaryRebalance(PrimaryRebalanceCommand::Cancel { .. })
+                | CommitValuePrefix(_)
+                | ClientUpsert { .. }
+                | CommitTopology { .. } => false,
+            };
+            // An unapplied proposal cannot install at its old epoch after this entry.
+            if affected || matches!(slot.phase, Phase::Proposed(_)) {
+                slot.phase = Phase::Revoked;
+            } else {
+                slot.transitions += 1;
+                slot.last_transition_index = index;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{future::poll_fn, task::Poll};
+
+    use hydracache::{
+        ClusterCandidate, ClusterControlPlane, ClusterGeneration, ClusterNodeId, ClusterRole,
+        PrimaryTransferTask,
+    };
+    use raft::eraftpb::{ConfChangeSingle, ConfChangeTransition};
+
+    use super::*;
+    use crate::{
+        command_id_for, encode_envelope, ConfChange, ConfChangeType, ConfChangeV2, Entry,
+        EntryType, InMemoryRaftLogStore, MessageType, PbMessageExt, RaftMessage,
+        RaftMetadataCommandEnvelope, Snapshot,
+    };
+
+    const P: PartitionId = PartitionId::new(0);
+    const Q: PartitionId = PartitionId::new(1);
+    const R: PartitionId = PartitionId::new(2);
+    type Watch<'a> = RaftPutWatch<'a, InMemoryRaftLogStore>;
+
+    async fn single(names: &[&str]) -> Box<RaftMetadataRuntime> {
+        let runtime = Box::new(RaftMetadataRuntime::single_node("plan020", 1).unwrap());
+        for name in names {
+            join(&runtime, name, 1).await;
+        }
+        runtime
+    }
+
+    async fn join(runtime: &RaftMetadataRuntime, node: &str, generation: u64) {
+        runtime
+            .join_member(
+                ClusterCandidate::member(node).generation(ClusterGeneration::new(generation)),
+            )
+            .await
+            .unwrap();
+    }
+
+    fn snapshot(runtime: &RaftMetadataRuntime) -> RaftPartitionSnapshot {
+        runtime.partition_snapshot().unwrap()
+    }
+
+    fn identity(member: &ClusterMember) -> PartitionReplicaIdentity {
+        PartitionReplicaIdentity {
+            node: member.node_id.clone(),
+            generation: member.generation,
+        }
+    }
+
+    fn placement(runtime: &RaftMetadataRuntime, p: PartitionId, backups: usize) -> Placement {
+        snapshot_placement(&snapshot(runtime), p, backups).unwrap()
+    }
+
+    fn watch(runtime: &RaftMetadataRuntime, p: PartitionId, backups: usize) -> Watch<'_> {
+        let owner = placement(runtime, p, backups).0;
+        runtime.watch_put(p, &owner, backups).unwrap().1.unwrap()
+    }
+
+    fn next_epoch(epoch: ClusterEpoch) -> ClusterEpoch {
+        ClusterEpoch::new(epoch.value() + 1)
+    }
+
+    fn prefix(runtime: &RaftMetadataRuntime, p: PartitionId) -> PartitionValuePrefix {
+        let view = snapshot(runtime);
+        let prior = view.value_prefixes.get(&p);
+        let version = prior.map_or(1, |prefix| prefix.version + 1);
+        let mut digest = [0; 32];
+        digest[..8].copy_from_slice(&version.to_le_bytes());
+        PartitionValuePrefix {
+            partition: p,
+            epoch: view.epoch,
+            version,
+            previous: prior.map_or([0; 32], |prefix| prefix.digest),
+            digest,
+        }
+    }
+
+    async fn ordinary(
+        runtime: &RaftMetadataRuntime,
+    ) -> RaftReadIndexProof<'_, InMemoryRaftLogStore> {
+        let (request, outbound) = runtime.begin_read_index().unwrap();
+        assert!(outbound.is_empty());
+        request.complete().await.unwrap()
+    }
+
+    async fn propose(watch: &mut Watch<'_>) -> (PartitionValuePrefix, u64) {
+        let runtime = watch.runtime;
+        let value = prefix(runtime, watch.partition);
+        let prior = snapshot(runtime)
+            .value_prefixes
+            .get(&value.partition)
+            .copied();
+        let (_, fence) = ordinary(runtime)
+            .await
+            .with_value_write_fence(|_, _| ())
+            .unwrap();
+        fence
+            .propose_watched(watch, value, prior, |_| true)
+            .unwrap();
+        let view = snapshot(runtime);
+        assert_eq!(view.value_prefixes.get(&value.partition), Some(&value));
+        (value, view.applied_index)
+    }
+
+    fn task(runtime: &RaftMetadataRuntime, p: PartitionId) -> PrimaryTransferTask {
+        let (source, backups) = placement(runtime, p, 1);
+        PrimaryTransferTask {
+            partition: p,
+            source,
+            target: backups[0].clone(),
+            recovery: false,
+        }
+    }
+
+    fn start(runtime: &RaftMetadataRuntime, tasks: Vec<PrimaryTransferTask>) -> ClusterEpoch {
+        let id = next_epoch(snapshot(runtime).epoch);
+        runtime
+            .propose_primary_rebalance(PrimaryRebalanceCommand::Start {
+                id,
+                scope: [1; 32],
+                sync_backups: 1,
+                tasks,
+            })
+            .unwrap();
+        assert_eq!(snapshot(runtime).epoch, id);
+        id
+    }
+
+    fn cancel(runtime: &RaftMetadataRuntime, id: ClusterEpoch) {
+        let at_epoch = snapshot(runtime).epoch;
+        runtime
+            .propose_primary_rebalance(PrimaryRebalanceCommand::Cancel { id, at_epoch })
+            .unwrap();
+        assert_eq!(snapshot(runtime).epoch, next_epoch(at_epoch));
+    }
+
+    fn repair(
+        runtime: &RaftMetadataRuntime,
+        p: PartitionId,
+        backups: usize,
+        replaced: PartitionReplicaIdentity,
+        target: PartitionReplicaIdentity,
+        wave: Option<ClusterEpoch>,
+    ) {
+        let view = snapshot(runtime);
+        let (owner, before) = view
+            .value_assignment(p)
+            .unwrap_or_else(|| placement(runtime, p, backups));
+        runtime
+            .propose_value_repair(PartitionReplicaRepair {
+                partition: p,
+                old_epoch: view.epoch,
+                new_epoch: next_epoch(view.epoch),
+                owner,
+                replaced,
+                target,
+                required: view.value_prefixes.get(&p).copied(),
+                snapshot_digest: [2; 32],
+                prior_backups: (!view.value_promotions.contains_key(&p)).then_some(before),
+                wave,
+            })
+            .unwrap();
+        assert_eq!(snapshot(runtime).epoch, next_epoch(view.epoch));
+    }
+
+    fn promote(
+        runtime: &RaftMetadataRuntime,
+        p: PartitionId,
+        backups: usize,
+        target: PartitionReplicaIdentity,
+        rotate: bool,
+        wave: Option<ClusterEpoch>,
+    ) {
+        let view = snapshot(runtime);
+        let (owner, mut backups) = placement(runtime, p, backups);
+        *backups
+            .iter_mut()
+            .find(|replica| **replica == target)
+            .unwrap() = owner.clone();
+        if rotate {
+            backups.reverse();
+        }
+        runtime
+            .propose_value_promotion(PartitionPromotion {
+                partition: p,
+                old_epoch: view.epoch,
+                new_epoch: next_epoch(view.epoch),
+                old_owner: owner,
+                new_owner: target,
+                backups,
+                required: view.value_prefixes.get(&p).copied(),
+                wave,
+            })
+            .unwrap();
+        assert_eq!(snapshot(runtime).epoch, next_epoch(view.epoch));
+    }
+
+    #[tokio::test]
+    async fn plan020_noop_commands_preserve_continuity() {
+        let runtime = single(&["a", "b", "c"]).await;
+        let mut watched = watch(&runtime, P, 1);
+        let expected = prefix(&runtime, P);
+        let epoch = expected.epoch;
+        for invalid in [
+            PartitionValuePrefix {
+                epoch: ClusterEpoch::new(0),
+                digest: [2; 32],
+                ..expected
+            },
+            PartitionValuePrefix {
+                partition: PartitionId::new(271),
+                digest: [3; 32],
+                ..expected
+            },
+            PartitionValuePrefix {
+                version: 2,
+                digest: [4; 32],
+                ..expected
+            },
+            PartitionValuePrefix {
+                previous: [1; 32],
+                digest: [5; 32],
+                ..expected
+            },
+        ] {
+            runtime.propose_value_prefix(invalid).unwrap();
+            assert!(watched.intact());
+            assert!(watched.candidate().is_none());
+            assert!(!snapshot(&runtime)
+                .value_prefixes
+                .contains_key(&invalid.partition));
+        }
+        let q = prefix(&runtime, Q);
+        runtime.propose_value_prefix(q).unwrap();
+        let repeat = RaftMetadataCommand::CommitValuePrefix(q);
+        let duplicate = RaftMetadataCommandEnvelope {
+            command_id: command_id_for(&repeat),
+            command: repeat,
+        };
+        for data in [Vec::new(), encode_envelope(&duplicate)] {
+            runtime
+                .raft
+                .lock()
+                .unwrap()
+                .raw_node
+                .propose(Vec::new(), data)
+                .unwrap();
+            runtime.drain_ready().unwrap();
+        }
+        runtime
+            .join_client(ClusterCandidate::client("reader"))
+            .await
+            .unwrap();
+        runtime
+            .leave(&"reader".into(), ClusterGeneration::new(0))
+            .await
+            .unwrap();
+        for cmd in [
+            RaftMetadataCommand::MemberUpsert {
+                node_id: "a".into(),
+                generation: ClusterGeneration::new(0),
+                epoch,
+            },
+            RaftMetadataCommand::NodeLeft {
+                node_id: "absent".into(),
+                role: ClusterRole::Member,
+                epoch,
+            },
+            RaftMetadataCommand::CommitTopology {
+                epoch,
+                members: vec!["a".into(), "b".into(), "c".into()],
+            },
+        ] {
+            runtime.commit_command(command_id_for(&cmd), cmd).unwrap();
+        }
+        runtime
+            .propose_primary_rebalance(PrimaryRebalanceCommand::Start {
+                id: next_epoch(epoch),
+                scope: [1; 32],
+                sync_backups: 1,
+                tasks: vec![task(&runtime, P)],
+            })
+            .unwrap();
+        assert_eq!(snapshot(&runtime).epoch, epoch);
+        assert!(watched.intact());
+        let (value, effect_index) = propose(&mut watched).await;
+        assert_eq!(value, expected);
+        start(&runtime, vec![task(&runtime, Q)]);
+        assert_eq!(watched.candidate().unwrap().effect_index(), effect_index);
+        let successor = prefix(&runtime, P);
+        runtime.propose_value_prefix(successor).unwrap();
+        assert!(!watched.intact());
+        drop(watched);
+
+        let mut before_binding = watch(&runtime, P, 1);
+        runtime.propose_value_prefix(prefix(&runtime, P)).unwrap();
+        assert!(!before_binding.intact());
+        assert!(before_binding.candidate().is_none());
+        drop(before_binding);
+
+        {
+            let mut state = runtime.raft.lock().unwrap();
+            state.value_prefixes.get_mut(&P).unwrap().version = u64::MAX;
+            state.cached_partition_snapshot = None;
+        }
+        let overflow = watch(&runtime, P, 1);
+        let current = snapshot(&runtime);
+        runtime
+            .propose_value_prefix(PartitionValuePrefix {
+                partition: P,
+                epoch: current.epoch,
+                version: 0,
+                previous: current.value_prefixes[&P].digest,
+                digest: [6; 32],
+            })
+            .unwrap();
+        assert_eq!(snapshot(&runtime).value_prefixes[&P].version, u64::MAX);
+        assert!(overflow.intact());
+    }
+
+    #[tokio::test]
+    async fn plan020_membership_preserves_or_breaks_placement() {
+        for backups in 1..=2 {
+            let runtime = single(&["a", "b", "c", "d"]).await;
+            let ordered = placement(&runtime, P, backups);
+            let spare = snapshot(&runtime)
+                .members
+                .iter()
+                .map(identity)
+                .find(|id| *id != ordered.0 && !ordered.1.contains(id))
+                .unwrap();
+            let mut watched = watch(&runtime, P, backups);
+            propose(&mut watched).await;
+            let leave = RaftMetadataCommand::NodeLeft {
+                node_id: spare.node.clone(),
+                role: ClusterRole::Client,
+                epoch: next_epoch(snapshot(&runtime).epoch),
+            };
+            runtime
+                .commit_command(command_id_for(&leave), leave)
+                .unwrap();
+            assert_eq!(placement(&runtime, P, backups), ordered);
+            assert!(watched.candidate().is_some());
+            join(&runtime, spare.node.as_str(), 2).await;
+            assert_eq!(placement(&runtime, P, backups), ordered);
+            assert_eq!(watched.candidate().unwrap().transitions(), 2);
+            join(&runtime, spare.node.as_str(), 3).await;
+            assert!(watched.intact());
+            join(&runtime, ordered.0.node.as_str(), 2).await;
+            assert!(!watched.intact());
+            drop(watched);
+
+            let (owner, before) = placement(&runtime, P, backups);
+            let spare = PartitionReplicaIdentity {
+                generation: ClusterGeneration::new(3),
+                ..spare
+            };
+            repair(&runtime, P, backups, before[0].clone(), spare.clone(), None);
+            let mut expected = before;
+            expected[0] = spare.clone();
+            assert_eq!(
+                snapshot(&runtime).value_assignment(P),
+                Some((owner.clone(), expected.clone()))
+            );
+            let pinned = watch(&runtime, P, backups);
+            runtime.leave(&spare.node, spare.generation).await.unwrap();
+            assert_eq!(
+                snapshot(&runtime).value_assignment(P),
+                Some((owner.clone(), expected))
+            );
+            assert!(!pinned.intact());
+            drop(pinned);
+            assert!(runtime.watch_put(P, &owner, backups).unwrap().1.is_none());
+            join(&runtime, spare.node.as_str(), 4).await;
+            let renewed = PartitionReplicaIdentity {
+                generation: ClusterGeneration::new(4),
+                ..spare.clone()
+            };
+            repair(&runtime, P, backups, spare.clone(), renewed.clone(), None);
+            promote(&runtime, P, backups, renewed, false, None);
+            let (owner, reserves) = placement(&runtime, P, backups);
+            let pinned = watch(&runtime, P, backups);
+            join(
+                &runtime,
+                reserves[0].node.as_str(),
+                reserves[0].generation.value() + 1,
+            )
+            .await;
+            assert!(!pinned.intact());
+            drop(pinned);
+            assert!(runtime.watch_put(P, &owner, backups).unwrap().1.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn plan020_assignment_aba_never_restores_continuity() {
+        let runtime = single(&["a", "b", "c", "d"]).await;
+        let (owner, backups) = placement(&runtime, P, 2);
+        let mut watched = watch(&runtime, P, 2);
+        let (value, _) = propose(&mut watched).await;
+        promote(&runtime, P, 2, backups[0].clone(), true, None);
+        promote(&runtime, P, 2, owner.clone(), true, None);
+        assert_eq!(placement(&runtime, P, 2), (owner.clone(), backups.clone()));
+        assert_eq!(snapshot(&runtime).value_prefixes[&P], value);
+        assert!(watched.candidate().is_none());
+        assert!(!watched.intact());
+        drop(watched);
+
+        let spare = snapshot(&runtime)
+            .members
+            .iter()
+            .map(identity)
+            .find(|id| *id != owner && !backups.contains(id))
+            .unwrap();
+        let mut watched = watch(&runtime, P, 2);
+        let (value, _) = propose(&mut watched).await;
+        repair(&runtime, P, 2, backups[1].clone(), spare.clone(), None);
+        repair(&runtime, P, 2, spare, backups[1].clone(), None);
+        assert_eq!(placement(&runtime, P, 2), (owner, backups));
+        assert_eq!(snapshot(&runtime).value_prefixes[&P], value);
+        assert!(watched.candidate().is_none());
+        assert!(!watched.intact());
+
+        let runtime = single(&["a", "c", "d"]).await;
+        let mut watched = watch(&runtime, P, 2);
+        let (value, _) = propose(&mut watched).await;
+        let initial = placement(&runtime, P, 2);
+        join(&runtime, "b", 1).await;
+        let (owner, backups) = placement(&runtime, P, 2);
+        assert_eq!(owner, initial.0);
+        assert_eq!(backups[0].node.as_str(), "b");
+        assert_eq!(backups[1], initial.1[0]);
+        runtime
+            .leave(&ClusterNodeId::from("b"), ClusterGeneration::new(1))
+            .await
+            .unwrap();
+        assert_eq!(placement(&runtime, P, 2), initial);
+        assert_eq!(snapshot(&runtime).value_prefixes[&P], value);
+        assert!(watched.candidate().is_none());
+        assert!(!watched.intact());
+    }
+
+    #[tokio::test]
+    async fn plan020_active_suffix_and_cancel() {
+        let runtime = single(&["a", "b", "c"]).await;
+        let mut watched = watch(&runtime, P, 1);
+        let (value, _) = propose(&mut watched).await;
+        runtime.propose_value_prefix(prefix(&runtime, Q)).unwrap();
+        runtime.propose_value_prefix(prefix(&runtime, R)).unwrap();
+        let mut recovery = task(&runtime, R);
+        recovery.recovery = true;
+        let last = watch(&runtime, R, 1);
+        let owner = placement(&runtime, P, 1).0;
+        let wave = start(
+            &runtime,
+            vec![task(&runtime, Q), task(&runtime, P), recovery],
+        );
+        assert_eq!(snapshot(&runtime).primary_rebalance.unwrap().completed, 0);
+        cancel(&runtime, wave);
+        assert_eq!(snapshot(&runtime).value_prefixes[&P], value);
+        assert_eq!(placement(&runtime, P, 1).0, owner);
+        assert!(
+            !watched.intact(),
+            "accepted Start of a non-head task followed by Cancel"
+        );
+        assert!(watched.candidate().is_none());
+        assert!(!last.intact());
+        drop(watched);
+        drop(last);
+
+        let wave = start(&runtime, vec![task(&runtime, Q), task(&runtime, P)]);
+        assert!(runtime.watch_put(P, &owner, 1).unwrap().1.is_none());
+        cancel(&runtime, wave);
+
+        let head = task(&runtime, P);
+        let wave = start(&runtime, vec![head.clone(), task(&runtime, Q)]);
+        assert!(runtime.watch_put(P, &owner, 1).unwrap().1.is_none());
+        promote(&runtime, P, 1, head.target.clone(), false, Some(wave));
+        assert_eq!(
+            snapshot(&runtime)
+                .primary_rebalance
+                .unwrap()
+                .head()
+                .unwrap()
+                .partition,
+            Q
+        );
+        let finished = runtime.watch_put(P, &head.target, 1).unwrap().1.unwrap();
+        cancel(&runtime, wave);
+        assert!(finished.intact());
+        drop(finished);
+
+        let mut head = task(&runtime, P);
+        head.recovery = true;
+        let wave = start(&runtime, vec![head.clone()]);
+        runtime
+            .leave(&head.source.node, head.source.generation)
+            .await
+            .unwrap();
+        let current = snapshot(&runtime);
+        runtime
+            .propose_value_promotion(PartitionPromotion {
+                partition: P,
+                old_epoch: current.epoch,
+                new_epoch: next_epoch(current.epoch),
+                old_owner: head.source.clone(),
+                new_owner: head.target.clone(),
+                backups: vec![head.source],
+                required: current.value_prefixes.get(&P).copied(),
+                wave: Some(wave),
+            })
+            .unwrap();
+        assert_eq!(snapshot(&runtime).epoch, next_epoch(current.epoch));
+        assert!(runtime.watch_put(P, &head.target, 1).unwrap().1.is_none());
+    }
+
+    #[tokio::test]
+    async fn plan020_authority_and_snapshot_fences() {
+        let runtime = single(&["a", "b"]).await;
+        let watched = watch(&runtime, P, 1);
+        runtime.compact_applied_log_to_snapshot().unwrap();
+        runtime.report_snapshot_delivery(2, false).unwrap();
+        runtime.report_snapshot_delivery_deferred(2, true);
+        assert!(watched.intact());
+        let export = runtime.export_snapshot();
+        assert!(watched.intact());
+        runtime.restore_export(export).unwrap();
+        assert!(!watched.intact());
+        let watched = watch(&runtime, P, 1);
+        runtime
+            .raft
+            .lock()
+            .unwrap()
+            .install_metadata_snapshot(&Snapshot::default())
+            .unwrap();
+        assert!(!watched.intact());
+
+        let watched = watch(&runtime, P, 1);
+        {
+            let mut state = runtime.raft.lock().unwrap();
+            let term = state.raw_node.raft.term;
+            state.raw_node.raft.become_follower(term, 0);
+            state.check_put_authority();
+            state.raw_node.raft.become_follower(term, 1);
+            state.check_put_authority();
+        }
+        assert!(!watched.intact());
+        let watched = watch(&runtime, P, 1);
+        runtime.campaign().unwrap();
+        assert!(!watched.intact());
+
+        let watched = watch(&runtime, P, 1);
+        {
+            let mut state = runtime.raft.lock().unwrap();
+            state.raw_node.raft.read_only.option = raft::ReadOnlyOption::LeaseBased;
+            state.check_put_authority();
+            state.raw_node.raft.read_only.option = raft::ReadOnlyOption::Safe;
+        }
+        assert!(!watched.intact());
+
+        let mut add = ConfChange {
+            node_id: 2,
+            ..ConfChange::default()
+        };
+        add.set_change_type(ConfChangeType::AddLearnerNode);
+        let mut remove = ConfChangeSingle {
+            node_id: 2,
+            ..ConfChangeSingle::default()
+        };
+        remove.set_change_type(ConfChangeType::RemoveNode);
+        let mut change = ConfChangeV2 {
+            changes: vec![remove],
+            ..ConfChangeV2::default()
+        };
+        change.set_transition(ConfChangeTransition::Explicit);
+        let leave = ConfChangeV2 {
+            context: vec![1],
+            ..ConfChangeV2::default()
+        };
+        for (kind, data, joint) in [
+            (
+                EntryType::EntryConfChange,
+                add.write_to_bytes().unwrap(),
+                false,
+            ),
+            (
+                EntryType::EntryConfChangeV2,
+                change.write_to_bytes().unwrap(),
+                true,
+            ),
+            (
+                EntryType::EntryConfChangeV2,
+                leave.write_to_bytes().unwrap(),
+                false,
+            ),
+        ] {
+            let watched = watch(&runtime, P, 1);
+            assert!(watched.intact());
+            let (cleared, is_joint) = {
+                let mut state = runtime.raft.lock().unwrap();
+                let index = state.applied_index + 1;
+                let term = state.raw_node.raft.term;
+                let mut entry = Entry {
+                    index,
+                    term,
+                    data,
+                    ..Entry::default()
+                };
+                entry.set_entry_type(kind);
+                let log = &mut state.raw_node.raft.raft_log;
+                log.append(std::slice::from_ref(&entry));
+                log.commit_to(index);
+                state.apply_committed_entries(vec![entry]).unwrap();
+                let conf = state.raw_node.raft.prs().conf().to_conf_state();
+                (
+                    state.put_watches.slots.is_empty(),
+                    !conf.voters_outgoing.is_empty(),
+                )
+            };
+            assert!(cleared, "{kind:?}, resulting joint state {joint}");
+            assert_eq!(is_joint, joint);
+            assert!(!watched.intact());
+        }
+        assert_eq!(runtime.voter_ids().unwrap(), vec![1]);
+
+        let runtime = single(&["a", "b"]).await;
+        let watched = watch(&runtime, P, 1);
+        let mut snapshot = Snapshot::default();
+        let index = runtime.snapshot().commit_index + 1;
+        snapshot.mut_metadata().index = index;
+        snapshot.mut_metadata().term = runtime.snapshot().term + 1;
+        snapshot.mut_metadata().mut_conf_state().voters = vec![1, 2];
+        let mut message = RaftMessage {
+            from: 2,
+            to: 1,
+            term: snapshot.get_metadata().term,
+            ..RaftMessage::default()
+        };
+        message.set_msg_type(MessageType::MsgSnapshot);
+        message.set_snapshot(snapshot);
+        runtime
+            .step(RaftWireMessage::encode(&message).unwrap())
+            .unwrap();
+        assert_eq!(runtime.voter_ids().unwrap(), vec![1, 2]);
+        assert!(!watched.intact());
+
+        let runtime = single(&["a", "b"]).await;
+        let watched = watch(&runtime, P, 1);
+        runtime
+            .raft
+            .lock()
+            .unwrap()
+            .raw_node
+            .propose(Vec::new(), vec![0xff])
+            .unwrap();
+        assert!(runtime.drain_ready().is_err());
+        assert!(!watched.intact());
+        assert!(runtime
+            .watch_put(P, &identity(&runtime.members()[0]), 1)
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn plan020_concurrent_put_watches() {
+        let runtime = single(&["a", "b", "c"]).await;
+        let (p_owner, _) = placement(&runtime, P, 1);
+        let mut p = watch(&runtime, P, 1);
+        let (p_value, p_index) = propose(&mut p).await;
+        assert_eq!(p_value.epoch.value(), 3);
+        assert!(runtime.watch_put(P, &p_owner, 1).unwrap().1.is_none());
+        runtime.propose_value_prefix(prefix(&runtime, Q)).unwrap();
+        let (q_owner, q_backups) = placement(&runtime, Q, 1);
+        let spare = snapshot(&runtime)
+            .members
+            .iter()
+            .map(identity)
+            .find(|id| *id != q_owner && !q_backups.contains(id))
+            .unwrap();
+        let q = PrimaryTransferTask {
+            partition: Q,
+            source: q_owner,
+            target: spare.clone(),
+            recovery: false,
+        };
+        let wave = start(&runtime, vec![q]);
+        let mut r = watch(&runtime, R, 1);
+        let (r_value, r_index) = propose(&mut r).await;
+        assert_eq!(r_value.epoch.value(), 4);
+        repair(&runtime, Q, 1, q_backups[0].clone(), spare, Some(wave));
+        let view = snapshot(&runtime);
+        for (watch, transitions, effect_index) in [(&mut p, 2, p_index), (&mut r, 1, r_index)] {
+            let candidate = watch.candidate().unwrap();
+            assert_eq!(candidate.epoch().value(), 5);
+            assert_eq!(candidate.transitions(), transitions);
+            assert_eq!(candidate.effect_index(), effect_index);
+            assert_eq!(candidate.last_transition_index(), view.applied_index);
+        }
+
+        let mut cancelled = Box::pin(async move {
+            let _watch = p;
+            std::future::pending::<()>().await;
+        });
+        poll_fn(|cx| {
+            assert!(std::future::Future::poll(cancelled.as_mut(), cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(cancelled);
+        assert!(r.intact());
+        assert_eq!(runtime.raft.lock().unwrap().put_watches.slots.len(), 1);
+
+        let old = watch(&runtime, P, 1);
+        runtime.restore_export(runtime.export_snapshot()).unwrap();
+        assert!(!old.intact());
+        let new = watch(&runtime, P, 1);
+        drop(old);
+        assert!(new.intact(), "late Drop removed the replacement token");
+        drop(new);
+        drop(r);
+        assert!(runtime.raft.lock().unwrap().put_watches.slots.is_empty());
+    }
+
+    #[tokio::test]
+    async fn plan020_first_effect_from_previous_term() {
+        let runtime = single(&["a", "b", "c"]).await;
+        {
+            let mut state = runtime.raft.lock().unwrap();
+            let term = state.raw_node.raft.term;
+            state.raw_node.raft.become_follower(term, 0);
+        }
+        runtime.campaign().unwrap();
+        runtime.propose_value_prefix(prefix(&runtime, Q)).unwrap();
+        let mut watched = watch(&runtime, P, 1);
+        let p = prefix(&runtime, P);
+        let f = next_epoch(p.epoch);
+        let control = RaftMetadataCommand::PrimaryRebalance(PrimaryRebalanceCommand::Start {
+            id: f,
+            scope: [1; 32],
+            sync_backups: 1,
+            tasks: vec![task(&runtime, Q)],
+        });
+        let p_index = {
+            // Replay a previously appended entry under the current authority.
+            let mut state = runtime.raft.lock().unwrap();
+            watched.slot_mut(&mut state.put_watches).unwrap().phase = Phase::Proposed(p);
+            let index = state.applied_index + 1;
+            let term = state.raw_node.raft.term;
+            for (index, term, command) in [
+                (index, term - 1, RaftMetadataCommand::CommitValuePrefix(p)),
+                (index + 1, term, control),
+            ] {
+                let data = encode_envelope(&RaftMetadataCommandEnvelope {
+                    command_id: command_id_for(&command),
+                    command,
+                });
+                state.raw_node.raft.raft_log.committed = index;
+                state
+                    .apply_committed_entries(vec![Entry {
+                        index,
+                        term,
+                        data,
+                        ..Entry::default()
+                    }])
+                    .unwrap();
+            }
+            index
+        };
+        let candidate = watched.candidate().unwrap();
+        assert_eq!(candidate.epoch(), f);
+        assert_eq!(candidate.effect_index(), p_index);
+        assert_eq!(candidate.last_transition_index(), p_index + 1);
+    }
+
+    #[tokio::test]
+    async fn plan020_release_on_early_exit() {
+        let runtime = single(&["a", "b"]).await;
+        let mut watched = watch(&runtime, P, 1);
+        let p = prefix(&runtime, P);
+        let (_, fence) = ordinary(&runtime)
+            .await
+            .with_value_write_fence(|_, _| ())
+            .unwrap();
+        runtime.raft.lock().unwrap().fail_next_proposal = true;
+        assert!(matches!(
+            fence.propose_watched(&mut watched, p, None, |_| true),
+            Err(RaftReadIndexError::Runtime(_))
+        ));
+        assert!(!watched.intact());
+        drop(watched);
+        let mut watched = watch(&runtime, P, 1);
+        let (_, fence) = ordinary(&runtime)
+            .await
+            .with_value_write_fence(|_, _| ())
+            .unwrap();
+        assert!(matches!(
+            fence.propose_watched(&mut watched, p, None, |_| false),
+            Err(RaftReadIndexError::Unavailable)
+        ));
+        drop(watched);
+        {
+            let mut state = runtime.raft.lock().unwrap();
+            assert!(state.put_watches.slots.is_empty());
+            let term = state.raw_node.raft.term;
+            state.raw_node.raft.become_follower(term, 2);
+        }
+        let watched = watch(&runtime, P, 1);
+        let (request, messages) = runtime.begin_read_index().unwrap();
+        assert!(!messages.is_empty());
+        let mut waiting = Box::pin(async move {
+            let _watch = watched;
+            request.complete().await
+        });
+        poll_fn(|cx| {
+            assert!(std::future::Future::poll(waiting.as_mut(), cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(runtime.raft.lock().unwrap().reads.pending.len(), 1);
+        drop(waiting);
+        let state = runtime.raft.lock().unwrap();
+        assert!(state.put_watches.slots.is_empty());
+        assert!(state.reads.pending.is_empty());
+        assert!(state.raw_node.raft.read_only.pending_read_index.is_empty());
+    }
+
+    async fn confirmation<'a>(
+        watch: &Watch<'a>,
+        candidate: &mut RaftPutCandidate,
+    ) -> RaftReadIndexProof<'a, InMemoryRaftLogStore> {
+        let (request, messages) = watch.begin_confirmation(candidate, true).unwrap();
+        assert!(messages.is_empty());
+        assert!(matches!(
+            watch.begin_confirmation(candidate, false),
+            Err(RaftReadIndexError::Unavailable)
+        ));
+        request.complete().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn plan020_proof_is_bound_to_attempt() {
+        let other = single(&["a", "b", "c"]).await;
+        let runtime = single(&["a", "b", "c"]).await;
+        let mut watched = watch(&runtime, P, 1);
+        let (value, _) = propose(&mut watched).await;
+        runtime.propose_value_prefix(prefix(&runtime, Q)).unwrap();
+        start(&runtime, vec![task(&runtime, Q)]);
+        let reject = |_: &RaftPartitionSnapshot, _| panic!("invalid proof reached callback");
+        let mut first = watched.candidate().unwrap();
+        let first_proof = confirmation(&watched, &mut first).await;
+        let mut second = watched.candidate().unwrap();
+        assert_eq!(first.index(), second.index());
+        assert!(matches!(
+            watched.begin_confirmation(&mut first, true),
+            Err(RaftReadIndexError::Unavailable)
+        ));
+        assert_eq!(
+            watched.confirm(first, first_proof, reject),
+            RaftPutCheck::Rejected
+        );
+        let mut ordinary_proof = ordinary(&runtime).await;
+        let _correct = confirmation(&watched, &mut second).await;
+        ordinary_proof.context = second.context.unwrap();
+        assert_eq!(
+            watched.confirm(second, ordinary_proof, reject),
+            RaftPutCheck::Rejected
+        );
+
+        let mut previous = watched.candidate().unwrap();
+        let mut previous_proof = confirmation(&watched, &mut previous).await;
+        let mut current = watched.candidate().unwrap();
+        let current_proof = confirmation(&watched, &mut current).await;
+        assert_eq!(previous_proof.index, current_proof.index);
+        previous_proof.context = current_proof.context;
+        assert_eq!(
+            watched.confirm(current, previous_proof, reject),
+            RaftPutCheck::Rejected
+        );
+
+        let mut foreign_watch = watch(&other, P, 1);
+        propose(&mut foreign_watch).await;
+        other.propose_value_prefix(prefix(&other, Q)).unwrap();
+        start(&other, vec![task(&other, Q)]);
+        let mut a = watched.candidate().unwrap();
+        let mut b = foreign_watch.candidate().unwrap();
+        assert!(matches!(
+            watched.begin_confirmation(&mut b, false),
+            Err(RaftReadIndexError::Unavailable)
+        ));
+        assert!(matches!(
+            foreign_watch.begin_confirmation(&mut b, false),
+            Err(RaftReadIndexError::Unavailable)
+        ));
+        let mut b = foreign_watch.candidate().unwrap();
+        let foreign = confirmation(&foreign_watch, &mut b).await;
+        let _correct = confirmation(&watched, &mut a).await;
+        assert_eq!(watched.confirm(a, foreign, reject), RaftPutCheck::Rejected);
+
+        let mut wrong_context = watched.candidate().unwrap();
+        let mut proof = confirmation(&watched, &mut wrong_context).await;
+        proof.context[0] ^= 1;
+        assert_eq!(
+            watched.confirm(wrong_context, proof, reject),
+            RaftPutCheck::Rejected
+        );
+        let mut wrong_index = watched.candidate().unwrap();
+        let proof = confirmation(&watched, &mut wrong_index).await;
+        wrong_index.index = proof.index.get() + 1;
+        assert_eq!(
+            watched.confirm(wrong_index, proof, reject),
+            RaftPutCheck::Rejected
+        );
+
+        let mut behind = watched.candidate().unwrap();
+        let proof = confirmation(&watched, &mut behind).await;
+        runtime.raft.lock().unwrap().applied_index -= 1;
+        assert_eq!(watched.confirm(behind, proof, reject), RaftPutCheck::Retry);
+        runtime.raft.lock().unwrap().applied_index += 1;
+
+        let mut candidate = watched.candidate().unwrap();
+        let proof = confirmation(&watched, &mut candidate).await;
+        runtime.propose_value_prefix(prefix(&runtime, Q)).unwrap();
+        assert_eq!(
+            watched.confirm(candidate, proof, |view, index| {
+                assert!(index.get() < view.applied_index);
+                assert_eq!(view.value_prefixes[&P], value);
+                true
+            }),
+            RaftPutCheck::Confirmed
+        );
+        assert!(watched.candidate().is_none());
+        drop(watched);
+
+        let wave = snapshot(&runtime).primary_rebalance.unwrap().id;
+        cancel(&runtime, wave);
+        let mut watched = watch(&runtime, P, 1);
+        propose(&mut watched).await;
+        let wave = start(&runtime, vec![task(&runtime, Q)]);
+        let mut candidate = watched.candidate().unwrap();
+        let proof = confirmation(&watched, &mut candidate).await;
+        cancel(&runtime, wave);
+        assert_eq!(
+            watched.confirm(candidate, proof, reject),
+            RaftPutCheck::Retry
+        );
+        let mut candidate = watched.candidate().unwrap();
+        let proof = confirmation(&watched, &mut candidate).await;
+        assert_eq!(
+            watched.confirm(candidate, proof, |_, _| false),
+            RaftPutCheck::Rejected
+        );
+        assert!(!watched.intact());
+    }
+}

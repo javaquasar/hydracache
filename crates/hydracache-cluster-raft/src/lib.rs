@@ -126,6 +126,7 @@ pub use read_index::put_progress::RaftPutProgress;
 #[doc(hidden)]
 pub use read_index::{RaftFenceRefusal, RaftFenceTrace};
 
+pub use read_index::put_continuity::{RaftPutCandidate, RaftPutCheck, RaftPutWatch};
 pub use read_index::{
     RaftReadIndexError, RaftReadIndexProof, RaftReadIndexRefresh, RaftReadIndexRequest,
     RaftValueWriteFence,
@@ -906,6 +907,7 @@ where
     value_prefixes: BTreeMap<hydracache::PartitionId, hydracache::PartitionValuePrefix>,
     value_promotions: BTreeMap<hydracache::PartitionId, hydracache::PartitionPromotion>,
     reads: read_index::ReadIndexes,
+    put_watches: read_index::put_continuity::PutWatches,
     #[cfg(feature = "od7-read-trace")]
     put_effects: read_index::put_epoch_probe::PutEffects,
     #[cfg(feature = "od7-read-trace")]
@@ -1197,6 +1199,7 @@ where
             value_repairs: BTreeMap::new(),
             primary_rebalance: None,
             reads: read_index::ReadIndexes::default(),
+            put_watches: read_index::put_continuity::PutWatches::default(),
             #[cfg(feature = "od7-read-trace")]
             put_effects: read_index::put_epoch_probe::PutEffects::default(),
             #[cfg(feature = "od7-read-trace")]
@@ -1224,7 +1227,7 @@ where
             // election can observe stale persisted configuration state.
             let _ = state.drain_ready()?;
             if auto_campaign {
-                state.raw_node.campaign().map_err(to_cache_error)?;
+                state.campaign()?;
                 let _ = state.drain_ready()?;
             }
         }
@@ -1348,7 +1351,7 @@ where
     /// Ask raft-rs to campaign and return outbound peer messages.
     pub fn campaign(&self) -> CacheResult<Vec<RaftWireMessage>> {
         let mut state = self.raft.lock().expect("raft metadata state poisoned");
-        state.raw_node.campaign().map_err(to_cache_error)?;
+        state.campaign()?;
         state.drain_ready()
     }
 
@@ -1381,6 +1384,7 @@ where
             ));
         }
         state.raw_node.transfer_leader(transferee);
+        state.check_put_authority();
         state.drain_ready()
     }
 
@@ -1389,6 +1393,7 @@ where
         let mut state = self.raft.lock().expect("raft metadata state poisoned");
         state.expire_forwarded_read_indexes();
         state.raw_node.tick();
+        state.check_put_authority();
         state.drain_ready()
     }
 
@@ -1482,6 +1487,7 @@ where
         #[cfg(feature = "od7-read-trace")]
         let incoming = od7_epoch_trace::Proposal::incoming(&state, &message);
         let accepted = state.step_with_read_index_validation(message);
+        state.check_put_authority();
         #[cfg(feature = "od7-read-trace")]
         if let Some(proposal) = incoming {
             proposal.finish(&state, matches!(accepted, Ok(true)));
@@ -1721,6 +1727,7 @@ where
         {
             let mut state = self.raft.lock().expect("raft metadata state poisoned");
             state.cached_partition_snapshot = None;
+            state.clear_put_watches();
             state.commands.clear();
             state.value_prefixes.clear();
             state.value_promotions.clear();
@@ -2376,10 +2383,11 @@ fn snapshot_apply_error(
     ))
 }
 
+// The return value reports a change to the materialized member roster.
 fn materialize_committed_command(
     cluster: &InMemoryCluster,
     command: &RaftMetadataCommand,
-) -> CacheResult<()> {
+) -> CacheResult<bool> {
     match command {
         RaftMetadataCommand::MemberUpsert {
             node_id,
@@ -2389,8 +2397,10 @@ fn materialize_committed_command(
             if find_materialized(cluster, node_id, ClusterRole::Member)
                 .is_some_and(|member| member.generation >= *generation)
             {
-                return Ok(());
+                return Ok(false);
             }
+            materialize_command(cluster, command)?;
+            Ok(true)
         }
         RaftMetadataCommand::ClientUpsert {
             node_id,
@@ -2400,29 +2410,43 @@ fn materialize_committed_command(
             if find_materialized(cluster, node_id, ClusterRole::Client)
                 .is_some_and(|member| member.generation >= *generation)
             {
-                return Ok(());
+                return Ok(false);
             }
+            materialize_command(cluster, command)?;
+            Ok(false)
         }
         RaftMetadataCommand::NodeLeft { node_id, .. } => {
             let present = find_materialized(cluster, node_id, ClusterRole::Member).is_some()
                 || find_materialized(cluster, node_id, ClusterRole::Client).is_some();
             if !present {
-                return Ok(());
+                return Ok(false);
             }
+            Ok(matches!(
+                materialize_command(cluster, command)?,
+                Some(ClusterMembershipEvent::NodeLeft {
+                    role: ClusterRole::Member,
+                    ..
+                })
+            ))
         }
         RaftMetadataCommand::CommitTopology { .. }
         | RaftMetadataCommand::CommitValuePrefix(_)
         | RaftMetadataCommand::PromoteValuePartition(_)
         | RaftMetadataCommand::ReplaceValueReplica(_)
-        | RaftMetadataCommand::PrimaryRebalance(_) => return Ok(()),
+        | RaftMetadataCommand::PrimaryRebalance(_) => Ok(false),
     }
-    materialize_command(cluster, command).map(|_| ())
 }
 
 impl<S> RaftRuntimeState<S>
 where
     S: RaftLogStore,
 {
+    fn campaign(&mut self) -> CacheResult<()> {
+        let result = self.raw_node.campaign();
+        self.check_put_authority();
+        result.map_err(to_cache_error)
+    }
+
     fn publish_staged_metadata_snapshot(
         &mut self,
         staged: StagedMetadataSnapshot,
@@ -2437,6 +2461,7 @@ where
         }
 
         self.cached_partition_snapshot = None;
+        self.clear_put_watches();
         #[cfg(feature = "od7-read-trace")]
         self.clear_put_effects();
         self.commands = staged.commands;
@@ -2474,6 +2499,7 @@ where
         #[cfg(feature = "od7-read-trace")]
         let trace = od7_epoch_trace::Proposal::config(self, &change, "propose_voter");
         let submitted = self.raw_node.propose_conf_change(Vec::new(), change);
+        self.check_put_authority();
         #[cfg(feature = "od7-read-trace")]
         if let Some(proposal) = trace {
             proposal.finish(self, submitted.is_ok());
@@ -2502,6 +2528,7 @@ where
         #[cfg(feature = "od7-read-trace")]
         let trace = od7_epoch_trace::Proposal::config(self, &change, "request_voter");
         let submitted = self.raw_node.propose_conf_change(Vec::new(), change);
+        self.check_put_authority();
         #[cfg(feature = "od7-read-trace")]
         if let Some(proposal) = trace {
             proposal.finish(self, submitted.is_ok());
@@ -2553,6 +2580,7 @@ where
             ));
         }
         let submitted = self.raw_node.propose(vec![], encode_envelope(&envelope));
+        self.check_put_authority();
         #[cfg(feature = "od7-read-trace")]
         if let Some(proposal) = trace {
             proposal.finish(self, submitted.is_ok());
@@ -2670,10 +2698,12 @@ where
         &mut self,
         finish: impl FnOnce(Vec<RaftMessage>) -> CacheResult<T>,
     ) -> CacheResult<T> {
+        self.check_put_authority();
         let result = self.apply_ready().and_then(finish);
         if result.is_err() {
             self.fence_partition_view();
         }
+        self.check_put_authority();
         #[cfg(feature = "od7-read-trace")]
         self.finish_put_effects();
         self.finish_read_indexes();
@@ -2685,6 +2715,7 @@ where
     fn fence_partition_view(&mut self) {
         self.partition_view_fenced = true;
         self.cached_partition_snapshot = None;
+        self.clear_put_watches();
         #[cfg(feature = "od7-read-trace")]
         self.clear_put_effects();
     }
@@ -2709,6 +2740,7 @@ where
             }
 
             if !ready.snapshot().is_empty() {
+                self.clear_put_watches();
                 store
                     .save_snapshot(ready.snapshot(), 0)
                     .map_err(to_cache_error)?;
@@ -2787,6 +2819,7 @@ where
             }
 
             let mut light_ready = self.raw_node.advance(ready);
+            self.check_put_authority();
             if let Some(commit) = light_ready.commit_index() {
                 store.set_commit(commit).map_err(to_cache_error)?;
             }
@@ -2809,6 +2842,7 @@ where
                 .mark_applied(self.applied_index)
                 .map_err(to_cache_error)?;
             self.raw_node.advance_apply();
+            self.check_put_authority();
         }
         Ok(outbound)
     }
@@ -2850,6 +2884,7 @@ where
                 EntryType::EntryNormal => {
                     let envelope = decode_envelope(entry.data.as_ref())?;
                     if self.applied_command_ids.insert(envelope.command_id.clone()) {
+                        let before_put = self.before_put_entry(&envelope.command);
                         #[cfg(feature = "od7-read-trace")]
                         let before_effect = self.before_put_effect(&envelope.command);
                         #[cfg(feature = "od7-read-trace")]
@@ -2883,7 +2918,8 @@ where
                                 entry.index,
                             );
                         }
-                        materialize_committed_command(&self.cluster, &envelope.command)?;
+                        let membership_changed =
+                            materialize_committed_command(&self.cluster, &envelope.command)?;
                         apply_partition_metadata(
                             &self.cluster,
                             &mut self.value_prefixes,
@@ -2891,6 +2927,12 @@ where
                             &mut self.value_repairs,
                             &mut self.primary_rebalance,
                             &envelope.command,
+                        );
+                        self.observe_put_entry(
+                            before_put,
+                            &envelope.command,
+                            membership_changed,
+                            entry.index,
                         );
                         #[cfg(feature = "od7-read-trace")]
                         self.observe_put_effect(
@@ -2910,6 +2952,7 @@ where
                     }
                 }
                 EntryType::EntryConfChange => {
+                    self.clear_put_watches();
                     self.reads.configuration_index = entry.index;
                     let change = ConfChange::decode(entry.data.as_ref()).map_err(|error| {
                         CacheError::Decode(format!("failed to decode raft conf change: {error}"))
@@ -2934,6 +2977,7 @@ where
                         .map_err(to_cache_error)?;
                 }
                 EntryType::EntryConfChangeV2 => {
+                    self.clear_put_watches();
                     self.reads.configuration_index = entry.index;
                     let change = ConfChangeV2::decode(entry.data.as_ref()).map_err(|error| {
                         CacheError::Decode(format!("failed to decode raft conf change v2: {error}"))
@@ -2967,6 +3011,7 @@ where
     }
 
     fn install_metadata_snapshot(&mut self, snapshot: &Snapshot) -> CacheResult<()> {
+        self.clear_put_watches();
         if snapshot.data.is_empty() {
             return Ok(());
         }
@@ -3304,6 +3349,7 @@ fn report_snapshot_delivery_outcome<S>(
         SnapshotStatus::Failure
     };
     state.raw_node.report_snapshot(peer_id, status);
+    state.check_put_authority();
 }
 
 fn to_cache_error(error: impl fmt::Display) -> CacheError {
