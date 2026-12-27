@@ -16,6 +16,9 @@ mod route_fixture;
 #[path = "imap_put_replay_tests.rs"]
 mod put_replay;
 
+#[path = "imap_put_cutover_tests.rs"]
+mod put_cutover;
+
 #[path = "imap_put_route_tests.rs"]
 mod route_tests;
 
