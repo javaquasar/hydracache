@@ -1045,6 +1045,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plan020_wave_promotion_of_other_partition_preserves_watch() {
+        let runtime = single(&["a", "b"]).await;
+        let mut watched = watch(&runtime, P, 1);
+        let (_, effect_index) = propose(&mut watched).await;
+        runtime.propose_value_prefix(prefix(&runtime, Q)).unwrap();
+        let task = task(&runtime, Q);
+        let target = task.target.clone();
+        let wave = start(&runtime, vec![task]);
+
+        promote(&runtime, Q, 1, target.clone(), false, Some(wave));
+
+        let after = snapshot(&runtime);
+        assert_eq!(after.value_promotions[&Q].new_owner, target);
+        assert!(watched.intact());
+        let candidate = watched.candidate().unwrap();
+        assert_eq!(candidate.effect_index(), effect_index);
+        assert_eq!(candidate.transitions(), 2);
+        assert_eq!(candidate.last_transition_index(), after.applied_index);
+    }
+
+    #[tokio::test]
+    async fn plan020_empty_configuration_entries_preserve_watch() {
+        let runtime = single(&["a", "b"]).await;
+        let watched = watch(&runtime, P, 1);
+        for kind in [EntryType::EntryConfChange, EntryType::EntryConfChangeV2] {
+            let (index, applied) = {
+                let mut state = runtime.raft.lock().unwrap();
+                let index = state.applied_index + 1;
+                let mut entry = Entry {
+                    index,
+                    term: state.raw_node.raft.term,
+                    ..Entry::default()
+                };
+                entry.set_entry_type(kind);
+                let log = &mut state.raw_node.raft.raft_log;
+                log.append(std::slice::from_ref(&entry));
+                log.commit_to(index);
+                state.apply_committed_entries(vec![entry]).unwrap();
+                (index, state.applied_index)
+            };
+            assert_eq!(applied, index);
+            assert!(watched.intact(), "{kind:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn plan020_membership_preserves_or_breaks_placement() {
         for backups in 1..=2 {
             let runtime = single(&["a", "b", "c", "d"]).await;
@@ -1318,6 +1364,8 @@ mod tests {
     async fn plan020_authority_and_snapshot_fences() {
         let runtime = single(&["a", "b"]).await;
         let watched = watch(&runtime, P, 1);
+        runtime.snapshot_size_observation().unwrap();
+        assert!(watched.intact());
         runtime.compact_applied_log_to_snapshot().unwrap();
         runtime.report_snapshot_delivery(2, false).unwrap();
         runtime.report_snapshot_delivery_deferred(2, true);
