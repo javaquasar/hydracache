@@ -1,0 +1,109 @@
+copy matches
+== clean
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 56 filtered out; finished in 0.02s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+== 1 any epoch step
+564c564
+<         if old.epoch != before.epoch || !one_epoch_later(old, new) {
+---
+>         if old.epoch != before.epoch {
+thread 'read_index::put_continuity::tests::plan020_unexplained_epoch_changes_clear_watches' (96570) panicked at crates/hydracache-cluster-raft/src/put_continuity.rs:1277:13:
+thread 'read_index::put_continuity::tests::plan020_unexplained_epoch_changes_clear_watches' (96570) panicked at crates/hydracache-cluster-raft/src/put_continuity.rs:339:14:
+thread 'read_index::put_continuity::tests::plan020_unexplained_epoch_changes_clear_watches' (96570) panicked at /rustc/4a4ef493e3a1488c6e321570238084b38948f6db/library/core/src/panicking.rs:233:5:
+error: test failed, to rerun pass `-p hydracache-cluster-raft --lib`
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+error: 1 target failed:
+== 2a ignore leader
+492c492
+<         if !self.put_watches.slots.is_empty() && self.read_authority() != self.put_watches.authority
+---
+>         if !self.put_watches.slots.is_empty() && self.read_authority().map(|a| Authority { leader: 0, ..a }) != self.put_watches.authority.map(|a| Authority { leader: 0, ..a })
+thread 'read_index::put_continuity::tests::plan020_same_term_leader_change_clears_watches' (96714) panicked at crates/hydracache-cluster-raft/src/put_continuity.rs:1295:9:
+thread 'read_index::put_continuity::tests::plan020_same_term_leader_change_clears_watches' (96714) panicked at crates/hydracache-cluster-raft/src/put_continuity.rs:339:14:
+thread 'read_index::put_continuity::tests::plan020_same_term_leader_change_clears_watches' (96714) panicked at /rustc/4a4ef493e3a1488c6e321570238084b38948f6db/library/core/src/panicking.rs:233:5:
+error: test failed, to rerun pass `-p hydracache-cluster-raft --lib`
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+error: 1 target failed:
+== 2b ignore configuration index
+492c492
+<         if !self.put_watches.slots.is_empty() && self.read_authority() != self.put_watches.authority
+---
+>         if !self.put_watches.slots.is_empty() && self.read_authority().map(|a| Authority { configuration_index: 0, ..a }) != self.put_watches.authority.map(|a| Authority { configuration_index: 0, ..a })
+thread 'read_index::put_continuity::tests::plan020_configuration_index_change_clears_watches' (96848) panicked at crates/hydracache-cluster-raft/src/put_continuity.rs:1314:9:
+thread 'read_index::put_continuity::tests::plan020_configuration_index_change_clears_watches' (96848) panicked at crates/hydracache-cluster-raft/src/put_continuity.rs:339:14:
+thread 'read_index::put_continuity::tests::plan020_configuration_index_change_clears_watches' (96848) panicked at /rustc/4a4ef493e3a1488c6e321570238084b38948f6db/library/core/src/panicking.rs:233:5:
+error: test failed, to rerun pass `-p hydracache-cluster-raft --lib`
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+error: 1 target failed:
+== 3 incoming snapshot not observed
+2743d2742
+<                 self.clear_put_watches();
+2760c2759
+<                 self.reads.configuration_index = ready.snapshot().get_metadata().index;
+---
+>                 
+3014d3012
+<         self.clear_put_watches();
+test read_index::put_continuity::tests::plan020_authority_and_snapshot_fences ... FAILED
+thread 'read_index::put_continuity::tests::plan020_incoming_snapshot_same_term_revokes_watch' (96985) panicked at crates/hydracache-cluster-raft/src/put_continuity.rs:1463:9:
+thread 'read_index::put_continuity::tests::plan020_incoming_snapshot_same_term_revokes_watch' (96985) panicked at crates/hydracache-cluster-raft/src/put_continuity.rs:339:14:
+thread 'read_index::put_continuity::tests::plan020_incoming_snapshot_same_term_revokes_watch' (96985) panicked at /rustc/4a4ef493e3a1488c6e321570238084b38948f6db/library/core/src/panicking.rs:233:5:
+error: test failed, to rerun pass `-p hydracache-cluster-raft --lib`
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+error: 1 target failed:
+== 4 rejected prefix moves effect index
+528a529
+>                     if let Phase::Applied(value, _) = slot.phase { slot.phase = Phase::Applied(value, index); }
+test read_index::put_continuity::tests::plan020_rejected_entries_keep_applied_put ... FAILED
+thread 'read_index::put_continuity::tests::plan020_rejected_entries_keep_applied_put' (97127) panicked at crates/hydracache-cluster-raft/src/put_continuity.rs:962:9:
+test result: FAILED. 15 passed; 1 failed; 0 ignored; 0 measured; 56 filtered out; finished in 0.02s
+error: test failed, to rerun pass `-p hydracache-cluster-raft --lib`
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+error: 1 target failed:
+== 5 any promotion revokes all
+586c586
+<                 PromoteValuePartition(plan) => plan.partition == p,
+---
+>                 PromoteValuePartition(_) => true,
+test read_index::put_continuity::tests::plan020_promotion_of_other_partition_preserves_watch ... FAILED
+thread 'read_index::put_continuity::tests::plan020_promotion_of_other_partition_preserves_watch' (97268) panicked at crates/hydracache-cluster-raft/src/put_continuity.rs:1040:9:
+test result: FAILED. 15 passed; 1 failed; 0 ignored; 0 measured; 56 filtered out; finished in 0.02s
+error: test failed, to rerun pass `-p hydracache-cluster-raft --lib`
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+error: 1 target failed:
+== 7a watch slot not released
+346c346
+<             watches.slots.remove(&self.partition);
+---
+>             
+test read_index::put_continuity::tests::plan020_active_suffix_and_cancel ... FAILED
+test read_index::put_continuity::tests::plan020_assignment_aba_never_restores_continuity ... FAILED
+thread 'read_index::put_continuity::tests::plan020_concurrent_put_watches' (97404) panicked at crates/hydracache-cluster-raft/src/put_continuity.rs:1513:9:
+thread 'read_index::put_continuity::tests::plan020_concurrent_put_watches' (97404) panicked at crates/hydracache-cluster-raft/src/put_continuity.rs:339:14:
+thread 'read_index::put_continuity::tests::plan020_concurrent_put_watches' (97404) panicked at /rustc/4a4ef493e3a1488c6e321570238084b38948f6db/library/core/src/panicking.rs:233:5:
+error: test failed, to rerun pass `-p hydracache-cluster-raft --lib`
+test plan020_first_effect_and_joint_commit ... FAILED
+thread 'plan020_first_effect_and_joint_commit' (97408) panicked at crates/hydracache-cluster-raft/tests/plan020_put.rs:206:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+error: test failed, to rerun pass `-p hydracache-cluster-raft --test plan020_put`
+error: 2 targets failed:
+== 7b read not cancelled
+471,475c471
+<         state.cancel_read_index(
+<             &self.context,
+<             #[cfg(feature = "od7-read-trace")]
+<             ReadIndexRetirementReason::CallerDropped,
+<         );
+---
+>         let _ = &mut state;
+test read_index::put_continuity::tests::plan020_confirmation_timeout_releases_watch_and_read ... FAILED
+test read_index::put_continuity::tests::plan020_release_on_early_exit ... FAILED
+thread 'read_index::put_continuity::tests::plan020_confirmation_timeout_releases_watch_and_read' (97540) panicked at crates/hydracache-cluster-raft/src/put_continuity.rs:1694:9:
+thread 'read_index::put_continuity::tests::plan020_release_on_early_exit' (97548) panicked at crates/hydracache-cluster-raft/src/put_continuity.rs:1621:9:
+test result: FAILED. 14 passed; 2 failed; 0 ignored; 0 measured; 56 filtered out; finished in 0.02s
+error: test failed, to rerun pass `-p hydracache-cluster-raft --lib`
+test plan020_first_effect_and_joint_commit ... FAILED
+thread 'plan020_first_effect_and_joint_commit' (97552) panicked at crates/hydracache-cluster-raft/tests/plan020_put.rs:166:59:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+error: test failed, to rerun pass `-p hydracache-cluster-raft --test plan020_put`
+error: 2 targets failed:
