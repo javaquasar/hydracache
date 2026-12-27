@@ -53,6 +53,50 @@ fn copies(fixture: &Fixture) -> (u64, u64) {
     )
 }
 
+#[tokio::test(start_paused = true)]
+async fn plan019_deadline_path() {
+    let fixture = Fixture::new(1).await;
+    assert_eq!(
+        fixture.command(anonymous_put(b"v1"), None).await,
+        Ok(ClientResponse::Stored)
+    );
+    let epoch = fixture.backend.raft.partition_snapshot().unwrap().epoch;
+    let (mut proposed, release) = fixture.owner.pause_put_reply();
+    let (capture, mut paths) = mpsc::unbounded_channel();
+    let start = Instant::now();
+    let budget = Duration::from_millis(20);
+    let deadline = start + budget;
+    let writer = put_path::CAPTURE.scope(capture, put(&fixture, deadline, Some(epoch)));
+    tokio::pin!(writer);
+    let prefix = tokio::select! {
+        result = &mut writer => panic!("completed before the proposal checkpoint: {result:?}"),
+        result = &mut proposed => result.unwrap(),
+    };
+    let view = fixture.backend.raft.partition_snapshot().unwrap();
+    assert_eq!(view.applied_index, view.commit_index);
+    assert_eq!(view.value_prefixes[&fixture.partition], prefix);
+    assert_eq!(Instant::now(), start);
+
+    tokio::time::advance(budget).await;
+    release.send(()).unwrap();
+    assert_eq!(writer.await, Err(ambiguous()));
+    assert_eq!(Instant::now(), deadline);
+    let path = one_path(&mut paths);
+    suffix(
+        &path,
+        &[
+            ("certificate", "observed"),
+            ("certificate", "deadline_expired"),
+            ("decision", "ambiguous"),
+        ],
+    );
+    let tail = &path.events[path.events.len() - 3..];
+    assert!(tail.iter().all(|event| event.remaining_us == 0));
+    assert_eq!(tail[0].epoch, Some(epoch.value()));
+    assert_eq!(copies(&fixture), (2, 2));
+    eprintln!("PLAN019 put_path deadline={deadline:?} offset_ms=0 ready=true remaining_us=0 commit={} applied={} observed -> deadline_expired -> ambiguous", view.commit_index, view.applied_index);
+}
+
 #[tokio::test]
 async fn plan012_put_path_distinguishes_refusals_before_and_after_read_index() {
     let fixture = Fixture::new(1).await;

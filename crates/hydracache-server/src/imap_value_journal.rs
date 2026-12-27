@@ -581,7 +581,7 @@ impl ValueJournal {
         Ok(false)
     }
 
-    #[cfg(all(test, feature = "od7-read-trace"))]
+    #[cfg(test)]
     pub(crate) fn plan007_image(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
         self.0
             .iter()

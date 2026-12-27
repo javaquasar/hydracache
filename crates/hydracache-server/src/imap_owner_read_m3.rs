@@ -3,7 +3,7 @@
 use std::io::Write;
 
 use hydracache_cluster_raft::{
-    ReadIndexCallerOutcome, ReadIndexObservation, ReadIndexRetirementReason,
+    ReadIndexAuthority, ReadIndexCallerOutcome, ReadIndexObservation, ReadIndexRetirementReason,
 };
 use serde_json::{json, Value};
 
@@ -18,7 +18,7 @@ pub(super) struct Attempt {
 }
 
 impl Attempt {
-    pub(super) fn start() -> Option<Self> {
+    pub(super) fn start(previous: Option<[u8; 16]>) -> Option<Self> {
         let (generation, correlation) = crate::hc2::m3_writer_invocation()?;
         let attempt = Self {
             generation,
@@ -27,7 +27,10 @@ impl Attempt {
             begin_error: None,
             finished: false,
         };
-        attempt.emit(json!({"stage":"entered"}));
+        attempt.emit(match previous {
+            Some(context) => json!({"stage":"entered", "refresh_of":context_hex(context)}),
+            None => json!({"stage":"entered"}),
+        });
         Some(attempt)
     }
 
@@ -40,7 +43,11 @@ impl Attempt {
     }
 
     pub(super) fn issued(&mut self, observation: ReadIndexObservation) {
-        self.emit(json!({"stage":"issued", "context":context_hex(observation.snapshot().context)}));
+        let snapshot = observation.snapshot();
+        self.emit(json!({
+            "stage":"issued", "context":context_hex(snapshot.context),
+            "authority":authority(snapshot.issued),
+        }));
         self.observation = Some(observation);
     }
 
@@ -93,6 +100,7 @@ impl Attempt {
             "caller":caller, "retirement":retirement,
             "index":retired.and_then(|retired| retired.read_state_index).map(|index| index.get()),
             "authority_changes":changes,
+            "retired_authority":retired.map(|retired| authority(retired.authority)),
         }));
     }
 
@@ -115,6 +123,14 @@ impl Drop for Attempt {
     }
 }
 
-fn context_hex(context: [u8; 16]) -> String {
+fn authority(view: ReadIndexAuthority) -> Value {
+    json!({
+        "node":view.node, "term":view.term, "leader":view.leader,
+        "epoch":view.epoch.value(), "configuration_index":view.configuration_index,
+        "eligible":view.eligible,
+    })
+}
+
+pub(crate) fn context_hex(context: [u8; 16]) -> String {
     format!("{:032x}", u128::from_be_bytes(context))
 }

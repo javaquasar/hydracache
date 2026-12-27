@@ -9,7 +9,7 @@ use hydracache_cluster_raft::RaftFenceRefusal;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{writer_generation, Evidence, WriterResult, WriterSeed, MAX_ATTEMPTS};
+use super::{writer_generation, Evidence, WriterResult, WriterSeed, MAX_ATTEMPTS, PORTS};
 
 const PREFIX: &str = "HYDRACACHE_M3_READ_INDEX ";
 const PUT_PATH_PREFIX: &str = "HYDRACACHE_M3_PUT_PATH ";
@@ -43,6 +43,9 @@ struct PutPath {
     #[serde(deserialize_with = "required_nullable")]
     fence_refusal: Option<RaftFenceRefusal>,
     events: Vec<PutEvent>,
+    refreshed: bool,
+    #[serde(deserialize_with = "required_nullable")]
+    proof_context: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -90,9 +93,13 @@ where
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "stage", rename_all = "snake_case", deny_unknown_fields)]
 enum Event {
-    Entered,
+    Entered {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        refresh_of: Option<String>,
+    },
     Issued {
         context: String,
+        authority: Authority,
     },
     Finished {
         context: Option<String>,
@@ -101,6 +108,8 @@ enum Event {
         retirement: Option<Retirement>,
         index: Option<u64>,
         authority_changes: Option<AuthorityChanges>,
+        #[serde(deserialize_with = "required_nullable")]
+        retired_authority: Option<Authority>,
     },
 }
 
@@ -134,7 +143,42 @@ enum Retirement {
     CallerDropped,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Authority {
+    node: u64,
+    term: u64,
+    #[serde(deserialize_with = "required_nullable")]
+    leader: Option<u64>,
+    epoch: u64,
+    configuration_index: u64,
+    eligible: bool,
+}
+
+impl Authority {
+    fn follows(self, old: Self) -> bool {
+        self.eligible
+            && old.eligible
+            && old.epoch.checked_add(1) == Some(self.epoch)
+            && Self {
+                epoch: old.epoch,
+                ..self
+            } == old
+    }
+
+    fn changes_from(self, issued: Self) -> AuthorityChanges {
+        AuthorityChanges {
+            leader_lost: issued.leader.is_some() && self.leader.is_none(),
+            leader_changed: matches!((issued.leader, self.leader), (Some(old), Some(new)) if old != new),
+            term: issued.term != self.term,
+            configuration_index: issued.configuration_index != self.configuration_index,
+            epoch: issued.epoch != self.epoch,
+            eligible: issued.eligible != self.eligible,
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct AuthorityChanges {
     leader_lost: bool,
@@ -218,29 +262,134 @@ fn owner_records(process_root: &Path) -> io::Result<(OwnerRecords, Vec<Value>)> 
     Ok((records, errors))
 }
 
+fn fixture_member_nodes(process_root: &Path) -> io::Result<[u64; 3]> {
+    #[derive(Deserialize)]
+    struct Identity {
+        node_id: String,
+        raft_node_id: u64,
+    }
+
+    // The clean fixture registers these names in slot order and uses each name
+    // as both the configured member ID and the directory for its durable identity.
+    let mut nodes = [0; 3];
+    for (node, port) in nodes.iter_mut().zip(PORTS) {
+        let name = format!("member-127-0-0-1-{port}");
+        let file = File::open(process_root.join(&name).join("node-identity.json"))?;
+        let identity: Identity = serde_json::from_reader(BufReader::new(file))?;
+        if identity.node_id != name
+            || identity.raft_node_id != hydracache::fnv1a64_bytes(name.as_bytes()).max(1)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid Raft identity for {name}"),
+            ));
+        }
+        *node = identity.raft_node_id;
+    }
+    if nodes.into_iter().collect::<BTreeSet<_>>().len() != nodes.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "duplicate Raft identity in the M3 fixture",
+        ));
+    }
+    Ok(nodes)
+}
+
+fn validate_member_nodes(records: &OwnerRecords, expected: Option<&[u64; 3]>) -> Result<(), Value> {
+    let mut observed = BTreeMap::new();
+    for row in records.values().flat_map(|rows| &rows.owner) {
+        let node = match &row.event {
+            Event::Issued { authority, .. }
+            | Event::Finished {
+                retired_authority: Some(authority),
+                ..
+            } => authority.node,
+            _ => continue,
+        };
+        let slot = row.member_slot;
+        let expected_node = expected.and_then(|nodes| nodes.get(usize::from(slot)).copied());
+        if (expected.is_some() && expected_node != Some(node))
+            || observed.get(&slot).is_some_and(|&known| known != node)
+            || observed
+                .iter()
+                .any(|(&other, &known)| other != slot && known == node)
+        {
+            return Err(json!({
+                "error":"raft_node_slot_mismatch", "member_slot":slot, "line":row.line,
+                "raft_node":node, "expected_raft_node":expected_node,
+            }));
+        }
+        observed.insert(slot, node);
+    }
+    Ok(())
+}
+
+struct OwnerAttempt<'a> {
+    context: Option<&'a str>,
+    outcome: Outcome,
+    issued: Option<Authority>,
+    retired: Option<Authority>,
+}
+
 fn validate_owner(
     writer_slot: u8,
     applied: bool,
     rows: &[OwnerRow],
-) -> Result<Option<&str>, &'static str> {
+) -> Result<Vec<OwnerAttempt<'_>>, &'static str> {
     if rows.is_empty() {
         return Err("missing_owner_trace");
     }
     if rows.iter().any(|row| row.member_slot != writer_slot) {
         return Err("wrong_owner");
     }
-    let (issued, finished) = match rows {
+    if rows.windows(2).any(|pair| pair[0].line >= pair[1].line) {
+        return Err("missing_or_repeated_owner_stage");
+    }
+    if !matches!(rows[0].event, Event::Entered { refresh_of: None }) {
+        return Err("missing_or_repeated_owner_stage");
+    }
+    let second = rows[1..]
+        .iter()
+        .position(|row| matches!(row.event, Event::Entered { .. }))
+        .map_or(rows.len(), |index| index + 1);
+    let first = validate_attempt(&rows[..second], applied && second == rows.len())?;
+    if second == rows.len() {
+        return Ok(vec![first]);
+    }
+    let next = validate_attempt(&rows[second..], applied)?;
+    let Event::Entered { refresh_of } = &rows[second].event else {
+        return Err("missing_or_repeated_owner_stage");
+    };
+    if first.outcome != Outcome::Unavailable
+        || first.context.is_none()
+        || refresh_of.as_deref() != first.context
+        || next.context == first.context
+        || !first
+            .retired
+            .zip(first.issued)
+            .is_some_and(|(new, old)| new.follows(old))
+        || next
+            .issued
+            .is_some_and(|issued| Some(issued) != first.retired)
+    {
+        return Err("invalid_read_index_refresh");
+    }
+    Ok(vec![first, next])
+}
+
+fn validate_attempt(rows: &[OwnerRow], applied: bool) -> Result<OwnerAttempt<'_>, &'static str> {
+    let (issued, issued_authority, finished) = match rows {
         [OwnerRow {
-            event: Event::Entered,
+            event: Event::Entered { .. },
             ..
-        }, finished] => (None, &finished.event),
+        }, finished] => (None, None, &finished.event),
         [OwnerRow {
-            event: Event::Entered,
+            event: Event::Entered { .. },
             ..
         }, OwnerRow {
-            event: Event::Issued { context },
+            event: Event::Issued { context, authority },
             ..
-        }, finished] => (Some(context.as_str()), &finished.event),
+        }, finished] => (Some(context.as_str()), Some(*authority), &finished.event),
         _ => return Err("missing_or_repeated_owner_stage"),
     };
     let Event::Finished {
@@ -250,6 +399,7 @@ fn validate_owner(
         retirement,
         index,
         authority_changes,
+        retired_authority,
     } = finished
     else {
         return Err("missing_or_repeated_owner_stage");
@@ -277,7 +427,7 @@ fn validate_owner(
             Outcome::BeginUnavailable | Outcome::BeginBusy | Outcome::Timeout | Outcome::Cancelled,
             None,
             None,
-        ) => index.is_none() && authority_changes.is_none(),
+        ) => index.is_none() && authority_changes.is_none() && retired_authority.is_none(),
         (
             Some(_),
             Outcome::Completed,
@@ -292,7 +442,21 @@ fn validate_owner(
         )
         | (Some(_), Outcome::Timeout, Some(Caller::TimedOut), Some(_))
         | (Some(_), Outcome::Cancelled, Some(Caller::Dropped), Some(_)) => {
-            authority_changes.is_some()
+            issued_authority
+                .zip(*retired_authority)
+                .is_some_and(|(issued, retired)| {
+                    issued.node != 0
+                        && issued.node == retired.node
+                        && issued.eligible
+                        && issued.leader.is_some_and(|id| id != 0)
+                        && authority_changes.as_ref() == Some(&retired.changes_from(issued))
+                        && (!matches!(retirement, Some(Retirement::AuthorityChanged))
+                            || issued != retired)
+                        && (!matches!(
+                            retirement,
+                            Some(Retirement::AppliedDelivered | Retirement::AppliedUndelivered)
+                        ) || issued == retired)
+                })
                 && *index != Some(0)
                 && (!matches!(
                     retirement,
@@ -304,7 +468,12 @@ fn validate_owner(
     if !terminal_matches {
         return Err("invalid_owner_termination");
     }
-    Ok(issued)
+    Ok(OwnerAttempt {
+        context: issued,
+        outcome: *outcome,
+        issued: issued_authority,
+        retired: *retired_authority,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -387,7 +556,7 @@ fn valid_put_transition(previous: PutStep<'_>, next: PutStep<'_>) -> bool {
             ) | ("read_index", "started")
         ) | (
             ("read_index", "started"),
-            ("read_index", "completed" | "refused")
+            ("read_index", "completed" | "refused" | "deadline_expired")
         ) | (("read_index", "completed"), ("readiness", "started"))
             | (("readiness", "started"), ("readiness", "checked"))
             | (
@@ -501,7 +670,7 @@ fn valid_put_decision(last: PutStep<'_>, decision: &str) -> bool {
             (
                 "owner",
                 "write_busy" | "partition_missing" | "partition_busy"
-            ) | ("read_index", "refused")
+            ) | ("read_index", "refused" | "deadline_expired")
                 | ("authority", "refused")
                 | (
                     "prepare",
@@ -648,6 +817,9 @@ fn validate_put_path(
         return Err("invalid_put_path_order");
     }
     let last = steps.last().unwrap().step();
+    if last == ("prepare", "refreshed_route_refused") && !path.refreshed {
+        return Err("read_index_refresh_path_mismatch");
+    }
     if !valid_put_decision(last, &decision.outcome) {
         return Err("unexplained_put_decision");
     }
@@ -676,21 +848,33 @@ fn validate_put_path(
     let refused = steps
         .iter()
         .any(|event| event.step() == ("read_index", "refused"));
-    match (started, completed, refused, read_outcome) {
+    if last == ("read_index", "deadline_expired")
+        && !matches!(
+            read_outcome,
+            Some(Outcome::Timeout | Outcome::Completed | Outcome::Unavailable)
+        )
+    {
+        return Err("read_index_put_path_mismatch");
+    }
+    match (
+        started,
+        completed,
+        refused || last == ("read_index", "deadline_expired"),
+        read_outcome,
+    ) {
         (false, None, false, None) => {}
         (true, _, _, None) => return Err("missing_owner_trace"),
         (true, Some(_), false, Some(Outcome::Completed)) => {}
+        (true, None, true, Some(Outcome::Completed))
+            if last == ("read_index", "deadline_expired") => {}
         (
             true,
             None,
             true,
-            Some(
-                Outcome::BeginUnavailable
-                | Outcome::BeginBusy
-                | Outcome::Unavailable
-                | Outcome::Timeout,
-            ),
+            Some(Outcome::BeginUnavailable | Outcome::BeginBusy | Outcome::Unavailable),
         ) => {}
+        (true, None, true, Some(Outcome::Timeout))
+            if !path.refreshed || last == ("read_index", "deadline_expired") => {}
         (true, None, false, Some(Outcome::Cancelled)) if decision.outcome == "cancelled" => {}
         _ => return Err("read_index_put_path_mismatch"),
     }
@@ -744,7 +928,7 @@ fn validate_reply(
 ) -> Result<(), &'static str> {
     let never = Some(RetryDirective::Never as i32);
     let (peer_error, sdk_error_code) = match (read_outcome, last) {
-        (Some(Outcome::Timeout), _) => (
+        (Some(Outcome::Timeout), _) | (_, ("read_index", "deadline_expired")) => (
             StableErrorCode::StableErrorDeadlineExceeded,
             "DeadlineExceeded",
         ),
@@ -802,7 +986,7 @@ fn validate_server<'a>(
     attempt: WriterAttempt<'_>,
     sdk: &RequestStages,
     rows: &'a InvocationRows,
-) -> Result<Option<&'a str>, &'static str> {
+) -> Result<Vec<&'a str>, &'static str> {
     let path = match rows.put_path.as_slice() {
         [] => return Err("missing_put_path"),
         [path] => path,
@@ -816,8 +1000,11 @@ fn validate_server<'a>(
     if path.member_slot != attempt.writer_slot || reply.member_slot != attempt.writer_slot {
         return Err("wrong_owner");
     }
-    let context = if rows.owner.is_empty() {
-        None
+    if rows.owner.iter().any(|row| row.line >= path.line) || path.line >= reply.line {
+        return Err("invalid_server_trace_order");
+    }
+    let reads = if rows.owner.is_empty() {
+        Vec::new()
     } else {
         validate_owner(
             attempt.writer_slot,
@@ -825,19 +1012,35 @@ fn validate_server<'a>(
             &rows.owner,
         )?
     };
-    if rows.owner.last().is_some_and(|row| row.line >= path.line) || path.line >= reply.line {
-        return Err("invalid_server_trace_order");
+    if path.record.refreshed != (reads.len() == 2) {
+        return Err("read_index_refresh_path_mismatch");
     }
-    let read_outcome = match rows.owner.last() {
-        Some(OwnerRow {
-            event: Event::Finished { outcome, .. },
-            ..
-        }) => Some(*outcome),
-        _ => None,
-    };
+    let read = reads.last();
+    let read_outcome = read.map(|read| read.outcome);
     let (decision, last) = validate_put_path(&path.record, read_outcome)?;
+    let stamp = path.record.start_term.zip(path.record.start_epoch);
+    let proof = read.filter(|read| read.outcome == Outcome::Completed && stamp.is_some());
+    if path.record.proof_context.as_deref() != proof.and_then(|read| read.context)
+        || stamp
+            != proof.and_then(|read| {
+                read.issued
+                    .map(|authority| (authority.term, authority.epoch))
+            })
+    {
+        return Err("read_index_proof_mismatch");
+    }
+    if last == ("read_index", "deadline_expired")
+        && read_outcome == Some(Outcome::Unavailable)
+        && (reads.len() != 1
+            || !reads[0]
+                .retired
+                .zip(reads[0].issued)
+                .is_some_and(|(new, old)| new.follows(old)))
+    {
+        return Err("read_index_put_path_mismatch");
+    }
     validate_reply(decision, last, read_outcome, &reply.record, sdk, attempt)?;
-    Ok(context)
+    Ok(reads.into_iter().filter_map(|read| read.context).collect())
 }
 
 fn sdk_record(row: &RequestStages) -> Value {
@@ -853,7 +1056,9 @@ fn reconcile<'a>(
     attempts: impl IntoIterator<Item = WriterAttempt<'a>>,
     mut owner: OwnerRecords,
     mut errors: Vec<Value>,
+    fixture_nodes: Option<[u64; 3]>,
 ) -> Value {
+    let member_nodes = validate_member_nodes(&owner, fixture_nodes.as_ref());
     let mut calls = Vec::new();
     let mut sdk_ids = BTreeSet::new();
     let mut slots = BTreeSet::new();
@@ -880,10 +1085,13 @@ fn reconcile<'a>(
                     errors.push(json!({"error":error, "writer_slot":writer_slot, "seq":seq}));
                 }
                 let error = match validate_server(attempt, row, &rows) {
-                    Ok(Some(context)) if !contexts.insert(context.to_owned()) => {
-                        Some("repeated_raft_context")
+                    Ok(read_contexts) => {
+                        let mut repeated = false;
+                        for context in read_contexts {
+                            repeated |= !contexts.insert(context.to_owned());
+                        }
+                        repeated.then_some("repeated_raft_context")
                     }
-                    Ok(_) => None,
                     Err(error) => Some(error),
                 };
                 (Some(id), rows, error)
@@ -921,7 +1129,8 @@ fn reconcile<'a>(
             "owner":rows.owner, "put_path":rows.put_path, "reply":rows.reply,
         }));
     }
-    json!({"complete":errors.is_empty(), "calls":calls, "errors":errors})
+    errors.extend(member_nodes.err());
+    json!({"complete":errors.is_empty(), "calls":calls, "errors":errors, "member_raft_nodes":fixture_nodes})
 }
 
 pub(super) fn save(
@@ -931,6 +1140,7 @@ pub(super) fn save(
     results: &[WriterResult],
     sdk: Capture,
 ) -> io::Result<bool> {
+    let fixture_nodes = fixture_member_nodes(process_root)?;
     let (owner, errors) = owner_records(process_root)?;
     let attempts = writers.iter().zip(results).flat_map(|(writer, result)| {
         result.attempts.iter().map(|attempt| WriterAttempt {
@@ -942,7 +1152,7 @@ pub(super) fn save(
             peer_rejected: attempt["sdk_peer_rejected"] == true,
         })
     });
-    let report = reconcile(sdk, attempts, owner, errors);
+    let report = reconcile(sdk, attempts, owner, errors, Some(fixture_nodes));
     let complete = report["complete"] == true;
     std::fs::write(evidence.root.join("m3-read-index.json"), report.to_string())?;
     evidence.record(
@@ -959,6 +1169,15 @@ pub(super) fn save(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reconcile<'a>(
+        sdk: Capture,
+        attempts: impl IntoIterator<Item = WriterAttempt<'a>>,
+        owner: OwnerRecords,
+        errors: Vec<Value>,
+    ) -> Value {
+        super::reconcile(sdk, attempts, owner, errors, None)
+    }
 
     const CONTEXT_ONE: &str = "00000000000000000000000000000001";
     const CONTEXT_TWO: &str = "00000000000000000000000000000002";
@@ -1015,6 +1234,8 @@ mod tests {
             "start_term":authority.map(|authority| authority.0),
             "start_epoch":authority.map(|authority| authority.1),
             "fence_refusal":null,
+            "refreshed":false,
+            "proof_context":authority.map(|_| CONTEXT_ONE),
             "events":events,
         }))
         .unwrap()
@@ -1043,13 +1264,26 @@ mod tests {
         }
     }
 
+    fn authority(member: u8, epoch: u64) -> Authority {
+        Authority {
+            node: member.into(),
+            term: 3,
+            leader: Some(1),
+            epoch,
+            configuration_index: 2,
+            eligible: true,
+        }
+    }
+
     fn owner_rows(member: u8, context: &str) -> Vec<OwnerRow> {
+        let issued = authority(member, 5);
         [
             json!({"stage":"entered"}),
-            json!({"stage":"issued", "context":context}),
+            json!({"stage":"issued", "context":context, "authority":issued}),
             json!({
                 "stage":"finished", "context":context, "outcome":"completed",
                 "caller":"completed", "retirement":"applied_delivered", "index":17,
+                "retired_authority":issued,
                 "authority_changes":{
                     "leader_lost":false, "leader_changed":false, "term":false,
                     "configuration_index":false, "epoch":false, "eligible":false,
@@ -1092,12 +1326,10 @@ mod tests {
             .map(|(member_slot, context)| {
                 let id = (writer_generation(member_slot), 7);
                 let mut records = OwnerRecords::new();
+                let mut put = path(Some((3, 5)), success_events());
+                put.proof_context = Some(context.to_owned());
                 for (line, prefix, payload) in [
-                    (
-                        4,
-                        PUT_PATH_PREFIX,
-                        json!(path(Some((3, 5)), success_events())),
-                    ),
+                    (4, PUT_PATH_PREFIX, json!(put)),
                     (
                         5,
                         REPLY_PREFIX,
@@ -1175,7 +1407,9 @@ mod tests {
         assert_eq!(report["errors"][1]["error"], "wrong_owner");
 
         let mut owner = two_writers();
-        owner.get_mut(&(writer_generation(2), 7)).unwrap().owner = owner_rows(2, CONTEXT_ONE);
+        let second = owner.get_mut(&(writer_generation(2), 7)).unwrap();
+        second.owner = owner_rows(2, CONTEXT_ONE);
+        second.put_path[0].record.proof_context = Some(CONTEXT_ONE.to_owned());
         let report = reconcile(capture(0), CALLS, owner, Vec::new());
         assert_eq!(report["errors"][0]["error"], "repeated_raft_context");
     }
@@ -1549,6 +1783,7 @@ mod tests {
             retirement: None,
             index: None,
             authority_changes: None,
+            retired_authority: None,
         };
         first.put_path[0].record = path(
             None,
@@ -1587,14 +1822,8 @@ mod tests {
             caller: Some(Caller::Dropped),
             retirement: Some(Retirement::CallerDropped),
             index: None,
-            authority_changes: Some(AuthorityChanges {
-                leader_lost: false,
-                leader_changed: false,
-                term: false,
-                configuration_index: false,
-                epoch: false,
-                eligible: false,
-            }),
+            authority_changes: Some(authority(1, 5).changes_from(authority(1, 5))),
+            retired_authority: Some(authority(1, 5)),
         };
         first.put_path[0].record = path(
             None,
@@ -1646,18 +1875,15 @@ mod tests {
                 caller: Some(caller),
                 retirement: Some(retirement),
                 index: None,
-                authority_changes: Some(AuthorityChanges {
-                    leader_lost: false,
-                    leader_changed: false,
-                    term: false,
-                    configuration_index: false,
-                    epoch: true,
-                    eligible: false,
-                }),
+                authority_changes: Some(authority(1, 6).changes_from(authority(1, 5))),
+                retired_authority: Some(authority(1, 6)),
             };
-            assert_eq!(validate_owner(1, false, &rows), Ok(Some(CONTEXT_ONE)));
             assert_eq!(
-                validate_owner(1, true, &rows),
+                validate_owner(1, false, &rows).map(|reads| reads[0].context),
+                Ok(Some(CONTEXT_ONE))
+            );
+            assert_eq!(
+                validate_owner(1, true, &rows).map(|reads| reads[0].context),
                 Err("applied_without_read_index")
             );
         }
@@ -1676,14 +1902,376 @@ mod tests {
                 retirement: None,
                 index: None,
                 authority_changes: None,
+                retired_authority: None,
             };
-            assert_eq!(validate_owner(1, false, &rows), expected);
             assert_eq!(
-                validate_owner(1, true, &rows),
+                validate_owner(1, false, &rows).map(|reads| reads[0].context),
+                expected
+            );
+            assert_eq!(
+                validate_owner(1, true, &rows).map(|reads| reads[0].context),
                 Err("applied_without_read_index")
             );
         }
         assert!(parse_record::<Event>("75101 7 {\"stage\":\"unknown\"}").is_none());
         assert!(parse_record::<Event>("75101 0 {\"stage\":\"entered\"}").is_none());
+    }
+
+    const PREVIOUS: &str = "0000000000000000000000000000000a";
+
+    fn refreshed_rows() -> OwnerRecords {
+        let mut records = two_writers();
+        let row = records.get_mut(&(writer_generation(1), 7)).unwrap();
+        let previous = authority(1, 4);
+        let fresh = authority(1, 5);
+        let mut first = owner_rows(1, PREVIOUS);
+        first[1].event = Event::Issued {
+            context: PREVIOUS.to_owned(),
+            authority: previous,
+        };
+        first[2].event = Event::Finished {
+            context: Some(PREVIOUS.to_owned()),
+            outcome: Outcome::Unavailable,
+            caller: Some(Caller::ChannelClosed),
+            retirement: Some(Retirement::AuthorityChanged),
+            index: None,
+            authority_changes: Some(fresh.changes_from(previous)),
+            retired_authority: Some(fresh),
+        };
+        row.owner[0].event = Event::Entered {
+            refresh_of: Some(PREVIOUS.to_owned()),
+        };
+        for entry in &mut row.owner {
+            entry.line += 3;
+        }
+        first.append(&mut row.owner);
+        row.owner = first;
+        row.put_path[0].line = 7;
+        row.put_path[0].record.refreshed = true;
+        row.reply[0].line = 8;
+        records
+    }
+
+    #[test]
+    fn plan019_validates_two_attempts_and_links_the_used_proof() {
+        let report = reconcile(capture(0), CALLS, refreshed_rows(), Vec::new());
+        assert_eq!(report["complete"], true, "{report}");
+        assert_eq!(
+            report["calls"][0]["owner"][3]["event"]["refresh_of"],
+            PREVIOUS
+        );
+        assert_eq!(
+            report["calls"][0]["put_path"][0]["proof_context"],
+            CONTEXT_ONE
+        );
+    }
+
+    #[test]
+    fn plan019_rejects_mutated_refresh_traces() {
+        let mutations: [fn(&mut InvocationRows); 15] = [
+            |r| {
+                r.owner.remove(4);
+            },
+            |r| r.owner.truncate(3),
+            |r| {
+                r.owner.drain(..3);
+            },
+            |r| r.owner.swap(2, 3),
+            |r| {
+                r.owner.rotate_left(3);
+                for (index, row) in r.owner.iter_mut().enumerate() {
+                    row.line = index + 1;
+                }
+            },
+            |r| {
+                let mut finished = owner_rows(1, CONTEXT_ONE).pop().unwrap();
+                finished.line = 7;
+                r.owner.push(finished);
+                r.put_path[0].line += 1;
+                r.reply[0].line += 1;
+            },
+            |r| {
+                let mut third = owner_rows(1, CONTEXT_TWO);
+                third[0].event = Event::Entered {
+                    refresh_of: Some(CONTEXT_ONE.to_owned()),
+                };
+                for entry in &mut third {
+                    entry.line += 6;
+                }
+                r.owner.extend(third);
+                r.put_path[0].line += 3;
+                r.reply[0].line += 3;
+            },
+            |r| r.owner[4].member_slot = 2,
+            |r| {
+                r.owner[3].event = Event::Entered {
+                    refresh_of: Some(CONTEXT_TWO.to_owned()),
+                }
+            },
+            |r| {
+                if let Event::Issued { authority, .. } = &mut r.owner[4].event {
+                    authority.epoch += 1;
+                }
+                if let Event::Finished {
+                    retired_authority: Some(authority),
+                    ..
+                } = &mut r.owner[5].event
+                {
+                    authority.epoch += 1;
+                }
+            },
+            |r| {
+                if let Event::Issued { context, .. } = &mut r.owner[4].event {
+                    *context = PREVIOUS.to_owned();
+                }
+                if let Event::Finished { context, .. } = &mut r.owner[5].event {
+                    *context = Some(PREVIOUS.to_owned());
+                }
+            },
+            |r| {
+                if let Event::Issued { authority, .. } = &mut r.owner[1].event {
+                    authority.epoch -= 1;
+                }
+            },
+            |r| {
+                if let Event::Finished { outcome, .. } = &mut r.owner[2].event {
+                    *outcome = Outcome::Completed;
+                }
+            },
+            |r| r.put_path[0].record.proof_context = Some(PREVIOUS.to_owned()),
+            |r| r.put_path[0].record.refreshed = false,
+        ];
+        for (index, mutate) in mutations.into_iter().enumerate() {
+            let mut rows = refreshed_rows();
+            mutate(rows.get_mut(&(writer_generation(1), 7)).unwrap());
+            let report = reconcile(capture(0), CALLS, rows, Vec::new());
+            assert_eq!(report["complete"], false, "mutation {index}: {report}");
+        }
+        for context in [PREVIOUS, CONTEXT_ONE] {
+            let mut records = refreshed_rows();
+            let second = records.get_mut(&(writer_generation(2), 7)).unwrap();
+            second.owner = owner_rows(2, context);
+            second.put_path[0].record.proof_context = Some(context.to_owned());
+            let report = reconcile(capture(0), CALLS, records, Vec::new());
+            assert_eq!(report["complete"], false, "{report}");
+            assert_eq!(report["errors"][0]["error"], "repeated_raft_context");
+        }
+    }
+
+    #[test]
+    fn plan019_refreshed_route_refusal_requires_two_attempts() {
+        for refreshed in [true, false] {
+            let mut records = if refreshed {
+                refreshed_rows()
+            } else {
+                two_writers()
+            };
+            let first = records.get_mut(&(writer_generation(1), 7)).unwrap();
+            let mut events = success_events();
+            events.truncate(6);
+            events.push(event("prepare", "refreshed_route_refused", None));
+            events.push(event("decision", "before_apply", None));
+            first.put_path[0].record = path(Some((3, 5)), events);
+            first.put_path[0].record.refreshed = refreshed;
+            first.reply[0].record = reply(
+                ReplyKind::None,
+                Some(StableErrorCode::StableErrorUnavailable as i32),
+                None,
+            );
+            let mut sdk = capture(0);
+            sdk.rows[sdk_slot(1, 1)].invoke_done_ns = None;
+            let failed_call = WriterAttempt {
+                error_code: Some("Unavailable"),
+                retry_advice: Some("Never"),
+                peer_rejected: true,
+                ..attempt(1, "sdk_error")
+            };
+            let report = reconcile(sdk, [failed_call, CALLS[1]], records, Vec::new());
+            assert_eq!(report["complete"], refreshed, "{report}");
+            if !refreshed {
+                assert_eq!(
+                    report["errors"][0]["error"],
+                    "read_index_refresh_path_mismatch"
+                );
+            }
+        }
+    }
+
+    fn substitute_raft_node(rows: &mut [OwnerRow], node: u64) {
+        for row in rows {
+            match &mut row.event {
+                Event::Issued { authority, .. }
+                | Event::Finished {
+                    retired_authority: Some(authority),
+                    ..
+                } => authority.node = node,
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn plan019_rejects_raft_node_substitution_for_member_slot() {
+        let expected = [10, 1, 2];
+        let report = super::reconcile(
+            capture(0),
+            CALLS,
+            refreshed_rows(),
+            Vec::new(),
+            Some(expected),
+        );
+        assert_eq!(report["complete"], true, "{report}");
+
+        // A node already used by another slot conflicts even without the fixture IDs.
+        // An unused replacement is detectable only against the known fixture IDs.
+        for (node, fixture) in [(2, None), (99, Some(expected))] {
+            let mut records = refreshed_rows();
+            let first = records.get_mut(&(writer_generation(1), 7)).unwrap();
+            substitute_raft_node(&mut first.owner, node);
+            let report = super::reconcile(capture(0), CALLS, records, Vec::new(), fixture);
+            assert_eq!(report["complete"], false, "{report}");
+            assert_eq!(
+                report["errors"][0]["error"], "raft_node_slot_mismatch",
+                "{report}"
+            );
+        }
+
+        let mut records = refreshed_rows();
+        let mut later_call = owner_rows(1, CONTEXT_TWO);
+        substitute_raft_node(&mut later_call, 99);
+        records.entry((writer_generation(1), 8)).or_default().owner = later_call;
+        assert_eq!(
+            validate_member_nodes(&records, None).unwrap_err()["error"],
+            "raft_node_slot_mismatch"
+        );
+    }
+
+    #[test]
+    fn plan019_validates_refused_timed_out_cancelled_and_late_refresh() {
+        for (outcome, mutate_timeout) in [
+            (Outcome::BeginUnavailable, false),
+            (Outcome::BeginBusy, false),
+            (Outcome::Unavailable, false),
+            (Outcome::Timeout, false),
+            (Outcome::Timeout, true),
+            (Outcome::Cancelled, false),
+            (Outcome::Completed, false),
+        ] {
+            let mut records = refreshed_rows();
+            let first = records.get_mut(&(writer_generation(1), 7)).unwrap();
+            let mut context = Some(CONTEXT_ONE.to_owned());
+            let current = authority(1, 5);
+            let (caller, retired, retirement) = match outcome {
+                Outcome::BeginUnavailable | Outcome::BeginBusy => {
+                    first.owner.remove(4);
+                    context = None;
+                    (None, None, None)
+                }
+                Outcome::Unavailable => (
+                    Some(Caller::ChannelClosed),
+                    Some(authority(1, 6)),
+                    Some(Retirement::AuthorityChanged),
+                ),
+                Outcome::Timeout => (
+                    Some(Caller::TimedOut),
+                    Some(current),
+                    Some(Retirement::CallerDropped),
+                ),
+                Outcome::Cancelled => (
+                    Some(Caller::Dropped),
+                    Some(current),
+                    Some(Retirement::CallerDropped),
+                ),
+                Outcome::Completed => (
+                    Some(Caller::Completed),
+                    Some(current),
+                    Some(Retirement::AppliedDelivered),
+                ),
+                Outcome::BeginRuntime => unreachable!(),
+            };
+            first.owner.last_mut().unwrap().event = Event::Finished {
+                context,
+                outcome,
+                caller,
+                retirement,
+                index: (outcome == Outcome::Completed).then_some(17),
+                authority_changes: retired.map(|view| view.changes_from(current)),
+                retired_authority: retired,
+            };
+
+            let cancelled = outcome == Outcome::Cancelled;
+            let deadline = matches!(outcome, Outcome::Timeout | Outcome::Completed);
+            let mut events = vec![
+                event("owner", "entered", None),
+                event("read_index", "started", None),
+            ];
+            if !cancelled {
+                let mut refusal = event(
+                    "read_index",
+                    if deadline {
+                        "deadline_expired"
+                    } else {
+                        "refused"
+                    },
+                    None,
+                );
+                if deadline {
+                    refusal["remaining_us"] = json!(0);
+                }
+                events.push(refusal);
+            }
+            let mut decision = event(
+                "decision",
+                if cancelled {
+                    "cancelled"
+                } else {
+                    "before_apply"
+                },
+                None,
+            );
+            if deadline {
+                decision["remaining_us"] = json!(0);
+            }
+            events.push(decision);
+            first.put_path[0].record = path(None, events);
+            first.put_path[0].record.refreshed = true;
+            let mut sdk = capture(0);
+            let row = &mut sdk.rows[sdk_slot(1, 1)];
+            row.invoke_done_ns = None;
+            let call = if cancelled {
+                row.grpc_decoded_response_ns = None;
+                first.reply[0].record = reply(ReplyKind::Cancelled, None, None);
+                attempt(1, "local_timeout")
+            } else {
+                let (code, name) = if deadline {
+                    (
+                        StableErrorCode::StableErrorDeadlineExceeded,
+                        "DeadlineExceeded",
+                    )
+                } else {
+                    (StableErrorCode::StableErrorUnavailable, "Unavailable")
+                };
+                first.reply[0].record = reply(ReplyKind::None, Some(code as i32), None);
+                WriterAttempt {
+                    error_code: Some(name),
+                    retry_advice: Some("Never"),
+                    peer_rejected: true,
+                    ..attempt(1, "sdk_error")
+                }
+            };
+            if mutate_timeout {
+                let event = &mut first.put_path[0].record.events[2];
+                assert_eq!(event.step(), ("read_index", "deadline_expired"));
+                event.outcome = "refused".into();
+            }
+            let report = reconcile(sdk, [call, CALLS[1]], records, Vec::new());
+            assert_eq!(report["complete"], !mutate_timeout, "{report}");
+            if mutate_timeout {
+                assert_eq!(
+                    report["errors"][0]["error"], "read_index_put_path_mismatch",
+                    "{report}"
+                );
+            }
+        }
     }
 }

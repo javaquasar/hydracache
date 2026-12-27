@@ -156,9 +156,7 @@ async fn check_poll(leader: bool, schedule: Schedule, signal: Option<bool>) {
                 backup,
                 peer,
             };
-            STRICT_PUT
-                .scope((true, Default::default()), GUARDED.scope(guarded, attempt))
-                .await
+            GUARDED.scope(guarded, attempt).await
         } else {
             attempt.await
         }
@@ -337,10 +335,13 @@ async fn check_poll(leader: bool, schedule: Schedule, signal: Option<bool>) {
         () = std::future::ready(()) => {}
     }
     assert!(samples.try_recv().is_err());
-    if schedule == Schedule::ResumeLate {
+    let at_or_after_deadline =
+        matches!(schedule, Schedule::ResumeAtDeadline | Schedule::ResumeLate);
+    if at_or_after_deadline {
         // Model a stalled executor. The certificate and timer are both ready
         // before the writer gets another chance to run.
-        tokio::time::advance(deadline - Instant::now() + Duration::from_millis(1)).await;
+        let extra = u64::from(schedule == Schedule::ResumeLate);
+        tokio::time::advance(deadline - Instant::now() + Duration::from_millis(extra)).await;
     }
     let (reply, reused) = attempt.await;
     assert!(!reused);
@@ -348,8 +349,11 @@ async fn check_poll(leader: bool, schedule: Schedule, signal: Option<bool>) {
     assert_eq!(visible, Some(prefix));
     assert!(samples.try_recv().is_err());
     let elapsed = (observed - t0).as_millis();
-    if schedule == Schedule::ResumeLate {
-        assert!(observed > deadline);
+    if at_or_after_deadline {
+        assert_eq!(
+            observed,
+            deadline + Duration::from_millis(u64::from(schedule == Schedule::ResumeLate))
+        );
     } else {
         assert_eq!(elapsed, 5);
         assert!(observed < deadline);
@@ -360,7 +364,14 @@ async fn check_poll(leader: bool, schedule: Schedule, signal: Option<bool>) {
         assert_eq!(reply, Err(ambiguous()));
     } else {
         assert_eq!(observed_epoch, before.epoch);
-        assert_eq!(reply, stored);
+        assert_eq!(
+            reply,
+            if at_or_after_deadline {
+                Err(ambiguous())
+            } else {
+                stored
+            }
+        );
         if schedule == Schedule::DropReply {
             let (send, receive) = oneshot::channel();
             drop(receive);
@@ -370,7 +381,7 @@ async fn check_poll(leader: bool, schedule: Schedule, signal: Option<bool>) {
     }
     assert_prefix_on_voters(&cluster, fixture.partition, index + 1, Some(prefix));
     assert_eq!(install_counts(&fixture), (2, 2));
-    assert_images(&fixture, prefix, 0);
+    check_history(&fixture, prefix);
     eprintln!("PLAN010 poll leader={leader} schedule={schedule:?} first=1 applied_ms=1 get=2 sample_ms={elapsed} epoch_changed={} late={} stored={}",observed_epoch!=before.epoch,observed>deadline,reply.is_ok());
 }
 
@@ -383,6 +394,7 @@ async fn plan010_poll_order_changes_anonymous_put_reply_on_both_roles() {
             Schedule::JointCommit,
             Schedule::DropReply,
             Schedule::ExpireWaiting,
+            Schedule::ResumeAtDeadline,
             Schedule::ResumeLate,
         ] {
             check_poll(leader, schedule, None).await;
@@ -422,12 +434,6 @@ async fn plan011_paired_waits_on_both_roles() {
 
 #[tokio::test(start_paused = true)]
 async fn plan011_expiry_before_install_preserves_seed() {
-    for strict in [false, true] {
-        before_install(strict).await;
-    }
-}
-
-async fn before_install(strict: bool) {
     let mut group = Group::new().await;
     let seed = certify_new_put(
         &mut group,
@@ -444,8 +450,8 @@ async fn before_install(strict: bool) {
     let request = ClientRequestEnvelope::new("expired", put(b"two"));
     let deadline = Instant::now() + Duration::from_millis(20);
     let seen = Arc::new(std::sync::OnceLock::new());
-    let attempt = STRICT_PUT.scope(
-        (strict, seen.clone()),
+    let attempt = CAPTURE_PUT_DEADLINE.scope(
+        seen.clone(),
         backend.write_at_proven(
             "tenant",
             &request,
@@ -463,11 +469,12 @@ async fn before_install(strict: bool) {
     let ctx = backup::read_visible(&backend, &mut cluster, &mut messages, seed, b"seed").await;
     assert_ne!(ctx, initial);
     assert_eq!(install_counts(&fixture), (1, 1));
+    assert_eq!(last_mutation(&fixture).certificate(), seed);
     assert_eq!(
         fixture.owner.assert_put_history(seed, &[b"seed"]),
         fixture.transport.replicas[0].assert_put_history(seed, &[b"seed"])
     );
-    eprintln!("PLAN011 preinstall strict={strict} deadline=true installs=1,1 get=1");
+    eprintln!("PLAN011 preinstall deadline=true installs=1,1 get=1");
 }
 
 #[tokio::test(start_paused = true)]

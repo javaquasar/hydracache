@@ -27,6 +27,8 @@ pub(super) struct Path {
     pub(super) start_term: Option<u64>,
     pub(super) start_epoch: Option<u64>,
     pub(super) events: Vec<Event>,
+    pub(super) refreshed: bool,
+    pub(super) proof_context: Option<String>,
     pub(super) fence_refusal: Option<RaftFenceRefusal>,
 }
 
@@ -68,10 +70,15 @@ impl Trace {
         })
     }
 
-    pub(super) fn read_index_completed(&mut self, authority: (u64, u64)) {
+    pub(super) fn read_index_refreshed(&mut self) {
+        self.path.as_mut().expect("active PUT path").refreshed = true;
+    }
+
+    pub(super) fn read_index_completed(&mut self, authority: (u64, u64), context: [u8; 16]) {
         let path = self.path.as_mut().expect("active PUT path");
         path.start_term = Some(authority.0);
         path.start_epoch = Some(authority.1);
+        path.proof_context = Some(crate::imap_owner_read::m3_read_trace::context_hex(context));
         self.record("read_index", "completed", Some(authority));
     }
 

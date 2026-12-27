@@ -323,7 +323,15 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
         deadline: Instant,
         read: bool,
     ) -> BatchExecution {
-        let execute = || self.execute_proven(&call.tenant, &item.envelope, deadline, call.epoch);
+        let execute = || {
+            self.execute_proven(
+                &call.tenant,
+                &item.envelope,
+                deadline,
+                call.epoch,
+                WriteReplyDeadline::Existing,
+            )
+        };
         let mut result = execute().await;
         if read && Instant::now() < deadline && result.as_ref().is_err_and(|error| error.retryable)
         {

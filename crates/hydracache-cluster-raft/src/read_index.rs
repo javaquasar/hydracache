@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use hydracache::{CacheError, ClusterEpoch, PartitionValuePrefix};
 use raft::{ReadOnlyOption, ReadState};
@@ -42,12 +42,28 @@ struct Authority {
     configuration_index: u64,
 }
 
+fn one_epoch_later(old: Authority, new: Authority) -> bool {
+    old.epoch.value().checked_add(1) == Some(new.epoch.value())
+        && Authority {
+            epoch: new.epoch,
+            ..old
+        } == new
+}
+
+enum ReadIndexMode {
+    Ordinary,
+    InitialPut(ClusterEpoch),
+    Refresh {
+        expected: Authority,
+        old: ReadContext,
+    },
+}
+
 struct PendingRead {
     authority: Authority,
     index: Option<NonZeroU64>,
     completed: oneshot::Sender<NonZeroU64>,
-    #[cfg(feature = "od7-read-trace")]
-    refresh: Option<Arc<std::sync::OnceLock<Authority>>>,
+    refresh: Option<Arc<OnceLock<Authority>>>,
     #[cfg(feature = "od7-read-trace")]
     observation: Option<ReadIndexObservation>,
     #[cfg(feature = "od7-read-trace")]
@@ -80,6 +96,7 @@ pub struct RaftReadIndexRequest<'a, S: RaftLogStore> {
     context: ReadContext,
     authority: Authority,
     completed: oneshot::Receiver<NonZeroU64>,
+    refresh: Option<Arc<OnceLock<Authority>>>,
     #[cfg(feature = "od7-read-trace")]
     observation: Option<ReadIndexObservation>,
 }
@@ -152,22 +169,34 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
     pub fn begin_read_index(
         &self,
     ) -> Result<(RaftReadIndexRequest<'_, S>, Vec<RaftWireMessage>), RaftReadIndexError> {
-        self.issue_read_index(
-            #[cfg(feature = "od7-read-trace")]
-            None,
-        )
-    }
-
-    fn issue_read_index(
-        &self,
-        #[cfg(feature = "od7-read-trace")] refresh: Option<(Authority, ReadContext)>,
-    ) -> Result<(RaftReadIndexRequest<'_, S>, Vec<RaftWireMessage>), RaftReadIndexError> {
         self.issue_read_index_inner(
-            #[cfg(feature = "od7-read-trace")]
-            refresh,
+            ReadIndexMode::Ordinary,
             #[cfg(feature = "od7-read-trace")]
             false,
         )
+    }
+
+    /// Issue the initial read for a direct PUT routed at the given epoch.
+    /// Only a pending read issued at that epoch can yield a refresh permit.
+    pub fn begin_initial_put_read_index(
+        &self,
+        epoch: ClusterEpoch,
+    ) -> Result<(RaftReadIndexRequest<'_, S>, Vec<RaftWireMessage>), RaftReadIndexError> {
+        self.issue_read_index_inner(
+            ReadIndexMode::InitialPut(epoch),
+            #[cfg(feature = "od7-read-trace")]
+            false,
+        )
+    }
+
+    /// Issue the initial PUT read with a request-local diagnostic.
+    #[cfg(feature = "od7-read-trace")]
+    #[doc(hidden)]
+    pub fn begin_initial_put_read_index_observed(
+        &self,
+        epoch: ClusterEpoch,
+    ) -> Result<(RaftReadIndexRequest<'_, S>, Vec<RaftWireMessage>), RaftReadIndexError> {
+        self.issue_read_index_inner(ReadIndexMode::InitialPut(epoch), true)
     }
 
     /// Issue a read and attach a request-local diagnostic before Raft can finish it.
@@ -176,12 +205,12 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
     pub fn begin_read_index_observed(
         &self,
     ) -> Result<(RaftReadIndexRequest<'_, S>, Vec<RaftWireMessage>), RaftReadIndexError> {
-        self.issue_read_index_inner(None, true)
+        self.issue_read_index_inner(ReadIndexMode::Ordinary, true)
     }
 
     fn issue_read_index_inner(
         &self,
-        #[cfg(feature = "od7-read-trace")] refresh: Option<(Authority, ReadContext)>,
+        mode: ReadIndexMode,
         #[cfg(feature = "od7-read-trace")] observe: bool,
     ) -> Result<(RaftReadIndexRequest<'_, S>, Vec<RaftWireMessage>), RaftReadIndexError> {
         let mut context = ReadContext::default();
@@ -195,10 +224,7 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
         let authority = state
             .read_authority()
             .ok_or(RaftReadIndexError::Unavailable)?;
-        #[cfg(feature = "od7-read-trace")]
-        if refresh.is_some_and(|(expected, old)| authority != expected || old == context) {
-            return Err(RaftReadIndexError::Unavailable);
-        }
+        mode.check(authority, context)?;
         if state.reads.pending.len() >= MAX_PENDING_READS
             || state.raw_node.raft.read_only.pending_read_count() >= MAX_PENDING_READS
             || state.reads.pending.contains_key(&context)
@@ -212,6 +238,8 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
             return Err(RaftReadIndexError::Busy);
         }
 
+        let refresh = matches!(mode, ReadIndexMode::InitialPut(epoch) if epoch == authority.epoch)
+            .then(|| Arc::new(OnceLock::new()));
         let (sender, completed) = oneshot::channel();
         #[cfg(feature = "od7-read-trace")]
         let observation = observe.then(|| ReadIndexObservation::issued(context, &state));
@@ -221,8 +249,7 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
                 authority,
                 index: None,
                 completed: sender,
-                #[cfg(feature = "od7-read-trace")]
-                refresh: None,
+                refresh: refresh.clone(),
                 #[cfg(feature = "od7-read-trace")]
                 observation: observation.clone(),
                 #[cfg(feature = "od7-read-trace")]
@@ -250,7 +277,14 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
         let ready_started = trace::start();
         #[cfg(feature = "od7-read-trace")]
         let (flush_before, flush_ns_before) = trace::flush_totals();
-        let outbound = state.drain_ready().map_err(RaftReadIndexError::Runtime)?;
+        let outbound = state.drain_ready().map_err(|error| {
+            state.cancel_read_index(
+                &context,
+                #[cfg(feature = "od7-read-trace")]
+                ReadIndexRetirementReason::CallerDropped,
+            );
+            RaftReadIndexError::Runtime(error)
+        })?;
         #[cfg(feature = "od7-read-trace")]
         {
             let ready_ns = trace::elapsed_ns(ready_started);
@@ -273,11 +307,77 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
                 context,
                 authority,
                 completed,
+                refresh,
                 #[cfg(feature = "od7-read-trace")]
                 observation,
             },
             outbound,
         ))
+    }
+}
+
+impl ReadIndexMode {
+    fn check(&self, authority: Authority, context: ReadContext) -> Result<(), RaftReadIndexError> {
+        if let Self::Refresh { expected, old } = self {
+            if authority != *expected || *old == context {
+                return Err(RaftReadIndexError::Unavailable);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A single-use permit for a different context, never a proof of authority.
+pub struct RaftReadIndexRefresh<'a, S: RaftLogStore> {
+    runtime: &'a RaftMetadataRuntime<S>,
+    expected: Authority,
+    old: ReadContext,
+}
+
+impl<'a, S: RaftLogStore> RaftReadIndexRefresh<'a, S> {
+    /// The new epoch recorded when the first request left the pending map.
+    pub fn epoch(&self) -> ClusterEpoch {
+        self.expected.epoch
+    }
+
+    /// The context bound to the permit, for tracing the linked attempts.
+    #[cfg(feature = "od7-read-trace")]
+    #[doc(hidden)]
+    pub fn trace_previous_context(&self) -> ReadContext {
+        self.old
+    }
+
+    /// Consume the permit and issue a read that cannot yield another permit.
+    pub fn begin(
+        self,
+    ) -> Result<(RaftReadIndexRequest<'a, S>, Vec<RaftWireMessage>), RaftReadIndexError> {
+        self.begin_inner(
+            #[cfg(feature = "od7-read-trace")]
+            false,
+        )
+    }
+
+    /// Consume the permit and issue a read with a request-local diagnostic.
+    #[cfg(feature = "od7-read-trace")]
+    #[doc(hidden)]
+    pub fn begin_observed(
+        self,
+    ) -> Result<(RaftReadIndexRequest<'a, S>, Vec<RaftWireMessage>), RaftReadIndexError> {
+        self.begin_inner(true)
+    }
+
+    fn begin_inner(
+        self,
+        #[cfg(feature = "od7-read-trace")] observe: bool,
+    ) -> Result<(RaftReadIndexRequest<'a, S>, Vec<RaftWireMessage>), RaftReadIndexError> {
+        self.runtime.issue_read_index_inner(
+            ReadIndexMode::Refresh {
+                expected: self.expected,
+                old: self.old,
+            },
+            #[cfg(feature = "od7-read-trace")]
+            observe,
+        )
     }
 }
 
@@ -292,6 +392,24 @@ impl<'a, S: RaftLogStore> RaftReadIndexRequest<'a, S> {
     #[doc(hidden)]
     pub fn trace_observation(&self) -> Option<ReadIndexObservation> {
         self.observation.clone()
+    }
+
+    /// Complete the initial read or return its recorded epoch-only permit.
+    /// Every other failure leaves the caller without a permit.
+    pub async fn complete_initial_put(
+        mut self,
+    ) -> Result<RaftReadIndexProof<'a, S>, Option<RaftReadIndexRefresh<'a, S>>> {
+        let slot = self.refresh.take();
+        let runtime = self.runtime;
+        let old = self.context;
+        self.complete().await.map_err(|_| {
+            slot.and_then(|slot| slot.get().copied())
+                .map(|expected| RaftReadIndexRefresh {
+                    runtime,
+                    expected,
+                    old,
+                })
+        })
     }
 
     /// Wait for the safe quorum result and its local applied metadata prefix.
@@ -702,8 +820,11 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
             .iter()
             .filter_map(|(context, pending)| {
                 if authority != Some(pending.authority) {
-                    #[cfg(feature = "od7-read-trace")]
-                    pending.record_epoch_change(authority);
+                    if let (Some(slot), Some(new)) = (&pending.refresh, authority) {
+                        if one_epoch_later(pending.authority, new) {
+                            let _ = slot.set(new);
+                        }
+                    }
                     return Some((*context, None));
                 }
                 pending
@@ -780,5 +901,117 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
         {
             reads.read_index_queue.retain(|queued| queued != context);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "od7-read-trace")]
+    #[test]
+    fn plan019_begin_read_index_cleans_up_after_ready_storage_failure() {
+        let runtime = RaftMetadataRuntime::single_node("plan019", 1).unwrap();
+        {
+            let state = runtime.raft.lock().unwrap();
+            assert!(state.read_authority().is_some());
+            assert!(!state.raw_node.has_ready());
+            state.raw_node.raft.raft_log.store.fail_next_mark_applied();
+        }
+
+        // The single voter's ReadIndex produces a Ready with its local read state.
+        assert!(matches!(
+            runtime.begin_read_index(),
+            Err(RaftReadIndexError::Runtime(error))
+                if error.to_string().contains("forced mark_applied failure")
+        ));
+
+        let state = runtime.raft.lock().unwrap();
+        assert!(state.reads.pending.is_empty());
+        assert!(state.raw_node.raft.read_only.pending_read_index.is_empty());
+        assert!(state.raw_node.raft.read_only.read_index_queue.is_empty());
+        assert!(state.read_authority().is_none());
+    }
+
+    fn original() -> Authority {
+        Authority {
+            term: 3,
+            leader: 1,
+            epoch: ClusterEpoch::new(4),
+            configuration_index: 7,
+        }
+    }
+
+    #[test]
+    fn plan019_authority_requires_exactly_one_epoch_change() {
+        let old = original();
+        let next = Authority {
+            epoch: ClusterEpoch::new(5),
+            ..old
+        };
+        assert!(one_epoch_later(old, next));
+        for other in [
+            old,
+            Authority {
+                epoch: ClusterEpoch::new(6),
+                ..old
+            },
+            Authority { term: 4, ..next },
+            Authority { leader: 2, ..next },
+            Authority {
+                configuration_index: 8,
+                ..next
+            },
+        ] {
+            assert!(!one_epoch_later(old, other));
+        }
+        let max = Authority {
+            epoch: ClusterEpoch::new(u64::MAX),
+            ..old
+        };
+        assert!(!one_epoch_later(
+            max,
+            Authority {
+                epoch: ClusterEpoch::new(0),
+                ..old
+            }
+        ));
+    }
+
+    #[test]
+    fn plan019_authority_rejects_reuse_of_context_or_stale_permit() {
+        let expected = Authority {
+            epoch: ClusterEpoch::new(5),
+            ..original()
+        };
+        let old = [1; 16];
+        let mode = ReadIndexMode::Refresh { expected, old };
+        assert!(mode.check(expected, [2; 16]).is_ok());
+        assert!(matches!(
+            mode.check(expected, old),
+            Err(RaftReadIndexError::Unavailable)
+        ));
+        assert!(matches!(
+            mode.check(original(), [2; 16]),
+            Err(RaftReadIndexError::Unavailable)
+        ));
+    }
+
+    #[tokio::test]
+    async fn plan019_authority_closed_channel_without_witness_cannot_refresh() {
+        let runtime = RaftMetadataRuntime::single_node("plan019", 1).unwrap();
+        let authority = runtime.raft.lock().unwrap().read_authority().unwrap();
+        let (sender, completed) = oneshot::channel();
+        let request = RaftReadIndexRequest {
+            runtime: &runtime,
+            context: [1; 16],
+            authority,
+            completed,
+            refresh: Some(Arc::new(OnceLock::new())),
+            #[cfg(feature = "od7-read-trace")]
+            observation: None,
+        };
+        drop(sender);
+        assert!(matches!(request.complete_initial_put().await, Err(None)));
     }
 }

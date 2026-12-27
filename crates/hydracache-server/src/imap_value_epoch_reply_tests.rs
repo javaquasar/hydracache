@@ -3,11 +3,16 @@ use hydracache::ClusterGeneration;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+use crate::config::DistributedHc2Config;
+use crate::imap_hc2_route::{BatchState, OwnerCall, RoutedValueBackend};
+
 #[cfg(feature = "od7-read-trace")]
 #[path = "imap_put_probe_tests.rs"]
 pub(in crate::imap_value_plane) mod probe;
 
-#[cfg(feature = "od7-read-trace")]
+#[path = "imap_put_route_fixture.rs"]
+mod route_fixture;
+
 #[path = "imap_put_route_tests.rs"]
 mod route_tests;
 
@@ -19,7 +24,6 @@ struct CheckpointWaiter {
 #[derive(Default)]
 pub(in crate::imap_value_plane) struct ReplyCheckpoint(Mutex<Option<CheckpointWaiter>>);
 
-#[cfg(feature = "od7-read-trace")]
 impl ValueReplica {
     pub(crate) fn assert_put_history(
         &self,
@@ -51,6 +55,7 @@ impl ValueReplica {
         digest
     }
 
+    #[cfg(feature = "od7-read-trace")]
     pub(crate) fn pause_put_reply(
         &self,
     ) -> (oneshot::Receiver<PartitionValuePrefix>, oneshot::Sender<()>) {
@@ -105,6 +110,299 @@ fn put(value: &[u8]) -> ClientRequest {
         value: value.to_vec(),
         ttl_ms: None,
         dimensions: Vec::new(),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan019_deadline_ready_prefix() {
+    check_ready_prefix_deadline(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan019_deadline_forwarded() {
+    check_ready_prefix_deadline(true).await;
+}
+
+fn deadline_profile() -> DistributedHc2Config {
+    DistributedHc2Config {
+        tenant: "tenant".into(),
+        client_cert_sha256: "a".repeat(64),
+        value_plane: Default::default(),
+        chrony: None,
+    }
+}
+
+async fn check_ready_prefix_deadline(forwarded: bool) {
+    let mut replies = Vec::new();
+    for offset_ms in [-1, 0, 1] {
+        let fixture = Fixture::new(1).await;
+        assert_eq!(
+            fixture.command(put(b"seed"), None).await,
+            Ok(ClientResponse::Stored)
+        );
+        let seed = snapshot(&fixture).value_prefixes[&fixture.partition];
+        let profile = deadline_profile();
+        let identity = ClientIdentity::new(profile.principal(), &profile.tenant).unwrap();
+        let routed = Arc::new(RoutedValueBackend::new(
+            fixture.backend.clone(),
+            profile,
+            1024,
+        ));
+        let (mut proposed, release) = fixture.owner.reply_checkpoint.pause();
+        let start = Instant::now();
+        let budget = if forwarded {
+            WRITE_WAIT
+        } else {
+            Duration::from_millis(20)
+        };
+        let deadline = start + budget;
+        let envelope = ClientRequestEnvelope::new("deadline", put(b"two"));
+        let backup = &fixture.transport.replicas[0];
+        let attempt = async {
+            if forwarded {
+                // Force the receiver's 2 s cap to select the monotonic deadline.
+                let call: OwnerCall = serde_json::from_value(serde_json::json!({
+                    "version": 1,
+                    "epoch": seed.epoch,
+                    "target": fixture.owner.local,
+                    "source": backup.local,
+                    "partition": fixture.partition,
+                    "principal": identity.client_id(),
+                    "tenant": identity.tenant(),
+                    "expires_at_ms": u64::MAX,
+                    "envelope": envelope,
+                }))
+                .unwrap();
+                routed
+                    .receive(backup.local.node.as_str(), seed.epoch.value(), call)
+                    .await
+                    .outcome
+            } else {
+                let dispatcher =
+                    ClientSurfaceDispatcher::from_backend(Default::default(), routed).unwrap();
+                dispatcher
+                    .dispatch_verified_request_with_deadline(&identity, envelope, Some(deadline))
+                    .await
+                    .result
+            }
+        };
+        tokio::pin!(attempt);
+        let prefix = tokio::select! {
+            result = &mut attempt => panic!("completed before the proposal checkpoint: {result:?}"),
+            result = &mut proposed => result.unwrap(),
+        };
+        let applied = snapshot(&fixture);
+        assert_eq!(Instant::now(), start);
+        assert_eq!(applied.epoch, seed.epoch);
+        assert_eq!(applied.value_prefixes[&fixture.partition], prefix);
+        assert_eq!((prefix.version, prefix.previous), (2, seed.digest));
+
+        // Leave the entire future unpolled while the clock advances, then make
+        // its post-proposal continuation ready before polling it again.
+        let resume_ms = (budget.as_millis() as u64)
+            .checked_add_signed(offset_ms)
+            .unwrap();
+        let elapsed = Duration::from_millis(resume_ms);
+        tokio::time::advance(elapsed).await;
+        release.send(()).unwrap();
+        let reply = attempt.await;
+        assert_eq!(Instant::now() - start, elapsed);
+
+        assert_eq!(
+            fixture.get().await,
+            Ok(ClientResponse::Value {
+                value: Some(b"two".to_vec())
+            })
+        );
+        assert_eq!(
+            snapshot(&fixture).value_prefixes[&fixture.partition],
+            prefix
+        );
+        let counts = (fixture.owner.owner_applies(), backup.replica_applies());
+        assert_eq!(counts, (2, 2));
+        let history: &[&[u8]] = &[b"seed", b"two"];
+        let owner_image = fixture.owner.assert_put_history(prefix, history);
+        let backup_image = backup.assert_put_history(prefix, history);
+        assert_eq!(owner_image, backup_image);
+        eprintln!(
+            "PLAN019 forwarded={forwarded} deadline={deadline:?} offset_ms={offset_ms} ready=true \
+             reply={reply:?} commit={} applied={} get=2 installs={counts:?} events=[1, 2] \
+             certificate={prefix:?} owner_image={owner_image:02x?} backup_image={backup_image:02x?}",
+            applied.commit_index, applied.applied_index,
+        );
+        replies.push(reply);
+    }
+    assert_eq!(
+        replies,
+        [
+            Ok(ClientResponse::Stored),
+            Err(ambiguous()),
+            Err(ambiguous())
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan019_excluded_batch_put() {
+    // This test records the known late-confirmation limitation of batch PUTs.
+    let fixture = Fixture::new(1).await;
+    let profile = deadline_profile();
+    let principal = profile.principal();
+    let routed = RoutedValueBackend::new(fixture.backend.clone(), profile, 1024);
+    let (batches, unassigned) = routed
+        .group_batch(
+            &principal,
+            "tenant",
+            u64::MAX,
+            vec![ClientRequestEnvelope::new("batch-deadline", put(b"one"))],
+        )
+        .unwrap();
+    assert!(unassigned.is_empty());
+    let [batch]: [_; 1] = batches.try_into().unwrap();
+    assert_eq!(batch.target, fixture.owner.local);
+    let (mut proposed, release) = fixture.owner.reply_checkpoint.pause();
+    let start = Instant::now();
+    let attempt = routed.call_batch(&batch);
+    tokio::pin!(attempt);
+    let prefix = tokio::select! {
+        result = &mut attempt => panic!("completed before the proposal checkpoint: {result:?}"),
+        result = &mut proposed => result.unwrap(),
+    };
+    assert_eq!(
+        snapshot(&fixture).value_prefixes[&fixture.partition],
+        prefix
+    );
+    assert_eq!(Instant::now(), start);
+
+    let elapsed = WRITE_WAIT + Duration::from_millis(1);
+    tokio::time::advance(elapsed).await;
+    release.send(()).unwrap();
+    let [result]: [_; 1] = attempt.await.try_into().unwrap();
+    assert_eq!(Instant::now() - start, elapsed);
+    assert_eq!(result.outcome, Ok(ClientResponse::Stored));
+    assert_eq!(result.applied, Some(prefix.into()));
+    // Keep this compatibility assertion until batch PUTs enforce the deadline.
+    assert!(matches!(result.state, BatchState::Confirmed));
+    assert_eq!(
+        fixture.get().await,
+        Ok(ClientResponse::Value {
+            value: Some(b"one".to_vec())
+        })
+    );
+    let backup = &fixture.transport.replicas[0];
+    assert_eq!(
+        (fixture.owner.owner_applies(), backup.replica_applies()),
+        (1, 1)
+    );
+    assert_eq!(
+        fixture.owner.assert_put_history(prefix, &[b"one"]),
+        backup.assert_put_history(prefix, &[b"one"])
+    );
+    eprintln!(
+        "PLAN019 bulk deadline_ms={} offset_ms=1 ready=true state=Confirmed get=1 installs=(1, 1)",
+        WRITE_WAIT.as_millis()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan019_excluded_point_writes_keep_ready_replies() {
+    for kind in ["ttl", "cas", "conditional", "opaque", "scoped"] {
+        let fixture = Fixture::new(1).await;
+        assert_eq!(
+            fixture.command(put(b"seed"), None).await,
+            Ok(ClientResponse::Stored)
+        );
+        let before = snapshot(&fixture);
+        let (ns, key) = parts();
+        let (request, id, expected) = match kind {
+            "ttl" => {
+                fixture.time(100, 2);
+                (
+                    ClientRequest::Put {
+                        ns,
+                        key,
+                        value: b"two".to_vec(),
+                        ttl_ms: Some(50),
+                        dimensions: Vec::new(),
+                    },
+                    None,
+                    ClientResponse::Stored,
+                )
+            }
+            "cas" => (
+                ClientRequest::CompareAndSet {
+                    ns,
+                    key,
+                    expected: CasExpectation::Exact(b"seed".to_vec()),
+                    new_value: b"two".to_vec(),
+                    level: LockConsistency::Quorum,
+                },
+                None,
+                ClientResponse::CasApplied { new_version: 2 },
+            ),
+            "conditional" => (
+                ClientRequest::ConditionalPut {
+                    ns,
+                    key,
+                    value: b"two".to_vec(),
+                    ttl_ms: None,
+                    condition: ConditionalPutCondition::IfPresentValue(b"seed".to_vec()),
+                },
+                None,
+                ClientResponse::ConditionalStored { stored: true },
+            ),
+            "opaque" => (
+                put(b"two"),
+                Some("opaque".to_owned()),
+                ClientResponse::Stored,
+            ),
+            "scoped" => (
+                put(b"two"),
+                Some(scoped_id(before.epoch)),
+                ClientResponse::Stored,
+            ),
+            _ => unreachable!(),
+        };
+        let retained = usize::from(id.is_some());
+        let mut envelope = ClientRequestEnvelope::new("excluded-deadline", request);
+        if let Some(id) = id {
+            envelope = envelope.with_idempotency_key(id);
+        }
+        let (mut proposed, release) = fixture.owner.reply_checkpoint.pause();
+        let start = Instant::now();
+        let budget = Duration::from_millis(20);
+        let attempt = fixture.backend.write_at_proven(
+            "tenant",
+            &envelope,
+            MAX_VALUE_BYTES,
+            start + budget,
+            Some(before.epoch),
+        );
+        tokio::pin!(attempt);
+        let prefix = tokio::select! {
+            result = &mut attempt => panic!("{kind} completed before the proposal checkpoint: {result:?}"),
+            result = &mut proposed => result.unwrap(),
+        };
+        assert_eq!(
+            snapshot(&fixture).value_prefixes[&fixture.partition],
+            prefix
+        );
+        assert_eq!(Instant::now(), start);
+        let elapsed = budget + Duration::from_millis(1);
+        tokio::time::advance(elapsed).await;
+        release.send(()).unwrap();
+        assert_eq!(attempt.await, Ok((expected, Some(prefix.into()))), "{kind}");
+        assert_eq!(Instant::now() - start, elapsed);
+        assert_eq!(
+            fixture.get().await,
+            Ok(ClientResponse::Value {
+                value: Some(b"two".to_vec())
+            })
+        );
+        assert_eq!(fixture.owner.owner_applies(), 2);
+        assert_eq!(fixture.transport.replicas[0].replica_applies(), 2);
+        assert_images(&fixture, prefix, retained);
+        eprintln!("PLAN019 excluded={kind} deadline_ms=20 offset_ms=1 ready=true applied=true get=2 installs=(2, 2)");
     }
 }
 

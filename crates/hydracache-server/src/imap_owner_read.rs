@@ -417,7 +417,7 @@ tokio::task_local! {
 
 #[cfg(feature = "od7-read-trace")]
 #[path = "imap_owner_read_m3.rs"]
-mod m3_read_trace;
+pub(crate) mod m3_read_trace;
 
 #[cfg(feature = "od7-read-trace")]
 pub(crate) async fn request_owner_put_read_index<'a, S: RaftLogStore>(
@@ -425,7 +425,13 @@ pub(crate) async fn request_owner_put_read_index<'a, S: RaftLogStore>(
     transport: &Arc<dyn RaftMessageSink>,
     deadline: Instant,
 ) -> Result<RaftReadIndexProof<'a, S>, ClientErrorEnvelope> {
-    request_read_index_inner(raft, transport, deadline, m3_read_trace::Attempt::start()).await
+    request_read_index_inner(
+        raft,
+        transport,
+        deadline,
+        m3_read_trace::Attempt::start(None),
+    )
+    .await
 }
 
 #[cfg(not(feature = "od7-read-trace"))]
@@ -437,6 +443,7 @@ pub(crate) async fn request_read_index<'a, S: RaftLogStore>(
     read_index_attempt(
         transport,
         deadline,
+        false,
         || raft.begin_read_index(),
         RaftReadIndexRequest::complete,
     )
@@ -458,24 +465,62 @@ async fn request_read_index_inner<'a, S: RaftLogStore>(
     raft: &'a RaftMetadataRuntime<S>,
     transport: &Arc<dyn RaftMessageSink>,
     deadline: Instant,
-    mut m3: Option<m3_read_trace::Attempt>,
+    m3: Option<m3_read_trace::Attempt>,
 ) -> Result<RaftReadIndexProof<'a, S>, ClientErrorEnvelope> {
+    observed_read_index_attempt(
+        transport,
+        deadline,
+        |observe| {
+            if observe {
+                raft.begin_read_index_observed()
+            } else {
+                raft.begin_read_index()
+            }
+        },
+        RaftReadIndexRequest::complete,
+        m3,
+        None,
+    )
+    .await
+    .map_err(Into::into)
+}
+
+#[cfg(feature = "od7-read-trace")]
+async fn observed_read_index_attempt<'a, S, F, E>(
+    transport: &Arc<dyn RaftMessageSink>,
+    deadline: Instant,
+    begin: impl FnOnce(
+        bool,
+    ) -> Result<
+        (RaftReadIndexRequest<'a, S>, Vec<RaftWireMessage>),
+        RaftReadIndexError,
+    >,
+    complete: impl FnOnce(RaftReadIndexRequest<'a, S>) -> F,
+    mut m3: Option<m3_read_trace::Attempt>,
+    put_attempt: Option<bool>,
+) -> Result<RaftReadIndexProof<'a, S>, ReadIndexAttemptError<E>>
+where
+    S: RaftLogStore,
+    F: Future<Output = Result<RaftReadIndexProof<'a, S>, E>>,
+{
     #[cfg(test)]
-    let capture = CAPTURE_INITIAL.try_with(Arc::clone).ok();
+    let capture = (put_attempt != Some(false))
+        .then(|| CAPTURE_INITIAL.try_with(Arc::clone).ok())
+        .flatten();
     let observe = m3.is_some();
     #[cfg(test)]
     let observe = observe || capture.is_some();
     let result = read_index_attempt(
         transport,
         deadline,
+        put_attempt.is_some(),
         || {
+            let (request, outbound) = begin(observe).inspect_err(|error| {
+                if let Some(attempt) = &mut m3 {
+                    attempt.begin_failed(error);
+                }
+            })?;
             if observe {
-                let (request, outbound) =
-                    raft.begin_read_index_observed().inspect_err(|error| {
-                        if let Some(attempt) = &mut m3 {
-                            attempt.begin_failed(error);
-                        }
-                    })?;
                 let observation = request.trace_observation().expect("observed ReadIndex");
                 if let Some(attempt) = &mut m3 {
                     attempt.issued(observation.clone());
@@ -484,11 +529,10 @@ async fn request_read_index_inner<'a, S: RaftLogStore>(
                 if let Some(slot) = &capture {
                     assert!(slot.set(observation).is_ok());
                 }
-                return Ok((request, outbound));
             }
-            raft.begin_read_index()
+            Ok((request, outbound))
         },
-        RaftReadIndexRequest::complete,
+        complete,
     )
     .await;
     if let Some(attempt) = m3 {
@@ -500,55 +544,102 @@ async fn request_read_index_inner<'a, S: RaftLogStore>(
             observation.mark_caller_timeout();
         }
     }
-    result.map_err(Into::into)
+    result
 }
 
-/// Candidate for the initial unconditional PUT before local installation.
-/// The caller must enforce route and identity eligibility and run its usual
-/// install checks under the returned proof.
-#[cfg(all(test, feature = "od7-read-trace"))]
+/// Initial ReadIndex for a direct, unconditional PUT before local installation.
+/// The caller checks placement against the new epoch and fences installation.
 pub(crate) async fn request_initial_put_read_index<'a, S: RaftLogStore>(
     raft: &'a RaftMetadataRuntime<S>,
     transport: &Arc<dyn RaftMessageSink>,
     deadline: Instant,
-    allow_refresh: impl FnOnce() -> bool,
+    epoch: ClusterEpoch,
+    allow_refresh: impl FnOnce(ClusterEpoch) -> bool,
+    #[cfg(feature = "od7-read-trace")] on_refresh: impl FnOnce(),
 ) -> Result<RaftReadIndexProof<'a, S>, ClientErrorEnvelope> {
+    #[cfg(feature = "od7-read-trace")]
+    let attempt = m3_read_trace::Attempt::start(None);
     if Instant::now() >= deadline {
+        #[cfg(feature = "od7-read-trace")]
+        if let Some(attempt) = attempt {
+            attempt.finish::<(), ()>(&Err(ReadIndexAttemptError::Deadline));
+        }
         return Err(deadline_exceeded());
     }
+    #[cfg(feature = "od7-read-trace")]
+    let first = observed_read_index_attempt(
+        transport,
+        deadline,
+        |observe| {
+            if observe {
+                raft.begin_initial_put_read_index_observed(epoch)
+            } else {
+                raft.begin_initial_put_read_index(epoch)
+            }
+        },
+        RaftReadIndexRequest::complete_initial_put,
+        attempt,
+        Some(true),
+    )
+    .await;
+    #[cfg(not(feature = "od7-read-trace"))]
     let first = read_index_attempt(
         transport,
         deadline,
-        || raft.begin_read_index(),
-        RaftReadIndexRequest::complete_for_put_probe,
+        true,
+        || raft.begin_initial_put_read_index(epoch),
+        RaftReadIndexRequest::complete_initial_put,
     )
     .await;
-    let result = match first {
+    let proof = match first {
         Err(ReadIndexAttemptError::Complete(Some(refresh))) => {
             if Instant::now() >= deadline {
                 return Err(deadline_exceeded());
             }
-            if !allow_refresh() {
+            if !allow_refresh(refresh.epoch()) {
                 return Err(unavailable());
             }
             if Instant::now() >= deadline {
                 return Err(deadline_exceeded());
             }
+            #[cfg(feature = "od7-read-trace")]
+            {
+                on_refresh();
+                let attempt = m3_read_trace::Attempt::start(Some(refresh.trace_previous_context()));
+                observed_read_index_attempt(
+                    transport,
+                    deadline,
+                    |observe| {
+                        if observe {
+                            refresh.begin_observed()
+                        } else {
+                            refresh.begin()
+                        }
+                    },
+                    RaftReadIndexRequest::complete,
+                    attempt,
+                    Some(false),
+                )
+                .await
+                .map_err(ClientErrorEnvelope::from)?
+            }
+            #[cfg(not(feature = "od7-read-trace"))]
             read_index_attempt(
                 transport,
                 deadline,
+                true,
                 || refresh.begin(),
                 RaftReadIndexRequest::complete,
             )
             .await
-            .map_err(Into::into)
+            .map_err(ClientErrorEnvelope::from)?
         }
-        result => result.map_err(Into::into),
+        result => result.map_err(ClientErrorEnvelope::from)?,
     };
-    if result.is_ok() && Instant::now() >= deadline {
+    if Instant::now() >= deadline {
         return Err(deadline_exceeded());
     }
-    result
+    Ok(proof)
 }
 
 enum ReadIndexAttemptError<E> {
@@ -569,6 +660,7 @@ impl<E> From<ReadIndexAttemptError<E>> for ClientErrorEnvelope {
 async fn read_index_attempt<'a, S, F, E>(
     transport: &Arc<dyn RaftMessageSink>,
     deadline: Instant,
+    check_before_issue: bool,
     begin: impl FnOnce() -> Result<
         (RaftReadIndexRequest<'a, S>, Vec<RaftWireMessage>),
         RaftReadIndexError,
@@ -586,6 +678,9 @@ where
     let result = timeout_at(deadline, async {
         #[cfg(feature = "od7-read-trace")]
         let request_started = trace::h6::now();
+        if check_before_issue && Instant::now() >= deadline {
+            return Err(ReadIndexAttemptError::Deadline);
+        }
         let (pending, outbound) = begin().map_err(|_| ReadIndexAttemptError::Begin)?;
         #[cfg(feature = "od7-read-trace")]
         {
@@ -675,6 +770,6 @@ fn deadline_exceeded() -> ClientErrorEnvelope {
     )
 }
 
-#[cfg(all(test, feature = "od7-read-trace"))]
+#[cfg(test)]
 #[path = "imap_owner_read_initial_put_tests.rs"]
 pub(crate) mod initial_put_read_index_tests;

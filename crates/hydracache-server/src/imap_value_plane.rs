@@ -78,7 +78,7 @@ const WRITE_WAIT: Duration = Duration::from_secs(2);
 
 #[cfg(all(test, feature = "od7-read-trace"))]
 tokio::task_local! {
-    pub(crate) static STRICT_PUT: (bool, Arc<std::sync::OnceLock<Instant>>);
+    pub(crate) static CAPTURE_PUT_DEADLINE: Arc<std::sync::OnceLock<Instant>>;
 }
 const EXPIRY_TICK: Duration = Duration::from_millis(75);
 pub(crate) const IDEMPOTENCY_CAPACITY_DETAIL: &str = "idempotency_capacity_exhausted";
@@ -86,6 +86,12 @@ pub(crate) const DEDUP_EXPIRED_DETAIL: &str = "outcome_unknown_dedup_expired";
 const OUTSIDE_IDENTITY_EPOCH: &str = "W10e outcome_unknown";
 const AMBIGUOUS_DETAIL: &str = "mutation applied locally, acknowledgement unknown";
 pub(crate) const SNAPSHOT_CAPACITY_DETAIL: &str = "snapshot_capacity_exhausted";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteReplyDeadline {
+    StrictForAnonymousPut,
+    Existing,
+}
 
 macro_rules! put_path {
     ($trace:ident, $stage:literal, $outcome:expr) => {
@@ -1067,8 +1073,7 @@ impl From<PartitionValuePrefix> for AppliedVersion {
 
 pub(crate) type AppliedOutcome = (ClientResponse, Option<AppliedVersion>);
 
-#[cfg(all(test, feature = "od7-read-trace"))]
-type RouteProbe<'a> = &'a (dyn Fn(&RaftPartitionSnapshot) -> Option<ClusterEpoch> + Send + Sync);
+type RefreshRoute<'a> = &'a (dyn Fn(&RaftPartitionSnapshot) -> Option<ClusterEpoch> + Send + Sync);
 
 struct WriteInput<'a> {
     partition: PartitionId,
@@ -1393,19 +1398,32 @@ impl<S: RaftLogStore> ValueBackend<S> {
         deadline: Instant,
         routed_epoch: Option<ClusterEpoch>,
     ) -> Result<AppliedOutcome, ClientErrorEnvelope> {
-        let (input, deadline) =
-            self.write_input(tenant, envelope, max_value_bytes, routed_epoch, deadline)?;
-        self.write_to(
-            input,
+        self.write_at_proven_with_reply_deadline(
+            tenant,
+            envelope,
+            max_value_bytes,
             deadline,
-            #[cfg(all(test, feature = "od7-read-trace"))]
-            None,
+            routed_epoch,
+            WriteReplyDeadline::StrictForAnonymousPut,
         )
         .await
     }
 
-    #[cfg(all(test, feature = "od7-read-trace"))]
-    pub(crate) async fn write_at_route_probe(
+    pub(crate) async fn write_at_proven_with_reply_deadline(
+        &self,
+        tenant: &str,
+        envelope: &ClientRequestEnvelope,
+        max_value_bytes: usize,
+        deadline: Instant,
+        routed_epoch: Option<ClusterEpoch>,
+        reply_deadline: WriteReplyDeadline,
+    ) -> Result<AppliedOutcome, ClientErrorEnvelope> {
+        let (input, deadline) =
+            self.write_input(tenant, envelope, max_value_bytes, routed_epoch, deadline)?;
+        self.write_to(input, deadline, reply_deadline, None).await
+    }
+
+    pub(crate) async fn write_at_direct_route(
         &self,
         tenant: &str,
         envelope: &ClientRequestEnvelope,
@@ -1419,7 +1437,13 @@ impl<S: RaftLogStore> ValueBackend<S> {
         if input.identity.is_some() || !matches!(input.operation, WriteOp::Put(_, None)) {
             return Err(before_apply());
         }
-        self.write_to(input, deadline, Some(&refresh)).await
+        self.write_to(
+            input,
+            deadline,
+            WriteReplyDeadline::StrictForAnonymousPut,
+            Some(&refresh),
+        )
+        .await
     }
 
     fn write_input<'a>(
@@ -1469,8 +1493,10 @@ impl<S: RaftLogStore> ValueBackend<S> {
         &'a self,
         input: WriteInput<'a>,
         deadline: Instant,
+        reply_deadline: WriteReplyDeadline,
+        refresh: Option<RefreshRoute<'a>>,
     ) -> impl std::future::Future<Output = Result<AppliedOutcome, ClientErrorEnvelope>> + 'a {
-        self.write_inner(input, deadline)
+        self.write_inner(input, deadline, reply_deadline, refresh)
     }
 
     #[cfg(feature = "od7-read-trace")]
@@ -1478,7 +1504,8 @@ impl<S: RaftLogStore> ValueBackend<S> {
         &self,
         input: WriteInput<'_>,
         deadline: Instant,
-        #[cfg(test)] refresh: Option<RouteProbe<'_>>,
+        reply_deadline: WriteReplyDeadline,
+        refresh: Option<RefreshRoute<'_>>,
     ) -> Result<AppliedOutcome, ClientErrorEnvelope> {
         let mut trace =
             if input.identity.is_none() && matches!(input.operation, WriteOp::Put(_, None)) {
@@ -1487,13 +1514,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 None
             };
         let result = self
-            .write_inner(
-                input,
-                deadline,
-                #[cfg(test)]
-                refresh,
-                trace.as_mut(),
-            )
+            .write_inner(input, deadline, reply_deadline, refresh, trace.as_mut())
             .await;
         if let Some(trace) = &mut trace {
             trace.finish(&result);
@@ -1505,7 +1526,8 @@ impl<S: RaftLogStore> ValueBackend<S> {
         &self,
         input: WriteInput<'_>,
         deadline: Instant,
-        #[cfg(all(test, feature = "od7-read-trace"))] refresh: Option<RouteProbe<'_>>,
+        reply_deadline: WriteReplyDeadline,
+        refresh: Option<RefreshRoute<'_>>,
         #[cfg(feature = "od7-read-trace")] mut trace: Option<&mut put_path::Trace>,
     ) -> Result<AppliedOutcome, ClientErrorEnvelope> {
         put_path!(trace, "owner", "entered");
@@ -1524,64 +1546,66 @@ impl<S: RaftLogStore> ValueBackend<S> {
             before_apply()
         })?;
         put_path!(trace, "read_index", "started");
-        #[cfg(feature = "od7-read-trace")]
         let anonymous_put =
             input.identity.is_none() && matches!(input.operation, WriteOp::Put(_, None));
+        let strict_reply =
+            anonymous_put && reply_deadline == WriteReplyDeadline::StrictForAnonymousPut;
         #[cfg(all(test, feature = "od7-read-trace"))]
         let observe_reply = tests::epoch_reply::probe::armed() && anonymous_put;
-        #[cfg(feature = "od7-read-trace")]
-        let initial_read_index = async {
-            if anonymous_put {
-                return request_owner_put_read_index(&self.raft, &self.raft_transport, deadline)
-                    .await;
-            }
-            request_read_index(&self.raft, &self.raft_transport, deadline).await
-        };
-        #[cfg(not(feature = "od7-read-trace"))]
-        let proof = request_read_index(&self.raft, &self.raft_transport, deadline).await?;
-        #[cfg(all(not(test), feature = "od7-read-trace"))]
-        let proof = initial_read_index.await.inspect_err(|_| {
-            put_path!(trace, "read_index", "refused");
-        })?;
-        #[cfg(all(test, feature = "od7-read-trace"))]
-        let (proof, input, renewed) = if let Some(check) = refresh {
-            let mut input = input;
-            let mut renewed = false;
-            let proof = crate::imap_owner_read::request_initial_put_read_index(
+        let mut input = input;
+        let mut renewed = false;
+        let result = if let Some(check) = refresh {
+            let epoch = input.routed_epoch.ok_or_else(before_apply)?;
+            crate::imap_owner_read::request_initial_put_read_index(
                 &self.raft,
                 &self.raft_transport,
                 deadline,
-                || {
+                epoch,
+                |expected| {
                     let Some(view) = self.raft.partition_snapshot() else {
                         return false;
                     };
-                    let Some(old) = input.routed_epoch else {
-                        return false;
-                    };
-                    if old.value().checked_add(1) != Some(view.epoch.value())
-                        || check(&view) != Some(view.epoch)
-                    {
+                    if view.epoch != expected || check(&view) != Some(expected) {
                         return false;
                     }
-                    input.routed_epoch = Some(view.epoch);
+                    input.routed_epoch = Some(expected);
                     renewed = true;
                     true
                 },
+                #[cfg(feature = "od7-read-trace")]
+                || {
+                    if let Some(trace) = trace.as_deref_mut() {
+                        trace.read_index_refreshed();
+                    }
+                },
             )
             .await
-            .inspect_err(|_| {
-                put_path!(trace, "read_index", "refused");
-            })?;
-            (proof, input, renewed)
         } else {
-            let proof = initial_read_index.await.inspect_err(|_| {
-                put_path!(trace, "read_index", "refused");
-            })?;
-            (proof, input, false)
+            #[cfg(feature = "od7-read-trace")]
+            if anonymous_put {
+                request_owner_put_read_index(&self.raft, &self.raft_transport, deadline).await
+            } else {
+                request_read_index(&self.raft, &self.raft_transport, deadline).await
+            }
+            #[cfg(not(feature = "od7-read-trace"))]
+            request_read_index(&self.raft, &self.raft_transport, deadline).await
         };
         #[cfg(feature = "od7-read-trace")]
+        let result = result.inspect_err(|error| {
+            put_path!(
+                trace,
+                "read_index",
+                if refresh.is_some() && error.code == ClientErrorCode::DeadlineExceeded {
+                    "deadline_expired"
+                } else {
+                    "refused"
+                }
+            );
+        });
+        let proof = result?;
+        #[cfg(feature = "od7-read-trace")]
         let fence_checks = trace.as_deref_mut().map(|trace| {
-            trace.read_index_completed(proof.trace_authority());
+            trace.read_index_completed(proof.trace_authority(), proof.trace_context());
             let checks = proof.trace_fence_checks();
             trace.track_fence(checks.clone());
             checks
@@ -1598,15 +1622,10 @@ impl<S: RaftLogStore> ValueBackend<S> {
             })?;
         let wait_for_proposal = matches!(input.operation, WriteOp::Put(..));
         #[cfg(all(test, feature = "od7-read-trace"))]
-        let strict = STRICT_PUT
-            .try_with(|(guard, seen)| {
-                assert!(
-                    matches!(input.operation, WriteOp::Put(_, None)) && input.identity.is_none()
-                );
-                seen.set(deadline).unwrap();
-                *guard
-            })
-            .unwrap_or(false);
+        let _ = CAPTURE_PUT_DEADLINE.try_with(|seen| {
+            assert!(strict_reply);
+            seen.set(deadline).unwrap();
+        });
         let (mutation, prior, cut, outcome, fence) = {
             let _guard = lane.storage.try_lock().map_err(|_| {
                 put_path!(trace, "prepare", "storage_busy");
@@ -1620,7 +1639,6 @@ impl<S: RaftLogStore> ValueBackend<S> {
                         "accepted",
                         Some(put_path::stamp(&snapshot))
                     );
-                    #[cfg(all(test, feature = "od7-read-trace"))]
                     if renewed && refresh.and_then(|check| check(&snapshot)) != input.routed_epoch {
                         put_path!(trace, "prepare", "refreshed_route_refused");
                         return Err(before_apply());
@@ -1811,7 +1829,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
             #[cfg(all(test, feature = "od7-read-trace"))]
             let mut progress = polling::mode()
                 .map(|signal| {
-                    assert!(strict);
+                    assert!(strict_reply);
                     fence
                         .subscribe_put_progress()
                         .map(|p| (signal, p))
@@ -1967,8 +1985,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
                             },
                         )?;
                     }
-                    #[cfg(all(test, feature = "od7-read-trace"))]
-                    if strict && Instant::now() >= deadline {
+                    if strict_reply && Instant::now() >= deadline {
                         put_path!(trace, "certificate", "deadline_expired");
                         return Err(ambiguous());
                     }
@@ -2319,7 +2336,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
                         routed_epoch: None,
                     },
                     Instant::now() + EXPIRY_TICK,
-                    #[cfg(all(test, feature = "od7-read-trace"))]
+                    WriteReplyDeadline::Existing,
                     None,
                 )
                 .await;

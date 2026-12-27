@@ -21,17 +21,11 @@ use crate::imap_ops::{Denial, IMapOps};
 use crate::imap_owner_read::unavailable;
 use crate::imap_topology::{PartitionMember, PartitionPlacement};
 use crate::imap_value_journal::hash;
-use crate::imap_value_plane::{AppliedOutcome, AppliedVersion, ValueBackend};
+use crate::imap_value_plane::{AppliedOutcome, AppliedVersion, ValueBackend, WriteReplyDeadline};
 use crate::value_plane_subscription::{EventPage, EventPoll, ListenerView};
 
 const OWNER_CALL_VERSION: u16 = 1;
 const OWNER_BUDGET: Duration = Duration::from_millis(2_000);
-
-#[cfg(all(test, feature = "od7-read-trace"))]
-tokio::task_local! {
-    // Scoped by the unit fixture around verified local dispatch with no explicit epoch.
-    pub(crate) static RECOMPUTE_LOCAL_PUT_ROUTE: ();
-}
 
 // The deployed profile is immutable. Exercise revocation at both test-only
 // checkpoints using a replacement backend with the same authorization method.
@@ -289,55 +283,31 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
 
     async fn execute_at_owner(&self, call: &OwnerCall, deadline: Instant) -> ClientBackendOutcome {
         let _admission = self.admit_owner()?;
-        self.execute_proven(&call.tenant, &call.envelope, deadline, call.epoch)
-            .await
-            .map(|(response, _)| response)
+        self.execute_proven(
+            &call.tenant,
+            &call.envelope,
+            deadline,
+            call.epoch,
+            WriteReplyDeadline::StrictForAnonymousPut,
+        )
+        .await
+        .map(|(response, _)| response)
     }
 
-    #[cfg(all(test, feature = "od7-read-trace"))]
-    async fn execute_local_put_route_probe(
+    async fn execute_direct_put(
         &self,
         call: &OwnerCall,
-        original: &PartitionPlacement,
+        backups: &[PartitionMember],
         term: u64,
         deadline: Instant,
     ) -> ClientBackendOutcome {
         let _admission = self.admit_owner()?;
         let scope = self.event_scope();
         let refresh_epoch = |view: &hydracache_cluster_raft::RaftPartitionSnapshot| {
-            if Instant::now() >= deadline
-                || call.source != *self.local_member()
-                || call.target != call.source
-                || self.authorize(&call.principal, &call.tenant).is_err()
-                || ROUTE_PROFILE
-                    .try_with(|current| current.borrow().authorize(&call.principal, &call.tenant))
-                    .is_ok_and(|result| result.is_err())
-                || self.event_scope() != scope
-                || view.term != term
-                || call.epoch.value().checked_add(1) != Some(view.epoch.value())
-                || !self.owner.replica.roster_compatible(view)
-            {
-                return None;
-            }
-            let (ns, key) = self.operation_key(&call.envelope.request)?;
-            let partition = self.owner.replica.route_partition(&call.tenant, ns, key)?;
-            if partition != call.partition {
-                return None;
-            }
-            let current = self.owner.replica.placement(view, partition)?;
-            (current.primary == original.primary
-                && current.backups == original.backups
-                && std::iter::once(&current.primary)
-                    .chain(&current.backups)
-                    .all(|role| {
-                        view.members.iter().any(|member| {
-                            member.node_id == role.node && member.generation == role.generation
-                        })
-                    }))
-            .then_some(current.epoch)
+            self.direct_put_refresh_epoch(call, backups, term, scope, view)
         };
         self.owner
-            .write_at_route_probe(
+            .write_at_direct_route(
                 &call.tenant,
                 &call.envelope,
                 self.max_value_bytes,
@@ -349,12 +319,56 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
             .map(|(response, _)| response)
     }
 
+    pub(crate) fn direct_put_refresh_epoch(
+        &self,
+        call: &OwnerCall,
+        backups: &[PartitionMember],
+        term: u64,
+        scope: [u8; 32],
+        view: &hydracache_cluster_raft::RaftPartitionSnapshot,
+    ) -> Option<ClusterEpoch> {
+        #[cfg(all(test, feature = "od7-read-trace"))]
+        if ROUTE_PROFILE
+            .try_with(|current| current.borrow().authorize(&call.principal, &call.tenant))
+            .is_ok_and(|result| result.is_err())
+        {
+            return None;
+        }
+        if call.source != *self.local_member()
+            || call.target != call.source
+            || self.authorize(&call.principal, &call.tenant).is_err()
+            || self.event_scope() != scope
+            || view.term != term
+            || call.epoch.value().checked_add(1) != Some(view.epoch.value())
+            || !self.owner.replica.roster_compatible(view)
+        {
+            return None;
+        }
+        let (ns, key) = self.operation_key(&call.envelope.request)?;
+        let partition = self.owner.replica.route_partition(&call.tenant, ns, key)?;
+        if partition != call.partition {
+            return None;
+        }
+        let current = self.owner.replica.placement(view, partition)?;
+        (current.primary == call.target
+            && current.backups == backups
+            && std::iter::once(&current.primary)
+                .chain(&current.backups)
+                .all(|role| {
+                    view.members.iter().any(|member| {
+                        member.node_id == role.node && member.generation == role.generation
+                    })
+                }))
+        .then_some(current.epoch)
+    }
+
     async fn execute_proven(
         &self,
         tenant: &str,
         envelope: &ClientRequestEnvelope,
         deadline: Instant,
         epoch: ClusterEpoch,
+        reply_deadline: WriteReplyDeadline,
     ) -> Result<AppliedOutcome, ClientErrorEnvelope> {
         if matches!(envelope.request, ClientRequest::Get { .. }) {
             self.owner
@@ -364,12 +378,13 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
                 .map(|(response, proof)| (response, Some(proof)))
         } else {
             self.owner
-                .write_at_proven(
+                .write_at_proven_with_reply_deadline(
                     tenant,
                     envelope,
                     self.max_value_bytes,
                     deadline,
                     Some(epoch),
+                    reply_deadline,
                 )
                 .await
         }
@@ -462,14 +477,6 @@ impl<S: RaftLogStore + 'static> ClientDataBackend for RoutedValueBackend<S> {
             if remaining == 0 {
                 return Err(deadline_error());
             }
-            #[cfg(all(test, feature = "od7-read-trace"))]
-            let probe_route = (RECOMPUTE_LOCAL_PUT_ROUTE.try_with(|_| ()).is_ok()
-                && request.envelope().idempotency_key.is_none()
-                && matches!(
-                    request.envelope().request,
-                    ClientRequest::Put { ttl_ms: None, .. }
-                ))
-            .then(|| placement.clone());
             let call = OwnerCall {
                 version: OWNER_CALL_VERSION,
                 target: placement.primary,
@@ -483,10 +490,14 @@ impl<S: RaftLogStore + 'static> ClientDataBackend for RoutedValueBackend<S> {
             };
             self.observe_route(call.target != call.source);
             if call.target == call.source {
-                #[cfg(all(test, feature = "od7-read-trace"))]
-                if let Some(original) = probe_route {
+                if call.envelope.idempotency_key.is_none()
+                    && matches!(
+                        call.envelope.request,
+                        ClientRequest::Put { ttl_ms: None, .. }
+                    )
+                {
                     return self
-                        .execute_local_put_route_probe(&call, &original, _term, deadline)
+                        .execute_direct_put(&call, &placement.backups, _term, deadline)
                         .await;
                 }
                 return self.execute_at_owner(&call, deadline).await;

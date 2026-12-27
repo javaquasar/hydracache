@@ -31,9 +31,8 @@ fn assert_stored(response: InvocationResponse) {
 
 #[tokio::test(start_paused = true)]
 async fn plan010_hc2_ready_prefix_when_owner_is_polled_at_its_deadline() {
-    // Characterization of current behavior, not an acceptance rule for late ACKs.
     for (delay_ms, ready) in [(1999, true), (2000, true), (2001, true), (2000, false)] {
-        check_dispatch(false, 4000, delay_ms - 2000, ready).await;
+        check_dispatch("PLAN010", 4000, delay_ms - 2000, ready).await;
     }
 }
 
@@ -41,25 +40,20 @@ async fn plan010_hc2_ready_prefix_when_owner_is_polled_at_its_deadline() {
 async fn plan011_strict_decision_at_owner_and_client_deadlines() {
     for budget in [4000, 500] {
         for (offset, ready) in [(-1, true), (0, true), (1, true), (0, false)] {
-            if budget == 500 {
-                check_dispatch(false, budget, offset, ready).await;
-            }
-            check_dispatch(true, budget, offset, ready).await;
+            check_dispatch("PLAN011", budget, offset, ready).await;
         }
     }
 }
 
-async fn check_dispatch(strict: bool, budget: u64, offset: i32, ready: bool) {
-    use crate::imap_value_plane::STRICT_PUT;
+async fn check_dispatch(plan: &str, budget: u64, offset: i32, ready: bool) {
+    use crate::imap_value_plane::CAPTURE_PUT_DEADLINE;
     let f = Fixture::with_mode(false, 0).await;
     assert_stored(dispatch(&f, 1, Some(b"seed")).await);
     let (mut proposed, release) = f.owner.pause_put_reply();
     let start = tokio::time::Instant::now();
     let seen = std::sync::Arc::new(std::sync::OnceLock::new());
-    let write = async {
-        let attempt = dispatch_budget(&f, 2, Some(b"two"), budget);
-        STRICT_PUT.scope((strict, seen.clone()), attempt).await
-    };
+    let write =
+        CAPTURE_PUT_DEADLINE.scope(seen.clone(), dispatch_budget(&f, 2, Some(b"two"), budget));
     tokio::pin!(write);
     let prefix = tokio::select! {
         result = &mut write => panic!("early result {result:?}"),
@@ -86,7 +80,7 @@ async fn check_dispatch(strict: bool, budget: u64, offset: i32, ready: bool) {
     if ready {
         release.take().unwrap().send(()).unwrap();
     }
-    let success = ready && (!strict || offset < 0);
+    let success = ready && offset < 0;
     if success {
         assert_stored(write.await);
     } else {
@@ -120,5 +114,5 @@ async fn check_dispatch(strict: bool, budget: u64, offset: i32, ready: bool) {
         f.owner.assert_put_history(prefix, history),
         f.backup.replica.assert_put_history(prefix, history)
     );
-    eprintln!("{} hc2 stage=dispatch owner_ms={owner_ms} resume_ms={delay_ms} ready={ready} applied={success} get=2 copies=2 strict={strict} budget={budget} offset={offset}", if budget==4000 && !strict {"PLAN010"} else {"PLAN011"});
+    eprintln!("{plan} hc2 stage=dispatch owner_ms={owner_ms} resume_ms={delay_ms} ready={ready} applied={success} get=2 copies=2 budget={budget} offset={offset}");
 }

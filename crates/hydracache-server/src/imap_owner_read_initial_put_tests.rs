@@ -32,6 +32,24 @@ pub(crate) fn record_requests() -> (Arc<dyn RaftMessageSink>, UnboundedReceiver<
     (Arc::new(RequestSink(sender)), receiver)
 }
 
+async fn request_initial_put_read_index<'a, S: RaftLogStore>(
+    owner: &'a RaftMetadataRuntime<S>,
+    transport: &Arc<dyn RaftMessageSink>,
+    deadline: Instant,
+    allow_refresh: impl FnOnce() -> bool,
+) -> Result<RaftReadIndexProof<'a, S>, ClientErrorEnvelope> {
+    super::request_initial_put_read_index(
+        owner,
+        transport,
+        deadline,
+        owner.partition_snapshot().unwrap().epoch,
+        |_| allow_refresh(),
+        #[cfg(feature = "od7-read-trace")]
+        || {},
+    )
+    .await
+}
+
 async fn network() -> RuntimeRaftCluster {
     let mut cluster = RuntimeRaftCluster::three_node();
     cluster.campaign(LEADER);

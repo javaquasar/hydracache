@@ -118,7 +118,6 @@ pub use read_index::diagnostics::{
 #[doc(hidden)]
 pub use read_index::put_epoch_probe::{
     RaftPutEffectApplyObservation, RaftPutReplyProbe, RaftPutStartApplyObservation,
-    RaftReadIndexRefresh,
 };
 #[cfg(feature = "od7-read-trace")]
 #[doc(hidden)]
@@ -128,7 +127,8 @@ pub use read_index::put_progress::RaftPutProgress;
 pub use read_index::{RaftFenceRefusal, RaftFenceTrace};
 
 pub use read_index::{
-    RaftReadIndexError, RaftReadIndexProof, RaftReadIndexRequest, RaftValueWriteFence,
+    RaftReadIndexError, RaftReadIndexProof, RaftReadIndexRefresh, RaftReadIndexRequest,
+    RaftValueWriteFence,
 };
 
 #[cfg(feature = "sled-log-store")]
