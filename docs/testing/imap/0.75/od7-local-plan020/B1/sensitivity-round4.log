@@ -1,0 +1,67 @@
+copy matches
+== clean
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 56 filtered out; finished in 0.02s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+== 8 wave promotion revokes all
+586c586
+<                 PromoteValuePartition(plan) => plan.partition == p,
+---
+>                 PromoteValuePartition(plan) => plan.wave.is_some() || plan.partition == p,
+test read_index::put_continuity::tests::plan020_wave_promotion_of_other_partition_preserves_watch ... FAILED
+thread 'read_index::put_continuity::tests::plan020_wave_promotion_of_other_partition_preserves_watch' (5349) panicked at crates/hydracache-cluster-raft/src/put_continuity.rs:1061:9:
+test result: FAILED. 17 passed; 1 failed; 0 ignored; 0 measured; 56 filtered out; finished in 0.02s
+error: test failed, to rerun pass `-p hydracache-cluster-raft --lib`
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+error: 1 target failed:
+== 9a empty conf change v2 clears
+2876a2877
+>                 if entry.get_entry_type() == EntryType::EntryConfChangeV2 { self.clear_put_watches(); }
+test read_index::put_continuity::tests::plan020_empty_configuration_entries_preserve_watch ... FAILED
+thread 'read_index::put_continuity::tests::plan020_empty_configuration_entries_preserve_watch' (5484) panicked at crates/hydracache-cluster-raft/src/put_continuity.rs:1089:13:
+test result: FAILED. 17 passed; 1 failed; 0 ignored; 0 measured; 56 filtered out; finished in 0.02s
+error: test failed, to rerun pass `-p hydracache-cluster-raft --lib`
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+error: 1 target failed:
+== 9b empty conf change v1 clears
+2876a2877
+>                 if entry.get_entry_type() == EntryType::EntryConfChange { self.clear_put_watches(); }
+test read_index::put_continuity::tests::plan020_empty_configuration_entries_preserve_watch ... FAILED
+thread 'read_index::put_continuity::tests::plan020_empty_configuration_entries_preserve_watch' (5630) panicked at crates/hydracache-cluster-raft/src/put_continuity.rs:1089:13:
+test result: FAILED. 17 passed; 1 failed; 0 ignored; 0 measured; 56 filtered out; finished in 0.02s
+error: test failed, to rerun pass `-p hydracache-cluster-raft --lib`
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+error: 1 target failed:
+== 10 size observation clears
+1581a1582
+>         self.raft.lock().unwrap().clear_put_watches();
+test read_index::put_continuity::tests::plan020_authority_and_snapshot_fences ... FAILED
+thread 'read_index::put_continuity::tests::plan020_authority_and_snapshot_fences' (5772) panicked at crates/hydracache-cluster-raft/src/put_continuity.rs:1368:9:
+test result: FAILED. 17 passed; 1 failed; 0 ignored; 0 measured; 56 filtered out; finished in 0.02s
+error: test failed, to rerun pass `-p hydracache-cluster-raft --lib`
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+error: 1 target failed:
+== 11 one live slot on a follower
+97a98
+>                 || (state.raw_node.raft.id != state.raw_node.raft.leader_id && !state.put_watches.slots.is_empty())
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 56 filtered out; finished in 0.02s
+test plan020_overlapping_watches_keep_their_own_proofs ... FAILED
+thread 'plan020_overlapping_watches_keep_their_own_proofs' (5936) panicked at crates/hydracache-cluster-raft/tests/plan020_put.rs:228:54:
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+error: test failed, to rerun pass `-p hydracache-cluster-raft --test plan020_put`
+error: 1 target failed:
+== 12 proof not bound to the attempt on a follower
+282,283c282,283
+<             || candidate.context != Some(proof.context)
+<             || !proof
+---
+>             || false && candidate.context != Some(proof.context)
+>             || candidate.authority.leader == 1 && self.runtime.raft_node_id == 1 && !proof
+thread 'read_index::put_continuity::tests::plan020_proof_is_bound_to_attempt' (6074) panicked at crates/hydracache-cluster-raft/src/put_continuity.rs:1766:53:
+thread 'read_index::put_continuity::tests::plan020_proof_is_bound_to_attempt' (6074) panicked at crates/hydracache-cluster-raft/src/put_continuity.rs:339:14:
+thread 'read_index::put_continuity::tests::plan020_proof_is_bound_to_attempt' (6074) panicked at /rustc/4a4ef493e3a1488c6e321570238084b38948f6db/library/core/src/panicking.rs:233:5:
+error: test failed, to rerun pass `-p hydracache-cluster-raft --lib`
+test plan020_overlapping_watches_keep_their_own_proofs ... FAILED
+thread 'plan020_overlapping_watches_keep_their_own_proofs' (6079) panicked at crates/hydracache-cluster-raft/tests/plan020_put.rs:282:13:
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+error: test failed, to rerun pass `-p hydracache-cluster-raft --test plan020_put`
+error: 2 targets failed:
