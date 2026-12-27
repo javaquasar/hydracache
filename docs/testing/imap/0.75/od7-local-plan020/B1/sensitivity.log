@@ -1,0 +1,80 @@
+copy matches
+== clean
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 56 filtered out; finished in 0.01s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+== 1 repeat begin after Busy
+256c256
+<         if std::mem::replace(&mut candidate.begin_attempted, true)
+---
+>         if candidate.context.is_some()
+test read_index::put_continuity::tests::plan020_proof_is_bound_to_attempt ... FAILED
+thread 'read_index::put_continuity::tests::plan020_proof_is_bound_to_attempt' (90454) panicked at crates/hydracache-cluster-raft/src/put_continuity.rs:1504:9:
+test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 56 filtered out; finished in 0.01s
+error: test failed, to rerun pass `-p hydracache-cluster-raft --lib`
+test plan020_first_effect_and_joint_commit ... FAILED
+thread 'plan020_first_effect_and_joint_commit' (90457) panicked at crates/hydracache-cluster-raft/tests/plan020_put.rs:175:13:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+error: test failed, to rerun pass `-p hydracache-cluster-raft --test plan020_put`
+error: 2 targets failed:
+== 2 only the wave head
+432c432
+<                 .skip(wave.completed)
+---
+>                 .skip(wave.completed).take(1)
+test read_index::put_continuity::tests::plan020_active_suffix_and_cancel ... FAILED
+thread 'read_index::put_continuity::tests::plan020_active_suffix_and_cancel' (90583) panicked at crates/hydracache-cluster-raft/src/put_continuity.rs:1087:9:
+test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 56 filtered out; finished in 0.01s
+error: test failed, to rerun pass `-p hydracache-cluster-raft --lib`
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+error: 1 target failed:
+== 4a skip V1 configuration
+2955d2954
+<                     self.clear_put_watches();
+test read_index::put_continuity::tests::plan020_authority_and_snapshot_fences ... FAILED
+thread 'read_index::put_continuity::tests::plan020_authority_and_snapshot_fences' (90721) panicked at crates/hydracache-cluster-raft/src/put_continuity.rs:1235:13:
+test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 56 filtered out; finished in 0.01s
+error: test failed, to rerun pass `-p hydracache-cluster-raft --lib`
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+error: 1 target failed:
+== 4b skip V2 configuration
+2980d2979
+<                     self.clear_put_watches();
+test read_index::put_continuity::tests::plan020_authority_and_snapshot_fences ... FAILED
+thread 'read_index::put_continuity::tests::plan020_authority_and_snapshot_fences' (90857) panicked at crates/hydracache-cluster-raft/src/put_continuity.rs:1235:13:
+test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 56 filtered out; finished in 0.01s
+error: test failed, to rerun pass `-p hydracache-cluster-raft --lib`
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+error: 1 target failed:
+== 4c skip leaving joint
+2980c2980
+<                     self.clear_put_watches();
+---
+>                     if !entry.context.is_empty() || !ConfChangeV2::decode(entry.data.as_ref()).unwrap().leave_joint() { self.clear_put_watches(); }
+test read_index::put_continuity::tests::plan020_authority_and_snapshot_fences ... FAILED
+thread 'read_index::put_continuity::tests::plan020_authority_and_snapshot_fences' (90993) panicked at crates/hydracache-cluster-raft/src/put_continuity.rs:1235:13:
+test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 56 filtered out; finished in 0.01s
+error: test failed, to rerun pass `-p hydracache-cluster-raft --lib`
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+error: 1 target failed:
+== 5 ignore attempt number
+50c50
+<         Arc::ptr_eq(&self.token, &other.token) && self.number == other.number
+---
+>         Arc::ptr_eq(&self.token, &other.token)
+thread 'read_index::put_continuity::tests::plan020_proof_is_bound_to_attempt' (91134) panicked at crates/hydracache-cluster-raft/src/put_continuity.rs:1462:53:
+thread 'read_index::put_continuity::tests::plan020_proof_is_bound_to_attempt' (91134) panicked at crates/hydracache-cluster-raft/src/put_continuity.rs:339:14:
+thread 'read_index::put_continuity::tests::plan020_proof_is_bound_to_attempt' (91134) panicked at /rustc/4a4ef493e3a1488c6e321570238084b38948f6db/library/core/src/panicking.rs:233:5:
+error: test failed, to rerun pass `-p hydracache-cluster-raft --lib`
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+error: 1 target failed:
+== 3 wrapping version
+1918c1918
+<             && version.checked_add(1) == Some(prefix.version)
+---
+>             && version.wrapping_add(1) == prefix.version
+test read_index::put_continuity::tests::plan020_noop_commands_preserve_continuity ... FAILED
+thread 'read_index::put_continuity::tests::plan020_noop_commands_preserve_continuity' (91270) panicked at crates/hydracache-cluster-raft/src/put_continuity.rs:932:9:
+test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 56 filtered out; finished in 0.01s
+error: test failed, to rerun pass `-p hydracache-cluster-raft --lib`
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+error: 1 target failed:
