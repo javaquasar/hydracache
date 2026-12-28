@@ -10,15 +10,19 @@ const V2: &[u8] = b"certified before the wave";
 
 #[tokio::test(start_paused = true)]
 async fn plan009_owner_leader_reopens_both_journals_after_ambiguous_put() {
-    reopen_both_journals(true).await;
+    for confirm in [false, true] {
+        reopen_both_journals(true, confirm).await;
+    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn plan009_owner_follower_reopens_both_journals_after_ambiguous_put() {
-    reopen_both_journals(false).await;
+    for confirm in [false, true] {
+        reopen_both_journals(false, confirm).await;
+    }
 }
 
-async fn reopen_both_journals(owner_leader: bool) {
+async fn reopen_both_journals(owner_leader: bool, confirm: bool) {
     let directory = tempfile::tempdir().unwrap();
     let paths = [
         directory.path().join("owner"),
@@ -45,7 +49,7 @@ async fn reopen_both_journals(owner_leader: bool) {
         Some(if owner_leader { 2 } else { 1 })
     );
 
-    let prefix = put_across_wave(&mut group, prior, owner_leader).await;
+    let prefix = put_across_wave(&mut group, prior, owner_leader, confirm).await;
     let Group {
         mut cluster,
         fixture,
@@ -125,7 +129,7 @@ async fn reopen_both_journals(owner_leader: bool) {
     }
     assert_eq!(contexts.len(), 5);
     eprintln!(
-        "PLAN009 owner_leader={owner_leader} v1={} v2={} epoch={} reply=ambiguous reopened=2 recovered_owner=true recovered_backup=true fresh_reads={}",
+        "PLAN009 owner_leader={owner_leader} v1={} v2={} epoch={} confirmed={confirm} reopened=2 recovered_owner=true recovered_backup=true fresh_reads={}",
         prior.version,
         prefix.version,
         epoch.value(),
@@ -145,6 +149,7 @@ async fn put_across_wave(
     group: &mut Group,
     prior: PartitionValuePrefix,
     owner_leader: bool,
+    confirm: bool,
 ) -> PartitionValuePrefix {
     let Group {
         cluster,
@@ -201,8 +206,22 @@ async fn put_across_wave(
         Some(prefix),
     );
     release.send(()).unwrap();
-    assert_eq!(attempt.await, (Err(ambiguous()), false));
-    assert!(Instant::now() < deadline);
+    if confirm {
+        drive_read_index(attempt.as_mut(), cluster, messages, owner_leader).await;
+        assert_eq!(
+            attempt.await,
+            (Ok((ClientResponse::Stored, Some(prefix.into()))), false)
+        );
+        assert!(Instant::now() < deadline);
+    } else {
+        let packet = tokio::select! {
+            result = &mut attempt => panic!("completed before issuing confirmation: {result:?}"),
+            packet = messages.recv() => packet.unwrap(),
+        };
+        assert!(!read_context(&packet, owner_leader).is_empty());
+        assert_eq!(attempt.await, (Err(ambiguous()), false));
+        assert!(Instant::now() >= deadline);
+    }
     prefix
 }
 

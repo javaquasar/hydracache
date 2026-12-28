@@ -253,10 +253,16 @@ async fn check_poll(leader: bool, schedule: Schedule, signal: Option<bool>) {
             schedule,
             Schedule::Deferred | Schedule::ResumeLate | Schedule::ResumeAtDeadline
         ) {
-            early = tokio::select! {
-                biased;
-                result=&mut attempt=>Some((result,(Instant::now()-t0).as_millis())),
-                ()=std::future::ready(())=>None,
+            early = if signal && schedule == Schedule::JointCommit {
+                recovery::drive_read_index(attempt.as_mut(), &mut cluster, &mut messages, leader)
+                    .await;
+                Some((attempt.as_mut().await, (Instant::now() - t0).as_millis()))
+            } else {
+                tokio::select! {
+                    biased;
+                    result=&mut attempt=>Some((result,(Instant::now()-t0).as_millis())),
+                    ()=std::future::ready(())=>None,
+                }
             };
             assert_eq!(early.is_some(), signal);
         }
@@ -271,13 +277,31 @@ async fn check_poll(leader: bool, schedule: Schedule, signal: Option<bool>) {
         let ((reply, reused), decision) = match early {
             Some(measured) => measured,
             None => {
+                if matches!(
+                    schedule,
+                    Schedule::StartThenPoll | Schedule::JointCommit | Schedule::Deferred
+                ) {
+                    recovery::drive_read_index(
+                        attempt.as_mut(),
+                        &mut cluster,
+                        &mut messages,
+                        leader,
+                    )
+                    .await;
+                }
                 let result = attempt.await;
                 (result, (Instant::now() - t0).as_millis())
             }
         };
         assert!(!reused);
-        let success = matches!(schedule, Schedule::PollThenStart | Schedule::DropReply)
-            || (schedule == Schedule::StartThenPoll && signal);
+        let success = matches!(
+            schedule,
+            Schedule::PollThenStart
+                | Schedule::DropReply
+                | Schedule::StartThenPoll
+                | Schedule::JointCommit
+                | Schedule::Deferred
+        );
         if success {
             assert_eq!(reply, Ok((ClientResponse::Stored, Some(prefix.into()))));
             if schedule == Schedule::DropReply {
@@ -343,6 +367,9 @@ async fn check_poll(leader: bool, schedule: Schedule, signal: Option<bool>) {
         let extra = u64::from(schedule == Schedule::ResumeLate);
         tokio::time::advance(deadline - Instant::now() + Duration::from_millis(extra)).await;
     }
+    if matches!(schedule, Schedule::StartThenPoll | Schedule::JointCommit) {
+        recovery::drive_read_index(attempt.as_mut(), &mut cluster, &mut messages, leader).await;
+    }
     let (reply, reused) = attempt.await;
     assert!(!reused);
     let (observed, observed_epoch, visible) = samples.try_recv().unwrap();
@@ -361,7 +388,7 @@ async fn check_poll(leader: bool, schedule: Schedule, signal: Option<bool>) {
     let stored = Ok((ClientResponse::Stored, Some(prefix.into())));
     if matches!(schedule, Schedule::StartThenPoll | Schedule::JointCommit) {
         assert_eq!(observed_epoch.value(), before.epoch.value() + 1);
-        assert_eq!(reply, Err(ambiguous()));
+        assert_eq!(reply, stored);
     } else {
         assert_eq!(observed_epoch, before.epoch);
         assert_eq!(

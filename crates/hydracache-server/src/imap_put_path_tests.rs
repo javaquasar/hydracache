@@ -281,8 +281,23 @@ async fn plan012_put_path_observes_exact_certificate_after_epoch_changes() {
     let snapshot = raft.partition_snapshot().unwrap();
     assert_ne!(snapshot.epoch, prefix.epoch);
     assert_eq!(snapshot.value_prefixes[&fixture.partition], prefix);
+    assert_eq!(fixture.partition, PartitionId::new(167));
+    let placement = fixture
+        .owner
+        .placement(&snapshot, fixture.partition)
+        .unwrap();
+    assert_eq!(placement.primary.node.as_str(), "b");
+    assert_eq!(placement.backups[0].node.as_str(), "c");
+    assert_eq!(placement.primary, fixture.owner.local);
+    assert_eq!(
+        placement.backups,
+        [fixture.transport.replicas[0].local.clone()]
+    );
     release.send(()).unwrap();
-    assert_eq!(writer.await.unwrap(), Err(ambiguous()));
+    assert_eq!(
+        writer.await.unwrap(),
+        Ok((ClientResponse::Stored, Some(prefix.into())))
+    );
     let path = one_path(&mut paths);
     suffix(
         &path,
@@ -290,7 +305,7 @@ async fn plan012_put_path_observes_exact_certificate_after_epoch_changes() {
             ("proposal", "admitted"),
             ("certificate", "waiting"),
             ("certificate", "epoch_changed_exact"),
-            ("decision", "ambiguous"),
+            ("decision", "success"),
         ],
     );
     let certificate = &path.events[path.events.len() - 2];

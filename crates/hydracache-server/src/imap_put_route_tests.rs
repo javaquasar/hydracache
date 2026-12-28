@@ -9,9 +9,203 @@ use tokio::sync::mpsc::{error::TryRecvError, UnboundedReceiver};
 use super::route_fixture::{start_wave, Group};
 use super::*;
 use crate::config::DistributedHc2Config;
-use crate::imap_hc2_route::{OwnerCall, RoutedValueBackend};
+use crate::imap_hc2_route::{OwnerCall, OwnerReply, RoutedValueBackend};
 
 const BUDGET: Duration = Duration::from_millis(100);
+
+struct HeldOwnerReply {
+    owner: Arc<RoutedValueBackend<InMemoryRaftLogStore>>,
+    source: PartitionMember,
+    answered: Semaphore,
+    release: Semaphore,
+    result: Mutex<Option<ClientBackendOutcome>>,
+    calls: AtomicU64,
+    fault: HeldReplyFault,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HeldReplyFault {
+    None,
+    Fingerprint,
+    Transport,
+}
+
+#[async_trait::async_trait]
+impl ReplicaTransport for HeldOwnerReply {
+    async fn apply(&self, _: ReplicaApply) -> CacheResult<ReplicaApplyAck> {
+        panic!("ingress cannot install a forwarded value")
+    }
+
+    async fn probe(&self, _: ReplicaPrefix) -> CacheResult<ReplicaPrefix> {
+        panic!("ingress cannot probe replicas for a forwarded write")
+    }
+
+    async fn call_owner(&self, call: &OwnerCall) -> CacheResult<OwnerReply> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let call = serde_json::from_slice::<OwnerCall>(&serde_json::to_vec(call).unwrap()).unwrap();
+        let reply = self
+            .owner
+            .receive(self.source.node.as_str(), call.epoch.value(), call)
+            .await;
+        *self.result.lock().unwrap() = Some(reply.outcome.clone());
+        self.answered.add_permits(1);
+        self.release.acquire().await.unwrap().forget();
+        match self.fault {
+            HeldReplyFault::None => Ok(reply),
+            HeldReplyFault::Fingerprint => {
+                let mut wire = serde_json::to_value(reply).unwrap();
+                wire["fingerprint"] = serde_json::to_value([0u8; 32]).unwrap();
+                Ok(serde_json::from_value(wire).unwrap())
+            }
+            HeldReplyFault::Transport => Err(transport_unavailable()),
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan020_forwarded_reply_preserves_ingress_deadline() {
+    for changed in [false, true] {
+        for offset in [-1, 0, 1] {
+            ingress_reply(offset, changed, false, false, HeldReplyFault::None).await;
+        }
+    }
+    ingress_reply(1, false, true, false, HeldReplyFault::None).await;
+    ingress_reply(1, false, false, true, HeldReplyFault::None).await;
+    for fault in [HeldReplyFault::Fingerprint, HeldReplyFault::Transport] {
+        ingress_reply(-1, false, false, false, fault).await;
+    }
+}
+
+async fn ingress_reply(
+    offset: i64,
+    changed: bool,
+    identified: bool,
+    denied: bool,
+    fault: HeldReplyFault,
+) {
+    let fixture = Fixture::new(1).await;
+    let raft = fixture.backend.raft.clone();
+    let backup = fixture.transport.replicas[0].clone();
+    let mut profile = deadline_profile();
+    if denied {
+        profile.client_cert_sha256 = "b".repeat(64);
+    }
+    let bridge = Arc::new(HeldOwnerReply {
+        owner: Arc::new(RoutedValueBackend::new(
+            fixture.backend.clone(),
+            profile,
+            1024,
+        )),
+        source: backup.local.clone(),
+        answered: Semaphore::new(0),
+        release: Semaphore::new(0),
+        result: Mutex::new(None),
+        calls: AtomicU64::new(0),
+        fault,
+    });
+    let sink = Arc::new(InMemoryRaftMessageSink::default());
+    let reader = RaftOwnerReadBackend::new(
+        raft.clone(),
+        sink.clone(),
+        backup.clone(),
+        backup.local.clone(),
+        D2_PARTITION_COUNT,
+        backup.replication,
+    );
+    let entry = Entry::new(ValueBackend {
+        raft,
+        raft_transport: sink,
+        replica: backup.clone(),
+        read: reader,
+        value_transport: Some(bridge.clone()),
+    });
+    let started = Instant::now();
+    let deadline = started + WRITE_WAIT;
+    let placement = entry.placement(fixture.partition);
+    let checkpoint = changed.then(|| fixture.owner.pause_put_reply());
+    let mut envelope = ClientRequestEnvelope::new("held-success", put(b"held"));
+    if identified {
+        envelope = envelope.with_idempotency_key("original");
+    }
+    let mut attempt =
+        std::pin::pin!(entry.dispatch(Origin::Unarmed, &placement, envelope, deadline,));
+    if let Some((mut proposed, release)) = checkpoint {
+        let installed = tokio::select! {
+            result = &mut attempt => panic!("completed before proposal: {result:?}"),
+            prefix = &mut proposed => prefix.unwrap(),
+        };
+        assert_eq!(installed.epoch, placement.epoch);
+        fixture
+            .backend
+            .raft
+            .join_member(ClusterCandidate::member("new-member"))
+            .await
+            .unwrap();
+        let new = entry.placement(fixture.partition);
+        assert_eq!(
+            (new.primary, new.backups),
+            (placement.primary.clone(), placement.backups.clone())
+        );
+        assert!(new.epoch > placement.epoch);
+        release.send(()).unwrap();
+    }
+    tokio::select! {
+        result = &mut attempt => panic!("ingress returned before the owner result: {result:?}"),
+        permit = bridge.answered.acquire() => permit.unwrap().forget(),
+    }
+    assert!(Instant::now() < deadline);
+    let owner_reply = bridge.result.lock().unwrap().clone().unwrap();
+    if denied {
+        assert_eq!(
+            owner_reply.as_ref().unwrap_err().code,
+            ClientErrorCode::Unauthorized
+        );
+    } else {
+        assert_eq!(owner_reply, Ok(ClientResponse::Stored));
+    }
+    assert_eq!(bridge.calls.load(Ordering::Relaxed), 1);
+    let resume_ms = (WRITE_WAIT.as_millis() as u64)
+        .checked_add_signed(offset)
+        .unwrap();
+    let elapsed = Duration::from_millis(resume_ms);
+    tokio::time::advance(elapsed).await;
+    bridge.release.add_permits(1);
+    let reply = attempt.await;
+    assert_eq!(Instant::now() - started, elapsed);
+    let expected = if fault != HeldReplyFault::None || (!identified && !denied && offset >= 0) {
+        Err(ClientErrorEnvelope::new(
+            ClientErrorCode::BackendUnavailable,
+            false,
+            "HC/2 owner outcome unknown",
+        ))
+    } else {
+        owner_reply
+    };
+    assert_eq!(reply, expected);
+    if denied {
+        assert_eq!(fixture.version(), 0);
+        assert_eq!(fixture.owner.owner_applies(), 0);
+        return;
+    }
+    let prefix = snapshot(&fixture).value_prefixes[&fixture.partition];
+    assert_eq!((prefix.epoch, prefix.version), (placement.epoch, 1));
+    if !identified {
+        let owner_image = fixture.owner.assert_put_history(prefix, &[b"held"]);
+        let backup_image = backup.assert_put_history(prefix, &[b"held"]);
+        assert_eq!(owner_image, backup_image);
+    }
+    assert_eq!(
+        (fixture.owner.owner_applies(), backup.replica_applies()),
+        (1, 1)
+    );
+    assert_eq!(
+        fixture.get().await,
+        Ok(ClientResponse::Value {
+            value: Some(b"held".to_vec())
+        })
+    );
+    eprintln!("ingress offset_ms={offset} changed={changed} identified={identified} fault={fault:?} P={prefix:?} reply={reply:?}");
+}
 
 #[tokio::test(start_paused = true)]
 async fn plan008_direct_dispatch_rejects_an_unadmitted_principal_or_tenant_before_read_index() {
@@ -359,6 +553,142 @@ async fn hold_round(
         .iter()
         .all(|reply| reply.decode().unwrap().context.as_ref() == context));
     (context, replies)
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan020_refresh_then_confirmation() {
+    for own_cancel in [false, true] {
+        let Group {
+            mut cluster,
+            fixture,
+            backend,
+            mut messages,
+            unrelated,
+        } = Group::new().await;
+        if own_cancel {
+            let seed = ClientRequestEnvelope::new("seed", put(b"seed"));
+            let mut initial = std::pin::pin!(backend.write_at_proven(
+                "tenant",
+                &seed,
+                1024,
+                Instant::now() + BUDGET,
+                None
+            ));
+            let response = loop {
+                tokio::select! {
+                    reply = &mut initial => break reply.unwrap(),
+                    wire = messages.recv() => cluster.drain_until_idle([wire.unwrap()]),
+                }
+            };
+            assert_eq!(response.0, ClientResponse::Stored);
+            cluster.tick_node(1);
+            start_wave(&mut cluster, &fixture.owner, fixture.partition);
+        }
+        let entry = Entry::new(backend);
+        let before = entry.placement(fixture.partition);
+        let (mut proposed, release) = fixture.owner.pause_put_reply();
+        let deadline = Instant::now() + BUDGET;
+        let input = ClientRequestEnvelope::new("refresh-confirm", put(b"next"));
+        let mut attempt = std::pin::pin!(entry.dispatch(Origin::Unarmed, &before, input, deadline));
+        let (initial, late) =
+            hold_round(&mut cluster, attempt.as_mut(), &mut messages, false).await;
+        if own_cancel {
+            let leader = cluster.node(1);
+            leader
+                .propose_primary_rebalance(PrimaryRebalanceCommand::Cancel {
+                    id: before.epoch,
+                    at_epoch: before.epoch,
+                })
+                .unwrap();
+            cluster.drain_until_idle(leader.take_outbound_messages());
+            cluster.tick_node(1);
+        } else {
+            start_wave(&mut cluster, &fixture.owner, unrelated);
+        }
+        let refreshed = entry.placement(fixture.partition);
+        assert_eq!(refreshed.epoch.value(), before.epoch.value() + 1);
+        let (renewed, answers) =
+            hold_round(&mut cluster, attempt.as_mut(), &mut messages, false).await;
+        assert_ne!(renewed, initial);
+        cluster.drain_until_idle(late);
+        assert!(futures_util::poll!(attempt.as_mut()).is_pending());
+        cluster.drain_until_idle(answers);
+        let prefix = tokio::select! {
+            result = &mut attempt => panic!("completed before proposal: {result:?}"),
+            prefix = &mut proposed => prefix.unwrap(),
+        };
+        assert_eq!(prefix.epoch, refreshed.epoch);
+        cluster.drain_until_idle(entry.owner.raft.take_outbound_messages());
+        cluster.tick_node(1);
+        assert_eq!(
+            snapshot(&fixture).value_prefixes[&fixture.partition],
+            prefix
+        );
+        if own_cancel {
+            start_wave(&mut cluster, &fixture.owner, unrelated);
+        } else {
+            let leader = cluster.node(1);
+            leader
+                .propose_primary_rebalance(PrimaryRebalanceCommand::Cancel {
+                    id: refreshed.epoch,
+                    at_epoch: refreshed.epoch,
+                })
+                .unwrap();
+            cluster.drain_until_idle(leader.take_outbound_messages());
+            cluster.tick_node(1);
+        }
+        let current = entry.placement(fixture.partition);
+        assert_eq!(current.epoch.value(), refreshed.epoch.value() + 1);
+        release.send(()).unwrap();
+        let mut contexts = vec![initial, renewed];
+        if own_cancel {
+            assert_eq!(attempt.as_mut().await, Err(ambiguous()));
+            assert!(messages.try_recv().is_err());
+        } else {
+            let (confirmation, answers) =
+                hold_round(&mut cluster, attempt.as_mut(), &mut messages, false).await;
+            assert!(!contexts.contains(&confirmation));
+            contexts.push(confirmation);
+            cluster.drain_until_idle(answers);
+            assert_eq!(attempt.as_mut().await, Ok(ClientResponse::Stored));
+        }
+        assert!(Instant::now() < deadline);
+        let history: &[&[u8]] = if own_cancel {
+            &[b"seed", b"next"]
+        } else {
+            &[b"next"]
+        };
+        assert_eq!(
+            fixture.owner.assert_put_history(prefix, history),
+            fixture.transport.replicas[0].assert_put_history(prefix, history)
+        );
+        assert_eq!(fixture.owner.owner_applies(), prefix.version);
+        assert_eq!(
+            fixture.transport.replicas[0].replica_applies(),
+            prefix.version
+        );
+        let (ns, key) = parts();
+        let get = entry.dispatch(
+            Origin::Unarmed,
+            &current,
+            ClientRequestEnvelope::new("get", ClientRequest::Get { ns, key }),
+            deadline,
+        );
+        let mut get = std::pin::pin!(get);
+        let (read, answers) = hold_round(&mut cluster, get.as_mut(), &mut messages, false).await;
+        assert!(!contexts.contains(&read));
+        cluster.drain_until_idle(answers);
+        assert_eq!(
+            get.await,
+            Ok(ClientResponse::Value {
+                value: Some(b"next".to_vec())
+            })
+        );
+        eprintln!(
+            "refresh own_cancel={own_cancel} E0={:?} E={:?} F={:?} contexts={contexts:02x?}",
+            before.epoch, refreshed.epoch, current.epoch
+        );
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

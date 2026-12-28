@@ -2,6 +2,7 @@
 //!
 //! Voter 2 hosts the original owner `a`, voter 3 hosts its backup `b` and voter 1
 //! leads and hosts `c`. Every node decides from its own applied metadata.
+use futures_util::FutureExt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{OnceLock, Weak};
@@ -677,6 +678,87 @@ async fn finish_historical_reply(transfer: Transfer) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn plan020_historical_reply_after_fresh_proof() {
+    for owner_sees_promotion in [false, true] {
+        let mut test = Cutover::new().await;
+        let HeldPut {
+            prefix,
+            packet,
+            mut reply,
+            release,
+            ..
+        } = test.hold_put(b"two").await;
+        test.apply([packet]);
+        test.open_wave(test.unrelated, None);
+        let wave = test.view(1).primary_rebalance.unwrap();
+        let cancel = test.packet(|raft| {
+            raft.propose_primary_rebalance(PrimaryRebalanceCommand::Cancel {
+                id: wave.id,
+                at_epoch: wave.id,
+            })
+        });
+        test.apply([cancel]);
+        let confirmed = test.assert_same_views();
+        assert_eq!(confirmed.epoch.value(), prefix.epoch.value() + 2);
+        release.send(()).unwrap();
+        let proof = tokio::select! {
+            result = &mut reply => panic!("reply before fresh proof: {result:?}"),
+            message = test.a.messages.recv() => message.unwrap(),
+        };
+        let read = proof.decode().unwrap();
+        assert_eq!(read.get_msg_type(), MessageType::MsgReadIndex);
+        assert_eq!(read.entries[0].data.len(), 16);
+        test.apply([proof]);
+        let owner = test.a.replica.clone();
+        let backup = test.b.replica.local.clone();
+        let lane = owner.lane(prefix.partition).unwrap();
+        let storage = lane.storage.try_lock().unwrap();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(reply.as_mut().poll(&mut cx).is_pending());
+        assert!(lane.storage.queued.notified().now_or_never().is_some());
+        if !owner_sees_promotion {
+            test.cluster.filters().isolate(2, [1, 3]);
+        }
+        let handoff = test.packet(|raft| {
+            raft.propose_value_promotion(PartitionPromotion {
+                partition: prefix.partition,
+                old_epoch: confirmed.epoch,
+                new_epoch: ClusterEpoch::new(confirmed.epoch.value() + 1),
+                old_owner: owner.local.clone(),
+                new_owner: backup,
+                backups: vec![owner.local.clone()],
+                required: Some(prefix),
+                wave: None,
+            })
+        });
+        test.apply([handoff]);
+        drop(storage);
+        for voter in [1, 3] {
+            assert_eq!(
+                test.view(voter).value_promotions[&prefix.partition].required,
+                Some(prefix)
+            );
+        }
+        assert_eq!(
+            test.view(2)
+                .value_promotions
+                .contains_key(&prefix.partition),
+            owner_sees_promotion,
+        );
+        let expected = if owner_sees_promotion {
+            Err(ambiguous())
+        } else {
+            Ok(ClientResponse::Stored)
+        };
+        assert_eq!(test.run(reply).await, expected);
+        test.assert_history(prefix, &[b"seed", b"two"]);
+        let read = test.b.get();
+        assert_eq!(test.run(read).await, found(b"two"));
+        eprintln!("historical owner_applied_transfer={owner_sees_promotion} P={prefix:?} proof_epoch={:?}", confirmed.epoch);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn plan020_old_owner_reports_previously_certified_put() {
     finish_historical_reply(Transfer::Standalone).await;
 }
@@ -1045,10 +1127,10 @@ async fn late_control(kind: Late, put_first: bool) {
     }
 
     release.send(()).unwrap();
-    let expected = if effective {
-        Err(ambiguous())
-    } else {
+    let expected = if put_first && (!effective || matches!(kind, Late::StartOther | Late::Cancel)) {
         Ok(ClientResponse::Stored)
+    } else {
+        Err(ambiguous())
     };
     assert_eq!(test.run(reply).await, expected, "{context}");
     let moved_to_b = matches!(kind, Late::Promote | Late::PromoteInWave) && effective;

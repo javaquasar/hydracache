@@ -48,13 +48,36 @@ fn replica(
 
 struct PeerTransport {
     raft: Arc<RaftMetadataRuntime>,
+    source: PartitionMember,
     replicas: Vec<Arc<ValueReplica>>,
+    replica_rafts: Vec<Arc<RaftMetadataRuntime>>,
     corrupt_ack: AtomicBool,
     hold: AtomicBool,
     hold_ack: AtomicBool,
     entered: Semaphore,
     release: Semaphore,
     last: Mutex<Option<ReplicaApply>>,
+    acks: Mutex<Vec<ReplicaApplyAck>>,
+}
+
+impl PeerTransport {
+    fn receiver(
+        &self,
+        target: &PartitionMember,
+    ) -> CacheResult<(&ValueReplica, &RaftMetadataRuntime)> {
+        self.replicas
+            .iter()
+            .zip(&self.replica_rafts)
+            .find(|(replica, _)| replica.local == *target)
+            .map(|(replica, raft)| (replica.as_ref(), raft.as_ref()))
+            .ok_or_else(replica_rejected)
+    }
+
+    fn prove_from(&self, source: &str, message: ReplicaPrefix) -> CacheResult<ReplicaPrefix> {
+        let (peer, raft) = self.receiver(&message.target)?;
+        let snapshot = raft.partition_snapshot().ok_or_else(replica_rejected)?;
+        peer.prove_replica(&snapshot, source, message.epoch.value(), message)
+    }
 }
 
 #[async_trait::async_trait]
@@ -66,13 +89,9 @@ impl ReplicaTransport for PeerTransport {
         }
         let source = message.mutation.owner.node.clone();
         *self.last.lock().unwrap() = Some(message.clone());
-        let peer = self
-            .replicas
-            .iter()
-            .find(|peer| peer.local == message.target)
-            .unwrap();
+        let (peer, raft) = self.receiver(&message.target)?;
         let mut ack = peer.apply_replica(
-            &self.raft.partition_snapshot().unwrap(),
+            &raft.partition_snapshot().unwrap(),
             source.as_str(),
             message.epoch(),
             message,
@@ -84,29 +103,12 @@ impl ReplicaTransport for PeerTransport {
             self.entered.add_permits(1);
             self.release.acquire().await.unwrap().forget();
         }
+        self.acks.lock().unwrap().push(ack.clone());
         Ok(ack)
     }
 
     async fn probe(&self, message: ReplicaPrefix) -> CacheResult<ReplicaPrefix> {
-        let snapshot = self
-            .raft
-            .partition_snapshot()
-            .ok_or_else(replica_rejected)?;
-        let plan = snapshot
-            .value_promotions
-            .get(&message.partition)
-            .ok_or_else(replica_rejected)?;
-        let peer = self
-            .replicas
-            .iter()
-            .find(|peer| peer.local == message.target)
-            .ok_or_else(replica_rejected)?;
-        peer.prove_replica(
-            &snapshot,
-            plan.new_owner.node.as_str(),
-            message.epoch.value(),
-            message,
-        )
+        self.prove_from(self.source.node.as_str(), message)
     }
 }
 
@@ -343,15 +345,33 @@ impl Fixture {
         partition: PartitionId,
         clock: Arc<ManualClock>,
     ) -> Self {
+        let replicas = replicas
+            .into_iter()
+            .map(|replica| (replica, raft.clone()))
+            .collect();
+        Self::assemble_with_replica_rafts(raft, owner, replicas, partition, clock)
+    }
+
+    fn assemble_with_replica_rafts(
+        raft: Arc<RaftMetadataRuntime>,
+        owner: Arc<ValueReplica>,
+        replicas: Vec<(Arc<ValueReplica>, Arc<RaftMetadataRuntime>)>,
+        partition: PartitionId,
+        clock: Arc<ManualClock>,
+    ) -> Self {
+        let (replicas, replica_rafts) = replicas.into_iter().unzip();
         let transport = Arc::new(PeerTransport {
             raft: raft.clone(),
+            source: owner.local.clone(),
             replicas,
+            replica_rafts,
             corrupt_ack: AtomicBool::new(false),
             hold: AtomicBool::new(false),
             hold_ack: AtomicBool::new(false),
             entered: Semaphore::new(0),
             release: Semaphore::new(0),
             last: Mutex::new(None),
+            acks: Mutex::new(Vec::new()),
         });
         let raft_transport = Arc::new(InMemoryRaftMessageSink::default());
         let read = RaftOwnerReadBackend::new(

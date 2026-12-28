@@ -125,6 +125,10 @@ async fn cross(wait_for_b: bool, after_apply: bool) {
             group.cluster.tick_node(1);
         }
     }
+    if !wait_for_b && after_apply {
+        let wire = take(op.as_mut(), &mut messages, MessageType::MsgReadIndex).await;
+        group.cluster.drain_until_idle([wire]);
+    }
     let reply = op.await;
     let second = (after_apply || wait_for_b).then(|| last_mutation(&fixture).certificate());
     if wait_for_b {
@@ -133,15 +137,13 @@ async fn cross(wait_for_b: bool, after_apply: bool) {
             Ok((ClientResponse::Stored, Some(second.unwrap().into())))
         );
         publish(&mut group);
-    } else {
+    } else if after_apply {
         assert_eq!(
             reply,
-            Err(if after_apply {
-                ambiguous()
-            } else {
-                unavailable()
-            })
+            Ok((ClientResponse::Stored, Some(second.unwrap().into())))
         );
+    } else {
+        assert_eq!(reply, Err(unavailable()));
     }
 
     assert!(Instant::now() < deadline);

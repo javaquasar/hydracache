@@ -225,6 +225,10 @@ async fn check_order(leader: bool, cut: Cut, publish_early: bool) {
                 }
             }
             resume.send(()).unwrap();
+            if publish_early {
+                recovery::drive_read_index(attempt.as_mut(), &mut cluster, &mut messages, leader)
+                    .await;
+            }
             let branch = (
                 "certificate",
                 if publish_early {
@@ -237,7 +241,7 @@ async fn check_order(leader: bool, cut: Cut, publish_early: bool) {
         }
     };
     assert_eq!(Instant::now(), start);
-    if publish_early {
+    if publish_early && certified == seed {
         assert_eq!(
             reply,
             Err(if cut == Cut::ReadIndexIssued {
@@ -246,6 +250,8 @@ async fn check_order(leader: bool, cut: Cut, publish_early: bool) {
                 ambiguous()
             })
         );
+    } else if publish_early {
+        assert_eq!(reply, Ok((ClientResponse::Stored, Some(certified.into()))));
     } else {
         assert_eq!(reply, Ok((ClientResponse::Stored, Some(certified.into()))));
         assert_eq!(backend.raft.partition_snapshot().unwrap().epoch, seed.epoch);

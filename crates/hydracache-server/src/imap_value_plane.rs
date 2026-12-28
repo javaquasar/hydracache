@@ -18,7 +18,7 @@ use hydracache_client_transport_axum::{
     ClientBackendFuture, ClientBackendOutcome, ClientDataBackend, VerifiedClientRequest,
 };
 use hydracache_cluster_raft::{
-    RaftLogStore, RaftMessageSink, RaftMetadataRuntime, RaftPartitionSnapshot,
+    RaftLogStore, RaftMessageSink, RaftMetadataRuntime, RaftPartitionSnapshot, RaftPutWatch,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Semaphore};
@@ -58,6 +58,8 @@ pub(crate) mod od7_lane_extension;
 mod primary;
 #[path = "imap_primary_policy.rs"]
 mod primary_policy;
+#[path = "imap_put_confirmation.rs"]
+mod put_confirmation;
 #[cfg(feature = "od7-read-trace")]
 #[path = "imap_put_path.rs"]
 mod put_path;
@@ -91,6 +93,22 @@ pub(crate) const SNAPSHOT_CAPACITY_DETAIL: &str = "snapshot_capacity_exhausted";
 pub(crate) enum WriteReplyDeadline {
     StrictForAnonymousPut,
     Existing,
+}
+
+pub(crate) struct PutRouteWatch<'a, S: RaftLogStore> {
+    guard: RaftPutWatch<'a, S>,
+    partition: PartitionId,
+    scope: [u8; 32],
+}
+
+pub(crate) struct CheckedPutRoute<'a, S: RaftLogStore> {
+    pub(crate) epoch: ClusterEpoch,
+    pub(crate) watch: Option<PutRouteWatch<'a, S>>,
+}
+
+enum PutRoute<'a, S: RaftLogStore> {
+    Unobserved,
+    Observed(Option<PutRouteWatch<'a, S>>),
 }
 
 macro_rules! put_path {
@@ -1096,6 +1114,7 @@ struct InstalledWrite<'a> {
     prior: Option<PartitionValuePrefix>,
     cut: Option<PromotionWriteCut>,
     pending: PendingFlush<'a>,
+    reused_pending: bool,
 }
 
 impl PromotionWriteCut {
@@ -1420,20 +1439,64 @@ impl<S: RaftLogStore> ValueBackend<S> {
     ) -> Result<AppliedOutcome, ClientErrorEnvelope> {
         let (input, deadline) =
             self.write_input(tenant, envelope, max_value_bytes, routed_epoch, deadline)?;
-        self.write_to(input, deadline, reply_deadline, None).await
+        self.write_to(input, deadline, reply_deadline, None, PutRoute::Unobserved)
+            .await
     }
 
-    pub(crate) async fn write_at_direct_route(
+    pub(crate) fn watch_put_route(
         &self,
+        partition: PartitionId,
+    ) -> Option<(Arc<RaftPartitionSnapshot>, Option<PutRouteWatch<'_, S>>)> {
+        let (snapshot, guard) = self.raft.watch_put(
+            partition,
+            &self.replica.local,
+            self.replica.replication.sync_backups,
+        )?;
+        let watch = guard.map(|guard| PutRouteWatch {
+            guard,
+            partition,
+            scope: self.event_scope(),
+        });
+        Some((snapshot, watch))
+    }
+
+    pub(crate) async fn write_at_forwarded_put<'a>(
+        &'a self,
         tenant: &str,
-        envelope: &ClientRequestEnvelope,
+        envelope: &'a ClientRequestEnvelope,
         max_value_bytes: usize,
         deadline: Instant,
         epoch: ClusterEpoch,
-        refresh: impl Fn(&RaftPartitionSnapshot) -> Option<ClusterEpoch> + Send + Sync,
+        watch: Option<PutRouteWatch<'a, S>>,
     ) -> Result<AppliedOutcome, ClientErrorEnvelope> {
         let (input, deadline) =
             self.write_input(tenant, envelope, max_value_bytes, Some(epoch), deadline)?;
+        self.write_to(
+            input,
+            deadline,
+            WriteReplyDeadline::StrictForAnonymousPut,
+            None,
+            PutRoute::Observed(watch),
+        )
+        .await
+    }
+
+    pub(crate) async fn write_at_direct_route<'a>(
+        &'a self,
+        tenant: &str,
+        envelope: &'a ClientRequestEnvelope,
+        max_value_bytes: usize,
+        deadline: Instant,
+        route: CheckedPutRoute<'a, S>,
+        refresh: impl Fn(&RaftPartitionSnapshot) -> Option<ClusterEpoch> + Send + Sync,
+    ) -> Result<AppliedOutcome, ClientErrorEnvelope> {
+        let (input, deadline) = self.write_input(
+            tenant,
+            envelope,
+            max_value_bytes,
+            Some(route.epoch),
+            deadline,
+        )?;
         if input.identity.is_some() || !matches!(input.operation, WriteOp::Put(_, None)) {
             return Err(before_apply());
         }
@@ -1442,6 +1505,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
             deadline,
             WriteReplyDeadline::StrictForAnonymousPut,
             Some(&refresh),
+            PutRoute::Observed(route.watch),
         )
         .await
     }
@@ -1495,17 +1559,19 @@ impl<S: RaftLogStore> ValueBackend<S> {
         deadline: Instant,
         reply_deadline: WriteReplyDeadline,
         refresh: Option<RefreshRoute<'a>>,
+        route: PutRoute<'a, S>,
     ) -> impl std::future::Future<Output = Result<AppliedOutcome, ClientErrorEnvelope>> + 'a {
-        self.write_inner(input, deadline, reply_deadline, refresh)
+        self.write_inner(input, deadline, reply_deadline, refresh, route)
     }
 
     #[cfg(feature = "od7-read-trace")]
-    async fn write_to(
-        &self,
-        input: WriteInput<'_>,
+    async fn write_to<'a>(
+        &'a self,
+        input: WriteInput<'a>,
         deadline: Instant,
         reply_deadline: WriteReplyDeadline,
-        refresh: Option<RefreshRoute<'_>>,
+        refresh: Option<RefreshRoute<'a>>,
+        route: PutRoute<'a, S>,
     ) -> Result<AppliedOutcome, ClientErrorEnvelope> {
         let mut trace =
             if input.identity.is_none() && matches!(input.operation, WriteOp::Put(_, None)) {
@@ -1514,7 +1580,14 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 None
             };
         let result = self
-            .write_inner(input, deadline, reply_deadline, refresh, trace.as_mut())
+            .write_inner(
+                input,
+                deadline,
+                reply_deadline,
+                refresh,
+                route,
+                trace.as_mut(),
+            )
             .await;
         if let Some(trace) = &mut trace {
             trace.finish(&result);
@@ -1522,12 +1595,13 @@ impl<S: RaftLogStore> ValueBackend<S> {
         result
     }
 
-    async fn write_inner(
-        &self,
-        input: WriteInput<'_>,
+    async fn write_inner<'a>(
+        &'a self,
+        input: WriteInput<'a>,
         deadline: Instant,
         reply_deadline: WriteReplyDeadline,
-        refresh: Option<RefreshRoute<'_>>,
+        refresh: Option<RefreshRoute<'a>>,
+        route: PutRoute<'a, S>,
         #[cfg(feature = "od7-read-trace")] mut trace: Option<&mut put_path::Trace>,
     ) -> Result<AppliedOutcome, ClientErrorEnvelope> {
         put_path!(trace, "owner", "entered");
@@ -1552,6 +1626,17 @@ impl<S: RaftLogStore> ValueBackend<S> {
             anonymous_put && reply_deadline == WriteReplyDeadline::StrictForAnonymousPut;
         #[cfg(all(test, feature = "od7-read-trace"))]
         let observe_reply = tests::epoch_reply::probe::armed() && anonymous_put;
+        let mut watch = match route {
+            PutRoute::Observed(watch) if strict_reply => watch,
+            PutRoute::Unobserved if strict_reply => self
+                .watch_put_route(input.partition)
+                .and_then(|(_, watch)| watch),
+            _ => None,
+        };
+        #[cfg(all(test, feature = "od7-read-trace"))]
+        if observe_reply {
+            watch = None;
+        }
         let mut input = input;
         let mut renewed = false;
         let result = if let Some(check) = refresh {
@@ -1626,7 +1711,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
             assert!(strict_reply);
             seen.set(deadline).unwrap();
         });
-        let (mutation, prior, cut, outcome, fence) = {
+        let (mutation, prior, cut, outcome, fence, reused_pending) = {
             let _guard = lane.storage.try_lock().map_err(|_| {
                 put_path!(trace, "prepare", "storage_busy");
                 before_apply()
@@ -1672,6 +1757,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 prior,
                 cut,
                 pending,
+                reused_pending,
             }) = installed
             else {
                 put_path!(trace, "local_install", "no_install");
@@ -1736,9 +1822,16 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 crate::imap_od7_lane_probe::deadline("h2_prepare_fenced", deadline);
             }
             authority.map_err(|_| ambiguous())?;
-            (mutation, prior, cut, outcome, fence)
+            (mutation, prior, cut, outcome, fence, reused_pending)
         };
         let prefix = mutation.certificate();
+        watch = watch.filter(|watch| {
+            !reused_pending
+                && watch.partition == prefix.partition
+                && mutation.owner == self.replica.local
+                && !mutation.backups.is_empty()
+                && watch.scope == self.event_scope()
+        });
         let wire_version = mutation.wire_version();
         #[cfg(feature = "od7-read-trace")]
         let stage = |name| {
@@ -1893,11 +1986,16 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     fence
                         .propose_for_put_probe(prefix, prior, ready)
                         .map(|p| probe = Some(p))
+                } else if let Some(watch) = &mut watch {
+                    fence.propose_watched(&mut watch.guard, prefix, prior, ready)
                 } else {
                     fence.propose(prefix, prior, ready)
                 };
                 #[cfg(not(all(test, feature = "od7-read-trace")))]
-                let admission = fence.propose(prefix, prior, ready);
+                let admission = match &mut watch {
+                    Some(watch) => fence.propose_watched(&mut watch.guard, prefix, prior, ready),
+                    None => fence.propose(prefix, prior, ready),
+                };
                 put_path!(
                     trace,
                     "proposal",
@@ -1957,7 +2055,15 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     if let Some(probe) = probe {
                         tests::epoch_reply::probe::observe(self, probe, &mutation, deadline).await;
                     }
-                    return Err(ambiguous());
+                    let watch = watch.as_mut().ok_or_else(ambiguous)?;
+                    if snapshot.epoch < prefix.epoch
+                        || snapshot.value_prefixes.get(&prefix.partition) != Some(&prefix)
+                    {
+                        return Err(ambiguous());
+                    }
+                    self.confirm_after_epoch_change(lane, &mutation, prefix, watch, deadline)
+                        .await?;
+                    return Ok(outcome);
                 }
                 if snapshot.value_prefixes.get(&prefix.partition) == Some(&prefix) {
                     put_path!(
@@ -1993,10 +2099,12 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 }
                 #[cfg(all(test, feature = "od7-read-trace"))]
                 if let Some((true, monitor)) = &mut progress {
-                    monitor.changed().await.map_err(|_| {
+                    if monitor.changed().await.is_err()
+                        && watch.as_ref().is_none_or(|watch| !watch.guard.intact())
+                    {
                         put_path!(trace, "certificate", "progress_closed");
-                        ambiguous()
-                    })?;
+                        return Err(ambiguous());
+                    }
                     continue;
                 }
                 sleep(Duration::from_millis(5)).await;
@@ -2186,8 +2294,9 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     && decision.request == input.fingerprint)
                     .then_some((pending.clone(), decision.response.clone()))
             });
+        let reused_pending = retry.is_some();
         #[cfg(all(test, feature = "od7-read-trace"))]
-        tests::epoch_reply::probe::observe_pending_retry(retry.is_some());
+        tests::epoch_reply::probe::observe_pending_retry(reused_pending);
         let (mutation, response) = match retry {
             Some(retry) => retry,
             None => {
@@ -2273,6 +2382,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     prior,
                     cut,
                     pending,
+                    reused_pending,
                 }),
                 (response, Some(applied)),
             )),
@@ -2338,6 +2448,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     Instant::now() + EXPIRY_TICK,
                     WriteReplyDeadline::Existing,
                     None,
+                    PutRoute::Unobserved,
                 )
                 .await;
         }

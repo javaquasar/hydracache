@@ -642,6 +642,23 @@ pub(crate) async fn request_initial_put_read_index<'a, S: RaftLogStore>(
     Ok(proof)
 }
 
+pub(crate) async fn request_put_confirmation<'a, S: RaftLogStore>(
+    watch: &hydracache_cluster_raft::RaftPutWatch<'a, S>,
+    candidate: &mut hydracache_cluster_raft::RaftPutCandidate,
+    transport: &Arc<dyn RaftMessageSink>,
+    deadline: Instant,
+) -> Result<RaftReadIndexProof<'a, S>, ClientErrorEnvelope> {
+    read_index_attempt(
+        transport,
+        deadline,
+        true,
+        || watch.begin_confirmation(candidate, false),
+        RaftReadIndexRequest::complete,
+    )
+    .await
+    .map_err(ClientErrorEnvelope::from)
+}
+
 enum ReadIndexAttemptError<E> {
     Begin,
     Complete(E),

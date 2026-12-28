@@ -13,6 +13,9 @@ pub(in crate::imap_value_plane) mod probe;
 #[path = "imap_put_route_fixture.rs"]
 mod route_fixture;
 
+#[path = "imap_put_confirmation_tests.rs"]
+mod put_confirmation;
+
 #[path = "imap_put_replay_tests.rs"]
 mod put_replay;
 
@@ -61,7 +64,6 @@ impl ValueReplica {
         digest
     }
 
-    #[cfg(feature = "od7-read-trace")]
     pub(crate) fn pause_put_reply(
         &self,
     ) -> (oneshot::Receiver<PartitionValuePrefix>, oneshot::Sender<()>) {

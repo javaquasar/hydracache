@@ -308,9 +308,23 @@ async fn check_start_race(order: Order, publish_early: bool) {
     }
 
     resume.send(()).unwrap();
+    if publish_early {
+        let proof = wire(
+            follower.as_mut(),
+            &mut peer.messages,
+            FOLLOWER,
+            LEADER,
+            MessageType::MsgReadIndex,
+        )
+        .await;
+        cluster.drain_until_idle([proof]);
+    }
     let reply = follower.await;
     let leader_prefix = if publish_early {
-        assert_eq!(reply, Err(ambiguous()));
+        assert_eq!(
+            reply,
+            Ok((ClientResponse::Stored, Some(follower_prefix.into())))
+        );
         assert_eq!(
             leader.as_mut().await,
             Err(match order {
@@ -352,7 +366,7 @@ async fn check_start_race(order: Order, publish_early: bool) {
     }
     assert!(Instant::now() < deadline);
     let (certificate, decision, epoch) = if publish_early {
-        ("epoch_changed_exact", "ambiguous", next_epoch)
+        ("epoch_changed_exact", "success", next_epoch)
     } else {
         ("observed", "success", before.epoch)
     };

@@ -1,4 +1,5 @@
 use super::*;
+use crate::imap_owner_read::initial_put_read_index_tests::record_requests;
 use hydracache::{
     ClusterMember, ClusterNodeId, PrimaryRebalanceCommand, PrimaryRebalanceWave,
     PrimaryTransferTask,
@@ -10,6 +11,13 @@ use raft::eraftpb::Entry;
 use raft::Storage;
 use std::collections::{BTreeSet, VecDeque};
 use std::future::Future;
+
+#[tokio::test(start_paused = true)]
+async fn plan020_reopen_after_confirmed_put() {
+    for compact in [false, true] {
+        reopen_confirmed(compact).await;
+    }
+}
 
 type Runtime = RaftMetadataRuntime<SledRaftLogStore>;
 
@@ -59,7 +67,7 @@ impl Cut {
 }
 
 struct Voters {
-    nodes: [Runtime; 3],
+    nodes: [Arc<Runtime>; 3],
     stores: [SledRaftLogStore; 3],
     dir: tempfile::TempDir,
 }
@@ -75,8 +83,9 @@ impl Voters {
                 .unwrap();
             store
         });
-        let nodes = VOTERS
-            .map(|id| Runtime::with_storage(config(id), stores[id as usize - 1].clone()).unwrap());
+        let nodes = VOTERS.map(|id| {
+            Arc::new(Runtime::with_storage(config(id), stores[id as usize - 1].clone()).unwrap())
+        });
         let group = Self { dir, nodes, stores };
         group.apply(group.nodes[0].campaign().unwrap());
         for node in ["a", "b", "c"] {
@@ -211,6 +220,231 @@ impl Voters {
         assert_eq!(entries[0], entries[2]);
         entries.into_iter().next().unwrap()
     }
+
+    async fn serve<F: Future>(
+        &self,
+        messages: &mut tokio::sync::mpsc::UnboundedReceiver<RaftWireMessage>,
+        operation: F,
+    ) -> F::Output {
+        let mut operation = std::pin::pin!(operation);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut operation => return result,
+                packet = messages.recv() => self.apply([packet.unwrap()]),
+            }
+        }
+    }
+}
+
+struct DurableBackup {
+    raft: Arc<Runtime>,
+    copy: Arc<ValueReplica>,
+    source: PartitionMember,
+}
+
+#[async_trait::async_trait]
+impl ReplicaTransport for DurableBackup {
+    async fn apply(&self, request: ReplicaApply) -> CacheResult<ReplicaApplyAck> {
+        let view = self.raft.partition_snapshot().unwrap();
+        self.copy
+            .apply_replica(&view, self.source.node.as_str(), request.epoch(), request)
+    }
+
+    async fn probe(&self, request: ReplicaPrefix) -> CacheResult<ReplicaPrefix> {
+        let view = self.raft.partition_snapshot().unwrap();
+        self.copy.prove_replica(
+            &view,
+            self.source.node.as_str(),
+            request.epoch.value(),
+            request,
+        )
+    }
+}
+
+fn durable_backend(
+    group: &Voters,
+    place: &PartitionPlacement,
+) -> (
+    ValueBackend<SledRaftLogStore>,
+    Arc<ValueReplica>,
+    tokio::sync::mpsc::UnboundedReceiver<RaftWireMessage>,
+) {
+    let open = |slot: &str, member: PartitionMember| {
+        let path = group.dir.path().join(slot);
+        for attempt in 0..100 {
+            match ValueReplica::open(&path, member.clone(), scope(), replication()) {
+                Ok(replica) => return Arc::new(replica),
+                Err(error) => {
+                    assert!(
+                        attempt < 99 && error.to_string().contains("could not acquire lock"),
+                        "{error}"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        unreachable!()
+    };
+    let owner = open("value-owner", place.primary.clone());
+    let copy = open("value-backup", place.backups[0].clone());
+    let raft = group.nodes[1].clone();
+    let (raft_transport, messages) = record_requests();
+    let read = RaftOwnerReadBackend::new(
+        raft.clone(),
+        raft_transport.clone(),
+        owner.clone(),
+        owner.local.clone(),
+        D2_PARTITION_COUNT,
+        owner.replication,
+    );
+    let transport = DurableBackup {
+        raft: group.nodes[2].clone(),
+        copy: copy.clone(),
+        source: owner.local.clone(),
+    };
+    (
+        ValueBackend {
+            raft,
+            raft_transport,
+            replica: owner,
+            value_transport: Some(Arc::new(transport)),
+            read,
+        },
+        copy,
+        messages,
+    )
+}
+
+async fn reopen_confirmed(compact: bool) {
+    let group = Voters::new().await;
+    let p = scope().locate(b"key".to_vec()).unwrap().0;
+    let place =
+        PartitionTopology::from_snapshot(group.cut().view, D2_PARTITION_COUNT, replication())
+            .unwrap()
+            .placement(p)
+            .unwrap();
+    let (backend, backup, mut messages) = durable_backend(&group, &place);
+    let request = ClientRequestEnvelope::new("durable-seed", put(b"seed"));
+    let deadline = Instant::now() + WRITE_WAIT;
+    let (result, seed) = group
+        .serve(
+            &mut messages,
+            backend.write_at_proven("tenant", &request, 1024, deadline, None),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result, ClientResponse::Stored);
+    assert_eq!(seed.unwrap().version, 1);
+    group.apply([]);
+    let boundary = if compact {
+        let index = group.cut().view.applied_index;
+        for node in &group.nodes {
+            assert_eq!(node.compact_applied_log_to_snapshot().unwrap(), index);
+        }
+        index
+    } else {
+        0
+    };
+    let prefix = {
+        let (mut proposal, resume) = backend.replica.pause_put_reply();
+        let input = ClientRequestEnvelope::new("durable-confirmed", put(b"two"));
+        let mut op =
+            std::pin::pin!(backend.write_at_proven("tenant", &input, 1024, deadline, None));
+        let prefix = group
+            .serve(&mut messages, async {
+                tokio::select! {
+                    result = &mut op => panic!("completed before proposal: {result:?}"),
+                    prefix = &mut proposal => prefix.unwrap(),
+                }
+            })
+            .await;
+        group.apply(backend.raft.take_outbound_messages());
+        assert_eq!(group.cut().view.value_prefixes[&p], prefix);
+        group.start();
+        resume.send(()).unwrap();
+        assert_eq!(
+            group.serve(&mut messages, op).await,
+            Ok((ClientResponse::Stored, Some(prefix.into())))
+        );
+        prefix
+    };
+    let image = backend
+        .replica
+        .assert_put_history(prefix, &[b"seed", b"two"]);
+    assert_eq!(backup.assert_put_history(prefix, &[b"seed", b"two"]), image);
+    assert_eq!(
+        (backend.replica.owner_applies(), backup.replica_applies()),
+        (2, 2)
+    );
+    let live = group.cut();
+    assert!(live.view.applied_index > boundary);
+    drop((backend, backup));
+    let Voters { nodes, stores, dir } = group;
+    drop((nodes, stores));
+    let stores = VOTERS.map(|id| reopen(&dir.path().join(id.to_string())));
+    for (store, id) in stores.iter().zip(VOTERS) {
+        inspect(store, id, boundary, live.view.applied_index, &live, &[]);
+    }
+    let nodes = VOTERS.map(|id| {
+        Arc::new(Runtime::with_storage(config(id), stores[id as usize - 1].clone()).unwrap())
+    });
+    for node in &nodes {
+        assert_eq!(Cut::read(node), live);
+    }
+    let group = Voters { nodes, stores, dir };
+    group.apply(group.nodes[0].campaign().unwrap());
+    let (backend, backup, mut messages) = durable_backend(&group, &place);
+    assert_eq!(
+        backend
+            .replica
+            .assert_put_history(prefix, &[b"seed", b"two"]),
+        image
+    );
+    assert_eq!(backup.assert_put_history(prefix, &[b"seed", b"two"]), image);
+    assert!(backend
+        .raft
+        .watch_put(p, &place.primary, 1)
+        .unwrap()
+        .1
+        .is_some());
+    let (ns, key) = parts();
+    let get = ClientRequest::Get { ns, key };
+    let read = backend
+        .read
+        .read_at_proven("tenant", &get, Instant::now() + WRITE_WAIT, None);
+    assert_eq!(
+        group.serve(&mut messages, read).await,
+        Ok((
+            ClientResponse::Value {
+                value: Some(b"two".to_vec())
+            },
+            prefix.into()
+        ))
+    );
+    let input = ClientRequestEnvelope::new("different-invocation", put(b"two"));
+    let new = backend.write_at_proven("tenant", &input, 1024, Instant::now() + WRITE_WAIT, None);
+    let (reply, effect) = group.serve(&mut messages, new).await.unwrap();
+    group.apply([]);
+    let confirmed = group.cut().view.value_prefixes[&p];
+    assert_eq!(
+        (reply, effect),
+        (ClientResponse::Stored, Some(confirmed.into()))
+    );
+    assert_eq!(
+        (confirmed.version, confirmed.previous),
+        (prefix.version + 1, prefix.digest)
+    );
+    assert_eq!(
+        backend
+            .replica
+            .assert_put_history(confirmed, &[b"seed", b"two", b"two"]),
+        backup.assert_put_history(confirmed, &[b"seed", b"two", b"two"])
+    );
+    eprintln!(
+        "durable reload boundary={boundary} applied={} P={prefix:?} image={image:02x?}",
+        live.view.applied_index
+    );
 }
 
 fn proposal_data(packet: &RaftWireMessage) -> Vec<u8> {

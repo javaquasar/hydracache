@@ -21,7 +21,10 @@ use crate::imap_ops::{Denial, IMapOps};
 use crate::imap_owner_read::unavailable;
 use crate::imap_topology::{PartitionMember, PartitionPlacement};
 use crate::imap_value_journal::hash;
-use crate::imap_value_plane::{AppliedOutcome, AppliedVersion, ValueBackend, WriteReplyDeadline};
+use crate::imap_value_plane::{
+    AppliedOutcome, AppliedVersion, CheckedPutRoute, PutRouteWatch, ValueBackend,
+    WriteReplyDeadline,
+};
 use crate::value_plane_subscription::{EventPage, EventPoll, ListenerView};
 
 const OWNER_CALL_VERSION: u16 = 1;
@@ -260,23 +263,38 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
         tenant: &str,
         request: &ClientRequest,
     ) -> Result<(PartitionPlacement, u64), ClientErrorEnvelope> {
-        let (ns, key) = self.operation_key(request).ok_or_else(unsupported)?;
-        let partition = self
-            .owner
-            .replica
-            .route_partition(tenant, ns, key)
-            .ok_or_else(unsupported)?;
+        let partition = self.route_partition(tenant, request)?;
         let view = self
             .owner
             .raft
             .partition_snapshot()
             .ok_or_else(unavailable)?;
-        if !self.owner.replica.roster_compatible(&view) {
+        self.placement_at(&view, partition)
+    }
+
+    fn route_partition(
+        &self,
+        tenant: &str,
+        request: &ClientRequest,
+    ) -> Result<PartitionId, ClientErrorEnvelope> {
+        let (ns, key) = self.operation_key(request).ok_or_else(unsupported)?;
+        self.owner
+            .replica
+            .route_partition(tenant, ns, key)
+            .ok_or_else(unsupported)
+    }
+
+    fn placement_at(
+        &self,
+        view: &hydracache_cluster_raft::RaftPartitionSnapshot,
+        partition: PartitionId,
+    ) -> Result<(PartitionPlacement, u64), ClientErrorEnvelope> {
+        if !self.owner.replica.roster_compatible(view) {
             return Err(unavailable());
         }
         self.owner
             .replica
-            .placement(&view, partition)
+            .placement(view, partition)
             .map(|placement| (placement, view.term))
             .ok_or_else(unavailable)
     }
@@ -294,12 +312,13 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
         .map(|(response, _)| response)
     }
 
-    async fn execute_direct_put(
-        &self,
-        call: &OwnerCall,
+    async fn execute_direct_put<'a>(
+        &'a self,
+        call: &'a OwnerCall,
         backups: &[PartitionMember],
         term: u64,
         deadline: Instant,
+        watch: Option<PutRouteWatch<'a, S>>,
     ) -> ClientBackendOutcome {
         let _admission = self.admit_owner()?;
         let scope = self.event_scope();
@@ -312,8 +331,31 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
                 &call.envelope,
                 self.max_value_bytes,
                 deadline,
-                call.epoch,
+                CheckedPutRoute {
+                    epoch: call.epoch,
+                    watch,
+                },
                 refresh_epoch,
+            )
+            .await
+            .map(|(response, _)| response)
+    }
+
+    async fn execute_forwarded_put<'a>(
+        &'a self,
+        call: &'a OwnerCall,
+        deadline: Instant,
+        watch: Option<PutRouteWatch<'a, S>>,
+    ) -> ClientBackendOutcome {
+        let _admission = self.admit_owner()?;
+        self.owner
+            .write_at_forwarded_put(
+                &call.tenant,
+                &call.envelope,
+                self.max_value_bytes,
+                deadline,
+                call.epoch,
+                watch,
             )
             .await
             .map(|(response, _)| response)
@@ -412,19 +454,26 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
     ) -> ClientBackendOutcome {
         self.authorize(&call.principal, &call.tenant)?;
         call.envelope.validate_protocol()?;
-        let snapshot = self
-            .owner
-            .raft
-            .partition_snapshot()
-            .ok_or_else(unavailable)?;
-        let (namespace, key) = self
-            .operation_key(&call.envelope.request)
-            .ok_or_else(unsupported)?;
-        let partition = self
-            .owner
-            .replica
-            .route_partition(&call.tenant, namespace, key)
-            .ok_or_else(unsupported)?;
+        let confirmable = confirmable_put(&call.envelope);
+        let watched;
+        let ordinary;
+        let (snapshot, partition, watch) = if confirmable {
+            let partition = self.route_partition(&call.tenant, &call.envelope.request)?;
+            let (snapshot, watch) = self
+                .owner
+                .watch_put_route(partition)
+                .ok_or_else(unavailable)?;
+            watched = snapshot;
+            (watched.as_ref(), partition, watch)
+        } else {
+            ordinary = self
+                .owner
+                .raft
+                .partition_snapshot()
+                .ok_or_else(unavailable)?;
+            let partition = self.route_partition(&call.tenant, &call.envelope.request)?;
+            (&ordinary, partition, None)
+        };
         if call.version != OWNER_CALL_VERSION
             || outer_epoch != call.epoch.value()
             || call.source.node.as_str() != peer
@@ -437,7 +486,7 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
             || !self
                 .owner
                 .replica
-                .placement(&snapshot, partition)
+                .placement(snapshot, partition)
                 .is_some_and(|placement| {
                     placement.epoch == call.epoch && placement.primary == call.target
                 })
@@ -450,7 +499,11 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
             return Err(deadline_error());
         }
         let deadline = Instant::now() + Duration::from_millis(remaining).min(OWNER_BUDGET);
-        self.execute_at_owner(call, deadline).await
+        if confirmable {
+            self.execute_forwarded_put(call, deadline, watch).await
+        } else {
+            self.execute_at_owner(call, deadline).await
+        }
     }
 }
 
@@ -465,8 +518,20 @@ impl<S: RaftLogStore + 'static> ClientDataBackend for RoutedValueBackend<S> {
             let principal = request.identity().client_id().to_owned();
             let tenant = request.identity().tenant().to_owned();
             self.authorize(&principal, &tenant)?;
-            let (placement, _term) =
-                self.placement_with_term(&tenant, &request.envelope().request)?;
+            let confirmable = confirmable_put(request.envelope());
+            let ((placement, _term), watch) = if confirmable {
+                let partition = self.route_partition(&tenant, &request.envelope().request)?;
+                let (view, watch) = self
+                    .owner
+                    .watch_put_route(partition)
+                    .ok_or_else(unavailable)?;
+                (self.placement_at(&view, partition)?, watch)
+            } else {
+                (
+                    self.placement_with_term(&tenant, &request.envelope().request)?,
+                    None,
+                )
+            };
             #[cfg(any(test, feature = "od7-p3"))]
             if !crate::hc2::p3::matches_route(&placement, _term, self.event_scope(), &tenant) {
                 return Err(unavailable());
@@ -490,18 +555,14 @@ impl<S: RaftLogStore + 'static> ClientDataBackend for RoutedValueBackend<S> {
             };
             self.observe_route(call.target != call.source);
             if call.target == call.source {
-                if call.envelope.idempotency_key.is_none()
-                    && matches!(
-                        call.envelope.request,
-                        ClientRequest::Put { ttl_ms: None, .. }
-                    )
-                {
+                if confirmable {
                     return self
-                        .execute_direct_put(&call, &placement.backups, _term, deadline)
+                        .execute_direct_put(&call, &placement.backups, _term, deadline, watch)
                         .await;
                 }
                 return self.execute_at_owner(&call, deadline).await;
             }
+            drop(watch);
             let fingerprint = hash(&call);
             let transport = self
                 .owner
@@ -515,9 +576,17 @@ impl<S: RaftLogStore + 'static> ClientDataBackend for RoutedValueBackend<S> {
             if reply.fingerprint != fingerprint {
                 return Err(outcome_unknown());
             }
+            if confirmable && reply.outcome.is_ok() && Instant::now() >= deadline {
+                return Err(outcome_unknown());
+            }
             reply.outcome
         })
     }
+}
+
+fn confirmable_put(envelope: &ClientRequestEnvelope) -> bool {
+    envelope.idempotency_key.is_none()
+        && matches!(envelope.request, ClientRequest::Put { ttl_ms: None, .. })
 }
 
 pub(crate) fn decode_key(key: &StructuredKey) -> Option<Vec<u8>> {

@@ -22,6 +22,13 @@ impl Group {
     pub(super) async fn with_replicas(
         open: impl FnMut(PartitionMember, ReplicationConfig) -> Arc<ValueReplica>,
     ) -> Self {
+        Self::with_backup_count(1, open).await
+    }
+
+    pub(super) async fn with_backup_count(
+        backups: usize,
+        open: impl FnMut(PartitionMember, ReplicationConfig) -> Arc<ValueReplica>,
+    ) -> Self {
         let mut cluster = RuntimeRaftCluster::three_node();
         cluster.campaign(1);
         for id in ["a", "b", "c"] {
@@ -48,20 +55,30 @@ impl Group {
             assert!(!view.value_prefixes.contains_key(&partition));
             assert_eq!(view.value_prefixes[&unrelated].version, 1);
         }
-        Self::attach(cluster, partition, unrelated, open)
+        Self::attach_with_backup_count(cluster, partition, unrelated, backups, open)
     }
 
     pub(super) fn attach(
         cluster: RuntimeRaftCluster,
         partition: PartitionId,
         unrelated: PartitionId,
+        open: impl FnMut(PartitionMember, ReplicationConfig) -> Arc<ValueReplica>,
+    ) -> Self {
+        Self::attach_with_backup_count(cluster, partition, unrelated, 1, open)
+    }
+
+    fn attach_with_backup_count(
+        cluster: RuntimeRaftCluster,
+        partition: PartitionId,
+        unrelated: PartitionId,
+        backups: usize,
         mut open: impl FnMut(PartitionMember, ReplicationConfig) -> Arc<ValueReplica>,
     ) -> Self {
-        // Bind the owner to voter 2 and its backup to voter 3. Each checks its own applied metadata.
+        // The owner uses voter 2 and each backup uses its own applied metadata.
         let raft = cluster.node(2);
         let replication = ReplicationConfig {
-            replication_factor: 2,
-            sync_backups: 1,
+            replication_factor: backups + 1,
+            sync_backups: backups,
             ..ReplicationConfig::local_first()
         };
         let roles = PartitionTopology::from_snapshot(
@@ -72,10 +89,17 @@ impl Group {
         .unwrap()
         .placement(partition)
         .unwrap();
-        let fixture = Fixture::assemble(
+        let owner = open(roles.primary, replication);
+        let replicas = roles
+            .backups
+            .into_iter()
+            .zip([3, 1])
+            .map(|(role, voter)| (open(role, replication), cluster.node(voter)))
+            .collect();
+        let fixture = Fixture::assemble_with_replica_rafts(
             cluster.node(3),
-            open(roles.primary, replication),
-            vec![open(roles.backups[0].clone(), replication)],
+            owner,
+            replicas,
             partition,
             Arc::new(ManualClock::default()),
         );
@@ -141,7 +165,7 @@ pub(super) fn propose_wave(
         .propose_primary_rebalance(PrimaryRebalanceCommand::Start {
             id,
             scope: [4; 32],
-            sync_backups: 1,
+            sync_backups: owner.replication.sync_backups,
             tasks: vec![PrimaryTransferTask {
                 partition,
                 source: placement.primary,
