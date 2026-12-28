@@ -14,6 +14,28 @@ characterization, closed development backend ports, external consumers, an isola
 Hazelcast diagnostic adapter, clean Java package reproduction and preparation receipts. The
 default product adapters and production release admission remain fail-closed.
 
+## RF2 recovery after a planned move loses its source
+
+In the distributed IMap configuration, a planned wave and an automatic drain
+use the same recovery rule. The Raft leader observes the exact source generation
+in Chitchat's `Dead` set and waits 30 seconds without a conflicting live instance
+or a Raft acknowledgement from that source. It then checks the same applied head
+under a fresh Safe ReadIndex before submitting `Cancel`. An applied removal or
+replacement of the source generation can also allow cancellation when a saved
+assignment identifies the previous owner. Completed moves and applied backup
+assignments carry forward. If the planned target generation changes, cancellation
+can use a saved assignment whose synchronous backup is still admitted. Without
+that assignment and backup, the wave waits for operator action. The normal RF2
+watcher resumes recovery on its next pass, using the active synchronous backup's
+certified local prefix.
+
+After all observers restart cold, the leader may lack discovery evidence for the
+old process or proof that its generation is compatible with the value plane.
+The wave remains active and recovery waits for sufficient evidence or an operator
+decision. A slow drain, missing gossip evidence, or failed ordinary readiness
+probes alone leave the wave active. This rule applies to planned waves. Recovery
+waves with a damaged head are tracked separately in PLAN-024 C.
+
 The next eight preparation packages are specified in
 [`pre074-next-eight-implementation-plan.md`](pre074-next-eight-implementation-plan.md).
 This supplementary implementation plan covers build control, typed helper ports, expanded native

@@ -1,0 +1,6 @@
+inputs match code.sha256
+lin-clippy-all exit=0
+lin-clippy exit=0
+lin-libs exit=0 passed 487 failed 0 ignored 5
+lin-libs-trace exit=0 passed 578 failed 0 ignored 5
+lin-process exit=0 passed 1 failed 0 ignored 0

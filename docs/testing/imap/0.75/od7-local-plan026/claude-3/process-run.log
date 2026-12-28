@@ -1,0 +1,13 @@
+Excerpt. Build output and local paths are omitted.
+features: plan026-process-test,hydracache/durable-value-store
+running 1 test
+test processes::plan026_dead_drain_source_recovers_without_operator ...
+PLAN-026 fault after_seed=false keep_alive=false delay_cancel=false pid=31667 generation=1 term=1 epoch=4 applied=10 commit=10 wave=4 completed=0
+PLAN-026 restored term=1 epoch=8 applied=14 commit=14 version=2 ready=true copies=2 cancellations=1
+PLAN-026 fault after_seed=true keep_alive=false delay_cancel=false pid=31707 generation=1 term=1 epoch=5 applied=11 commit=11 wave=4 completed=0
+PLAN-026 restored term=1 epoch=9 applied=15 commit=15 version=2 ready=true copies=2 cancellations=1
+PLAN-026 fault after_seed=false keep_alive=true delay_cancel=false pid=31747 generation=1 term=1 epoch=4 applied=10 commit=10 wave=4 completed=0
+PLAN-026 fault after_seed=false keep_alive=false delay_cancel=true pid=31785 generation=1 term=1 epoch=4 applied=10 commit=10 wave=4 completed=0
+PLAN-026 restored term=1 epoch=8 applied=15 commit=15 version=2 ready=true copies=2 cancellations=1
+ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 13 filtered out; finished in 206.33s
