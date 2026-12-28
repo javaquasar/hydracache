@@ -12,6 +12,13 @@ use raft::prelude::{Message as RaftMessage, MessageType};
 
 use super::*;
 
+const PLAN026_DEAD: hydracache_cluster_chitchat::GenerationDeath =
+    hydracache_cluster_chitchat::GenerationDeath {
+        heartbeat: 50,
+        newest_generation: 1,
+        newest_heartbeat: 50,
+    };
+
 #[path = "imap_lane_contention_tests.rs"]
 pub(super) mod contention;
 #[path = "imap_value_epoch_reply_tests.rs"]

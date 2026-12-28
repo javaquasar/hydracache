@@ -74,6 +74,7 @@ mod storage_lane;
 #[cfg(test)]
 pub(crate) use pending::test_point::REFUSE_FIRST_PROPOSAL;
 use pending::{apply_exact_replica, ExactAck, PreparedWrite};
+pub(crate) use primary_policy::{OrphanObservation, OrphanSourceActivity};
 pub use rebalance::ReplicaRebalanceReport;
 pub(crate) use rebalance::{BackupObservations, RebalanceHealth, RebalanceRequest};
 
@@ -495,6 +496,18 @@ impl ValueReplica {
 
     pub(crate) fn local_member(&self) -> &PartitionMember {
         &self.local
+    }
+
+    #[cfg(feature = "plan026-process-test")]
+    pub(crate) fn covers_local_prefix(&self, prefix: PartitionValuePrefix) -> bool {
+        self.journal
+            .certified_coverage(prefix.partition, prefix)
+            .is_ok_and(|coverage| {
+                matches!(
+                    coverage,
+                    crate::imap_value_journal::CertifiedCoverage::Covered
+                )
+            })
     }
 
     fn event_progress(

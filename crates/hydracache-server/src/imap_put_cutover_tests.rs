@@ -13,10 +13,15 @@ use hydracache::{
 };
 use hydracache_cluster_raft::InMemoryRaftLogStore;
 use hydracache_cluster_testkit::RuntimeRaftCluster;
+use hydracache_cluster_transport_axum::{
+    ClusterMessageHandler, ClusterOpaqueMessage, ClusterRoute,
+};
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::Notify;
 
 use super::route_fixture::Group;
 use super::*;
+use crate::grid_host::{plan026_raft_handler, raft_node_id, GridDriveDiagnostics};
 use crate::imap_hc2_route::OwnerReply;
 use crate::imap_owner_read::initial_put_read_index_tests::record_requests;
 use crate::imap_value_repair::{RepairReceipt, RepairRequest, ReplicaReady};
@@ -545,6 +550,115 @@ impl Cutover {
         let packet = self.packet(|raft| raft.propose_primary_rebalance(command));
         self.apply([packet]);
         assert_eq!(self.view(1).epoch.value(), view.epoch.value() + 1);
+    }
+
+    fn plan026_two_task_wave(&mut self, seed_second: bool) -> PrimaryRebalanceWave {
+        let view = self.view(1);
+        let tasks = [self.partition, self.unrelated].map(|partition| {
+            let roles = self.a.replica.placement(&view, partition).unwrap();
+            let target = if seed_second && partition == self.unrelated {
+                let spare = view
+                    .members
+                    .iter()
+                    .find(|m| m.node_id != roles.primary.node && m.node_id != roles.backups[0].node)
+                    .unwrap();
+                PartitionMember {
+                    node: spare.node_id.clone(),
+                    generation: spare.generation,
+                }
+            } else {
+                roles.backups[0].clone()
+            };
+            PrimaryTransferTask {
+                partition,
+                source: roles.primary,
+                target,
+                recovery: false,
+            }
+        });
+        let id = ClusterEpoch::new(view.epoch.value() + 1);
+        let scope = self.a.replica.repair_scope();
+        let packet = self.packet(|raft| {
+            raft.propose_primary_rebalance(PrimaryRebalanceCommand::Start {
+                id,
+                scope,
+                sync_backups: 1,
+                tasks: tasks.to_vec(),
+            })
+        });
+        self.apply([packet]);
+        let wave = self.view(1).primary_rebalance.unwrap();
+        assert_eq!(wave.id, id);
+        wave
+    }
+
+    async fn plan026_recover_on(&mut self, backup_is_a: bool, failed: ClusterNodeId) {
+        let backup = if backup_is_a { &self.a } else { &self.b };
+        let (raft, sink, replica, link) = (
+            backup.raft.clone(),
+            backup.sink.clone(),
+            backup.replica.clone(),
+            backup.link.clone(),
+        );
+        self.run(async move {
+            replica
+                .recover_failed_primaries(
+                    &raft,
+                    &sink,
+                    link.as_ref(),
+                    &mut BackupObservations::default(),
+                    RebalanceHealth {
+                        failed: [failed].into(),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            replica
+                .drive_primary_wave(&raft, &sink, link.as_ref())
+                .await
+        })
+        .await
+        .unwrap();
+    }
+
+    fn plan026_observer(&self, wave: &PrimaryRebalanceWave) -> ValueReplica {
+        let view = self.view(1);
+        let source = &wave.head().unwrap().source;
+        let local = view
+            .members
+            .iter()
+            .find(|member| member.node_id != source.node || member.generation != source.generation)
+            .map(|member| PartitionMember {
+                node: member.node_id.clone(),
+                generation: member.generation,
+            })
+            .unwrap();
+        self.plan026_observer_on(&view, local)
+    }
+
+    fn plan026_observer_on(
+        &self,
+        view: &RaftPartitionSnapshot,
+        local: PartitionMember,
+    ) -> ValueReplica {
+        let members = view
+            .members
+            .iter()
+            .map(|member| PartitionMember {
+                node: member.node_id.clone(),
+                generation: member.generation,
+            })
+            .collect();
+        let ops = Arc::new(IMapOps::new(Default::default()));
+        ops.record_compatible(view, members);
+        ValueReplica::with_journal(
+            ValueJournal::temporary(),
+            local,
+            scope(),
+            self.a.replica.replication,
+        )
+        .unwrap()
+        .with_operations(Some(ops))
     }
 
     /// Capture an owner call from `b` to `a`. The client sees an unknown outcome.
@@ -1428,6 +1542,1269 @@ async fn plan020_late_controls_after_cancel_and_restart() {
             })
             .await;
         }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan026_head_changes_during_read_index() {
+    let mut test = Cutover::new().await;
+    let wave = test.plan026_two_task_wave(false);
+    let observer = test.plan026_observer(&wave);
+    let raft = test.cluster.node(1);
+    let (sink, mut messages) = record_requests();
+    let activity = OrphanSourceActivity::default();
+    let mut window = OrphanObservation::default();
+    assert!(
+        !observer
+            .try_cancel_orphan_primary(
+                &raft,
+                &sink,
+                &activity,
+                &mut window,
+                |_| Some(PLAN026_DEAD),
+                || false
+            )
+            .await
+    );
+    let stale = window.window().unwrap().clone();
+    tokio::time::advance(Duration::from_secs(30)).await;
+    {
+        let mut attempt = std::pin::pin!(observer.try_cancel_orphan_primary(
+            &raft,
+            &sink,
+            &activity,
+            &mut window,
+            |_| Some(PLAN026_DEAD),
+            || false
+        ));
+        let heartbeat = tokio::select! {
+            message = messages.recv() => message.unwrap(),
+            _ = &mut attempt => panic!("cancellation completed without a fresh ReadIndex"),
+        };
+        assert_eq!(
+            heartbeat.decode().unwrap().get_msg_type(),
+            MessageType::MsgHeartbeat
+        );
+        let promote = test.wave_transfer(&wave, wave.id, wave.id, test.certificate(1));
+        test.apply([promote]);
+        let advanced = test.view(1);
+        let head = advanced.primary_rebalance.as_ref().unwrap();
+        assert_eq!(
+            (head.id, head.completed, head.cancelled),
+            (wave.id, 1, false)
+        );
+        assert_eq!(head.head(), wave.tasks.get(1));
+        test.apply([heartbeat]);
+        loop {
+            tokio::select! {
+                result = &mut attempt => { assert!(result); break; },
+                message = messages.recv() => test.apply([message.unwrap()]),
+            }
+        }
+        // Proposing a stale Cancel would still consume a Raft log entry.
+        assert_eq!(test.assert_same_views(), advanced);
+        assert_eq!(raft.snapshot().last_log_index, advanced.applied_index);
+    }
+
+    assert!(window.window().is_none());
+
+    // Also let ReadIndex succeed in the newer epoch while cancellation still
+    // carries the old observation. The unchanged wave id is insufficient.
+    let advanced = test.view(1);
+    let mut guarded = std::pin::pin!(observer.cancel_observed_primary(
+        &raft,
+        &sink,
+        &stale,
+        &activity,
+        true,
+        || true,
+    ));
+    loop {
+        tokio::select! {
+            result = &mut guarded => {
+                assert_eq!(result, primary::ObservedCancelOutcome::EvidenceLost);
+                break;
+            }
+            message = messages.recv() => test.apply([message.unwrap()]),
+        }
+    }
+    assert_eq!(test.assert_same_views(), advanced);
+    assert_eq!(
+        raft.snapshot().last_log_index,
+        advanced.applied_index,
+        "the stale observation must not append a Cancel even with a fresh ReadIndex"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan026_discovery_none_at_proposal_restarts_window() {
+    let mut test = Cutover::new().await;
+    test.open_wave(test.partition, None);
+    let before = test.view(1);
+    let observer = test.plan026_observer(before.primary_rebalance.as_ref().unwrap());
+    let raft = test.cluster.node(1);
+    let (sink, mut messages) = record_requests();
+    let activity = OrphanSourceActivity::default();
+    let mut window = OrphanObservation::default();
+    let dead = std::cell::Cell::new(true);
+    let mut pass = async || {
+        observer
+            .try_cancel_orphan_primary(
+                &raft,
+                &sink,
+                &activity,
+                &mut window,
+                |_| dead.get().then_some(PLAN026_DEAD),
+                || false,
+            )
+            .await
+    };
+    assert!(!pass().await);
+    tokio::time::advance(Duration::from_secs(30)).await;
+    {
+        let mut attempt = std::pin::pin!(pass());
+        let heartbeat = tokio::select! {
+            message = messages.recv() => message.unwrap(),
+            _ = &mut attempt => panic!("cancellation completed without a fresh ReadIndex"),
+        };
+        assert_eq!(
+            heartbeat.decode().unwrap().get_msg_type(),
+            MessageType::MsgHeartbeat
+        );
+        dead.set(false);
+        test.apply([heartbeat]);
+        loop {
+            tokio::select! {
+                result = &mut attempt => { assert!(result); break; },
+                message = messages.recv() => test.apply([message.unwrap()]),
+            }
+        }
+    }
+    assert_eq!(raft.snapshot().last_log_index, before.applied_index);
+    dead.set(true);
+    for elapsed in [2, 29] {
+        tokio::time::advance(Duration::from_secs(elapsed)).await;
+        let mut attempt = std::pin::pin!(pass());
+        let attempted = loop {
+            tokio::select! {
+                result = &mut attempt => break result,
+                message = messages.recv() => test.apply([message.unwrap()]),
+            }
+        };
+        assert_eq!(raft.snapshot().last_log_index, before.applied_index);
+        assert!(
+            !attempted,
+            "the prior Dead sample must not authorize a retry"
+        );
+    }
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let mut attempt = std::pin::pin!(pass());
+    loop {
+        tokio::select! {
+            result = &mut attempt => { assert!(result); break; },
+            message = messages.recv() => test.apply([message.unwrap()]),
+        }
+    }
+    assert!(test.view(1).primary_rebalance.unwrap().cancelled);
+    assert_eq!(raft.snapshot().last_log_index, before.applied_index + 1);
+}
+
+struct Plan026InboundFixture {
+    cluster: RuntimeRaftCluster,
+    raft: Raft,
+    handler: Box<dyn ClusterMessageHandler>,
+    diagnostics: Arc<GridDriveDiagnostics>,
+    _read_transport: tokio::sync::mpsc::Receiver<Vec<RaftWireMessage>>,
+    observer: ValueReplica,
+    source: PartitionMember,
+    other: ClusterNodeId,
+    wave: PrimaryRebalanceWave,
+}
+
+impl Plan026InboundFixture {
+    async fn new() -> Self {
+        let [leader, source, other] =
+            ["plan026-leader", "plan026-source", "plan026-other"].map(ClusterNodeId::from);
+        let leader_id = raft_node_id(&leader);
+        let mut cluster =
+            RuntimeRaftCluster::with_voters([&leader, &source, &other].map(raft_node_id));
+        cluster.campaign(leader_id);
+        cluster.tick_node(leader_id);
+        for id in [&leader, &source, &other] {
+            cluster.join_member(leader_id, id.as_str()).await.unwrap();
+        }
+        let raft = cluster.node(leader_id);
+        let view = raft.partition_snapshot().unwrap();
+        let replication = ReplicationConfig {
+            replication_factor: 2,
+            sync_backups: 1,
+            ..ReplicationConfig::local_first()
+        };
+        let topology =
+            PartitionTopology::from_snapshot(view.clone(), D2_PARTITION_COUNT, replication)
+                .unwrap();
+        let local = PartitionMember {
+            node: leader.clone(),
+            generation: ClusterGeneration::new(1),
+        };
+        let (placement, key) = (0..10_000)
+            .find_map(|index| {
+                let (partition, key) = scope()
+                    .locate(format!("plan026-{index}").into_bytes())
+                    .unwrap();
+                let placement = topology.placement(partition).unwrap();
+                (placement.primary == local && placement.backups[0].node == source)
+                    .then_some((placement, key))
+            })
+            .unwrap();
+        let ops = Arc::new(IMapOps::new(Default::default()));
+        ops.record_compatible(
+            &view,
+            view.members
+                .iter()
+                .map(|member| PartitionMember {
+                    node: member.node_id.clone(),
+                    generation: member.generation,
+                })
+                .collect(),
+        );
+        let observer = ValueReplica::with_journal(
+            ValueJournal::temporary(),
+            local.clone(),
+            scope(),
+            replication,
+        )
+        .unwrap()
+        .with_operations(Some(ops));
+        let mutation = Mutation {
+            owner: placement.primary.clone(),
+            backups: placement.backups.clone(),
+            previous: [0; 32],
+            key,
+            identity: None,
+            record: next_record(
+                placement.partition,
+                view.epoch,
+                None,
+                Some(b"seed".to_vec()),
+            )
+            .unwrap(),
+            expires_not_before_ms: None,
+            decision: None,
+            outcome_only: false,
+        };
+        let prefix = mutation.certificate();
+        let InstallResult::Pending(pending) =
+            observer.journal.install(None, mutation, false).unwrap()
+        else {
+            panic!("first backup image was not installed");
+        };
+        pending.flush().unwrap();
+        raft.propose_value_prefix(prefix).unwrap();
+        cluster.drain_until_idle(raft.take_outbound_messages());
+        let source_member = placement.backups[0].clone();
+        let promoted_epoch = ClusterEpoch::new(view.epoch.value() + 1);
+        raft.propose_value_promotion(PartitionPromotion {
+            partition: placement.partition,
+            old_epoch: view.epoch,
+            new_epoch: promoted_epoch,
+            old_owner: local.clone(),
+            new_owner: source_member.clone(),
+            backups: vec![local],
+            required: Some(prefix),
+            wave: None,
+        })
+        .unwrap();
+        cluster.drain_until_idle(raft.take_outbound_messages());
+        let id = ClusterEpoch::new(promoted_epoch.value() + 1);
+        raft.propose_primary_rebalance(PrimaryRebalanceCommand::Start {
+            id,
+            scope: observer.repair_scope(),
+            sync_backups: 1,
+            tasks: vec![PrimaryTransferTask {
+                partition: placement.partition,
+                source: source_member.clone(),
+                target: PartitionMember {
+                    node: other.clone(),
+                    generation: ClusterGeneration::new(1),
+                },
+                recovery: false,
+            }],
+        })
+        .unwrap();
+        cluster.drain_until_idle(raft.take_outbound_messages());
+        cluster.tick_node(leader_id);
+        let wave = raft
+            .partition_snapshot()
+            .unwrap()
+            .primary_rebalance
+            .unwrap();
+        assert_eq!(wave.id, id);
+        let (handler, diagnostics, read_transport) = plan026_raft_handler(
+            leader,
+            raft.clone(),
+            [source, other.clone()],
+            Arc::new(hydracache_cluster_raft::InMemoryRaftMessageSink::default()),
+        );
+        Self {
+            cluster,
+            raft,
+            handler: Box::new(handler),
+            diagnostics,
+            _read_transport: read_transport,
+            observer,
+            source: source_member,
+            other,
+            wave,
+        }
+    }
+
+    async fn deliver_ack(&self, heartbeat: RaftWireMessage, peer: &ClusterNodeId, stale: bool) {
+        let [ack]: [_; 1] = self
+            .cluster
+            .node(raft_node_id(peer))
+            .step(heartbeat)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let mut message = ack.decode().unwrap();
+        assert_eq!(message.get_msg_type(), MessageType::MsgHeartbeatResponse);
+        if stale {
+            message.term -= 1;
+        }
+        let ack = RaftWireMessage::encode(&message).unwrap();
+        self.handler
+            .handle(
+                ClusterRoute::RaftAppend,
+                ClusterOpaqueMessage::new(
+                    peer.as_str(),
+                    self.observer.local.node.as_str(),
+                    ack.term,
+                    ack.payload,
+                ),
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn deliver_ack_during_raft_lock(&self, heartbeat: RaftWireMessage) -> bool {
+        let (pending, messages) = self.raft.begin_read_index().unwrap();
+        let other_id = raft_node_id(&self.other);
+        let heartbeat_to_other = messages.into_iter().find(|msg| msg.to == other_id).unwrap();
+        let [reply]: [_; 1] = self
+            .cluster
+            .node(other_id)
+            .step(heartbeat_to_other)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert!(self.raft.step(reply).unwrap().is_empty());
+        let lock_proof = pending.complete().await.unwrap();
+
+        let runtime = tokio::runtime::Handle::current();
+        let fixture = self;
+        let activity = &fixture.diagnostics.orphan_source;
+        let before = activity.response_count();
+        std::thread::scope(|scope| {
+            let mut inbound = None;
+            let response_recorded = lock_proof
+                .with_snapshot(|_, _| {
+                    inbound = Some(scope.spawn(move || {
+                        runtime.block_on(fixture.deliver_ack(
+                            heartbeat,
+                            &fixture.source.node,
+                            false,
+                        ));
+                    }));
+                    // Give a blocked handler a bounded wait before releasing the real Raft mutex.
+                    let until = std::time::Instant::now() + Duration::from_secs(2);
+                    while activity.response_count() == before && std::time::Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    activity.response_count() != before
+                })
+                .unwrap();
+            inbound.unwrap().join().unwrap();
+            response_recorded
+        })
+    }
+
+    async fn deliver_new_ack(&self, peer: &ClusterNodeId, stale: bool) {
+        let (_pending, messages) = self.raft.begin_read_index().unwrap();
+        let heartbeat = messages
+            .into_iter()
+            .find(|msg| msg.to == raft_node_id(peer))
+            .unwrap();
+        self.deliver_ack(heartbeat, peer, stale).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan026_new_source_generation_ack_allows_cancel_and_recovery() {
+    plan026_new_source_generation_ack(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan026_new_source_generation_ack_keeps_window_after_read_index_timeout() {
+    plan026_new_source_generation_ack(false).await;
+}
+
+async fn plan026_new_source_generation_ack(complete_read_index: bool) {
+    let mut test = Plan026InboundFixture::new().await;
+    let partition = test.wave.head().unwrap().partition;
+    let saved = (test.source.clone(), vec![test.observer.local.clone()]);
+    assert_eq!(
+        test.raft
+            .partition_snapshot()
+            .unwrap()
+            .value_assignment(partition),
+        Some(saved.clone())
+    );
+    let replacement = PartitionMember {
+        node: test.source.node.clone(),
+        generation: ClusterGeneration::new(test.source.generation.value() + 1),
+    };
+    let source_id = raft_node_id(&replacement.node);
+    let source = test.cluster.node(source_id);
+    let join = source.join_member(
+        ClusterCandidate::member(replacement.node.as_str()).generation(replacement.generation),
+    );
+    tokio::pin!(join);
+    assert!(futures_util::poll!(join.as_mut()).is_pending());
+    test.cluster
+        .drain_until_idle(source.take_outbound_messages());
+    join.await.unwrap();
+    test.cluster
+        .tick_node(raft_node_id(&test.observer.local.node));
+
+    let before = test.raft.partition_snapshot().unwrap();
+    assert!(!admitted(&before, &test.source));
+    assert!(admitted(
+        &source.partition_snapshot().unwrap(),
+        &replacement
+    ));
+    assert!(admitted(&before, &replacement));
+    assert_eq!(before.value_assignment(partition), Some(saved.clone()));
+    assert_eq!(before.primary_rebalance.as_ref(), Some(&test.wave));
+    test.observer
+        .operations
+        .as_ref()
+        .unwrap()
+        .record_compatible(
+            &before,
+            before
+                .members
+                .iter()
+                .map(|member| PartitionMember {
+                    node: member.node_id.clone(),
+                    generation: member.generation,
+                })
+                .collect(),
+        );
+
+    let (sink, mut messages) = record_requests();
+    let log_index = test.raft.snapshot().last_log_index;
+    let activity = &test.diagnostics.orphan_source;
+    let responses = activity.response_count();
+    let mut window = OrphanObservation::default();
+    {
+        let mut attempt = std::pin::pin!(test.observer.try_cancel_orphan_primary(
+            &test.raft,
+            &sink,
+            activity,
+            &mut window,
+            |_| panic!("the previous generation is no longer admitted"),
+            || false,
+        ));
+        // Hold the other voter's heartbeat until the replacement has answered the ReadIndex.
+        let mut other = None;
+        loop {
+            tokio::select! {
+                result = &mut attempt => panic!("Cancel finished before the replacement's ACK: {result}"),
+                message = messages.recv() => {
+                    let message = message.unwrap();
+                    assert_eq!(message.decode().unwrap().get_msg_type(), MessageType::MsgHeartbeat);
+                    if message.to == source_id {
+                        let message = if complete_read_index {
+                            message
+                        } else {
+                            // Deliver a regular heartbeat ACK while the ReadIndex still lacks quorum.
+                            let mut heartbeat = message.decode().unwrap();
+                            assert!(!heartbeat.get_context().is_empty());
+                            heartbeat.context.clear();
+                            RaftWireMessage::encode(&heartbeat).unwrap()
+                        };
+                        test.deliver_ack(message, &replacement.node, false).await;
+                        break;
+                    }
+                    assert_eq!(message.to, raft_node_id(&test.other));
+                    other = Some(message);
+                }
+            }
+        }
+        assert_eq!(activity.response_count(), responses + 1);
+        if complete_read_index {
+            if let Some(other) = other {
+                test.cluster.drain_until_idle([other]);
+            }
+            loop {
+                tokio::select! {
+                    result = &mut attempt => { assert!(result); break; }
+                    message = messages.recv() => test.cluster.drain_until_idle([message.unwrap()]),
+                }
+            }
+        } else {
+            tokio::time::advance(WRITE_WAIT + Duration::from_millis(1)).await;
+            assert!(attempt.await);
+        }
+    }
+    if !complete_read_index {
+        assert!(
+            window.window().is_some(),
+            "the replacement's ACK reset the window"
+        );
+        assert_eq!(test.raft.partition_snapshot().unwrap(), before);
+        assert_eq!(test.raft.snapshot().last_log_index, log_index);
+        return;
+    }
+    let cancelled = test.raft.partition_snapshot().unwrap();
+    let mut expected = test.wave.clone();
+    expected.cancelled = true;
+    assert_eq!(cancelled.primary_rebalance, Some(expected));
+    assert_eq!(test.raft.snapshot().last_log_index, log_index + 1);
+    assert_eq!(cancelled.epoch.value(), before.epoch.value() + 1);
+    assert_eq!(cancelled.value_assignment(partition), Some(saved.clone()));
+    assert_eq!(cancelled.value_prefixes, before.value_prefixes);
+
+    let observer = Arc::new(test.observer);
+    let fixture = Fixture::assemble(
+        test.raft.clone(),
+        observer.clone(),
+        Vec::new(),
+        partition,
+        Arc::new(ManualClock::default()),
+    );
+    let mut recovery = std::pin::pin!(async {
+        observer
+            .recover_failed_primaries(
+                &test.raft,
+                &sink,
+                fixture.transport.as_ref(),
+                &mut BackupObservations::default(),
+                RebalanceHealth::default(),
+            )
+            .await
+            .unwrap();
+        observer
+            .drive_primary_wave(&test.raft, &sink, fixture.transport.as_ref())
+            .await
+            .unwrap();
+    });
+    loop {
+        tokio::select! {
+            () = &mut recovery => break,
+            message = messages.recv() => test.cluster.drain_until_idle([message.unwrap()]),
+        }
+    }
+    let restored = test.raft.partition_snapshot().unwrap();
+    let promotion = &restored.value_promotions[&partition];
+    assert_eq!(promotion.old_epoch.value(), before.epoch.value() + 2);
+    assert_eq!(promotion.required, Some(before.value_prefixes[&partition]));
+    assert_eq!(
+        restored.value_assignment(partition),
+        Some((observer.local.clone(), vec![saved.0])),
+    );
+    assert_eq!(restored.value_prefixes, before.value_prefixes);
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan026_late_ack_does_not_extend_window_for_new_source() {
+    plan026_late_ack_after_watch_change(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan026_late_ack_does_not_extend_window_in_new_term() {
+    plan026_late_ack_after_watch_change(false).await;
+}
+
+async fn plan026_late_ack_after_watch_change(change_source: bool) {
+    let mut test = Cutover::new().await;
+    test.open_wave(test.partition, None);
+    let before = test.view(1);
+    let wave = before.primary_rebalance.as_ref().unwrap();
+    let source = &wave.head().unwrap().source;
+    let observer = test.plan026_observer_on(&before, test.c.local.clone());
+    let raft = test.cluster.node(1);
+    let (sink, mut messages) = record_requests();
+    let activity = OrphanSourceActivity::default();
+    let mut window = OrphanObservation::default();
+    let mut tick = async || {
+        observer
+            .try_cancel_orphan_primary(
+                &raft,
+                &sink,
+                &activity,
+                &mut window,
+                |_| Some(PLAN026_DEAD),
+                || false,
+            )
+            .await
+    };
+    assert!(!tick().await);
+    let late = activity.defer_ack(raft_node_id(&source.node), before.term);
+    // A reply bearing a newer term can also have started under the old watch.
+    let late_newer_term = activity.defer_ack(raft_node_id(&source.node), before.term + 2);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    if change_source {
+        let promote = test.wave_transfer(wave, wave.id, before.epoch, test.certificate(1));
+        test.apply([promote]);
+        test.open_wave(test.partition, None);
+    } else {
+        test.apply(raft.transfer_leadership(2).unwrap());
+        assert_eq!(raft.leader_id(), Some(2));
+        test.apply(test.cluster.node(2).transfer_leadership(1).unwrap());
+        assert_eq!(raft.leader_id(), Some(1));
+    }
+    let current = test.view(1);
+    let new_wave = current.primary_rebalance.as_ref().unwrap();
+    assert_eq!(new_wave.head().unwrap().source != *source, change_source);
+    assert_eq!(current.term != before.term, !change_source);
+    if !change_source {
+        assert_eq!(current.term, before.term + 2);
+    }
+    assert!(!tick().await);
+    tokio::time::advance(Duration::from_secs(29)).await;
+    late();
+    late_newer_term();
+    assert!(!tick().await);
+    assert!(messages.try_recv().is_err());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let mut attempt = std::pin::pin!(tick());
+    loop {
+        tokio::select! {
+            result = &mut attempt => {
+                assert!(result, "the delayed ACK extended the new window");
+                break;
+            }
+            message = messages.recv() => test.apply([message.unwrap()]),
+        }
+    }
+    let mut cancelled = new_wave.clone();
+    cancelled.cancelled = true;
+    assert_eq!(test.view(1).primary_rebalance, Some(cancelled));
+    assert_eq!(raft.snapshot().last_log_index, current.applied_index + 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan026_source_ack_in_handle_after_read_index_restarts_window() {
+    plan026_check_after_proof(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan026_expired_read_index_does_not_append_cancel() {
+    plan026_check_after_proof(true).await;
+}
+
+async fn plan026_check_after_proof(expire: bool) {
+    let mut test = Plan026InboundFixture::new().await;
+    let (sink, mut messages) = record_requests();
+    let mut window = OrphanObservation::default();
+    let before = test.raft.snapshot().last_log_index;
+    let reached = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut ack_recorded_under_lock = false;
+    let mut pass = async || {
+        test.observer
+            .try_cancel_orphan_primary(
+                &test.raft,
+                &sink,
+                &test.diagnostics.orphan_source,
+                &mut window,
+                |_| Some(PLAN026_DEAD),
+                || false,
+            )
+            .await
+    };
+    assert!(!pass().await);
+    tokio::time::advance(Duration::from_secs(30)).await;
+    {
+        let mut attempt =
+            std::pin::pin!(primary::PAUSE_ORPHAN_AFTER_PROOF
+                .scope((reached.clone(), release.clone()), pass(),));
+        let [first, second]: [RaftWireMessage; 2] = {
+            let mut heartbeats = Vec::new();
+            for _ in 0..2 {
+                tokio::select! {
+                    message = messages.recv() => heartbeats.push(message.unwrap()),
+                    _ = &mut attempt => panic!("ReadIndex completed without a quorum heartbeat"),
+                }
+            }
+            heartbeats.try_into().unwrap()
+        };
+        let (source, other) = if first.to == raft_node_id(&test.source.node) {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert_eq!(source.to, raft_node_id(&test.source.node));
+        assert_eq!(other.to, raft_node_id(&test.other));
+        test.cluster.drain_until_idle([other]);
+        tokio::select! {
+            _ = reached.notified() => {}
+            _ = &mut attempt => panic!("Cancel was not paused between proof and proposal"),
+        }
+        if expire {
+            tokio::time::advance(WRITE_WAIT + Duration::from_millis(1)).await;
+        } else {
+            ack_recorded_under_lock = test.deliver_ack_during_raft_lock(source).await;
+        }
+        release.notify_one();
+        loop {
+            tokio::select! {
+                result = &mut attempt => { assert!(result); break; },
+                message = messages.recv() => test.cluster.drain_until_idle([message.unwrap()]),
+            }
+        }
+    }
+    assert_eq!(
+        test.raft.snapshot().last_log_index,
+        before,
+        "Cancel was appended"
+    );
+    assert_eq!(
+        test.raft.partition_snapshot().unwrap().primary_rebalance,
+        Some(test.wave.clone())
+    );
+    if !expire {
+        assert!(
+            ack_recorded_under_lock,
+            "handle could not register while Raft was locked"
+        );
+        assert!(!pass().await);
+        tokio::time::advance(Duration::from_secs(30) - Duration::from_millis(1)).await;
+        assert!(!pass().await);
+        assert_eq!(test.raft.snapshot().last_log_index, before);
+        tokio::time::advance(Duration::from_millis(1)).await;
+    }
+    // A fresh proof can still cancel a silent source.
+    let mut attempt = std::pin::pin!(pass());
+    loop {
+        tokio::select! {
+            result = &mut attempt => { assert!(result); break; },
+            message = messages.recv() => test.cluster.drain_until_idle([message.unwrap()]),
+        }
+    }
+    assert_eq!(test.raft.snapshot().last_log_index, before + 1);
+    assert!(
+        test.raft
+            .partition_snapshot()
+            .unwrap()
+            .primary_rebalance
+            .unwrap()
+            .cancelled
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan026_slow_live_drain_is_not_cancelled() {
+    let mut test = Plan026InboundFixture::new().await;
+    let snapshot = test.raft.partition_snapshot().unwrap();
+    let owner_ops = Arc::new(IMapOps::new(Default::default()));
+    let owner = ValueReplica::with_journal(
+        ValueJournal::temporary(),
+        test.source.clone(),
+        scope(),
+        test.observer.replication,
+    )
+    .unwrap()
+    .with_operations(Some(owner_ops.clone()));
+    owner_ops.begin_drain();
+    let (sink, mut messages) = record_requests();
+    let mut window = OrphanObservation::default();
+    let log_index = test.raft.snapshot().last_log_index;
+    let mut tick = async || {
+        test.observer
+            .try_cancel_orphan_primary(
+                &test.raft,
+                &sink,
+                &test.diagnostics.orphan_source,
+                &mut window,
+                |_| Some(PLAN026_DEAD),
+                || false,
+            )
+            .await
+    };
+    assert!(!tick().await);
+    for _ in 0..3 {
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let probe = test
+            .observer
+            .candidate_probe(owner.local.clone(), snapshot.epoch);
+        assert!(owner
+            .check_candidate(
+                &snapshot,
+                test.observer.local.node.as_str(),
+                snapshot.epoch.value(),
+                probe,
+            )
+            .is_err());
+        test.deliver_new_ack(&test.source.node, false).await;
+        assert!(!tick().await);
+        assert_eq!(test.raft.snapshot().last_log_index, log_index);
+        assert_eq!(
+            test.raft
+                .partition_snapshot()
+                .unwrap()
+                .primary_rebalance
+                .as_ref(),
+            Some(&test.wave)
+        );
+    }
+    tokio::time::advance(Duration::from_secs(30)).await;
+    test.deliver_new_ack(&test.source.node, true).await;
+    test.deliver_new_ack(&test.other, false).await;
+    let mut attempt = std::pin::pin!(tick());
+    loop {
+        tokio::select! {
+            result = &mut attempt => { assert!(result); break; },
+            message = messages.recv() => test.cluster.drain_until_idle([message.unwrap()]),
+        }
+    }
+    assert_eq!(test.raft.snapshot().last_log_index, log_index + 1);
+    assert!(
+        test.raft
+            .partition_snapshot()
+            .unwrap()
+            .primary_rebalance
+            .unwrap()
+            .cancelled
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan026_cancel_and_promote_both_orders() {
+    for promote_first in [true, false] {
+        let mut test = Cutover::new().await;
+        let wave = test.plan026_two_task_wave(false);
+        let certificate = test.certificate(1);
+        let promote = test.wave_transfer(&wave, wave.id, wave.id, certificate);
+        let cancel = test.packet(|raft| {
+            raft.propose_primary_rebalance(PrimaryRebalanceCommand::Cancel {
+                id: wave.id,
+                at_epoch: wave.id,
+            })
+        });
+        test.apply(if promote_first {
+            [promote, cancel]
+        } else {
+            [cancel, promote]
+        });
+        let view = test.assert_same_views();
+        let result = view.primary_rebalance.unwrap();
+        assert_eq!(result.completed, usize::from(promote_first));
+        assert_eq!(
+            result.cancelled, !promote_first,
+            "only a Cancel in the current epoch may close the wave"
+        );
+        assert_eq!(view.epoch.value(), wave.id.value() + 1);
+        assert_eq!(
+            view.value_promotions.contains_key(&test.partition),
+            promote_first
+        );
+        assert_eq!(view.value_prefixes[&test.partition], certificate);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan026_late_promote_after_cancel_and_restart() {
+    for compact in [false, true] {
+        let mut test = Cutover::new().await;
+        test.open_wave(test.partition, None);
+        let wave = test.view(1).primary_rebalance.unwrap();
+        let prior = test.certificate(1);
+        let late = test.wave_transfer(&wave, wave.id, wave.id, prior);
+        let observer = test.plan026_observer(&wave);
+        let (sink, mut messages) = record_requests();
+        let raft = test.cluster.node(1);
+        let activity = OrphanSourceActivity::default();
+        let mut window = OrphanObservation::default();
+        assert!(
+            !observer
+                .try_cancel_orphan_primary(
+                    &raft,
+                    &sink,
+                    &activity,
+                    &mut window,
+                    |_| Some(PLAN026_DEAD),
+                    || false
+                )
+                .await
+        );
+        tokio::time::advance(Duration::from_secs(30)).await;
+        {
+            let mut attempt = std::pin::pin!(observer.try_cancel_orphan_primary(
+                &raft,
+                &sink,
+                &activity,
+                &mut window,
+                |_| Some(PLAN026_DEAD),
+                || false
+            ));
+            loop {
+                tokio::select! {
+                    result = &mut attempt => { assert!(result); break; },
+                    message = messages.recv() => test.apply([message.unwrap()]),
+                }
+            }
+        }
+        let cancelled = test.assert_same_views();
+        assert!(cancelled.primary_rebalance.as_ref().unwrap().cancelled);
+        if compact {
+            test.compact();
+        }
+        // The departed sender can retry an old Promote after the group restarts.
+        drop(raft);
+        let mut test = test.restart();
+        assert_eq!(test.view(1).primary_rebalance, cancelled.primary_rebalance);
+        test.open_wave(test.partition, None);
+        let new = test.view(1).primary_rebalance.unwrap();
+        let cancel = test.packet(|raft| {
+            raft.propose_primary_rebalance(PrimaryRebalanceCommand::Cancel {
+                id: wave.id,
+                at_epoch: new.id,
+            })
+        });
+        let retimed = test.wave_transfer(&wave, wave.id, new.id, prior);
+        test.refuse(vec![late, retimed, cancel]);
+        assert_eq!(test.certificate(1), prior);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan026_no_quorum_and_lost_cancel_reply() {
+    let mut test = Cutover::new().await;
+    test.open_wave(test.partition, None);
+    let before = test.view(1);
+    let observer = test.plan026_observer(before.primary_rebalance.as_ref().unwrap());
+    let raft = test.cluster.node(1);
+    let (sink, mut messages) = record_requests();
+    let activity = OrphanSourceActivity::default();
+    let mut window = OrphanObservation::default();
+    let mut pass = async || {
+        observer
+            .try_cancel_orphan_primary(
+                &raft,
+                &sink,
+                &activity,
+                &mut window,
+                |_| Some(PLAN026_DEAD),
+                || false,
+            )
+            .await
+    };
+    assert!(!pass().await);
+    tokio::time::advance(Duration::from_secs(30)).await;
+    assert!(pass().await);
+    assert_eq!(test.view(1), before);
+    assert!(raft.snapshot().last_log_index <= before.applied_index);
+    while messages.try_recv().is_ok() {}
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let mut pending = Vec::new();
+    {
+        let mut attempt = std::pin::pin!(pass());
+        loop {
+            tokio::select! {
+                result = &mut attempt => { assert!(result); break; },
+                message = messages.recv() => {
+                    let message = message.unwrap();
+                    if message.decode().unwrap().get_msg_type() == MessageType::MsgAppend {
+                        pending.push(message);
+                    } else if raft.snapshot().last_log_index == before.applied_index {
+                        test.apply([message]);
+                    }
+                },
+            }
+        }
+    }
+    assert!(!pending.is_empty(), "the leader never submitted Cancel");
+    assert_eq!(test.view(1), before);
+    assert_eq!(raft.snapshot().last_log_index, before.applied_index + 1);
+    assert!(
+        window.window().is_some(),
+        "an unknown proposal outcome preserves the window"
+    );
+    test.apply(pending);
+    let cancelled = test.assert_same_views();
+    assert!(cancelled.primary_rebalance.as_ref().unwrap().cancelled);
+    assert_eq!(cancelled.epoch.value(), before.epoch.value() + 1);
+
+    let failed = test.a.replica.local.node.clone();
+    test.plan026_recover_on(false, failed).await;
+    let restored = test.assert_same_views();
+    let promotion = &restored.value_promotions[&test.partition];
+    assert_eq!(promotion.old_epoch.value(), cancelled.epoch.value() + 1);
+    assert_eq!(promotion.new_owner, test.b.replica.local);
+    assert_eq!(
+        promotion.required,
+        Some(before.value_prefixes[&test.partition])
+    );
+    assert_eq!(restored.value_prefixes, before.value_prefixes);
+    assert_image(&test.b.replica, test.certificate(1), b"seed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan026_restarted_observer_starts_a_new_window() {
+    let mut test = Cutover::new().await;
+    test.open_wave(test.partition, None);
+    let wave = test.view(1).primary_rebalance.unwrap();
+    let (sink, mut messages) = record_requests();
+    {
+        let raft = test.cluster.node(1);
+        let observer = test.plan026_observer(&wave);
+        let activity = OrphanSourceActivity::default();
+        let mut window = OrphanObservation::default();
+        assert!(
+            !observer
+                .try_cancel_orphan_primary(
+                    &raft,
+                    &sink,
+                    &activity,
+                    &mut window,
+                    |_| Some(PLAN026_DEAD),
+                    || false,
+                )
+                .await
+        );
+        tokio::time::advance(Duration::from_secs(29)).await;
+        assert!(window.window().is_some());
+    }
+
+    let mut test = test.restart();
+    let raft = test.cluster.node(1);
+    let observer = test.plan026_observer(&wave);
+    let activity = OrphanSourceActivity::default();
+    let mut window = OrphanObservation::default();
+    let before = raft.snapshot().last_log_index;
+    let mut tick = async || {
+        observer
+            .try_cancel_orphan_primary(
+                &raft,
+                &sink,
+                &activity,
+                &mut window,
+                |_| Some(PLAN026_DEAD),
+                || false,
+            )
+            .await
+    };
+    assert!(!tick().await);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(!tick().await);
+    tokio::time::advance(Duration::from_secs(29) - Duration::from_millis(1)).await;
+    assert!(!tick().await);
+    assert_eq!(raft.snapshot().last_log_index, before);
+    assert_eq!(test.view(1).primary_rebalance, Some(wave));
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let mut attempt = std::pin::pin!(tick());
+    loop {
+        tokio::select! {
+            result = &mut attempt => { assert!(result); break; },
+            message = messages.recv() => test.apply([message.unwrap()]),
+        }
+    }
+    assert_eq!(raft.snapshot().last_log_index, before + 1);
+    assert!(test.view(1).primary_rebalance.unwrap().cancelled);
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan026_target_generation_changes_but_saved_backup_recovers() {
+    let mut test = Cutover::new().await;
+    test.promote_b().await;
+    let target = test.c.local.clone();
+    test.open_wave(test.partition, Some(target.clone()));
+    let wave = test.view(1).primary_rebalance.unwrap();
+    let task = wave.head().unwrap();
+    assert_eq!(task.target, target);
+    let saved = (
+        test.b.replica.local.clone(),
+        vec![test.a.replica.local.clone()],
+    );
+    assert_eq!(
+        test.view(1).value_assignment(test.partition),
+        Some(saved.clone())
+    );
+    test.join(&target.node, target.generation.value() + 1).await;
+
+    let before = test.assert_same_views();
+    assert!(!admitted(&before, &task.target));
+    assert!(admitted(&before, &saved.1[0]));
+    let observer = test.plan026_observer(&wave);
+    let raft = test.cluster.node(1);
+    let (sink, mut messages) = record_requests();
+    let activity = OrphanSourceActivity::default();
+    let mut window = OrphanObservation::default();
+    let mut tick = async || {
+        observer
+            .try_cancel_orphan_primary(
+                &raft,
+                &sink,
+                &activity,
+                &mut window,
+                |source| (source == &task.source).then_some(PLAN026_DEAD),
+                || false,
+            )
+            .await
+    };
+    assert!(!tick().await);
+    tokio::time::advance(Duration::from_secs(30)).await;
+    {
+        let mut attempt = std::pin::pin!(tick());
+        loop {
+            tokio::select! {
+                result = &mut attempt => { assert!(result); break; },
+                message = messages.recv() => test.apply([message.unwrap()]),
+            }
+        }
+    }
+    let cancelled = test.assert_same_views();
+    assert!(cancelled.primary_rebalance.as_ref().unwrap().cancelled);
+    assert_eq!(
+        cancelled.value_assignment(test.partition),
+        Some(saved.clone())
+    );
+    assert_eq!(cancelled.value_prefixes, before.value_prefixes);
+
+    test.plan026_recover_on(true, task.source.node.clone())
+        .await;
+    let restored = test.assert_same_views();
+    assert_eq!(
+        restored.value_assignment(test.partition),
+        Some((saved.1[0].clone(), vec![saved.0])),
+    );
+    assert_eq!(restored.value_prefixes, before.value_prefixes);
+    assert_image(&test.a.replica, test.certificate(1), b"seed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan026_return_and_leader_change_reset_observation() {
+    let mut test = Cutover::new().await;
+    test.open_wave(test.partition, None);
+    let wave = test.view(1).primary_rebalance.unwrap();
+    let observer = test.plan026_observer(&wave);
+    let raft = test.cluster.node(1);
+    let (sink, mut messages) = record_requests();
+    let activity = OrphanSourceActivity::default();
+    let mut window = OrphanObservation::default();
+    let dead = std::cell::Cell::new(true);
+    let mut pass = async || {
+        observer
+            .try_cancel_orphan_primary(
+                &raft,
+                &sink,
+                &activity,
+                &mut window,
+                |_| dead.get().then_some(PLAN026_DEAD),
+                || false,
+            )
+            .await
+    };
+    assert!(!pass().await);
+    tokio::time::advance(Duration::from_secs(29)).await;
+    dead.set(false);
+    assert!(!pass().await);
+    dead.set(true);
+    assert!(!pass().await);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(!pass().await);
+    test.cycle_voter();
+    tokio::time::advance(Duration::from_secs(29)).await;
+    assert!(!pass().await);
+    let term = test.view(1).term;
+    test.apply(raft.transfer_leadership(2).unwrap());
+    assert_eq!(raft.leader_id(), Some(2));
+    let follower_messages = test.cluster.node(2).transfer_leadership(1).unwrap();
+    test.apply(follower_messages);
+    assert_eq!(raft.leader_id(), Some(1));
+    assert!(test.view(1).term > term);
+    tokio::time::advance(Duration::from_secs(30)).await;
+    assert!(!pass().await);
+    assert_eq!(test.view(1).primary_rebalance, Some(wave));
+    assert!(messages.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan026_cancel_preserves_completed_and_seed() {
+    for remove_source in [false, true] {
+        let mut test = Cutover::new().await;
+        let wave = test.plan026_two_task_wave(true);
+        let promote = test.wave_transfer(&wave, wave.id, wave.id, test.certificate(1));
+        test.apply([promote]);
+        let view = test.view(1);
+        let head = view.primary_rebalance.as_ref().unwrap().head().unwrap();
+        let backups = test
+            .a
+            .replica
+            .placement(&view, head.partition)
+            .unwrap()
+            .backups;
+        let seed = PartitionReplicaRepair {
+            partition: head.partition,
+            old_epoch: view.epoch,
+            new_epoch: ClusterEpoch::new(view.epoch.value() + 1),
+            owner: head.source.clone(),
+            replaced: backups[0].clone(),
+            target: head.target.clone(),
+            required: Some(view.value_prefixes[&head.partition]),
+            snapshot_digest: [5; 32],
+            prior_backups: Some(backups),
+            wave: Some(wave.id),
+        };
+        let packet = test.packet(|raft| raft.propose_value_repair(seed.clone()));
+        test.apply([packet]);
+        assert_eq!(test.view(1).value_repairs.get(&head.partition), Some(&seed));
+        if remove_source {
+            test.leave(&head.source.node).await;
+        }
+        let before = test.view(1);
+        let observer = test.plan026_observer(before.primary_rebalance.as_ref().unwrap());
+        let (sink, mut messages) = record_requests();
+        let raft = test.cluster.node(1);
+        let activity = OrphanSourceActivity::default();
+        let mut window = OrphanObservation::default();
+        let mut pass = async || {
+            observer
+                .try_cancel_orphan_primary(
+                    &raft,
+                    &sink,
+                    &activity,
+                    &mut window,
+                    |_| (!remove_source).then_some(PLAN026_DEAD),
+                    || false,
+                )
+                .await
+        };
+        if !remove_source {
+            assert!(!pass().await);
+            tokio::time::advance(Duration::from_secs(30)).await;
+        }
+        let mut attempt = std::pin::pin!(pass());
+        loop {
+            tokio::select! {
+                result = &mut attempt => { assert!(result); break; },
+                message = messages.recv() => test.apply([message.unwrap()]),
+            }
+        }
+        let applied = test.assert_same_views();
+        let result = applied.primary_rebalance.unwrap();
+        assert_eq!(
+            (result.id, result.completed, result.cancelled),
+            (wave.id, 1, true)
+        );
+        assert_eq!(applied.epoch.value(), before.epoch.value() + 1);
+        assert_eq!(applied.value_promotions, before.value_promotions);
+        assert_eq!(applied.value_repairs, before.value_repairs);
+        assert_eq!(applied.value_prefixes, before.value_prefixes);
     }
 }
 

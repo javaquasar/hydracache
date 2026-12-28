@@ -23,6 +23,8 @@ use hydracache_client_transport_axum::{
 use hydracache_server::imap_chrony::{ChronyPolicy, ChronySample, ClockReading};
 use hydracache_server::imap_topology::PartitionMember;
 use hydracache_server::imap_value_plane::ReplicaClock;
+#[cfg(feature = "plan026-process-test")]
+use hydracache_server::{IMapReadiness, IMapReadinessReason};
 use hydracache_server::{
     MemberReadHost, ReplicaRebalanceReport, ReplicaRepairOutcome, ServerConfig, ServerRole,
 };
@@ -52,6 +54,22 @@ struct Status {
     repairs: BTreeMap<PartitionId, PartitionReplicaRepair>,
     promotions: BTreeMap<PartitionId, PartitionPromotion>,
     wave: Option<PrimaryRebalanceWave>,
+    #[cfg(feature = "plan026-process-test")]
+    plan026: Option<Plan026Status>,
+}
+
+#[cfg(feature = "plan026-process-test")]
+#[derive(Debug, Serialize, Deserialize)]
+struct Plan026Status {
+    term: u64,
+    applied: u64,
+    commit: u64,
+    last_log_index: u64,
+    readiness: IMapReadiness,
+    local_prefix: Option<PartitionValuePrefix>,
+    assignment: Option<(PartitionMember, Vec<PartitionMember>)>,
+    leader: bool,
+    primary_failover_running: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -226,6 +244,8 @@ async fn imap_replica_child() {
                     repairs: BTreeMap::new(),
                     promotions: BTreeMap::new(),
                     wave: None,
+                    #[cfg(feature = "plan026-process-test")]
+                    plan026: None,
                 },
             );
         }
@@ -241,16 +261,21 @@ async fn run_live(
     host: MemberReadHost,
     replication: ReplicationConfig,
 ) {
+    #[cfg(feature = "plan026-process-test")]
+    let plan026 = root.join("plan026-process").is_file();
+    let clock = Some(ReplicaClock {
+        authority: Arc::new(FileClock(root.join("clock.json"))),
+        maximum_uncertainty_ms: 10,
+    });
+    #[cfg(feature = "plan026-process-test")]
+    let clock = if plan026 { None } else { clock };
     let (dispatcher, values) = host
         .value_dispatcher_with_clock(
             &root.join("live-values"),
             Default::default(),
             replication,
             scope(),
-            Some(ReplicaClock {
-                authority: Arc::new(FileClock(root.join("clock.json"))),
-                maximum_uncertainty_ms: 10,
-            }),
+            clock,
         )
         .unwrap();
     let task = start_resp(
@@ -349,6 +374,29 @@ async fn run_live(
         }
         if let Some(snapshot) = host.partition_snapshot() {
             sample += 1;
+            #[cfg(feature = "plan026-process-test")]
+            let partition = if plan026 {
+                read_json(&root.join("plan026-partition.json")).unwrap_or(partition)
+            } else {
+                partition
+            };
+            #[cfg(feature = "plan026-process-test")]
+            let plan026 = plan026.then(|| {
+                let (readiness, local_prefix, leader, last_log_index) = host
+                    .plan026_process_observation(partition, root.join("plan026-drain").is_file())
+                    .expect("PLAN-026 process controls are attached");
+                Plan026Status {
+                    term: snapshot.term,
+                    applied: snapshot.applied_index,
+                    commit: snapshot.commit_index,
+                    last_log_index,
+                    readiness,
+                    local_prefix,
+                    assignment: snapshot.value_assignment(partition),
+                    leader,
+                    primary_failover_running: automatic_primary,
+                }
+            });
             let backup =
                 PartitionTopology::from_snapshot(snapshot.clone(), D2_PARTITION_COUNT, replication)
                     .and_then(|topology| topology.placement(partition))
@@ -385,6 +433,8 @@ async fn run_live(
                     repairs: snapshot.value_repairs,
                     promotions: snapshot.value_promotions,
                     wave: snapshot.primary_rebalance,
+                    #[cfg(feature = "plan026-process-test")]
+                    plan026,
                 },
             );
         }
@@ -682,6 +732,19 @@ fn start_nodes(live: bool) -> Vec<Node> {
 }
 
 fn start_node_count(live: bool, count: usize) -> Vec<Node> {
+    start_node_fixture(
+        live,
+        count,
+        #[cfg(feature = "plan026-process-test")]
+        false,
+    )
+}
+
+fn start_node_fixture(
+    live: bool,
+    count: usize,
+    #[cfg(feature = "plan026-process-test")] plan026: bool,
+) -> Vec<Node> {
     let timestamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap()
@@ -705,6 +768,10 @@ fn start_node_count(live: bool, count: usize) -> Vec<Node> {
             let identity = format!("member-{}", address.to_string().replace(['.', ':'], "-"));
             let node_root = root.join(format!("member-{index}"));
             fs::create_dir(&node_root).unwrap();
+            #[cfg(feature = "plan026-process-test")]
+            if plan026 {
+                File::create(node_root.join("plan026-process")).unwrap();
+            }
             let config = ServerConfig {
                 role: ServerRole::Member,
                 node_id: Some(identity.clone()),
@@ -798,6 +865,316 @@ fn fixture_members(nodes: &[Node], statuses: &[Status]) -> Vec<ClusterMember> {
             metadata: Default::default(),
         })
         .collect()
+}
+
+#[cfg(feature = "plan026-process-test")]
+#[test]
+fn plan026_dead_drain_source_recovers_without_operator() {
+    if std::env::var(RUN).as_deref() != Ok("1") {
+        return;
+    }
+    for (after_seed, keep_alive, delay_cancel) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        plan026_run_drain(after_seed, keep_alive, delay_cancel);
+    }
+}
+
+#[cfg(feature = "plan026-process-test")]
+fn plan026_run_drain(after_seed: bool, keep_alive: bool, delay_cancel: bool) {
+    let mut nodes = start_node_fixture(true, 3, true);
+    let initial = wait_for("all three PLAN-026 members are compatible", || {
+        let all = all_members(&nodes, 0)?;
+        all.iter()
+            .all(|status| {
+                let evidence = status.plan026.as_ref().unwrap();
+                evidence.readiness.ready
+                    && evidence.readiness.epoch == status.epoch
+                    && evidence.applied == evidence.commit
+            })
+            .then_some(all)
+            .filter(|statuses| {
+                statuses
+                    .iter()
+                    .filter(|s| s.plan026.as_ref().unwrap().leader)
+                    .count()
+                    == 1
+            })
+    });
+    let members = fixture_members(&nodes, &initial);
+    let leader = initial
+        .iter()
+        .position(|s| s.plan026.as_ref().unwrap().leader)
+        .unwrap();
+    let (partition, key, roles) = (0..5_000)
+        .find_map(|index| {
+            let key = format!("plan026-key-{index}").into_bytes();
+            let partition = scope().locate(key.clone()).unwrap().0;
+            let roles = RendezvousClusterOwnership
+                .replicas_for_key(&format!("partition-{}", partition.value()), &members, 2)
+                .unwrap();
+            (roles.primary != members[leader].node_id).then_some((partition, key, roles))
+        })
+        .unwrap();
+    for node in &nodes {
+        publish_json(&node.root.join("plan026-partition.json"), &partition);
+    }
+    let index = |id: &ClusterNodeId| members.iter().position(|m| &m.node_id == id).unwrap();
+    let owner = index(&roles.primary);
+    let old_backup = index(&roles.backups[0]);
+    let target = (0..3)
+        .find(|member| *member != owner && *member != old_backup)
+        .unwrap();
+    let survivor = if after_seed { target } else { old_backup };
+    let replacement = if after_seed { old_backup } else { target };
+    let owner_id = nodes[owner].member(initial[owner].generation);
+    let target_id = nodes[target].member(initial[target].generation);
+    let survivor_id = nodes[survivor].member(initial[survivor].generation);
+    let replacement_id = nodes[replacement].member(initial[replacement].generation);
+    assert_eq!(
+        resp(nodes[owner].address, &[b"SET", &key, b"seed"]).unwrap(),
+        b"+OK\r\n"
+    );
+    let request = compare_and_set_for_key(&key, b"seed", b"certified");
+    assert_eq!(
+        nodes[owner]
+            .hc1(request.clone(), "plan026-certified")
+            .unwrap(),
+        ClientResponse::CasApplied { new_version: 2 }
+    );
+    let prefix = wait_for("both original copies cover the certificate", || {
+        let primary = nodes[owner].status()?;
+        let backup = nodes[old_backup].status()?;
+        let prefix = primary.certificate?;
+        (prefix.version == 2
+            && backup.certificate == Some(prefix)
+            && primary.plan026?.local_prefix == Some(prefix)
+            && backup.plan026?.local_prefix == Some(prefix))
+        .then_some(prefix)
+    });
+    let gate = if after_seed {
+        "plan026-before-handoff"
+    } else {
+        "plan026-before-seed"
+    };
+    File::create(nodes[owner].root.join(gate)).unwrap();
+    let wave = nodes[target]
+        .wave(1, WaveCommand::Start(vec![(partition, target_id.clone())]))
+        .unwrap();
+    assert_eq!(wave.head().unwrap().source, owner_id);
+    assert_eq!(wave.head().unwrap().target, target_id);
+    let blocked = wait_for(
+        "Start applied on all voters at the selected fault point",
+        || {
+            let states = all_members(&nodes, wave.id.value() - 1)?;
+            states
+                .iter()
+                .all(|status| {
+                    let evidence = status.plan026.as_ref().unwrap();
+                    let seed = status.repairs.get(&partition);
+                    status.wave.as_ref() == Some(&wave)
+                        && !status.promotions.contains_key(&partition)
+                        && evidence.applied == evidence.commit
+                        && status.certificate == Some(prefix)
+                        && if after_seed {
+                            seed.is_some_and(|repair| {
+                                repair.wave == Some(wave.id)
+                                    && repair.target == target_id
+                                    && repair.required == Some(prefix)
+                            })
+                        } else {
+                            seed.is_none()
+                        }
+                })
+                .then_some(states)
+        },
+    );
+    let stopped = &blocked[owner];
+    assert_eq!(
+        Some(stopped.pid),
+        nodes[owner].child.as_ref().map(Child::id)
+    );
+    if after_seed {
+        assert_eq!(
+            blocked[target].plan026.as_ref().unwrap().local_prefix,
+            Some(prefix)
+        );
+    }
+    let evidence = stopped.plan026.as_ref().unwrap();
+    println!("PLAN-026 fault after_seed={after_seed} keep_alive={keep_alive} delay_cancel={delay_cancel} pid={} generation={} term={} epoch={} applied={} commit={} wave={} completed=0",
+        stopped.pid, stopped.generation, evidence.term, stopped.epoch, evidence.applied, evidence.commit, wave.id.value());
+
+    for (index, node) in nodes.iter().enumerate() {
+        if index != owner {
+            publish_json(&node.root.join("automatic-primary.json"), &true);
+        }
+    }
+    if keep_alive {
+        File::create(nodes[owner].root.join("plan026-drain")).unwrap();
+        wait_for("source still runs in drain mode", || {
+            let evidence = nodes[owner].status()?.plan026?;
+            (evidence.readiness.reason == IMapReadinessReason::Draining).then_some(())
+        });
+        let term = wait_for("a different leader runs automatic failover", || {
+            let evidence = nodes[leader].status()?.plan026?;
+            (evidence.leader && evidence.primary_failover_running).then_some(evidence.term)
+        });
+        let until = Instant::now() + Duration::from_secs(36);
+        while Instant::now() < until {
+            let status = nodes[owner].refreshed_status();
+            assert_eq!(status.pid, stopped.pid);
+            assert_eq!(status.wave.as_ref(), Some(&wave));
+            assert!(!status.promotions.contains_key(&partition));
+            let leader_status = nodes[leader].refreshed_status();
+            assert_eq!(leader_status.wave.as_ref(), Some(&wave));
+            let observer = leader_status.plan026.unwrap();
+            assert!(observer.leader && observer.primary_failover_running);
+            assert_eq!(observer.term, term);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        File::create(nodes[owner].root.join("plan026-release-wave")).unwrap();
+        wait_for("live source finishes its original wave", || {
+            let status = nodes[target].status()?;
+            let promotion = status.promotions.get(&partition)?;
+            let published = status.wave.as_ref()?;
+            (published.id == wave.id
+                && published.completed == 1
+                && !published.cancelled
+                && promotion.new_owner == target_id
+                && promotion.required == Some(prefix))
+            .then_some(())
+        });
+        assert_eq!(
+            resp(nodes[target].address, &[b"GET", &key]).unwrap(),
+            b"$9\r\ncertified\r\n"
+        );
+        return;
+    }
+
+    if delay_cancel {
+        File::create(nodes[leader].root.join("plan026-hold-entries")).unwrap();
+    }
+    // The fixture has no first-Dead timestamp. Use process stop as the earlier bound.
+    let stopping_at = Instant::now();
+    nodes[owner].stop();
+    let assert_cancel_window = || {
+        let elapsed = stopping_at.elapsed();
+        let minimum = Duration::from_secs(30) - Duration::from_secs(2);
+        assert!(
+            elapsed >= minimum,
+            "PLAN-026 Cancel observed after {elapsed:?}, expected at least {minimum:?}"
+        );
+    };
+    let check_applied_cancel = |status: &Status| {
+        // In this isolated schedule, Cancel is the first advance past the stopped epoch.
+        if status.epoch > stopped.epoch {
+            assert_cancel_window();
+        }
+    };
+    assert!(nodes[owner].read().is_err());
+    wait_for("loss of the required copy is visible", || {
+        let status = nodes[survivor].status()?;
+        check_applied_cancel(&status);
+        let readiness = status.plan026?.readiness;
+        (readiness.reason == IMapReadinessReason::RequiredBackupUnavailable).then_some(())
+    });
+    // Chitchat's detection time and the full 30-second observation window
+    // are both part of this bounded process check.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    if delay_cancel {
+        let baseline = blocked[leader].plan026.as_ref().unwrap();
+        loop {
+            let status = nodes[leader].refreshed_status();
+            let evidence = status.plan026.unwrap();
+            assert!(evidence.leader);
+            assert_eq!(evidence.term, baseline.term);
+            assert_eq!(status.wave.as_ref(), Some(&wave));
+            if evidence.last_log_index > baseline.last_log_index {
+                assert_cancel_window();
+                assert_eq!(evidence.last_log_index, baseline.last_log_index + 1);
+                assert_eq!(evidence.applied, baseline.applied);
+                assert_eq!(evidence.commit, baseline.commit);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the held Cancel was never proposed"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // Keep the new entry outside the quorum beyond the sender's 2 s wait.
+        let release_at = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < release_at {
+            let status = nodes[leader].refreshed_status();
+            let evidence = status.plan026.unwrap();
+            assert!(evidence.leader);
+            assert_eq!(evidence.term, baseline.term);
+            assert_eq!(evidence.applied, baseline.applied);
+            assert_eq!(evidence.commit, baseline.commit);
+            assert_eq!(status.wave.as_ref(), Some(&wave));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        File::create(nodes[leader].root.join("plan026-release-entries")).unwrap();
+    }
+    let assignment = (survivor_id.clone(), vec![replacement_id.clone()]);
+    let (primary, backup) = loop {
+        let primary = nodes[survivor].status();
+        let backup = nodes[replacement].status();
+        for status in primary.iter().chain(&backup) {
+            check_applied_cancel(status);
+        }
+        if let (Some(primary), Some(backup)) = (primary, backup) {
+            let restored = |status: &Status| {
+                let evidence = status.plan026.as_ref().unwrap();
+                evidence.applied == evidence.commit
+                    && evidence.local_prefix == Some(prefix)
+                    && status.certificate == Some(prefix)
+                    && evidence.assignment.as_ref() == Some(&assignment)
+                    && status.promotions.get(&partition).is_some_and(|p| {
+                        p.old_owner == owner_id
+                            && p.new_owner == survivor_id
+                            && p.required == Some(prefix)
+                    })
+                    && status.repairs.get(&partition).is_some_and(|r| {
+                        r.owner == survivor_id
+                            && r.replaced == owner_id
+                            && r.target == replacement_id
+                            && r.required == Some(prefix)
+                    })
+                    && evidence.readiness.ready
+                    && evidence.readiness.epoch == status.epoch
+            };
+            if restored(&primary) && restored(&backup) && primary.epoch == backup.epoch {
+                break (primary, backup);
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "PLAN-026 process recovery timed out"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let recovery = &primary.promotions[&partition];
+    assert_eq!(backup.promotions.get(&partition), Some(recovery));
+    // The isolated schedule has one epoch bump for Cancel before recovery
+    // Start. The recovery promotion records the epoch after both transitions.
+    let recovery_start_epoch = recovery.old_epoch.value();
+    assert_eq!(recovery_start_epoch, stopped.epoch + 2);
+    let cancellations = recovery_start_epoch - stopped.epoch - 1;
+    assert_eq!(
+        nodes[survivor].hc1(request, "plan026-certified").unwrap(),
+        ClientResponse::CasApplied { new_version: 2 }
+    );
+    assert_eq!(
+        resp(nodes[survivor].address, &[b"GET", &key]).unwrap(),
+        b"$9\r\ncertified\r\n"
+    );
+    let evidence = primary.plan026.unwrap();
+    println!("PLAN-026 restored term={} epoch={} applied={} commit={} version={} ready={} copies=2 cancellations={cancellations}",
+        evidence.term, primary.epoch, evidence.applied, evidence.commit, prefix.version, evidence.readiness.ready);
 }
 
 #[test]

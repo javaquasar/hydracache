@@ -128,8 +128,8 @@ pub use read_index::{RaftFenceRefusal, RaftFenceTrace};
 
 pub use read_index::put_continuity::{RaftPutCandidate, RaftPutCheck, RaftPutWatch};
 pub use read_index::{
-    RaftReadIndexError, RaftReadIndexProof, RaftReadIndexRefresh, RaftReadIndexRequest,
-    RaftValueWriteFence,
+    RaftPrimaryCancelProposal, RaftReadIndexError, RaftReadIndexProof, RaftReadIndexRefresh,
+    RaftReadIndexRequest, RaftValueWriteFence,
 };
 
 #[cfg(feature = "sled-log-store")]
@@ -2541,6 +2541,15 @@ where
         &mut self,
         envelope: RaftMetadataCommandEnvelope,
     ) -> CacheResult<RaftCommandResult> {
+        self.commit_command_if(envelope, || true)
+            .map(|result| result.expect("unconditional Raft command must be admitted"))
+    }
+
+    fn commit_command_if(
+        &mut self,
+        envelope: RaftMetadataCommandEnvelope,
+        admit: impl FnOnce() -> bool,
+    ) -> CacheResult<Option<RaftCommandResult>> {
         #[cfg(feature = "od7-read-trace")]
         let trace = od7_epoch_trace::Proposal::local(self, &envelope);
         if self.applied_command_ids.contains(&envelope.command_id) {
@@ -2554,7 +2563,7 @@ where
                 applied_index: self.applied_index,
             };
             self.results.push(result.clone());
-            return Ok(result);
+            return Ok(Some(result));
         }
         #[cfg(test)]
         if self.fail_next_proposal {
@@ -2579,7 +2588,15 @@ where
                 "no raft leader; retry metadata proposal after election".to_owned(),
             ));
         }
-        let submitted = self.raw_node.propose(vec![], encode_envelope(&envelope));
+        let payload = encode_envelope(&envelope);
+        if !admit() {
+            #[cfg(feature = "od7-read-trace")]
+            if let Some(proposal) = trace {
+                proposal.finish(self, false);
+            }
+            return Ok(None);
+        }
+        let submitted = self.raw_node.propose(vec![], payload);
         self.check_put_authority();
         #[cfg(feature = "od7-read-trace")]
         if let Some(proposal) = trace {
@@ -2599,7 +2616,7 @@ where
             applied_index: self.applied_index,
         };
         self.results.push(result.clone());
-        Ok(result)
+        Ok(Some(result))
     }
 
     fn build_applied_snapshot(&self, raft_node_id: u64) -> CacheResult<Snapshot> {

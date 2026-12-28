@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::{Arc, OnceLock};
 
-use hydracache::{CacheError, ClusterEpoch, PartitionValuePrefix};
+use hydracache::{CacheError, ClusterEpoch, PartitionValuePrefix, PrimaryRebalanceCommand};
 use raft::{ReadOnlyOption, ReadState};
 use tokio::sync::oneshot;
 use tokio::time::{Duration, Instant};
@@ -95,6 +95,13 @@ pub enum RaftReadIndexError {
     Runtime(CacheError),
 }
 
+/// Result of admitting an observed cancellation under the Raft lock.
+pub enum RaftPrimaryCancelProposal {
+    Submitted,
+    Stale,
+    Expired,
+}
+
 /// One pending invocation. Dropping it releases the local Raft reservation.
 pub struct RaftReadIndexRequest<'a, S: RaftLogStore> {
     runtime: &'a RaftMetadataRuntime<S>,
@@ -170,6 +177,27 @@ impl RaftFenceTrace {
 pub struct RaftValueWriteFence<'a, S: RaftLogStore>(RaftReadIndexProof<'a, S>);
 
 impl<S: RaftLogStore> RaftMetadataRuntime<S> {
+    /// Capture an active wave's applied view and voter configuration log index
+    /// together on the leader. Skip snapshot materialization with no active head.
+    /// The index also fences a configuration change away and back.
+    pub fn leader_active_primary_wave_snapshot(&self) -> Option<(Arc<RaftPartitionSnapshot>, u64)> {
+        let mut state = self.raft.lock().expect("raft metadata state poisoned");
+        if state.raw_node.raft.state != StateRole::Leader
+            || state
+                .primary_rebalance
+                .as_ref()
+                .and_then(|wave| wave.head())
+                .is_none()
+        {
+            return None;
+        }
+        let authority = state.read_authority()?;
+        Some((
+            state.cached_partition_snapshot()?,
+            authority.configuration_index,
+        ))
+    }
+
     /// Issue a fresh safe ReadIndex and return messages to deliver through the
     /// normal Raft transport. The caller must bound the lifetime of the request.
     pub fn begin_read_index(
@@ -531,6 +559,65 @@ impl<'a, S: RaftLogStore> RaftReadIndexProof<'a, S> {
         action: impl FnOnce(Arc<RaftPartitionSnapshot>, NonZeroU64) -> T,
     ) -> Result<T, RaftReadIndexError> {
         self.inspect_snapshot(action)
+    }
+
+    /// Submit the existing wave cancellation while the proof, leadership,
+    /// configuration and caller's expected head still agree under the apply
+    /// lock. The callbacks are synchronous and must not reenter Raft.
+    /// The deadline and response counter are checked at proposal admission.
+    pub fn cancel_primary_wave_if(
+        self,
+        id: ClusterEpoch,
+        configuration_index: u64,
+        deadline: Instant,
+        matches: impl FnOnce(&RaftPartitionSnapshot) -> bool,
+        source_allows_cancel: impl FnOnce() -> bool,
+    ) -> Result<RaftPrimaryCancelProposal, RaftReadIndexError> {
+        let mut state = self
+            .runtime
+            .raft
+            .lock()
+            .expect("raft metadata state poisoned");
+        self.check_authority(&state)?;
+        if state.raw_node.raft.state != StateRole::Leader
+            || self.authority.configuration_index != configuration_index
+        {
+            return Ok(RaftPrimaryCancelProposal::Stale);
+        }
+        let snapshot = state
+            .cached_partition_snapshot()
+            .ok_or(RaftReadIndexError::Unavailable)?;
+        if snapshot.applied_index != snapshot.commit_index || !matches(&snapshot) {
+            return Ok(RaftPrimaryCancelProposal::Stale);
+        }
+        let command = RaftMetadataCommand::PrimaryRebalance(PrimaryRebalanceCommand::Cancel {
+            id,
+            at_epoch: snapshot.epoch,
+        });
+        let envelope = RaftMetadataCommandEnvelope {
+            command_id: command_id_for(&command),
+            command,
+        };
+        let mut refusal = RaftPrimaryCancelProposal::Stale;
+        let result = state
+            .commit_command_if(envelope, || {
+                // This check decides under the Raft mutex. A later ACK follows the decision;
+                // an applied Cancel preserves certified data.
+                if !source_allows_cancel() {
+                    return false;
+                }
+                let expired = Instant::now() >= deadline;
+                if expired {
+                    refusal = RaftPrimaryCancelProposal::Expired;
+                }
+                !expired
+            })
+            .map_err(RaftReadIndexError::Runtime)?;
+        Ok(if result.is_some() {
+            RaftPrimaryCancelProposal::Submitted
+        } else {
+            refusal
+        })
     }
 
     /// Validate and install an owner write under the apply lock, then hand the

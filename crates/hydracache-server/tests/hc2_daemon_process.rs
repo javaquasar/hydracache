@@ -2817,9 +2817,10 @@ impl MemberCluster {
             std::fs::create_dir(&root).expect("fixed owner fixture requires a fresh storage root");
             (roster.addresses(), reservations, roster.identities.to_vec())
         });
-        #[cfg(not(target_os = "linux"))]
-        let fixed = None;
+        #[cfg(target_os = "linux")]
         let has_fixed_owners = fixed.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let has_fixed_owners = false;
         let (server_cert, server_key, ca) = write_pki(&root, pki);
         let mut pem = std::io::BufReader::new(pki.client_cert.as_bytes());
         let leaf = <rustls::pki_types::CertificateDer as rustls::pki_types::pem::PemObject>
@@ -2854,7 +2855,7 @@ impl MemberCluster {
         .unwrap();
         // Socket-derived names affect rendezvous placement. Select a roster that
         // can actually exercise each directed primary/backup pair in this suite.
-        let (addresses, mut reservations, names) = fixed.unwrap_or_else(|| {
+        let allocate_roster = || {
             (0..16)
                 .find_map(|_| {
                     let (addresses, reservations) = reserve_addrs::<12>();
@@ -2894,7 +2895,11 @@ impl MemberCluster {
                     (all_pairs || each_owns).then_some((addresses, reservations, names))
                 })
                 .expect("fixture could not allocate the required primary/backup partitions")
-        });
+        };
+        #[cfg(target_os = "linux")]
+        let (addresses, mut reservations, names) = fixed.unwrap_or_else(allocate_roster);
+        #[cfg(not(target_os = "linux"))]
+        let (addresses, mut reservations, names) = allocate_roster();
         let seeds = addresses[..3]
             .iter()
             .map(ToString::to_string)

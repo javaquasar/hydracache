@@ -93,6 +93,7 @@ impl Reason {
 }
 
 impl Window {
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn new(paired: bool) -> Self {
         Self {
             permit: Semaphore::new(1),

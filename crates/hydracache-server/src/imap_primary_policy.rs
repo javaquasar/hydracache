@@ -2,17 +2,262 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hydracache::{ClusterNodeId, PrimaryRebalanceWave};
+use hydracache::{ClusterNodeId, PrimaryRebalanceWave, PrimaryTransferTask};
+use hydracache_cluster_chitchat::GenerationDeath;
 
-use super::primary::PrimaryWaveRequest;
+use super::primary::{ObservedCancelOutcome, PrimaryWaveRequest};
 use super::rebalance::candidate_ready;
 use super::*;
 use crate::imap_value_journal::CertifiedCoverage;
 
 const PRIMARY_PROBES: usize = 16;
 const SELECTION_WAIT: Duration = Duration::from_secs(6);
+const ORPHAN_WINDOW: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Default)]
+pub(crate) struct OrphanSourceActivity {
+    active_version: AtomicU64,
+    state: Mutex<OrphanSourceWatch>,
+}
+
+#[derive(Debug, Default)]
+struct OrphanSourceWatch {
+    version: u64,
+    source: Option<(u64, u64)>,
+    responses: u64,
+}
+
+impl OrphanSourceActivity {
+    pub(crate) fn record_ack(&self, raft_id: u64, term: u64) {
+        // Bind the reply to the watch active before waiting for its mutex.
+        let version = self.active_version.load(Ordering::Acquire);
+        if version != 0 {
+            self.record_watched_ack(version, raft_id, term);
+        }
+    }
+
+    fn record_watched_ack(&self, version: u64, raft_id: u64, term: u64) {
+        let mut state = self.state.lock().expect("orphan source watch poisoned");
+        if version == state.version
+            && state
+                .source
+                .is_some_and(|(source_id, source_term)| source_id == raft_id && term >= source_term)
+        {
+            state.responses += 1;
+        }
+    }
+
+    fn watch(&self, raft_id: u64, term: u64) -> u64 {
+        let mut state = self.state.lock().expect("orphan source watch poisoned");
+        state.version += 1;
+        state.source = Some((raft_id, term));
+        self.active_version.store(state.version, Ordering::Release);
+        state.responses
+    }
+
+    fn clear(&self) {
+        let mut state = self.state.lock().expect("orphan source watch poisoned");
+        state.source = None;
+        self.active_version.store(0, Ordering::Release);
+    }
+
+    pub(super) fn response_count(&self) -> u64 {
+        self.state
+            .lock()
+            .expect("orphan source watch poisoned")
+            .responses
+    }
+
+    #[cfg(test)]
+    pub(super) fn defer_ack(&self, raft_id: u64, term: u64) -> impl FnOnce() + '_ {
+        let version = self.active_version.load(Ordering::Acquire);
+        assert_ne!(version, 0, "an orphan source must be watched");
+        move || self.record_watched_ack(version, raft_id, term)
+    }
+}
+
+#[cfg_attr(test, derive(Clone))]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct OrphanHead {
+    pub(super) wave: PrimaryRebalanceWave,
+    pub(super) placement: PartitionPlacement,
+    pub(super) term: u64,
+    pub(super) source_admitted: bool,
+}
+
+impl OrphanHead {
+    pub(super) fn task(&self) -> &PrimaryTransferTask {
+        self.wave.head().expect("observed wave has a head")
+    }
+
+    pub(super) fn reason(&self) -> &'static str {
+        if self.source_admitted {
+            "source_dead"
+        } else {
+            "source_no_longer_admitted"
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct OrphanObservation(Option<OrphanWindow>);
+
+impl OrphanObservation {
+    fn clear(&mut self, activity: &OrphanSourceActivity) {
+        if self.0.take().is_some() {
+            activity.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+impl OrphanObservation {
+    pub(super) fn window(&self) -> Option<&OrphanWindow> {
+        self.0.as_ref()
+    }
+}
+
+#[cfg_attr(test, derive(Clone))]
+pub(super) struct OrphanWindow {
+    pub(super) head: OrphanHead,
+    pub(super) configuration_index: u64,
+    death: Option<GenerationDeath>,
+    pub(super) responses: u64,
+    first_seen: Instant,
+    last_report: Option<Instant>,
+}
 
 impl ValueReplica {
+    pub(super) fn orphan_head(&self, snapshot: &RaftPartitionSnapshot) -> Option<OrphanHead> {
+        let wave = snapshot.primary_rebalance.as_ref()?;
+        let task = wave.head()?;
+        let ops = self.operations.as_ref()?;
+        if self.replication.replication_factor != 2
+            || self.replication.sync_backups != 1
+            || snapshot.applied_index != snapshot.commit_index
+            || ops.is_draining()
+            || !admitted(snapshot, &self.local)
+            || !self.roster_compatible(snapshot)
+        {
+            return None;
+        }
+        if wave.scope != self.repair_scope()
+            || wave.sync_backups != 1
+            || task.recovery
+            || task.source == self.local
+        {
+            return None;
+        }
+        let source_admitted = admitted(snapshot, &task.source);
+        let target_admitted = admitted(snapshot, &task.target);
+        // If either planned generation has departed, use the saved assignment.
+        // A planned destination is separate from the active backup slot.
+        let placement = if source_admitted && target_admitted {
+            self.primary_placement(snapshot, task.partition, false)?
+        } else {
+            let (primary, backups) = snapshot.value_assignment(task.partition)?;
+            PartitionPlacement {
+                partition: task.partition,
+                epoch: snapshot.epoch,
+                primary,
+                backups,
+            }
+        };
+        let [backup] = placement.backups.as_slice() else {
+            return None;
+        };
+        if placement.primary != task.source || (!target_admitted && !admitted(snapshot, backup)) {
+            return None;
+        }
+        Some(OrphanHead {
+            wave: wave.clone(),
+            placement,
+            term: snapshot.term,
+            source_admitted,
+        })
+    }
+
+    /// Return true if a cancellation was attempted. The next normal tick
+    /// must obtain its own applied view before starting ordinary recovery.
+    pub(crate) async fn try_cancel_orphan_primary<S: RaftLogStore>(
+        &self,
+        raft: &RaftMetadataRuntime<S>,
+        sink: &Arc<dyn RaftMessageSink>,
+        activity: &OrphanSourceActivity,
+        observation: &mut OrphanObservation,
+        observe_death: impl Fn(&PartitionMember) -> Option<GenerationDeath>,
+        is_draining: impl Fn() -> bool,
+    ) -> bool {
+        let eligible = || {
+            if is_draining() {
+                return None;
+            }
+            let (snapshot, configuration_index) = raft.leader_active_primary_wave_snapshot()?;
+            let head = self.orphan_head(&snapshot)?;
+            let death = if head.source_admitted {
+                Some(observe_death(&head.task().source)?)
+            } else {
+                None
+            };
+            Some((head, configuration_index, death))
+        };
+        let Some((head, configuration_index, death)) = eligible() else {
+            observation.clear(activity);
+            return false;
+        };
+        let prior = observation.0.as_ref().filter(|window| {
+            window.head == head
+                && window.configuration_index == configuration_index
+                && window.death == death
+        });
+        let responses = match prior {
+            Some(window) if !head.source_admitted => window.responses,
+            Some(_) => activity.response_count(),
+            None => activity.watch(
+                crate::grid_host::raft_node_id(&head.task().source.node),
+                head.term,
+            ),
+        };
+        let now = Instant::now();
+        if prior.is_none_or(|window| window.responses != responses) {
+            observation.0 = Some(OrphanWindow {
+                head,
+                configuration_index,
+                death,
+                responses,
+                first_seen: now,
+                last_report: None,
+            });
+        }
+        let window = observation
+            .0
+            .as_mut()
+            .expect("eligible head is being observed");
+        if window.head.source_admitted && now.duration_since(window.first_seen) < ORPHAN_WINDOW {
+            return false;
+        }
+        let report = window
+            .last_report
+            .is_none_or(|last| now.duration_since(last) >= ORPHAN_WINDOW);
+        if report {
+            window.last_report = Some(now);
+        }
+        let outcome = self
+            .cancel_observed_primary(raft, sink, window, activity, report, || {
+                !is_draining()
+                    && (!window.head.source_admitted
+                        || observe_death(&window.head.task().source) == window.death)
+            })
+            .await;
+        if matches!(
+            outcome,
+            ObservedCancelOutcome::EvidenceLost | ObservedCancelOutcome::Applied
+        ) {
+            observation.clear(activity);
+        }
+        true
+    }
+
     pub(crate) async fn plan_primary_drain<S: RaftLogStore>(
         &self,
         raft: &RaftMetadataRuntime<S>,

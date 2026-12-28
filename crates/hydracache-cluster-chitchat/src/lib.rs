@@ -220,6 +220,18 @@ pub struct ChitchatDiscovery {
     state: Arc<Mutex<DiscoveryState>>,
 }
 
+/// A direct `Dead` sample and gossip progress for that node. Comparing
+/// samples also detects a heartbeat or a new generation between polls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GenerationDeath {
+    /// Last heartbeat from the exact dead generation.
+    pub heartbeat: u64,
+    /// Most recent generation seen for this node.
+    pub newest_generation: u64,
+    /// Last heartbeat for that most recent generation.
+    pub newest_heartbeat: u64,
+}
+
 impl fmt::Debug for ChitchatDiscovery {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -306,6 +318,41 @@ impl ChitchatDiscovery {
             .expect("chitchat discovery state poisoned")
             .liveness
             .clone()
+    }
+
+    /// Check the failure detector for this exact generation. A live instance
+    /// of the same node (even a different generation) or an unavailable
+    /// detector makes the result inconclusive.
+    pub fn generation_death(
+        &self,
+        node: &ClusterNodeId,
+        generation: ClusterGeneration,
+    ) -> Option<GenerationDeath> {
+        let chitchat = self.chitchat.try_lock().ok()?;
+        if chitchat
+            .live_nodes()
+            .any(|id| id.node_id.as_ref() == node.as_str())
+        {
+            return None;
+        }
+        let mut dead = chitchat.dead_nodes().filter(|id| {
+            id.node_id.as_ref() == node.as_str() && id.generation_id == generation.value()
+        });
+        let exact = dead.next()?;
+        if dead.next().is_some() {
+            return None;
+        }
+        let (newest_generation, newest_heartbeat) = chitchat
+            .node_states()
+            .iter()
+            .filter(|(id, _)| id.node_id.as_ref() == node.as_str())
+            .map(|(id, state)| (id.generation_id, u64::from(state.heartbeat())))
+            .max()?;
+        Some(GenerationDeath {
+            heartbeat: chitchat.node_state(exact)?.heartbeat().into(),
+            newest_generation,
+            newest_heartbeat,
+        })
     }
 
     /// Ask this node to gossip with a specific peer immediately.
@@ -732,6 +779,115 @@ mod tests {
             addr(port),
         )
         .gossip_interval(Duration::from_millis(20))
+    }
+
+    #[tokio::test]
+    async fn plan026_discovery_tracks_exact_generation() {
+        async fn wait_for(stage: &str, mut condition: impl AsyncFnMut() -> bool) {
+            let result = timeout(Duration::from_secs(50), async {
+                while !condition().await {
+                    sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            assert!(result.is_ok(), "Chitchat detector did not reach {stage}");
+        }
+
+        let transport = ChannelTransport::default();
+        let observer_config = config(47_060, "observer");
+        let source_config =
+            |port| config(port, "source").seed_node(observer_config.listen_addr().to_string());
+        let observer = ChitchatDiscovery::spawn_with_transport(observer_config.clone(), &transport)
+            .await
+            .unwrap();
+        let source = ChitchatDiscovery::spawn_with_transport(source_config(47_061), &transport)
+            .await
+            .unwrap();
+        let id = source.chitchat_id().clone();
+        let node = ClusterNodeId::new(id.node_id.as_ref());
+        let generation = ClusterGeneration::new(id.generation_id);
+        let live = async || {
+            observer
+                .chitchat
+                .lock()
+                .await
+                .live_nodes()
+                .any(|peer| peer == &id)
+        };
+        let dead = async || {
+            observer
+                .chitchat
+                .lock()
+                .await
+                .dead_nodes()
+                .any(|peer| peer == &id)
+        };
+        wait_for("initial Live", async || {
+            source.gossip_once(observer_config.listen_addr()).unwrap();
+            live().await
+        })
+        .await;
+        assert!(!dead().await);
+        assert!(observer.generation_death(&node, generation).is_none());
+        println!("observed exact source generation {} Live", id.generation_id);
+        sleep(Duration::from_millis(300)).await;
+
+        transport
+            .remove_link(observer_config.listen_addr(), id.gossip_advertise_addr)
+            .await;
+        wait_for("Dead after gossip isolation", dead).await;
+        assert!(!live().await);
+        let isolated = observer.generation_death(&node, generation).unwrap();
+        assert!(observer
+            .generation_death(&node, ClusterGeneration::new(id.generation_id + 1))
+            .is_none());
+        println!(
+            "observed exact source generation {} transition Live -> Dead",
+            id.generation_id
+        );
+
+        transport
+            .add_link(observer_config.listen_addr(), id.gossip_advertise_addr)
+            .await;
+        wait_for("same generation Live after gossip reconnects", async || {
+            source.gossip_once(observer_config.listen_addr()).unwrap();
+            live().await
+        })
+        .await;
+        assert!(!dead().await);
+        assert!(observer.generation_death(&node, generation).is_none());
+        println!("same generation returned to Live");
+
+        drop(source);
+        wait_for("Dead after source stops", dead).await;
+        assert!(
+            observer
+                .generation_death(&node, generation)
+                .unwrap()
+                .heartbeat
+                > isolated.heartbeat
+        );
+        let restarted = ChitchatDiscovery::spawn_with_transport(source_config(47_062), &transport)
+            .await
+            .unwrap();
+        let next = restarted.chitchat_id();
+        wait_for("new generation Live", async || {
+            restarted
+                .gossip_once(observer_config.listen_addr())
+                .unwrap();
+            observer
+                .chitchat
+                .lock()
+                .await
+                .live_nodes()
+                .any(|peer| peer == next)
+        })
+        .await;
+        assert_eq!(id.node_id, next.node_id);
+        assert_ne!(id.generation_id, next.generation_id);
+        assert!(!live().await);
+        assert!(observer.generation_death(&node, generation).is_none());
+        println!("new source generation {} is Live", next.generation_id);
     }
 
     #[test]

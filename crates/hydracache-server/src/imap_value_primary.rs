@@ -3,7 +3,9 @@
 use hydracache::{PrimaryRebalanceCommand, PrimaryRebalanceWave, PrimaryTransferTask};
 #[cfg(feature = "od7-read-trace")]
 use hydracache_cluster_raft::od7_epoch_trace::with_origin;
+use hydracache_cluster_raft::{RaftPrimaryCancelProposal, RaftReadIndexError};
 
+use super::primary_policy::{OrphanSourceActivity, OrphanWindow};
 use super::repair_owner::acquire_writer;
 use super::*;
 use crate::imap_value_repair::{BackupTransfer, FINAL_CUT_WAIT};
@@ -11,6 +13,35 @@ use crate::imap_value_repair::{BackupTransfer, FINAL_CUT_WAIT};
 #[cfg(test)]
 #[path = "imap_value_primary_start_tests.rs"]
 mod start_tests;
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static PAUSE_ORPHAN_AFTER_PROOF: (
+        std::sync::Arc<tokio::sync::Notify>,
+        std::sync::Arc<tokio::sync::Notify>,
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ObservedCancelOutcome {
+    EvidenceLost,
+    NoReadIndex,
+    ProofExpired,
+    Applied,
+    Unknown,
+}
+
+impl ObservedCancelOutcome {
+    fn diagnostic(self) -> &'static str {
+        match self {
+            Self::EvidenceLost => "stale",
+            Self::NoReadIndex => "no_read_index",
+            Self::ProofExpired => "proof_expired",
+            Self::Applied => "applied",
+            Self::Unknown => "unknown",
+        }
+    }
+}
 
 enum StartDecision {
     Existing(PrimaryRebalanceWave),
@@ -136,18 +167,7 @@ impl ValueReplica {
         propose()?;
         // A leader can commit a Start before the HTTP send returns. Keep
         // observing the local decision while the original batch is sent.
-        let messages = raft.take_outbound_messages();
-        let mut sends = tokio::task::JoinSet::new();
-        if !messages.is_empty() {
-            let sink = Arc::clone(sink);
-            sends.spawn(async move {
-                let _ = timeout_at(
-                    deadline,
-                    send_raft_messages_with_diagnostics(&sink, messages, None),
-                )
-                .await;
-            });
-        }
+        let sends = send_wave_batch(raft, sink, deadline);
         wait_for_wave(raft, deadline, sends, |snapshot| {
             submitted_start_result(
                 &snapshot,
@@ -207,11 +227,132 @@ impl ValueReplica {
         .await
     }
 
+    pub(super) async fn cancel_observed_primary<S: RaftLogStore>(
+        &self,
+        raft: &RaftMetadataRuntime<S>,
+        sink: &Arc<dyn RaftMessageSink>,
+        observed: &OrphanWindow,
+        activity: &OrphanSourceActivity,
+        report: bool,
+        still_eligible: impl Fn() -> bool,
+    ) -> ObservedCancelOutcome {
+        let expected = &observed.head;
+        let task = expected.task();
+        let log = |result: &str| {
+            if !report && result != "applied" {
+                return;
+            }
+            eprintln!(
+                "HC_PRIMARY_AUTO_CANCEL result={result} reason={} wave={} partition={} source_generation={} completed={} epoch={} term={}",
+                expected.reason(), expected.wave.id.value(), task.partition.value(),
+                task.source.generation.value(), expected.wave.completed,
+                expected.placement.epoch.value(), expected.term,
+            );
+        };
+        let finish = |outcome: ObservedCancelOutcome| {
+            log(outcome.diagnostic());
+            outcome
+        };
+        let matches = |snapshot: &RaftPartitionSnapshot| {
+            self.orphan_head(snapshot).as_ref() == Some(expected) && still_eligible()
+        };
+        let source_allows_cancel =
+            || !expected.source_admitted || activity.response_count() == observed.responses;
+        let deadline = Instant::now() + WRITE_WAIT;
+        let Ok(proof) = request_read_index(raft, sink, deadline).await else {
+            let unchanged = raft.leader_active_primary_wave_snapshot().is_some_and(
+                |(snapshot, configuration_index)| {
+                    configuration_index == observed.configuration_index
+                        && matches(&snapshot)
+                        && source_allows_cancel()
+                },
+            );
+            return finish(if unchanged {
+                ObservedCancelOutcome::NoReadIndex
+            } else {
+                ObservedCancelOutcome::EvidenceLost
+            });
+        };
+        #[cfg(test)]
+        if let Ok((reached, release)) = PAUSE_ORPHAN_AFTER_PROOF.try_with(Clone::clone) {
+            reached.notify_one();
+            release.notified().await;
+        }
+        let propose = || {
+            proof.cancel_primary_wave_if(
+                expected.wave.id,
+                observed.configuration_index,
+                deadline,
+                matches,
+                source_allows_cancel,
+            )
+        };
+        #[cfg(feature = "od7-read-trace")]
+        let propose = || with_origin("auto_cancel", propose);
+        match propose() {
+            Ok(RaftPrimaryCancelProposal::Submitted) => log("proposed"),
+            Ok(RaftPrimaryCancelProposal::Stale) | Err(RaftReadIndexError::Unavailable) => {
+                return finish(ObservedCancelOutcome::EvidenceLost);
+            }
+            Ok(RaftPrimaryCancelProposal::Expired) => {
+                return finish(ObservedCancelOutcome::ProofExpired);
+            }
+            Err(_) => return finish(ObservedCancelOutcome::Unknown),
+        }
+        let classify = |snapshot: RaftPartitionSnapshot| {
+            if snapshot.applied_index != snapshot.commit_index {
+                return None;
+            }
+            let mut cancelled = expected.wave.clone();
+            cancelled.cancelled = true;
+            if snapshot.primary_rebalance.as_ref() == Some(&cancelled) {
+                return Some(Ok(cancelled));
+            }
+            let current = snapshot.primary_rebalance.as_ref()?;
+            // A successor wave can already have replaced the terminal record.
+            // Only a terminal record for this wave proves that Cancel applied.
+            (current.id == expected.wave.id
+                && (snapshot.epoch != expected.placement.epoch || current != &expected.wave))
+                .then(|| Err(repair_error("observed primary wave changed")))
+        };
+        let result = wait_for_wave(
+            raft,
+            deadline,
+            send_wave_batch(raft, sink, deadline),
+            classify,
+        )
+        .await;
+        // A send may time out even after the decision is applied locally.
+        let applied = raft.partition_snapshot().and_then(classify);
+        finish(match (result, applied) {
+            (Ok(_), _) | (_, Some(Ok(_))) => ObservedCancelOutcome::Applied,
+            (_, Some(Err(_))) => ObservedCancelOutcome::EvidenceLost,
+            _ => ObservedCancelOutcome::Unknown,
+        })
+    }
+
     pub(crate) async fn drive_primary_wave<S: RaftLogStore>(
         &self,
         raft: &RaftMetadataRuntime<S>,
         sink: &Arc<dyn RaftMessageSink>,
         transport: &dyn ReplicaTransport,
+    ) -> CacheResult<()> {
+        self.drive_primary_wave_step(
+            raft,
+            sink,
+            transport,
+            #[cfg(feature = "plan026-process-test")]
+            true,
+        )
+        .await
+    }
+
+    pub(crate) async fn drive_primary_wave_step<S: RaftLogStore>(
+        &self,
+        raft: &RaftMetadataRuntime<S>,
+        sink: &Arc<dyn RaftMessageSink>,
+        transport: &dyn ReplicaTransport,
+        #[cfg(feature = "plan026-process-test")] allow_handoff: bool,
     ) -> CacheResult<()> {
         let Some(snapshot) = raft.partition_snapshot() else {
             return Ok(());
@@ -274,6 +415,10 @@ impl ValueReplica {
                 },
             )
             .await?;
+        }
+        #[cfg(feature = "plan026-process-test")]
+        if !allow_handoff {
+            return Ok(());
         }
         self.handoff_primary(raft, sink, transport, wave.id, task)
             .await?;
@@ -517,6 +662,26 @@ fn next_epoch(epoch: ClusterEpoch) -> CacheResult<ClusterEpoch> {
         .checked_add(1)
         .map(ClusterEpoch::new)
         .ok_or_else(|| repair_error("epoch exhausted"))
+}
+
+fn send_wave_batch<S: RaftLogStore>(
+    raft: &RaftMetadataRuntime<S>,
+    sink: &Arc<dyn RaftMessageSink>,
+    deadline: Instant,
+) -> tokio::task::JoinSet<()> {
+    let messages = raft.take_outbound_messages();
+    let mut sends = tokio::task::JoinSet::new();
+    if !messages.is_empty() {
+        let sink = Arc::clone(sink);
+        sends.spawn(async move {
+            let _ = timeout_at(
+                deadline,
+                send_raft_messages_with_diagnostics(&sink, messages, None),
+            )
+            .await;
+        });
+    }
+    sends
 }
 
 async fn wait_for_wave<S: RaftLogStore>(

@@ -21,9 +21,9 @@ use hydracache::{
 use hydracache_client_transport_axum::ClientSurfaceDispatcher;
 use hydracache_cluster_chitchat::{ChitchatDiscovery, ChitchatDiscoveryConfig};
 use hydracache_cluster_raft::{
-    RaftAuthorityObservation, RaftMessageSink, RaftMetadataRuntime, RaftMetadataRuntimeConfig,
-    RaftMetadataRuntimeSnapshot, RaftPartitionSnapshot, RaftRuntimeRole, RaftWireMessage,
-    SledRaftLogStore,
+    RaftAuthorityObservation, RaftLogStore, RaftMessageSink, RaftMetadataRuntime,
+    RaftMetadataRuntimeConfig, RaftMetadataRuntimeSnapshot, RaftPartitionSnapshot, RaftRuntimeRole,
+    RaftWireMessage, SledRaftLogStore,
 };
 use hydracache_cluster_transport_axum::{
     tls::TlsStartupPolicy, AllowAllAuthorizer, AxumClusterMessageService, ClusterMessageAck,
@@ -44,9 +44,9 @@ use crate::imap_hc2_route::{
     RoutedValueBackend,
 };
 use crate::imap_value_plane::{
-    BackupObservations, RebalanceHealth, RebalanceRequest, ReplicaApply, ReplicaApplyAck,
-    ReplicaMessage, ReplicaPrefix, ReplicaRebalanceReport, ReplicaTransport, ValueBackend,
-    ValueReplica,
+    BackupObservations, OrphanObservation, OrphanSourceActivity, RebalanceHealth, RebalanceRequest,
+    ReplicaApply, ReplicaApplyAck, ReplicaMessage, ReplicaPrefix, ReplicaRebalanceReport,
+    ReplicaTransport, ValueBackend, ValueReplica,
 };
 use crate::imap_value_repair::{
     RepairReceipt, RepairRequest, RepairStep, ReplicaReady, ReplicaRepairOutcome,
@@ -90,7 +90,7 @@ static NODE_IDENTITY_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 type NetworkedRaftRuntime = RaftMetadataRuntime<SledRaftLogStore>;
 type SharedRaftPeers = Arc<RwLock<BTreeMap<u64, RaftPeer>>>;
 type SharedRaftVoterSet = Arc<RwLock<BTreeSet<u64>>>;
-type OwnerService = Arc<OnceLock<Arc<RoutedValueBackend<SledRaftLogStore>>>>;
+type OwnerService<S = SledRaftLogStore> = Arc<OnceLock<Arc<RoutedValueBackend<S>>>>;
 type ReadTransportSender = mpsc::Sender<Vec<RaftWireMessage>>;
 
 pub(crate) struct MemberServices {
@@ -1666,6 +1666,7 @@ pub(crate) struct GridDriveDiagnostics {
     snapshot_sends_in_flight: AtomicU64,
     snapshot_sender_tasks: SnapshotSenderTaskMetrics,
     last_raft_inbound: Mutex<Option<(Instant, u64)>>,
+    pub(crate) orphan_source: OrphanSourceActivity,
     last_error: Mutex<Option<String>>,
 }
 
@@ -1689,6 +1690,16 @@ impl GridDriveDiagnostics {
             .last_raft_inbound
             .lock()
             .expect("raft authority observation poisoned") = Some((Instant::now(), term));
+    }
+
+    fn record_orphan_source_response(&self, observation: Option<RaftAuthorityObservation>) {
+        if let Some(RaftAuthorityObservation::VoterAcknowledgement {
+            source_raft_node_id,
+            term,
+        }) = observation
+        {
+            self.orphan_source.record_ack(source_raft_node_id, term);
+        }
     }
 
     fn raft_authority_fresh(&self, term: u64) -> bool {
@@ -2401,6 +2412,25 @@ impl HttpRaftMessageSink {
                 ))
             })?;
         if let Some(faults) = &self.test_outbound_faults {
+            #[cfg(feature = "plan026-process-test")]
+            if faults.path.with_file_name("plan026-hold-entries").is_file()
+                && !faults
+                    .path
+                    .with_file_name("plan026-release-entries")
+                    .is_file()
+                && matches!(
+                    message.authority_observation()?,
+                    Some(RaftAuthorityObservation::LeaderCommit {
+                        is_snapshot: false,
+                        ..
+                    })
+                )
+                && !message.decode()?.get_entries().is_empty()
+            {
+                return Err(CacheError::Backend(
+                    "PLAN-026 fixture holds Raft append entries".into(),
+                ));
+            }
             faults.apply(&peer.node_id, is_snapshot).await?;
         }
         let request = ClusterOpaqueMessage::new(
@@ -2893,7 +2923,7 @@ fn member_node_id_for_addr(addr: SocketAddr) -> ClusterNodeId {
     ClusterNodeId::from(format!("member-{suffix}"))
 }
 
-fn raft_node_id(node_id: &ClusterNodeId) -> u64 {
+pub(crate) fn raft_node_id(node_id: &ClusterNodeId) -> u64 {
     stable_nonzero_hash(node_id.as_str())
 }
 
@@ -3179,6 +3209,8 @@ impl MemberReadHost {
             scope,
             clock,
             Some(operations.clone()),
+            #[cfg(feature = "plan026-process-test")]
+            None,
         )?;
         let limits = config.client_api.limits;
         let principal = profile.principal();
@@ -3434,11 +3466,14 @@ impl MemberReadHost {
         let raft = self.0.raft.clone();
         let sink = self.0._message_sink.clone();
         let discovery = self.0.discovery.clone();
+        let diagnostics = self.0.drive_diagnostics.clone();
+        let draining = self.0.draining.clone();
         let mut shutdown = self.0.shutdown.subscribe();
         self.0._runtime.as_ref().expect("member owns a runtime").spawn(async move {
             let mut ticks = tokio::time::interval(Duration::from_secs(2));
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut samples = BackupObservations::default();
+            let mut orphan = OrphanObservation::default();
             while !*shutdown.borrow() {
                 tokio::select! {
                     _ = shutdown.changed() => return,
@@ -3446,9 +3481,19 @@ impl MemberReadHost {
                 }
                 tokio::select! {
                     _ = shutdown.changed() => return,
-                    _ = replica.recover_failed_primaries(
-                        &raft, &sink, transport.as_ref(), &mut samples, rebalance_health(&discovery),
-                    ) => {}
+                    _ = async {
+                        if replica.try_cancel_orphan_primary(
+                            &raft, &sink, &diagnostics.orphan_source, &mut orphan,
+                            |source| discovery.generation_death(&source.node, source.generation),
+                            || draining.load(Ordering::Acquire),
+                        ).await {
+                            samples = BackupObservations::default();
+                            return;
+                        }
+                        let _ = replica.recover_failed_primaries(
+                            &raft, &sink, transport.as_ref(), &mut samples, rebalance_health(&discovery),
+                        ).await;
+                    } => {}
                 }
             }
         });
@@ -3637,11 +3682,70 @@ impl MemberReadHost {
         Arc<hydracache_client_transport_axum::ClientSurfaceDispatcher>,
         Arc<ValueReplica>,
     )> {
-        let backend = self.attach_value_backend(journal, replication, scope, clock, None)?;
+        #[cfg(feature = "plan026-process-test")]
+        let process_root = journal.parent().filter(|root| {
+            env::var(DAEMON_PROCESS_E2E_ENV).as_deref() == Ok("1")
+                && root.join("plan026-process").is_file()
+        });
+        #[cfg(feature = "plan026-process-test")]
+        let operations =
+            process_root.map(|_| Arc::new(crate::imap_ops::IMapOps::new(Default::default())));
+        let backend = self.attach_value_backend(
+            journal,
+            replication,
+            scope,
+            clock,
+            #[cfg(feature = "plan026-process-test")]
+            operations.clone(),
+            #[cfg(not(feature = "plan026-process-test"))]
+            None,
+            #[cfg(feature = "plan026-process-test")]
+            process_root,
+        )?;
         let replica = backend.replica.clone();
-        let dispatcher = ClientSurfaceDispatcher::from_backend(limits, backend)
+        let dispatcher = ClientSurfaceDispatcher::from_backend(limits, backend.clone())
             .map_err(|error| CacheError::Backend(error.to_string()))?;
+        #[cfg(feature = "plan026-process-test")]
+        if let Some(operations) = operations {
+            self.start_value_health_sampler(backend, operations);
+        }
         Ok((Arc::new(dispatcher), replica))
+    }
+
+    /// Sample the compatibility/health controls and the local certificate in
+    /// the opt-in drain process fixture.
+    #[cfg(feature = "plan026-process-test")]
+    #[doc(hidden)]
+    pub fn plan026_process_observation(
+        &self,
+        partition: hydracache::PartitionId,
+        begin_drain: bool,
+    ) -> Option<(
+        crate::IMapReadiness,
+        Option<hydracache::PartitionValuePrefix>,
+        bool,
+        u64,
+    )> {
+        if env::var(DAEMON_PROCESS_E2E_ENV).as_deref() != Ok("1") {
+            return None;
+        }
+        let replica = self.0.value_replica.get()?;
+        let operations = replica.operations.as_ref()?;
+        if begin_drain && !operations.is_draining() {
+            operations.begin_drain();
+        }
+        let view = self.partition_snapshot()?;
+        let readiness = operations
+            .evidence(Some((view.epoch, view.applied_index == view.commit_index)))
+            .readiness;
+        let covered = view
+            .value_prefixes
+            .get(&partition)
+            .copied()
+            .filter(|prefix| replica.covers_local_prefix(*prefix));
+        let progress = self.0.raft.snapshot();
+        let leader = self.0.raft.leader_id() == Some(self.0.raft_node_id);
+        Some((readiness, covered, leader, progress.last_log_index))
     }
 
     fn attach_value_backend(
@@ -3651,6 +3755,7 @@ impl MemberReadHost {
         scope: crate::imap_replicated_read::ReplicaReadScope,
         clock: Option<crate::imap_value_plane::ReplicaClock>,
         operations: Option<Arc<crate::imap_ops::IMapOps>>,
+        #[cfg(feature = "plan026-process-test")] process_root: Option<&Path>,
     ) -> CacheResult<Arc<ValueBackend<SledRaftLogStore>>> {
         use crate::imap_owner_read::RaftOwnerReadBackend;
         use crate::imap_replicated_read::D2_PARTITION_COUNT;
@@ -3694,6 +3799,8 @@ impl MemberReadHost {
             let raft = self.0.raft.clone();
             let sink = self.0._message_sink.clone();
             let mut shutdown = self.0.shutdown.subscribe();
+            #[cfg(feature = "plan026-process-test")]
+            let process_root = process_root.map(Path::to_owned);
             self.0
                 ._runtime
                 .as_ref()
@@ -3707,9 +3814,35 @@ impl MemberReadHost {
                             _ = shutdown.changed() => return,
                             _ = ticks.tick() => {}
                         }
+                        #[cfg(feature = "plan026-process-test")]
+                        let gated = process_root
+                            .as_ref()
+                            .filter(|root| !root.join("plan026-release-wave").is_file());
+                        #[cfg(feature = "plan026-process-test")]
+                        if gated.is_some_and(|root| root.join("plan026-before-seed").is_file()) {
+                            continue;
+                        }
+                        let drive = async {
+                            #[cfg(feature = "plan026-process-test")]
+                            if gated
+                                .is_some_and(|root| root.join("plan026-before-handoff").is_file())
+                            {
+                                return values
+                                    .drive_primary_wave_step(
+                                        &raft,
+                                        &sink,
+                                        transport.as_ref(),
+                                        false,
+                                    )
+                                    .await;
+                            }
+                            values
+                                .drive_primary_wave(&raft, &sink, transport.as_ref())
+                                .await
+                        };
                         tokio::select! {
                             _ = shutdown.changed() => return,
-                            result = values.drive_primary_wave(&raft, &sink, transport.as_ref()) => {
+                            result = drive => {
                                 if let Err(error) = result {
                                     if Instant::now() >= report_after && values.operations.as_ref()
                                         .is_some_and(|ops| ops.observes_evacuation())
@@ -4444,21 +4577,21 @@ fn raft_voter_majority_reachable(total_voters: usize, reachable_voters: usize) -
 }
 
 #[derive(Clone)]
-struct RaftClusterMessageHandler {
+struct RaftClusterMessageHandler<S: RaftLogStore = SledRaftLogStore> {
     node_id: ClusterNodeId,
     raft_node_id: u64,
-    raft: Arc<NetworkedRaftRuntime>,
+    raft: Arc<RaftMetadataRuntime<S>>,
     message_sink: Arc<dyn RaftMessageSink>,
     read_transport: ReadTransportSender,
     raft_peers: SharedRaftPeers,
     drive_diagnostics: Arc<GridDriveDiagnostics>,
     test_snapshot_handler_delay: Option<Duration>,
     value_replica: Arc<OnceLock<Arc<ValueReplica>>>,
-    owner_service: OwnerService,
+    owner_service: OwnerService<S>,
     draining: Arc<AtomicBool>,
 }
 
-impl fmt::Debug for RaftClusterMessageHandler {
+impl<S: RaftLogStore> fmt::Debug for RaftClusterMessageHandler<S> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("RaftClusterMessageHandler")
@@ -4473,7 +4606,7 @@ impl fmt::Debug for RaftClusterMessageHandler {
 }
 
 #[async_trait::async_trait]
-impl ClusterMessageHandler for RaftClusterMessageHandler {
+impl<S: RaftLogStore> ClusterMessageHandler for RaftClusterMessageHandler<S> {
     async fn handle(
         &self,
         route: ClusterRoute,
@@ -4573,6 +4706,8 @@ impl ClusterMessageHandler for RaftClusterMessageHandler {
             payload: payload.to_vec(),
         };
         let authority_observation = wire_message.authority_observation()?;
+        self.drive_diagnostics
+            .record_orphan_source_response(authority_observation);
         #[cfg(feature = "od7-read-trace")]
         if let Some(message) =
             hydracache_cluster_raft::od7_read_trace::h6::TransportMessage::from_wire(&wire_message)
@@ -4643,7 +4778,49 @@ impl ClusterMessageHandler for RaftClusterMessageHandler {
     }
 }
 
-impl RaftClusterMessageHandler {
+#[cfg(test)]
+pub(crate) fn plan026_raft_handler<S: RaftLogStore>(
+    node_id: ClusterNodeId,
+    raft: Arc<RaftMetadataRuntime<S>>,
+    peers: impl IntoIterator<Item = ClusterNodeId>,
+    sink: Arc<dyn RaftMessageSink>,
+) -> (
+    impl ClusterMessageHandler,
+    Arc<GridDriveDiagnostics>,
+    mpsc::Receiver<Vec<RaftWireMessage>>,
+) {
+    let diagnostics = Arc::new(GridDriveDiagnostics::default());
+    let (read_transport, receiver) = mpsc::channel(1);
+    let handler = RaftClusterMessageHandler {
+        raft_node_id: raft_node_id(&node_id),
+        node_id,
+        raft,
+        message_sink: sink,
+        read_transport,
+        raft_peers: Arc::new(RwLock::new(
+            peers
+                .into_iter()
+                .map(|node_id| {
+                    (
+                        raft_node_id(&node_id),
+                        RaftPeer {
+                            node_id,
+                            endpoint: String::new(),
+                        },
+                    )
+                })
+                .collect(),
+        )),
+        drive_diagnostics: diagnostics.clone(),
+        test_snapshot_handler_delay: None,
+        value_replica: Arc::new(OnceLock::new()),
+        owner_service: OwnerService::default(),
+        draining: Arc::new(AtomicBool::new(false)),
+    };
+    (handler, diagnostics, receiver)
+}
+
+impl<S: RaftLogStore> RaftClusterMessageHandler<S> {
     fn resolve_wire_sender(&self, wire_from: &str) -> CacheResult<u64> {
         if wire_from == self.node_id.as_str() {
             return Ok(self.raft_node_id);

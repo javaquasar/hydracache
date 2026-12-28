@@ -247,6 +247,26 @@ impl Survivor {
         let place = self.replica.placement(&self.view(), partition);
         place.unwrap().primary
     }
+
+    fn plan026_start(&self) -> PrimaryRebalanceWave {
+        let id = ClusterEpoch::new(self.view().epoch.value() + 1);
+        self.raft
+            .propose_primary_rebalance(PrimaryRebalanceCommand::Start {
+                id,
+                scope: self.replica.repair_scope(),
+                sync_backups: 1,
+                tasks: vec![PrimaryTransferTask {
+                    partition: self.partitions[0],
+                    source: self.owner.clone(),
+                    target: self.replica.local.clone(),
+                    recovery: false,
+                }],
+            })
+            .unwrap();
+        let wave = self.wave().unwrap();
+        assert_eq!(wave.id, id);
+        wave
+    }
 }
 
 #[tokio::test]
@@ -529,4 +549,327 @@ async fn plan024_a2_dead_drain_source_waits_for_cancel() {
     assert_eq!(node.finish().await, node.partitions);
     // The failed owner is now the backup, so its replacement is still due.
     assert_eq!(node.reason(), Reason::RequiredBackupUnavailable);
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan026_dead_source_before_seed_recovers() {
+    plan026_dead_source(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan026_dead_source_after_seed_recovers() {
+    plan026_dead_source(true).await;
+}
+
+async fn plan026_dead_source(activate_seed: bool) {
+    use crate::imap_value_repair::{bytes_digest, RepairManifest, RepairStep, CHUNK_BYTES};
+    use hydracache::PartitionReplicaRepair;
+
+    let node = Survivor::new(1).await;
+    let view = node.view();
+    let partition = node.partitions[0];
+    let original = node.replica.local.clone();
+    let spare = view
+        .members
+        .iter()
+        .find(|m| m.node_id != node.owner.node && m.node_id != original.node)
+        .unwrap();
+    let target = PartitionMember {
+        node: spare.node_id.clone(),
+        generation: spare.generation,
+    };
+    let id = ClusterEpoch::new(view.epoch.value() + 1);
+    let repair_scope = node.replica.repair_scope();
+    node.raft
+        .propose_primary_rebalance(PrimaryRebalanceCommand::Start {
+            id,
+            scope: repair_scope,
+            sync_backups: 1,
+            tasks: vec![PrimaryTransferTask {
+                partition,
+                source: node.owner.clone(),
+                target: target.clone(),
+                recovery: false,
+            }],
+        })
+        .unwrap();
+    let required = view.value_prefixes[&partition];
+    let new_backup = ValueReplica::open(
+        &node.dir.path().join("seed"),
+        target.clone(),
+        scope(),
+        node.replica.replication,
+    )
+    .unwrap()
+    .with_operations(Some(compatible(&node.view())));
+    let backup = if activate_seed {
+        let epoch = node.view().epoch;
+        let image = node
+            .replica
+            .journal
+            .export_image(partition, Some(required))
+            .unwrap();
+        let manifest = RepairManifest {
+            plan: PartitionReplicaRepair {
+                partition,
+                old_epoch: epoch,
+                new_epoch: ClusterEpoch::new(epoch.value() + 1),
+                owner: node.owner.clone(),
+                replaced: original.clone(),
+                target: target.clone(),
+                required: Some(required),
+                snapshot_digest: bytes_digest(&image),
+                prior_backups: Some(vec![original.clone()]),
+                wave: Some(id),
+            },
+            scope: repair_scope,
+            image_len: image.len(),
+        };
+        let send = |step| {
+            new_backup
+                .receive_repair(
+                    &node.raft,
+                    node.owner.node.as_str(),
+                    epoch.value(),
+                    RepairRequest {
+                        manifest: manifest.clone(),
+                        step,
+                    },
+                )
+                .unwrap()
+        };
+        send(RepairStep::Status);
+        for (index, data) in image.chunks(CHUNK_BYTES).enumerate() {
+            send(RepairStep::Chunk {
+                index: index as u32,
+                digest: bytes_digest(data),
+                bytes: data.to_vec(),
+            });
+        }
+        send(RepairStep::Install);
+        node.raft.propose_value_repair(manifest.plan).unwrap();
+        &new_backup
+    } else {
+        node.replica.as_ref()
+    };
+    let before = node.view();
+    assert_eq!(
+        backup.placement(&before, partition).unwrap().backups,
+        std::slice::from_ref(&backup.local)
+    );
+    let mut samples = BackupObservations::default();
+    let activity = OrphanSourceActivity::default();
+    let mut observation = OrphanObservation::default();
+    let mut tick = async || {
+        if backup
+            .try_cancel_orphan_primary(
+                &node.raft,
+                &node.sink,
+                &activity,
+                &mut observation,
+                |source| (*source == node.owner).then_some(PLAN026_DEAD),
+                || false,
+            )
+            .await
+        {
+            return;
+        }
+        backup
+            .recover_failed_primaries(
+                &node.raft,
+                &node.sink,
+                &Silent,
+                &mut samples,
+                RebalanceHealth {
+                    failed: [node.owner.node.clone()].into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    };
+
+    tick().await;
+    tokio::time::advance(Duration::from_secs(30) - Duration::from_millis(1)).await;
+    tick().await;
+    assert_eq!(node.wave(), before.primary_rebalance);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    tick().await;
+    let cancelled = node.wave().unwrap();
+    assert!(
+        cancelled.cancelled,
+        "active planned head still blocks automatic recovery (seed activated: {activate_seed})"
+    );
+    assert_eq!((cancelled.id, cancelled.completed), (id, 0));
+    assert_eq!(node.view().epoch.value(), before.epoch.value() + 1);
+    assert_eq!(node.view().value_repairs, before.value_repairs);
+    assert_eq!(node.view().value_prefixes[&partition], required);
+    tick().await;
+    let recovery = node.wave().unwrap();
+    assert_eq!(recovery.tasks.len(), 1);
+    let head = recovery.head().unwrap();
+    assert!(head.recovery);
+    assert_eq!(head.target, backup.local);
+    backup
+        .drive_primary_wave(&node.raft, &node.sink, &Silent)
+        .await
+        .unwrap();
+    assert_eq!(node.primary(partition), backup.local);
+    assert_eq!(node.view().value_prefixes[&partition], required);
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan026_suspect_or_missing_evidence_waits() {
+    let node = Survivor::new(1).await;
+    let wave = node.plan026_start();
+    let activity = OrphanSourceActivity::default();
+    let mut observation = OrphanObservation::default();
+    for _ in 0..3 {
+        assert!(
+            !node
+                .replica
+                .try_cancel_orphan_primary(
+                    &node.raft,
+                    &node.sink,
+                    &activity,
+                    &mut observation,
+                    |_| None,
+                    || false
+                )
+                .await
+        );
+        tokio::time::advance(Duration::from_secs(30)).await;
+    }
+    assert_eq!(node.wave().unwrap(), wave);
+    let view = node.view();
+    assert!(node.replica.orphan_head(&view).is_some());
+    let mut ineligible = view.clone();
+    ineligible.primary_rebalance.as_mut().unwrap().tasks[0].recovery = true;
+    assert!(node.replica.orphan_head(&ineligible).is_none());
+    ineligible = view.clone();
+    ineligible.commit_index += 1;
+    assert!(node.replica.orphan_head(&ineligible).is_none());
+    ineligible = view.clone();
+    ineligible
+        .members
+        .iter_mut()
+        .find(|m| m.node_id == node.owner.node)
+        .unwrap()
+        .generation = hydracache::ClusterGeneration::new(123);
+    assert!(node.replica.orphan_head(&ineligible).is_none());
+    // Even when the new generation is proven compatible, an unpinned old
+    // assignment cannot be reconstructed from current rendezvous placement.
+    let replaced_source = ValueReplica::with_journal(
+        ValueJournal::temporary(),
+        node.replica.local.clone(),
+        scope(),
+        node.replica.replication,
+    )
+    .unwrap()
+    .with_operations(Some(compatible(&ineligible)));
+    assert!(replaced_source.roster_compatible(&ineligible));
+    assert!(replaced_source.orphan_head(&ineligible).is_none());
+
+    let incompatible = ValueReplica::with_journal(
+        ValueJournal::temporary(),
+        node.replica.local.clone(),
+        scope(),
+        node.replica.replication,
+    )
+    .unwrap()
+    .with_operations(Some(Arc::new(IMapOps::new(Default::default()))));
+    assert!(incompatible.orphan_head(&view).is_none());
+    let rf3 = ValueReplica::with_journal(
+        ValueJournal::temporary(),
+        node.replica.local.clone(),
+        scope(),
+        ReplicationConfig {
+            replication_factor: 3,
+            sync_backups: 2,
+            ..node.replica.replication
+        },
+    )
+    .unwrap()
+    .with_operations(Some(compatible(&view)));
+    assert!(rf3.orphan_head(&view).is_none());
+    node.replica.operations.as_ref().unwrap().begin_drain();
+    assert!(node.replica.orphan_head(&view).is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan026_gossip_progress_between_ticks_resets_observation() {
+    let node = Survivor::new(1).await;
+    let wave = node.plan026_start();
+    let activity = OrphanSourceActivity::default();
+    let mut observation = OrphanObservation::default();
+    let death = std::cell::Cell::new(PLAN026_DEAD);
+    let mut tick = async || {
+        node.replica
+            .try_cancel_orphan_primary(
+                &node.raft,
+                &node.sink,
+                &activity,
+                &mut observation,
+                |_| Some(death.get()),
+                || false,
+            )
+            .await
+    };
+    assert!(!tick().await);
+    // Both samples say Dead, but a heartbeat arrived in between.
+    tokio::time::advance(Duration::from_secs(30)).await;
+    death.set(hydracache_cluster_chitchat::GenerationDeath {
+        heartbeat: PLAN026_DEAD.heartbeat + 1,
+        newest_heartbeat: PLAN026_DEAD.newest_heartbeat + 1,
+        ..PLAN026_DEAD
+    });
+    assert!(!tick().await);
+    assert_eq!(node.wave().unwrap(), wave);
+    tokio::time::advance(Duration::from_secs(30)).await;
+    assert!(tick().await);
+    assert!(node.wave().unwrap().cancelled);
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan026_recovery_requires_each_certified_prefix() {
+    let node = Survivor::new(2).await;
+    let wave = node.plan026_start();
+    node.damage(node.partitions[0]);
+    let activity = OrphanSourceActivity::default();
+    let mut observation = OrphanObservation::default();
+    let mut tick = async || {
+        node.replica
+            .try_cancel_orphan_primary(
+                &node.raft,
+                &node.sink,
+                &activity,
+                &mut observation,
+                |_| Some(PLAN026_DEAD),
+                || false,
+            )
+            .await
+    };
+    assert!(!tick().await);
+    tokio::time::advance(Duration::from_secs(30)).await;
+    assert!(tick().await);
+    let result = node.wave().unwrap();
+    assert_eq!(
+        (result.id, result.cancelled, result.completed),
+        (wave.id, true, 0)
+    );
+    let result = node.recover().await;
+    let recovery = node.wave().unwrap();
+    assert_eq!(
+        recovery
+            .tasks
+            .iter()
+            .map(|task| task.partition)
+            .collect::<Vec<_>>(),
+        [node.partitions[1]],
+        "recovery must exclude a copy without its certified prefix",
+    );
+    assert!(result.is_err());
+    assert_eq!(node.finish().await, [node.partitions[1]]);
+    assert_eq!(node.primary(node.partitions[0]), node.owner);
+    assert_eq!(node.reason(), Reason::StoreRecoveryIncomplete);
 }

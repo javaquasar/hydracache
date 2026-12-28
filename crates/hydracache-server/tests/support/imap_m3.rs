@@ -427,10 +427,12 @@ async fn imap_m3_drain_diagnostic() {
             "clean M3 requires the fixed single-image fixture"
         );
         #[cfg(target_os = "linux")]
-        clean::run(root, writers).await;
+        {
+            clean::run(root, writers).await;
+            return;
+        }
         #[cfg(not(target_os = "linux"))]
         panic!("the clean M3 fixture with {writers} writers requires Linux fixed owners");
-        return;
     }
     let mut evidence = Evidence::new(root);
     evidence.record("registration", json!({
