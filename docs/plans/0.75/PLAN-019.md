@@ -8,7 +8,7 @@
 
 ## 1. Цель и границы итерации
 
-Рабочий каталог `C:\Workspace\prj\jq\cashe\hydracache-075-od7`. Ветка `docs/0.75-od7-latency-budget`. Исходный HEAD `a8bb622f94c7d067e295bfaba7e06b3f0a99799c`.
+Рабочий каталог `<worktree>`. Ветка `docs/0.75-od7-latency-budget`. Исходный HEAD `a8bb622f94c7d067e295bfaba7e06b3f0a99799c`.
 
 Устранить позднее положительное решение владельца для анонимного точечного PUT без TTL. Разрешить такому PUT однократно получить новое доказательство полномочий после смены эпохи до установки, если сервер сам выбрал прямой маршрут и размещение не изменилось.
 
@@ -179,7 +179,7 @@ Windows PowerShell, выполнять из корня последовател�
 ### Подготовка и исходный контроль
 
 ```powershell
-$root = 'C:\Workspace\prj\jq\cashe\hydracache-075-od7'
+$root = '<worktree>'
 Set-Location -LiteralPath $root
 git rev-parse HEAD
 git --no-optional-locks status --short --branch

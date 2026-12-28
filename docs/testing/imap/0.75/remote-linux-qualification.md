@@ -1,12 +1,11 @@
 # Dedicated Linux qualification host
 
 The remaining W12 lanes and subsequent Linux qualification runs use the explicitly selected
-`hydracache-ax42` SSH host. Windows `cargo xtask verify` remains a separate local check.
+dedicated SSH host. Windows `cargo xtask verify` remains a separate local check.
 
-The host workspace is `/home/hydracache-admin/hydracache-075-qualification`. It contains the
+The host workspace is `$HOME/hydracache-075-qualification`. It contains the
 source repository, private toolsets, an incoming source-bundle directory and `runs/<source SHA>`.
-Use strict SSH host-key checking. The separate rental-host alias has an unexpected host key and
-is excluded until its identity is resolved.
+Use strict SSH host-key checking.
 
 ## Inputs and execution
 

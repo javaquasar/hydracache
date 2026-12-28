@@ -1,7 +1,7 @@
-   Compiling hydracache-cluster-raft v0.74.1 (C:\Workspace\prj\jq\cashe\hydracache-075-od7\crates\hydracache-cluster-raft)
-   Compiling hydracache-cluster-testkit v0.74.1 (C:\Workspace\prj\jq\cashe\hydracache-075-od7\crates\hydracache-cluster-testkit)
-   Compiling hydracache-sim v0.74.1 (C:\Workspace\prj\jq\cashe\hydracache-075-od7\crates\hydracache-sim)
-   Compiling hydracache-server v0.74.1 (C:\Workspace\prj\jq\cashe\hydracache-075-od7\crates\hydracache-server)
+   Compiling hydracache-cluster-raft v0.74.1 (crates\hydracache-cluster-raft)
+   Compiling hydracache-cluster-testkit v0.74.1 (crates\hydracache-cluster-testkit)
+   Compiling hydracache-sim v0.74.1 (crates\hydracache-sim)
+   Compiling hydracache-server v0.74.1 (crates\hydracache-server)
     Finished `test` profile [unoptimized] target(s) in 55.44s
      Running unittests src\lib.rs (target\debug\deps\hydracache_server-93468c5a418663c6.exe)
 

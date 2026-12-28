@@ -47,7 +47,7 @@ Local files are under `target/imap-075/d1-b74-20261125/`:
 - `six-hour-verification.json` records the complete offline maintenance replay.
 
 The smoke executable copy is under the owned Linux preparation directory
-`/home/artur/hydracache-075-dbus.F2FOn6/b74-server/`. No existing service was changed.
+`$HOME/hydracache-075-dbus.F2FOn6/b74-server/`. No existing service was changed.
 
 ## Follow-up evidence
 

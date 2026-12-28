@@ -20,9 +20,9 @@ constraints. Otherwise stop at the evidence and the proposal.
 
 ## 2. Where to work
 
-- Worktree: `C:\Workspace\prj\jq\cashe\hydracache-075-od7`, branch
+- Worktree: `<worktree>`, branch
   `docs/0.75-od7-latency-budget`, which is based on `feat/0.75-distributed-imap-foundation`.
-- Do **not** touch `C:\Workspace\prj\jq\cashe\hydracache-075`. Another session is working
+- Do **not** touch `<other-worktree>`. Another session is working
   there.
 - Do **not** run anything on the AX42 host. The release owner starts AX42 runs separately,
   because another process is running there.

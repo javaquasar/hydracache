@@ -60,7 +60,7 @@ content-addressed executable objects are retained on AX42; no existing coverage 
 or baseline was lowered.
 
 Working logs are retained locally under `target/imap-075/w0-d1-20261125/` and on AX42 under
-`/home/hydracache-admin/hydracache-075-qualification/development/w0-d1-evidence/`.
+`$HOME/hydracache-075-qualification/development/w0-d1-evidence/`.
 These development checks do not constitute a new W12 receipt. The existing W12 changed-line
 scope does not cover these newly changed production transport files.
 
