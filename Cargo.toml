@@ -64,7 +64,7 @@ chitchat = { package = "hydra-chitchat", version = "=0.11.1-hydra.1" }
 criterion = { version = "0.8", features = ["async_tokio"] }
 crossbeam-queue = "=0.3.12"
 diesel = { version = "2.4.0", default-features = false }
-ed25519-dalek = "2.2.0"
+ed25519-dalek = "3.0.0"
 futures-util = "0.3.32"
 fs2 = "0.4.3"
 hdrhistogram = { version = "7.5.4", default-features = false }
