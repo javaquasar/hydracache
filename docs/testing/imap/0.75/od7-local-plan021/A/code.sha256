@@ -1,0 +1,13 @@
+77d4e549c0ed69f086cb6eb3d1b192878c21185bceb9ab203e129e94c801e915 *crates/hydracache-client-hc2/src/client.rs
+517211264de8df46c122f8bdbf294866c176f7ab158623a7aab88362dc8beaf6 *crates/hydracache-client-hc2/src/types.rs
+0ad72213e2a223d2ecbecb924d36740f8eef7d3652cf00f4f250e59ccdc557b7 *crates/hydracache-client-hc2/tests/reconnect_repair.rs
+4fdc19ea5b9fa946a4b249109f93459525d6d7a40c51d866481837528036d3ff *crates/hydracache-client-plane-spike/src/bin/hc2_java_interop_server.rs
+87c443294ea344e23b4215061ba115db01bdb4e5d7fc1e0eca26e6d0122116a8 *crates/hydracache-client-transport-axum/src/backend.rs
+5e8a6db93a2c348c8b61e063b394a066235a4975240ebd3e73da116232927035 *crates/hydracache-server/src/hc2.rs
+7290188a555be14b0216087038fdd52b7acd61a9bb0f18901b135df5d5795018 *crates/hydracache-server/src/hc2_bulk.rs
+129a9d81b523c43f438d21007a6d11c9a65179e9c5fefb0f7ea0dcdcc43e90a2 *docs/COMPAT.md
+414a62a670ff24978b0ef7d23e1dff9cd6d8813ee99c3315edcd15d0685cd0fe *sdks/java/hydracache-client-hc2/src/main/java/io/hydracache/client/hc2/internal/GrpcHydraCacheClient.java
+28b2e6583a5fffe55482894ff7432eae4f6697f6de18115ad70ce5a9a2e1855c *sdks/java/hydracache-client-hc2/src/test/java/io/hydracache/client/hc2/LegacyCasTest.java
+a540a0cea4aae879835e5ca2d75d5f5fea8161b5c6506a0c23d3984c74c12ed0 *sdks/java/hydracache-client-hc2/src/test/java/io/hydracache/client/hc2/internal/GrpcChannelSetupTest.java
+70e0e020704fdb7e06de07db72d0d87cbdfa61d58c96f8d7af445bc45b6a761b *sdks/java/hydracache-client-hc2/src/test/java/io/hydracache/client/hc2/internal/LegacyCasChannel.java
+c6447bfe00880a8f48d4d90d619ec66896289b4b1aaff8b495d8539bfe30bcf2 *sdks/java/hydracache-hazelcast-facade/src/main/java/io/hydracache/hazelcast/HydraMap.java

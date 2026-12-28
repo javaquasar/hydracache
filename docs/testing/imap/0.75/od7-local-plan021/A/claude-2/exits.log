@@ -1,0 +1,8 @@
+win-java exit=0 [INFO] Tests run: 32, Failures: 0, Errors: 0, Skipped: 0 [INFO] Tests run: 21, Failures: 0, Errors: 0, Skipped: 0 
+lin-clippy-all exit=0 
+lin-clippy exit=0 
+lin-sdk exit=0 passed 32 failed 0 ignored 0
+lin-peer exit=0 passed 94 failed 0 ignored 0
+lin-transport exit=0 passed 90 failed 0 ignored 4
+lin-server exit=0 passed 308 failed 0 ignored 5
+lin-server-trace exit=0 passed 393 failed 0 ignored 5
