@@ -1,0 +1,19 @@
+test pagecache::plan025_tests::plan025_blob_directory_precedes_pointer ... FAILED
+test pagecache::plan025_tests::plan025_blob_error_releases_writer ... FAILED
+test pagecache::plan025_tests::plan025_blob_sync_precedes_pointer ... FAILED
+test pagecache::plan025_tests::plan025_control_blob_content ... ok
+test pagecache::plan025_tests::plan025_control_blob_name ... ok
+test pagecache::plan025_tests::plan025_control_inline_flush ... ok
+test pagecache::plan025_tests::plan025_control_recovery_read ... ok
+test pagecache::plan025_tests::plan025_control_reordered_writes ... ok
+test pagecache::plan025_tests::plan025_linux_inline_flush_requires_sync ... ok
+test pagecache::plan025_tests::plan025_linux_reordered_writes_keep_acknowledged_values ... ok
+test pagecache::plan025_tests::plan025_recovery_read_error_preserves_acknowledged_suffix ... FAILED
+test pagecache::plan025_tests::plan025_snapshot_generating_is_ignored ... FAILED
+test pagecache::plan025_tests::plan025_sync_error_wakes_all_waiters ... ok
+PLAN-025 separate file: flush returned success, then: lost
+assertion `left == right` failed: PLAN-025 failed write: both flushes must end with an error
+PLAN-025 separate file: flush returned success, then: lost
+PLAN-025 recovery: after one failed read (open: Ok(())) and a clean restart: lost, lost
+assertion `left == right` failed: PLAN-025 snapshot: an unfinished one was used: the database did not open: Read corrupted data at file offset None backtrace ()
+test result: FAILED. 8 passed; 5 failed; 0 ignored; 0 measured; 36 filtered out; finished in 20.60s

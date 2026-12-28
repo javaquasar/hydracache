@@ -1,0 +1,19 @@
+==             log.fail(error.clone()); ->             let _ = &log;: exit 101
+error: test failed, to rerun pass `--lib`
+    pagecache::plan025_tests::plan025_failed_read_leaves_no_part_of_batch
+    pagecache::plan025_tests::plan025_failed_read_leaves_no_part_of_transaction
+== Error::Corruption { at: Some(DiskPtr::Blob(..)), .. } => false, -> Error::Corruption { at: Some(DiskPtr::Blob(..)), .. } => true,: exit 101
+error: test failed, to rerun pass `--lib`
+    pagecache::plan025_tests::plan025_damaged_blob_stops_recovery_unchanged
+==     verify_blobs(&snapshot, &iter.missing_blobs, config)?; ->     let _ = verify_blobs;: exit 101
+error: test failed, to rerun pass `--lib`
+    pagecache::plan025_tests::plan025_damaged_blob_stops_recovery_unchanged
+==             self.set_global_error(error.clone()); -> : exit 101
+error: test failed, to rerun pass `--lib`
+    pagecache::plan025_tests::plan025_failed_barrier_is_final
+==                 let _refused = self.exit_reservation(&iobuf); -> : exit 101
+error: test failed, to rerun pass `--lib`
+    pagecache::plan025_tests::plan025_blob_error_releases_writer
+==             Ok(None) if database_is_empty => self.write_config(), ->             Ok(None) if database_is_empty || true => self.write_config(),: exit 101
+error: test failed, to rerun pass `--lib`
+    pagecache::plan025_tests::plan025_settings_of_existing_log_are_kept

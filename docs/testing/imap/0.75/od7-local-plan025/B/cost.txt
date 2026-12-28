@@ -1,0 +1,38 @@
+== before 1
+small-1 n=1500 p50=0.11 p99=0.37 max=0.73 ms rate=7805/s
+small-8 n=3200 p50=0.42 p99=1.02 max=8.05 ms rate=16937/s
+large-1 n=300 p50=0.33 p99=4.26 max=11.54 ms rate=1288/s
+files 229
+reopen n=10 p50=3.84 p99=4.96 max=23.39 ms rate=10/s
+== after 1
+small-1 n=1500 p50=1.37 p99=2.27 max=9.54 ms rate=693/s
+small-8 n=3200 p50=2.93 p99=6.31 max=14.59 ms rate=2659/s
+large-1 n=300 p50=3.37 p99=14.01 max=18.04 ms rate=226/s
+files 228
+reopen n=10 p50=45.84 p99=62.47 max=69.31 ms rate=10/s
+== before 2
+small-1 n=1500 p50=0.11 p99=0.41 max=1.71 ms rate=7466/s
+small-8 n=3200 p50=0.46 p99=1.21 max=3.67 ms rate=15735/s
+large-1 n=300 p50=0.26 p99=3.25 max=4.79 ms rate=1859/s
+files 229
+reopen n=10 p50=4.03 p99=4.32 max=23.76 ms rate=10/s
+== after 2
+small-1 n=1500 p50=1.38 p99=4.82 max=11.89 ms rate=649/s
+small-8 n=3200 p50=2.99 p99=6.05 max=8.86 ms rate=2621/s
+large-1 n=300 p50=3.43 p99=164.24 max=450.33 ms rate=74/s
+files 228
+reopen n=10 p50=740.14 p99=4720.39 max=4757.16 ms rate=10/s
+== before 3
+small-1 n=1500 p50=0.10 p99=0.39 max=0.91 ms rate=8191/s
+small-8 n=3200 p50=0.47 p99=1.53 max=11.55 ms rate=14238/s
+large-1 n=300 p50=0.31 p99=6.46 max=8.14 ms rate=1320/s
+files 228
+reopen n=10 p50=3.56 p99=4.22 max=26.39 ms rate=10/s
+== after 3
+small-1 n=1500 p50=1.39 p99=2.40 max=3.87 ms rate=682/s
+small-8 n=3200 p50=2.92 p99=6.35 max=11.49 ms rate=2641/s
+large-1 n=300 p50=3.58 p99=15.20 max=15.77 ms rate=210/s
+files 228
+reopen n=10 p50=38.19 p99=40.35 max=61.07 ms rate=10/s
+
+[exited with code 0]
