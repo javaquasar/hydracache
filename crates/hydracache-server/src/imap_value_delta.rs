@@ -3,11 +3,13 @@
 use std::io::{self, Write};
 
 use super::*;
+use crate::imap_replicated_read::D2_PARTITION_COUNT;
+use crate::imap_value_plane::admits_mutation_record;
 use crate::imap_value_repair::{
     is_prefix_at_most, repair_error, version, RepairManifest, CHUNK_BYTES, MAX_DELTA_BYTES,
     MAX_DELTA_ROWS, MAX_IMAGE_BYTES,
 };
-use hydracache::PartitionReplicaRepair;
+use hydracache::{fnv1a64_bytes, CanonicalMapKey, CanonicalMapKeyBounds, PartitionReplicaRepair};
 
 const SOURCE_STATE: &[u8] = b"repair-source";
 const SOURCE_IMAGE: &[u8] = b"repair-source-image";
@@ -24,7 +26,28 @@ pub(crate) struct CapturedTransfer {
     bytes: usize,
 }
 
+#[cfg(test)]
+tokio::task_local! { pub(crate) static INSTALL_PRE_CAPTURE_IMAGE: (); }
+
 impl ValueJournal {
+    #[cfg(test)]
+    pub(crate) fn captured_accounting(&self) -> (Option<PartitionValuePrefix>, usize, usize) {
+        let state = self.captured_transfer().unwrap().unwrap();
+        let rows = self
+            .0
+            .scan_prefix([DELTA_KEY])
+            .keys()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .len();
+        (state.last, state.bytes, rows)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn certificate_calls() -> usize {
+        tests::CERTIFICATE_CALLS.get()
+    }
+
     pub(crate) fn captured_transfer(&self) -> CacheResult<Option<CapturedTransfer>> {
         let capture = self
             .0
@@ -196,6 +219,10 @@ impl ValueJournal {
         prior: Option<PartitionValuePrefix>,
         mutation: &Mutation,
     ) -> CacheResult<bool> {
+        #[cfg(test)]
+        if INSTALL_PRE_CAPTURE_IMAGE.try_with(|_| ()).is_ok() {
+            return Ok(true);
+        }
         let Some(mut current) = self.captured_transfer()? else {
             return Ok(true);
         };
@@ -205,10 +232,94 @@ impl ValueJournal {
         }
         let certificate = mutation.certificate();
         if current.last == Some(certificate) {
-            // An ambiguous write can retry the same pending mutation.
+            if self.read_delta(&current.manifest, certificate.version)?.0 != *mutation {
+                return Err(repair_error("captured mutation changed"));
+            }
             return Ok(true);
         }
-        if current.last != prior || mutation.owner != plan.owner || !consecutive(prior, certificate)
+        if current.last != prior {
+            // install_with_batch has not published the materialization yet.
+            // Recover only the exact pending image just certified by Raft.
+            let meta = self.load(plan.partition)?;
+            let required =
+                prior.ok_or_else(|| repair_error("source delta is not the next mutation"))?;
+            let predecessor = meta
+                .matching_pending(Some(required))
+                .filter(|pending| {
+                    meta.visible == current.last
+                        && pending.owner == mutation.owner
+                        && pending.backups == mutation.backups
+                        && admits_recovered_delta(&current.manifest, pending)
+                })
+                .ok_or_else(|| repair_error("source delta is not the next mutation"))?;
+            if !self.append_delta(batch, &mut current, predecessor, required)? {
+                return Ok(false);
+            }
+        }
+        self.append_delta(batch, &mut current, mutation, certificate)
+    }
+
+    /// Begin or resume capture under the source writer and storage lanes.
+    /// Retain the pending successor so a delayed certificate can be streamed
+    /// even if there is no later write to materialize it.
+    pub(crate) fn capture_pending_delta(
+        &self,
+        manifest: &RepairManifest,
+        certified: Option<PartitionValuePrefix>,
+        admits: impl FnOnce(&Mutation) -> bool,
+    ) -> CacheResult<()> {
+        let mut current = self
+            .captured_transfer()?
+            .filter(|capture| capture.manifest == *manifest)
+            .ok_or_else(|| repair_error("source capture is missing"))?;
+        let plan = &manifest.plan;
+        let meta = self.load(plan.partition)?;
+        let Some(pending) = meta
+            .pending
+            .as_ref()
+            .filter(|pending| pending.record.epoch == plan.old_epoch)
+        else {
+            return Ok(());
+        };
+        let prefix = pending.certificate();
+        if prefix.version <= version(manifest.plan.required) {
+            return Ok(());
+        }
+        if current.last == Some(prefix) {
+            if self.read_delta(manifest, prefix.version)?.0 != *pending {
+                return Err(repair_error("captured mutation changed"));
+            }
+            return Ok(());
+        }
+        if (certified != current.last && certified != Some(prefix))
+            || meta.visible != current.last
+            || !admits(pending)
+        {
+            return Err(repair_error(
+                "pending mutation is outside the source capture",
+            ));
+        }
+        let mut batch = sled::Batch::default();
+        if !self.append_delta(&mut batch, &mut current, pending, prefix)? {
+            return Err(repair_error("source delta budget is full"));
+        }
+        self.0.apply_batch(batch).map_err(storage_error)?;
+        self.0.flush().map_err(storage_error)?;
+        Ok(())
+    }
+
+    fn append_delta(
+        &self,
+        batch: &mut sled::Batch,
+        current: &mut CapturedTransfer,
+        mutation: &Mutation,
+        certificate: PartitionValuePrefix,
+    ) -> CacheResult<bool> {
+        let plan = &current.manifest.plan;
+        if certificate.partition != plan.partition
+            || certificate.epoch != plan.old_epoch
+            || mutation.owner != plan.owner
+            || !consecutive(current.last, certificate)
         {
             return Err(repair_error("source delta is not the next mutation"));
         }
@@ -295,6 +406,39 @@ impl ValueJournal {
         }
         Ok((mutation, encoded.len()))
     }
+}
+
+fn admits_recovered_delta(manifest: &RepairManifest, mutation: &Mutation) -> bool {
+    if !admits_mutation_record(mutation) {
+        return false;
+    }
+    let bytes = mutation.key.as_bytes();
+    if !bytes.len().is_multiple_of(2)
+        || !bytes
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+    {
+        return false;
+    }
+    let raw: Vec<_> = (0..bytes.len())
+        .step_by(2)
+        .map(|index| {
+            u8::from_str_radix(&mutation.key[index..index + 2], 16)
+                .expect("validated lowercase hex")
+        })
+        .collect();
+    let Ok(key) = CanonicalMapKey::decode(&raw, CanonicalMapKeyBounds::default()) else {
+        return false;
+    };
+    fnv1a64_bytes(&raw) % u64::from(D2_PARTITION_COUNT.get())
+        == u64::from(manifest.plan.partition.value())
+        && manifest.scope
+            == hash((
+                1u16,
+                key.tenant.as_str(),
+                key.namespace.as_str(),
+                key.namespace_generation,
+            ))
 }
 
 pub(super) fn consecutive(prior: Option<PartitionValuePrefix>, next: PartitionValuePrefix) -> bool {

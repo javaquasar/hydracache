@@ -195,7 +195,7 @@ impl ValueReplica {
         let proof = request_read_index(raft, raft_transport, deadline)
             .await
             .map_err(|_| repair_error("owner Raft authority unavailable"))?;
-        let (plan, previously_applied) = proof
+        let (plan, backups) = proof
             .with_snapshot(|snapshot, _| {
                 if !self.roster_compatible(&snapshot) {
                     return Err(repair_error("replica repair value generation mismatch"));
@@ -208,7 +208,7 @@ impl ValueReplica {
                         && admitted(&snapshot, &self.local)
                         && admitted(&snapshot, &target)
                 }) {
-                    return Ok((prior.clone(), true));
+                    return Ok((prior.clone(), None));
                 }
                 let next_epoch = snapshot
                     .epoch
@@ -229,16 +229,16 @@ impl ValueReplica {
                     required: snapshot.value_prefixes.get(&partition).copied(),
                     snapshot_digest: [0; 32],
                     prior_backups: (!snapshot.value_promotions.contains_key(&partition))
-                        .then_some(placement.backups),
+                        .then(|| placement.backups.clone()),
                     wave,
                 };
                 if !admits_repair(&snapshot, &plan) {
                     return Err(repair_error("owner has no matching replacement slot"));
                 }
-                Ok((plan, false))
+                Ok((plan, Some(placement.backups)))
             })
             .map_err(|_| repair_error("owner Raft authority changed"))??;
-        if previously_applied {
+        let Some(backups) = backups else {
             if let Some(capture) = self
                 .journal
                 .captured_transfer()?
@@ -252,8 +252,8 @@ impl ValueReplica {
                 chunks: 0,
                 deltas: 0,
             });
-        }
-        let manifest = self.capture_image(plan)?;
+        };
+        let manifest = self.capture_image(plan, &backups)?;
         drop(writer);
         let transfer = LiveRepair {
             raft,
@@ -327,24 +327,30 @@ impl ValueReplica {
         .map_err(|_| repair_error("transfer or activation timed out"))?
     }
 
-    fn capture_image(&self, plan: PartitionReplicaRepair) -> CacheResult<RepairManifest> {
+    fn capture_image(
+        &self,
+        plan: PartitionReplicaRepair,
+        backups: &[PartitionMember],
+    ) -> CacheResult<RepairManifest> {
+        let scope = self.repair_scope();
+        let mut resume = None;
         if let Some(CapturedTransfer { manifest, .. }) = self.journal.captured_transfer()? {
             let prior = &manifest.plan;
-            if prior.old_epoch == plan.old_epoch {
-                if matches_slot(prior, &plan) {
-                    if !is_prefix_at_most(prior.required, plan.required) {
-                        return Err(repair_error("source snapshot prefix is no longer current"));
-                    }
-                    self.journal.verify_capture(&manifest)?;
-                    return Ok(manifest);
+            if prior.old_epoch == plan.old_epoch && matches_slot(prior, &plan) {
+                if manifest.scope != scope
+                    || prior.prior_backups != plan.prior_backups
+                    || !is_prefix_at_most(prior.required, plan.required)
+                {
+                    return Err(repair_error("source snapshot cut is no longer current"));
                 }
-                if prior.partition != plan.partition {
-                    return Err(repair_error(
-                        "another partition has an unfinished source capture",
-                    ));
-                }
+                resume = Some(manifest);
+            } else if prior.old_epoch == plan.old_epoch && prior.partition != plan.partition {
+                return Err(repair_error(
+                    "another partition has an unfinished source capture",
+                ));
+            } else {
+                self.clear_capture(&manifest)?;
             }
-            self.clear_capture(&manifest)?;
         }
         let lane = self
             .lane(plan.partition)
@@ -354,10 +360,20 @@ impl ValueReplica {
             .try_lock()
             .map_err(|_| repair_error("owner storage lane busy"))?;
         let partition = plan.partition;
-        self.journal
-            .capture_source_image(plan, self.repair_scope(), |key| {
+        let certified = plan.required;
+        let manifest = if let Some(manifest) = resume {
+            self.journal.verify_capture(&manifest)?;
+            manifest
+        } else {
+            self.journal.capture_source_image(plan, scope, |key| {
                 self.scope.admits_storage_key(key, partition)
-            })
+            })?
+        };
+        self.journal
+            .capture_pending_delta(&manifest, certified, |pending| {
+                pending.backups == backups && self.admits_mutation(pending)
+            })?;
+        Ok(manifest)
     }
 
     fn clear_capture(&self, manifest: &RepairManifest) -> CacheResult<()> {

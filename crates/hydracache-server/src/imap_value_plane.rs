@@ -54,6 +54,8 @@ pub(crate) mod audit;
 #[cfg(feature = "od7-read-trace")]
 #[path = "imap_od7_lane_extension.rs"]
 pub(crate) mod od7_lane_extension;
+#[path = "imap_value_pending.rs"]
+mod pending;
 #[path = "imap_value_primary.rs"]
 mod primary;
 #[path = "imap_primary_policy.rs"]
@@ -69,6 +71,9 @@ mod rebalance;
 mod repair_owner;
 #[path = "imap_storage_lane.rs"]
 mod storage_lane;
+#[cfg(test)]
+pub(crate) use pending::test_point::REFUSE_FIRST_PROPOSAL;
+use pending::{apply_exact_replica, ExactAck, PreparedWrite};
 pub use rebalance::ReplicaRebalanceReport;
 pub(crate) use rebalance::{BackupObservations, RebalanceHealth, RebalanceRequest};
 
@@ -639,31 +644,37 @@ impl ValueReplica {
     }
 
     fn admits_mutation(&self, mutation: &Mutation) -> bool {
-        let record = &mutation.record;
-        let slot_version = match &record.state {
-            ReplicatedSlot::Value { version, value } if value.len() <= MAX_VALUE_BYTES => *version,
-            ReplicatedSlot::Tombstone {
-                version,
-                gc_eligible_after: None,
-            } => *version,
-            _ => return false,
-        };
-        slot_version == record.version
-            && (!record.is_tombstone() || mutation.expires_not_before_ms.is_none())
-            && (!mutation.outcome_only
-                || (record.is_tombstone()
-                    && mutation.identity.is_some()
-                    && mutation.decision.is_some()))
-            && mutation.key.len() <= MAX_KEY_HEX_BYTES
-            && mutation
-                .identity
-                .as_ref()
-                .is_none_or(|id| !id.is_empty() && id.len() <= MAX_ID_BYTES)
+        admits_mutation_record(mutation)
             && self
                 .scope
-                .admits_storage_key(&mutation.key, record.partition)
+                .admits_storage_key(&mutation.key, mutation.record.partition)
     }
+}
 
+pub(crate) fn admits_mutation_record(mutation: &Mutation) -> bool {
+    let record = &mutation.record;
+    let slot_version = match &record.state {
+        ReplicatedSlot::Value { version, value } if value.len() <= MAX_VALUE_BYTES => *version,
+        ReplicatedSlot::Tombstone {
+            version,
+            gc_eligible_after: None,
+        } => *version,
+        _ => return false,
+    };
+    slot_version == record.version
+        && (!record.is_tombstone() || mutation.expires_not_before_ms.is_none())
+        && (!mutation.outcome_only
+            || (record.is_tombstone()
+                && mutation.identity.is_some()
+                && mutation.decision.is_some()))
+        && mutation.key.len() <= MAX_KEY_HEX_BYTES
+        && mutation
+            .identity
+            .as_ref()
+            .is_none_or(|id| !id.is_empty() && id.len() <= MAX_ID_BYTES)
+}
+
+impl ValueReplica {
     pub(crate) fn prove_replica(
         &self,
         snapshot: &RaftPartitionSnapshot,
@@ -1687,7 +1698,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 }
             );
         });
-        let proof = result?;
+        let mut proof = result?;
         #[cfg(feature = "od7-read-trace")]
         let fence_checks = trace.as_deref_mut().map(|trace| {
             trace.read_index_completed(proof.trace_authority(), proof.trace_context());
@@ -1696,7 +1707,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
             checks
         });
         put_path!(trace, "readiness", "started");
-        let ready = self.ready_to_write(lane, &input, deadline).await;
+        let mut ready = self.ready_to_write(lane, &input, deadline).await;
         put_path!(trace, "readiness", "checked");
         #[cfg(feature = "od7-read-trace")]
         crate::imap_od7_lane_probe::barrier("h2_before_install")
@@ -1711,7 +1722,8 @@ impl<S: RaftLogStore> ValueBackend<S> {
             assert!(strict_reply);
             seen.set(deadline).unwrap();
         });
-        let (mutation, prior, cut, outcome, fence, reused_pending) = {
+        let mut completed: Option<Box<pending::Predecessor>> = None;
+        let (mutation, prior, cut, outcome, fence, reused_pending) = loop {
             let _guard = lane.storage.try_lock().map_err(|_| {
                 put_path!(trace, "prepare", "storage_busy");
                 before_apply()
@@ -1732,10 +1744,17 @@ impl<S: RaftLogStore> ValueBackend<S> {
                         put_path!(trace, "prepare", "deadline_expired");
                         return Err(before_apply());
                     }
+                    if completed.as_ref().is_some_and(|predecessor| {
+                        !predecessor.certified(self, &snapshot, deadline)
+                    }) {
+                        return Err(before_apply());
+                    }
                     self.prepare(
                         input,
                         &snapshot,
                         ready,
+                        deadline,
+                        completed.is_some(),
                         #[cfg(feature = "od7-read-trace")]
                         trace.as_deref_mut(),
                     )
@@ -1751,18 +1770,44 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     );
                     before_apply()
                 })?;
-            let (installed, outcome) = prepared?;
-            let Some(InstalledWrite {
+            let (installed, outcome) = match prepared? {
+                PreparedWrite::Answer(outcome) => {
+                    put_path!(trace, "local_install", "no_install");
+                    return Ok(outcome);
+                }
+                PreparedWrite::Write(installed, outcome) => (installed, outcome),
+                PreparedWrite::Finish {
+                    predecessor,
+                    pending,
+                    next,
+                } => {
+                    pending.flush().map_err(|_| before_apply())?;
+                    self.replica.owner_applies.fetch_add(1, Ordering::Relaxed);
+                    self.check_installed(&predecessor.mutation)
+                        .map_err(|_| before_apply())?;
+                    drop(_guard);
+                    // This invocation's put watch was created at the old prior.
+                    watch = None;
+                    (proof, ready) = Box::pin(self.finish_before_next_write(
+                        lane,
+                        &predecessor,
+                        fence,
+                        &next,
+                        deadline,
+                    ))
+                    .await?;
+                    input = next;
+                    completed = Some(predecessor);
+                    continue;
+                }
+            };
+            let InstalledWrite {
                 mutation,
                 prior,
                 cut,
                 pending,
                 reused_pending,
-            }) = installed
-            else {
-                put_path!(trace, "local_install", "no_install");
-                return Ok(outcome);
-            };
+            } = *installed;
             // The partition lane still protects the pending image. Raft can
             // process metadata and ReadIndex while this thread waits for disk.
             #[cfg(feature = "od7-read-trace")]
@@ -1822,8 +1867,10 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 crate::imap_od7_lane_probe::deadline("h2_prepare_fenced", deadline);
             }
             authority.map_err(|_| ambiguous())?;
-            (mutation, prior, cut, outcome, fence, reused_pending)
+            break (mutation, prior, cut, outcome, fence, reused_pending);
         };
+        let resumed = completed.is_some();
+        drop(completed);
         let prefix = mutation.certificate();
         watch = watch.filter(|watch| {
             !reused_pending
@@ -1844,6 +1891,9 @@ impl<S: RaftLogStore> ValueBackend<S> {
         stage("value_local_flushed");
         let result = timeout_at(deadline, async {
             for target in &mutation.backups {
+                if resumed && Instant::now() >= deadline {
+                    return Err(ambiguous());
+                }
                 let transport = self.value_transport.as_ref().ok_or_else(|| {
                     put_path!(trace, "backup", "transport_missing");
                     ambiguous()
@@ -1856,27 +1906,21 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 #[cfg(feature = "od7-read-trace")]
                 stage("value_backup_apply");
                 put_path!(trace, "backup", "started");
-                let ack = transport
-                    .apply(ReplicaApply {
-                        version: wire_version,
-                        target: target.clone(),
-                        mutation: mutation.clone(),
-                    })
-                    .await;
-                #[cfg(feature = "od7-read-trace")]
-                let transport_failed = ack.is_err();
-                let expected = ReplicaApplyAck {
-                    version: wire_version,
-                    replica: target.clone(),
+                let ack = apply_exact_replica(
+                    transport.as_ref(),
+                    target,
+                    &mutation,
                     prefix,
-                };
-                let confirmed = ack.is_ok_and(|ack| ack == expected);
+                    wire_version,
+                )
+                .await;
+                let confirmed = matches!(ack, ExactAck::Confirmed);
                 put_path!(
                     trace,
                     "backup",
                     if confirmed {
                         "confirmed"
-                    } else if transport_failed {
+                    } else if matches!(ack, ExactAck::Failed) {
                         "failed"
                     } else {
                         "mismatch"
@@ -2121,6 +2165,8 @@ impl<S: RaftLogStore> ValueBackend<S> {
     }
 
     fn check_installed(&self, mutation: &Mutation) -> Result<(), ClientErrorEnvelope> {
+        #[cfg(test)]
+        pending::journal_cost::read();
         match self.replica.journal.has_pending(mutation) {
             Ok(true) => Ok(()),
             _ => Err(ambiguous()),
@@ -2174,6 +2220,8 @@ impl<S: RaftLogStore> ValueBackend<S> {
         }
         {
             let _guard = lane.storage.try_lock().ok()?;
+            #[cfg(test)]
+            pending::journal_cost::read();
             let meta = self.replica.journal.peek(input.partition).ok()?;
             if !meta.covers(cut.prefix)
                 || identity.is_some_and(|id| meta.retained(cut.prefix, id).is_some())
@@ -2183,6 +2231,9 @@ impl<S: RaftLogStore> ValueBackend<S> {
         }
         let transport = self.value_transport.as_ref()?;
         for target in &cut.backups {
+            if Instant::now() >= deadline {
+                return None;
+            }
             let expected = ReplicaPrefix {
                 target: target.clone(),
                 epoch: cut.epoch,
@@ -2201,13 +2252,15 @@ impl<S: RaftLogStore> ValueBackend<S> {
         Some(cut)
     }
 
-    fn prepare(
+    fn prepare<'a>(
         &self,
-        input: WriteInput<'_>,
+        input: WriteInput<'a>,
         snapshot: &RaftPartitionSnapshot,
         ready: Option<PromotionWriteCut>,
+        deadline: Instant,
+        completed: bool,
         #[cfg(feature = "od7-read-trace")] mut trace: Option<&mut put_path::Trace>,
-    ) -> Result<(Option<InstalledWrite<'_>>, AppliedOutcome), ClientErrorEnvelope> {
+    ) -> Result<PreparedWrite<'_, 'a>, ClientErrorEnvelope> {
         put_path!(trace, "prepare", "started");
         if !self.replica.roster_compatible(snapshot) {
             put_path!(trace, "prepare", "roster_refused");
@@ -2233,6 +2286,8 @@ impl<S: RaftLogStore> ValueBackend<S> {
         }
         let prior = snapshot.value_prefixes.get(&input.partition).copied();
         let journal = &self.replica.journal;
+        #[cfg(test)]
+        pending::journal_cost::read();
         let meta = journal.peek(input.partition).map_err(|_| {
             put_path!(trace, "prepare", "journal_unavailable");
             before_apply()
@@ -2246,11 +2301,17 @@ impl<S: RaftLogStore> ValueBackend<S> {
             .as_deref()
             .and_then(|id| meta.retained_proven(prior, id))
         {
+            if completed && Instant::now() >= deadline {
+                return Err(before_apply());
+            }
             return if retained.request == input.fingerprint {
                 if let Some(ops) = &self.replica.operations {
                     ops.counters.dedup_replays.fetch_add(1, Ordering::Relaxed);
                 }
-                Ok((None, (retained.response.clone(), prefix.map(Into::into))))
+                Ok(PreparedWrite::Answer((
+                    retained.response.clone(),
+                    prefix.map(Into::into),
+                )))
             } else {
                 Err(identity_conflict())
             };
@@ -2285,28 +2346,46 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 return Err(before_apply());
             }
         }
-        let retry = meta
-            .pending_retry(prior, snapshot.epoch)
-            .and_then(|pending| {
-                let decision = pending.decision.as_ref()?;
-                (pending.key == input.key
-                    && pending.identity == input.identity
-                    && decision.request == input.fingerprint)
-                    .then_some((pending.clone(), decision.response.clone()))
-            });
+        let pending = meta.pending_retry(prior, snapshot.epoch);
+        let retry = pending.and_then(|pending| pending::retry_image(pending, &input));
         let reused_pending = retry.is_some();
         #[cfg(all(test, feature = "od7-read-trace"))]
-        tests::epoch_reply::probe::observe_pending_retry(reused_pending);
+        if !completed {
+            tests::epoch_reply::probe::observe_pending_retry(reused_pending);
+        }
+        if let Some(pending) =
+            pending.filter(|pending| pending.identity.is_none() && !reused_pending)
+        {
+            if completed {
+                return Err(before_apply());
+            }
+            return self.prepare_predecessor(pending, input, snapshot, prior, cut, deadline);
+        }
+        if !matches!(input.operation, WriteOp::Put(_, None) | WriteOp::Delete)
+            && input
+                .identity
+                .as_deref()
+                .is_some_and(|id| meta.has_legacy_decision(prior, id))
+        {
+            return Err(identity_conflict());
+        }
         let (mutation, response) = match retry {
             Some(retry) => retry,
             None => {
                 let current = if input.operation.needs_current() {
-                    journal
+                    #[cfg(test)]
+                    pending::journal_cost::read();
+                    let current = journal
                         .read_entry(input.partition, &input.key, &meta, prior)
                         .map_err(|_| {
                             put_path!(trace, "prepare", "prior_read_failed");
                             before_apply()
-                        })?
+                        })?;
+                    #[cfg(test)]
+                    if completed {
+                        pending::test_point::reach(pending::test_point::Point::ReadCurrent);
+                    }
+                    current
                 } else {
                     None
                 };
@@ -2317,20 +2396,21 @@ impl<S: RaftLogStore> ValueBackend<S> {
                         put_path!(trace, "prepare", "version_exhausted");
                         before_apply()
                     })?;
-                let decision = input
-                    .operation
-                    .decide(current.as_ref(), time, version)
-                    .ok_or_else(|| {
-                        put_path!(trace, "prepare", "clock_refused");
-                        write_error(true, "clock observation cannot authorize this decision")
-                    })?;
+                let decision = input.operation.decide(current.as_ref(), time, version);
+                if completed && Instant::now() >= deadline {
+                    return Err(before_apply());
+                }
+                let decision = decision.ok_or_else(|| {
+                    put_path!(trace, "prepare", "clock_refused");
+                    write_error(true, "clock observation cannot authorize this decision")
+                })?;
                 let outcome_only = decision.change.is_none();
                 if outcome_only && input.identity.is_none() {
                     let observed = prior.map(Into::into).unwrap_or(AppliedVersion {
                         epoch: snapshot.epoch,
                         version: 0,
                     });
-                    return Ok((None, (decision.response, Some(observed))));
+                    return Ok(PreparedWrite::Answer((decision.response, Some(observed))));
                 }
                 let change = decision.change.unwrap_or_else(Change::tombstone);
                 let mutation = Mutation {
@@ -2355,13 +2435,21 @@ impl<S: RaftLogStore> ValueBackend<S> {
             }
         };
         let applied = mutation.certificate().into();
+        let next_image = mutation.clone();
+        #[cfg(test)]
+        if completed {
+            pending::test_point::reach(pending::test_point::Point::CertifiedSuccessor);
+        }
         put_path!(trace, "local_install", "started");
-        let installed = journal
-            .install(prior, mutation.clone(), true)
-            .map_err(|_| {
-                put_path!(trace, "local_install", "failed");
-                ambiguous()
-            })?;
+        if completed && Instant::now() >= deadline {
+            return Err(before_apply());
+        }
+        #[cfg(test)]
+        pending::journal_cost::install();
+        let installed = journal.install(prior, next_image, true).map_err(|_| {
+            put_path!(trace, "local_install", "failed");
+            ambiguous()
+        })?;
         put_path!(
             trace,
             "local_install",
@@ -2376,8 +2464,8 @@ impl<S: RaftLogStore> ValueBackend<S> {
             }
         );
         match installed {
-            InstallResult::Pending(pending) => Ok((
-                Some(InstalledWrite {
+            InstallResult::Pending(pending) => Ok(PreparedWrite::Write(
+                Box::new(InstalledWrite {
                     mutation,
                     prior,
                     cut,
@@ -2386,7 +2474,16 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 }),
                 (response, Some(applied)),
             )),
-            InstallResult::Replay => Ok((None, (response, None))),
+            InstallResult::Replay => {
+                #[cfg(test)]
+                if completed {
+                    pending::test_point::reach(pending::test_point::Point::ReplaySuccessor);
+                }
+                if completed && Instant::now() >= deadline {
+                    return Err(before_apply());
+                }
+                Ok(PreparedWrite::Answer((response, None)))
+            }
             InstallResult::Busy => Err(before_apply()),
             InstallResult::Conflict => Err(identity_conflict()),
             InstallResult::IdentityCapacity => Err(ClientErrorEnvelope::new(

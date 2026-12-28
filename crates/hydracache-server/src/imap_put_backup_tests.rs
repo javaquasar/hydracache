@@ -652,6 +652,16 @@ async fn plan009_old_pending_image_never_counts_as_a_fresh_effect() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn plan022_old_pending_image_completes_before_the_new_put() {
+    EFFECT_OWNER_LEADER
+        .scope(
+            true,
+            BACKUP_WITNESS.scope((), Box::pin(old_pending_image_case(true))),
+        )
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn plan008_leader_accepts_exact_backup_witness_without_new_ack() {
     check_backup(Fault::None).await;
 }

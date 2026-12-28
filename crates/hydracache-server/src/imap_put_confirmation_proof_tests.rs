@@ -5,6 +5,8 @@ use crate::imap_owner_read::initial_put_read_index_tests::record_requests;
 
 #[path = "imap_put_confirmation_deadline_tests.rs"]
 mod deadlines;
+#[path = "imap_value_pending_tests.rs"]
+mod pending;
 #[path = "imap_put_confirmation_revalidate_tests.rs"]
 mod revalidate;
 

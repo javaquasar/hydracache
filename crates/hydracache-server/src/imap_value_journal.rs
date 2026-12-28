@@ -25,6 +25,8 @@ mod snapshot;
 #[path = "imap_value_view.rs"]
 mod view;
 pub(crate) use delta::CapturedTransfer;
+#[cfg(test)]
+pub(crate) use delta::INSTALL_PRE_CAPTURE_IMAGE;
 pub(crate) use view::JournalView;
 
 const RETAINED_IDENTITIES: usize = 128;
@@ -211,6 +213,20 @@ impl Mutation {
 
     fn outcome_digest(&self) -> [u8; 32] {
         hash((&self.key, &self.identity, self.value()))
+    }
+
+    fn matches_legacy_outcome(&self, digest: [u8; 32]) -> bool {
+        // The legacy digest describes the resulting slot only. It can match a
+        // plain PUT or delete, but carries no proof of a predicate or TTL.
+        !self.outcome_only
+            && self.expires_not_before_ms.is_none()
+            && self.decision.as_ref().is_none_or(|decision| {
+                matches!(
+                    decision.response,
+                    ClientResponse::Stored | ClientResponse::Invalidated
+                )
+            })
+            && self.outcome_digest() == digest
     }
 
     fn value(&self) -> Option<&[u8]> {
@@ -475,6 +491,15 @@ impl PartitionJournal {
         self.pending.as_ref().filter(|pending| {
             pending.record.epoch == epoch && required != Some(pending.certificate())
         })
+    }
+
+    pub fn has_legacy_decision(&self, required: Option<PartitionValuePrefix>, id: &str) -> bool {
+        matches!(self.outcomes.get(id), Some(StoredDecision::Legacy(_)))
+            || self.pending.as_ref().is_some_and(|pending| {
+                pending.identity.as_deref() == Some(id)
+                    && pending.decision.is_none()
+                    && required == Some(pending.certificate())
+            })
     }
 }
 
@@ -752,7 +777,7 @@ impl ValueJournal {
             if let Some(stored) = meta.outcomes.get(identity) {
                 return Ok(
                     if owner_request
-                        && matches!(stored, StoredDecision::Legacy(digest) if *digest == mutation.outcome_digest())
+                        && matches!(stored, StoredDecision::Legacy(digest) if mutation.matches_legacy_outcome(*digest))
                     {
                         InstallResult::Replay
                     } else {
@@ -807,6 +832,13 @@ impl ValueJournal {
 
     pub(crate) fn has_pending(&self, mutation: &Mutation) -> CacheResult<bool> {
         Ok(self.peek(mutation.record.partition)?.pending.as_ref() == Some(mutation))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn archived_for_test(&self, prefix: PartitionValuePrefix) -> bool {
+        self.0
+            .contains_key(event_key(prefix.partition, prefix.version))
+            .unwrap()
     }
 
     /// A missing event slot cannot prove continuity. An existing empty slot is

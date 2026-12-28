@@ -177,7 +177,7 @@ async fn plan006_fresh_proof_cannot_rewrite_the_direct_call_epoch() {
                 [fixture.transport.replicas[0].local.clone()]
             );
             assert!(admitted(&view, &placement.primary) && admitted(&view, &placement.backups[0]));
-            backend.prepare(input, &view, ready, None)
+            backend.prepare(input, &view, ready, deadline, false, None)
         })
         .unwrap();
     assert_eq!(prepared.err(), Some(before_apply()));
@@ -641,6 +641,10 @@ async fn plan007_new_leader_cannot_attribute_the_old_pending_image() {
 }
 
 async fn new_leader_cannot_attribute_the_old_pending_image() {
+    Box::pin(old_pending_image_case(false)).await;
+}
+
+async fn old_pending_image_case(complete: bool) {
     let mut group = Group::new().await;
     let seed = certify_new_put(
         &mut group,
@@ -667,9 +671,70 @@ async fn new_leader_cannot_attribute_the_old_pending_image() {
     assert_eq!(attempt.await, (Err(ambiguous()), false));
     let pending = last_mutation(&fixture);
     if effect_armed() {
-        // A timed out while forwarded. A different B must not evict pending A
-        // in this epoch just because it misses the retry fingerprint filter.
         let other = ClientRequestEnvelope::new("other", put(b"different"));
+        if complete {
+            let p = pending.certificate();
+            let write_b = OBSERVED.scope(Cell::new(None), async {
+                let result = record_pending_retry(backend.write_at_proven(
+                    "tenant",
+                    &other,
+                    MAX_VALUE_BYTES,
+                    Instant::now() + WRITE_WAIT,
+                    Some(seed.epoch),
+                ))
+                .await;
+                assert_eq!(OBSERVED.with(Cell::get), None);
+                result
+            });
+            let mut write_b = Box::pin(write_b);
+            let initial =
+                recovery::drive_read_index(write_b.as_mut(), &mut cluster, &mut messages, false)
+                    .await;
+            let proposal = tokio::select! {
+                reply = &mut write_b => panic!("B completed before proposing P: {reply:?}"),
+                message = messages.recv() => message.unwrap(),
+            };
+            assert_eq!(proposal, held);
+            cluster.drain_until_idle([proposal]);
+            cluster.tick_node(1);
+            let second =
+                recovery::drive_read_index(write_b.as_mut(), &mut cluster, &mut messages, false)
+                    .await;
+            assert_ne!(second, initial);
+            assert_eq!(
+                backend.raft.partition_snapshot().unwrap().value_prefixes[&fixture.partition],
+                p
+            );
+            let q = tokio::select! {
+                reply = &mut write_b => panic!("B completed before proposing Q: {reply:?}"),
+                message = messages.recv() => message.unwrap(),
+            };
+            assert_ne!(q, held);
+            cluster.drain_until_idle([q]);
+            cluster.tick_node(1);
+            let last = last_mutation(&fixture).certificate();
+            assert_eq!((last.version, last.previous), (p.version + 1, p.digest));
+            assert_eq!(
+                write_b.await,
+                (Ok((ClientResponse::Stored, Some(last.into()))), false)
+            );
+            cluster.drain_until_idle([held]);
+            cluster.tick_node(1);
+            for peer in [&fixture.owner, &fixture.transport.replicas[0]] {
+                peer.assert_put_history(last, &[b"seed", b"first", b"different"]);
+            }
+            assert_eq!(
+                backend.raft.partition_snapshot().unwrap().value_prefixes[&fixture.partition],
+                last
+            );
+            eprintln!("PLAN009 held A completed before B initial={initial:02x?} second={second:02x?} P={p:?} Q={last:?}");
+            return;
+        }
+        // The predecessor cannot be durably completed, so B must leave both copies alone.
+        fixture
+            .owner
+            .journal
+            .before_next_flush(|| Err(CacheError::Backend("PLAN009 predecessor flush".into())));
         let before = install_counts(&fixture);
         let write_b = record_pending_retry(backend.write_at_proven(
             "tenant",

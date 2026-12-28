@@ -29,6 +29,8 @@ mod plan008;
 #[cfg(feature = "od7-read-trace")]
 #[path = "hc2_plan010_tests.rs"]
 mod plan010;
+#[path = "hc2_plan022_tests.rs"]
+mod plan022;
 
 #[derive(Debug)]
 struct Grid(Arc<RaftMetadataRuntime<SledRaftLogStore>>);
@@ -150,8 +152,13 @@ impl ReplicaTransport for Backup {
             Ok(ack)
         }
     }
-    async fn probe(&self, _: ReplicaPrefix) -> hydracache::CacheResult<ReplicaPrefix> {
-        unreachable!()
+    async fn probe(&self, request: ReplicaPrefix) -> hydracache::CacheResult<ReplicaPrefix> {
+        self.replica.prove_replica(
+            &self.raft.partition_snapshot().unwrap(),
+            self.source.as_str(),
+            request.epoch.value(),
+            request,
+        )
     }
 }
 
