@@ -287,6 +287,8 @@ fn observation_rejects_unadmitted_error_and_unrepresentable_bounds() {
     );
 }
 
+#[path = "imap_partition_damage_tests.rs"]
+mod partition_damage;
 #[path = "imap_partition_recovery_tests.rs"]
 mod partition_recovery;
 

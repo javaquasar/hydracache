@@ -30,6 +30,28 @@ pub(crate) struct CapturedTransfer {
 tokio::task_local! { pub(crate) static INSTALL_PRE_CAPTURE_IMAGE: (); }
 
 impl ValueJournal {
+    /// Overwrite a partition's metadata, or the captured transfer for `None`.
+    #[cfg(test)]
+    pub(crate) fn damage_for_test(&self, partition: Option<PartitionId>, bytes: &[u8]) {
+        match partition {
+            Some(partition) => self.0.insert(meta_key(partition), bytes),
+            None => self.0.insert(SOURCE_STATE, bytes),
+        }
+        .unwrap();
+        self.0.flush().unwrap();
+    }
+
+    /// Leave the marker that a restart finds after an unfinished install.
+    #[cfg(test)]
+    pub(crate) fn mark_installing_for_test(&self, partition: PartitionId) {
+        self.damage_for_test(Some(partition), snapshot::INSTALLING);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn captured_record_for_test(&self) -> Vec<u8> {
+        self.0.get(SOURCE_STATE).unwrap().unwrap().to_vec()
+    }
+
     #[cfg(test)]
     pub(crate) fn captured_accounting(&self) -> (Option<PartitionValuePrefix>, usize, usize) {
         let state = self.captured_transfer().unwrap().unwrap();

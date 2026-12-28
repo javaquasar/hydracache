@@ -7,6 +7,7 @@ use hydracache::{ClusterNodeId, PrimaryRebalanceWave};
 use super::primary::PrimaryWaveRequest;
 use super::rebalance::candidate_ready;
 use super::*;
+use crate::imap_value_journal::CertifiedCoverage;
 
 const PRIMARY_PROBES: usize = 16;
 const SELECTION_WAIT: Duration = Duration::from_secs(6);
@@ -148,6 +149,7 @@ impl ValueReplica {
         self.observe_replica_endpoints(snapshot.epoch, transport, samples, &mut health, owners)
             .await;
         let mut targets = Vec::new();
+        let mut damaged = None;
         for (placement, required) in proposals {
             if targets.len() == PrimaryRebalanceWave::MAX_TASKS {
                 break;
@@ -163,12 +165,18 @@ impl ValueReplica {
             let Ok(_guard) = lane.storage.try_lock() else {
                 continue;
             };
-            if self
+            // A damaged partition stays with its failed owner. It must not
+            // hold back the partitions whose own journal proves the prefix.
+            // A failed store read ends the pass before any promotion.
+            match self
                 .journal
-                .load(placement.partition)?
-                .covers(Some(required))
+                .certified_coverage(placement.partition, required)?
             {
-                targets.push((placement.partition, self.local.clone()));
+                CertifiedCoverage::Covered => {
+                    targets.push((placement.partition, self.local.clone()));
+                }
+                CertifiedCoverage::Behind => {}
+                CertifiedCoverage::Damaged(error) => _ = damaged.get_or_insert(error),
             }
         }
         if !targets.is_empty() {
@@ -185,7 +193,7 @@ impl ValueReplica {
             )
             .await?;
         }
-        Ok(())
+        damaged.map_or(Ok(()), Err)
     }
 }
 

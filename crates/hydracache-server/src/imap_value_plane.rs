@@ -403,7 +403,10 @@ impl ValueReplica {
                         behind = !covered;
                         observation.retained_decisions += retained;
                     }
-                    Err(_) => store_error = true,
+                    Err(_) => {
+                        store_error = true;
+                        behind = true;
+                    }
                 }
             }
             let healthy_replicas = placement.as_ref().is_some_and(|place| {
@@ -438,18 +441,15 @@ impl ValueReplica {
             .map_or(self.replication.replication_factor, |ops| {
                 ops.config.minimum_ready_members
             });
-        observation.reason = if store_error {
+        // An unreadable transfer record cannot be reported as "no transfer".
+        let captured = self.journal.captured_transfer().map(|it| it.is_some());
+        observation.reason = if store_error || captured.is_err() {
             Reason::StoreRecoveryIncomplete
         } else if observation.reachable_members < floor || under_replicated {
             Reason::RequiredBackupUnavailable
         } else if catching_up {
             Reason::PartitionCatchingUp
-        } else if !moving.is_empty()
-            || self
-                .journal
-                .captured_transfer()
-                .is_ok_and(|transfer| transfer.is_some())
-        {
+        } else if !moving.is_empty() || captured.unwrap_or(true) {
             Reason::TransferIncomplete
         } else if self.clock.is_some() && self.time().is_none() {
             Reason::ClockUncertaintyExceeded

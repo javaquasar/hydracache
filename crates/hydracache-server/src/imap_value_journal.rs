@@ -510,6 +510,8 @@ type FlushHook = std::sync::Mutex<Option<Box<dyn FnOnce() -> CacheResult<()> + S
 struct JournalRuntime {
     #[cfg(test)]
     flush_hook: FlushHook,
+    #[cfg(test)]
+    unreadable: std::sync::Mutex<Option<PartitionId>>,
     views: view::ViewCache,
     install_tracker: snapshot::InstallTracker,
 }
@@ -525,6 +527,12 @@ pub(crate) enum ApplyResult {
     IdentityCapacity,
     IdentityRetired,
     SnapshotCapacity,
+}
+
+pub(crate) enum CertifiedCoverage {
+    Covered,
+    Behind,
+    Damaged(CacheError),
 }
 
 pub(crate) enum InstallResult<'a> {
@@ -641,6 +649,30 @@ impl ValueJournal {
             .map(Option::unwrap_or_default)
     }
 
+    /// Check a partition before it is promoted. `Damaged` is limited to the
+    /// bytes of this partition. A store that cannot be read is an `Err`,
+    /// because cached neighbours prove nothing about it.
+    pub(crate) fn certified_coverage(
+        &self,
+        partition: PartitionId,
+        required: PartitionValuePrefix,
+    ) -> CacheResult<CertifiedCoverage> {
+        let Some(bytes) = self.read_meta_bytes(partition)? else {
+            return Ok(CertifiedCoverage::Behind);
+        };
+        Ok(match view::decode(&bytes) {
+            Ok(journal) if journal.covers(Some(required)) => CertifiedCoverage::Covered,
+            Ok(_) => CertifiedCoverage::Behind,
+            Err(error) => CertifiedCoverage::Damaged(error),
+        })
+    }
+
+    /// Fail each metadata read of one partition as a failed device read does.
+    #[cfg(test)]
+    pub(crate) fn fail_reads_for_test(&self, partition: Option<PartitionId>) {
+        *self.1.unreadable.lock().unwrap() = partition;
+    }
+
     fn check_publication(&self, partition: PartitionId) -> CacheResult<()> {
         if self.install_tracker().publication_unconfirmed(partition) {
             return Err(storage_error("replica snapshot install is incomplete"));
@@ -649,6 +681,10 @@ impl ValueJournal {
     }
 
     fn read_meta_bytes(&self, partition: PartitionId) -> CacheResult<Option<sled::IVec>> {
+        #[cfg(test)]
+        if *self.1.unreadable.lock().unwrap() == Some(partition) {
+            return Err(storage_error("injected device read failure"));
+        }
         for _ in 0..2 {
             let generation = self.install_tracker().publication_generation();
             self.check_publication(partition)?;
