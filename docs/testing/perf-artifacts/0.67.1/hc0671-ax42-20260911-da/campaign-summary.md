@@ -20,9 +20,12 @@
 | bootstrap-5 | not-run |  |  |
 | frozen-candidate | completed | 34580969962 | 0e673a0660e68330e66bebfb664542eb35f2f2e4c34b83ca23b5fd668c326de4 |
 
-Original GitHub artifact ZIP files are retained under `runs/*/original-artifacts/`;
-their byte sizes and SHA-256 digests are recorded beside each run.
-The exact W5 inputs are materialized without changing those ZIPs under
+The public logs and IRQ burn-in receipt were redacted after capture. The duplicate
+host-admission archives and the original CI artifact ZIP were removed from the current
+public tree. The extracted evidence remains available. Historical manifests and receipts
+record the original bytes. Use the original evidence for byte-for-byte verification.
+
+The exact W5 inputs are materialized without changing the original ZIP under
 `reference-inputs/sample-{1..5}` and sealed by `reference-inputs/reference-inputs.json`.
 
 Bootstrap campaigns remain non-ship inputs; only the separate post-activation

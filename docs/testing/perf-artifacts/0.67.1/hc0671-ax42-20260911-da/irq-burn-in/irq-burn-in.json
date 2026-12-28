@@ -7,7 +7,7 @@
   "storage_io_cpus": "0,5-7",
   "duration_seconds": 900,
   "read_mebibytes_per_storage_cpu_device": 256,
-  "network_target": "37.27.115.65",
+  "network_target": "192.0.2.1",
   "nvme_devices": [
     "/dev/nvme0n1",
     "/dev/nvme1n1"

@@ -162,10 +162,14 @@ immutable campaign ID at
 - Final aggregate SHA-256:
   `22a4b57e791558412d7e397d9226c69e52fbb21c4f2e73183d7ef17cca146eb5`.
 
+The current public copy was redacted after this comparison: one network address was replaced and
+the original ZIP and host-admission archives were removed. See the
+[campaign summary](../../../perf-artifacts/0.67.1/hc0671-ax42-20260911-da/campaign-summary.md).
+
 The committed raw copy intentionally includes limited operational host details: a Linux boot ID,
 a root-filesystem UUID, synthetic test-node identities, internal container network details,
 process IDs, timestamps, and detailed host configuration. A pre-publication scan found no
-passwords, private keys, GitHub token shapes, public host address, physical NIC MAC address, disk
+passwords, private keys, GitHub token shapes, physical NIC MAC address, disk
 serial number, disk WWN, or production/user payload. The anonymized conclusions above remain the
 appropriate source for public performance claims.
 

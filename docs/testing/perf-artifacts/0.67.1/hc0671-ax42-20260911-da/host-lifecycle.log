@@ -40,24 +40,24 @@ frozen host contract verified
 [2026-09-11T08:21:26+00:00] command: sudo -n /opt/hydracache/trusted-main/scripts/perf/reference-host-irq-burn-in.sh --output-dir /home/hydracache-admin/hydracache-campaigns/hc0671-ax42-20260911-da/irq-burn-in --profile /opt/hydracache/trusted-main/docs/testing/perf-host-profiles/ubuntu-24.04-reference-v1.json --duration-seconds 900 --read-mebibytes 256
 reference runtime IRQ guard passed: phase=burn-in-preflight measurement=1-4 irq_files=68 dormant-unmapped-nvme=8
 reference runtime IRQ delta baseline captured: phase=baseline measurement=1-4 file=/home/hydracache-admin/hydracache-campaigns/hc0671-ax42-20260911-da/irq-burn-in/irq-baseline.tsv
-PING 37.27.115.65 (37.27.115.65) 56(84) bytes of data.
-PING 37.27.115.65 (37.27.115.65) 56(84) bytes of data.
-PING 37.27.115.65 (37.27.115.65) 56(84) bytes of data.
-PING 37.27.115.65 (37.27.115.65) 56(84) bytes of data.
+PING 192.0.2.1 (192.0.2.1) 56(84) bytes of data.
+PING 192.0.2.1 (192.0.2.1) 56(84) bytes of data.
+PING 192.0.2.1 (192.0.2.1) 56(84) bytes of data.
+PING 192.0.2.1 (192.0.2.1) 56(84) bytes of data.
 
 
---- 37.27.115.65 ping statistics ---
+--- 192.0.2.1 ping statistics ---
 32 packets transmitted, 32 received, 0% packet loss, time 666ms
 rtt min/avg/max/mdev = 0.490/1.445/10.102/2.199 ms
---- 37.27.115.65 ping statistics ---
+--- 192.0.2.1 ping statistics ---
 32 packets transmitted, 32 received, 0% packet loss, time 667ms
 rtt min/avg/max/mdev = 0.432/1.445/10.102/2.209 ms
 
---- 37.27.115.65 ping statistics ---
+--- 192.0.2.1 ping statistics ---
 32 packets transmitted, 32 received, 0% packet loss, time 668ms
 rtt min/avg/max/mdev = 0.420/1.412/9.144/2.093 ms
 
---- 37.27.115.65 ping statistics ---
+--- 192.0.2.1 ping statistics ---
 32 packets transmitted, 32 received, 0% packet loss, time 667ms
 rtt min/avg/max/mdev = 0.425/1.407/9.143/2.091 ms
 reference runtime IRQ delta guard passed: phase=post-stimulus measurement=1-4 monitored=8

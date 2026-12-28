@@ -44,8 +44,7 @@ copy have all been verified.
 The repository is public. These archives may contain non-secret operational identifiers such as a
 Linux boot ID, a root-filesystem UUID, synthetic test-node identities, internal container network
 details, process IDs, timestamps, and detailed host configuration. The archived AX42 campaign was
-scanned before publication: no passwords, private keys, GitHub token shapes, public host address,
-physical NIC MAC address, disk serial number, disk WWN, or production/user payload was found.
+scanned before publication: no passwords, private keys, GitHub token shapes, physical NIC MAC address, disk serial number, disk WWN, or production/user payload was found.
 
 ## 0.67.1 AX42 reference campaign
 
@@ -59,7 +58,9 @@ physical NIC MAC address, disk serial number, disk WWN, or production/user paylo
   [`ax42-reference-0.67.1-20260911.md`](../perf-scenarios/0.67/results/ax42-reference-0.67.1-20260911.md)
 - Raw campaign copy: [`hc0671-ax42-20260911-da`](0.67.1/hc0671-ax42-20260911-da/)
 
-The original ZIP and host-state archives remain unchanged. Derived reports must identify their
+The host-state archives remain unchanged. The original ZIP and the host-admission archives were
+removed from the current tree and one network address was redacted after capture; see the
+[campaign summary](0.67.1/hc0671-ax42-20260911-da/campaign-summary.md). Derived reports must identify their
 source campaign and must not broaden its exact-host, exact-source, and same-box claim boundaries.
 
 ## 0.71 AX42 D0 memory baseline
