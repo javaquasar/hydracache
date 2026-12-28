@@ -1,0 +1,55 @@
+HEAD 2dc73b64065506f3acf64aeaf06c2a8a128d32b5
+cargo +1.94.0 test --locked -p hydracache-server --lib plan024_ -- --test-threads=1
+59b26d334b7ee8773f7b7eee47a5fb3e0858aae3f144490be762509332e72ed2 *crates/hydracache-server/src/imap_primary_policy.rs
+de9edd13fe20218ba48aa2039c8c1d55a5e84cecc79674211523b0e1bca9c279 *crates/hydracache-server/src/imap_value_plane.rs
+de58276ac94ece411e7a35745f4daa283a2626dfa0f6d29288ffe1575c3096ae *crates/hydracache-server/src/imap_value_journal.rs
+639a50c7617795db425b5be16d494998ef0032181776557138a3aea697514605 *crates/hydracache-server/src/imap_value_delta.rs
+5754b56ba40cfc193eaab34fcd8916845c875c65041e7eeeec54673f63b00fd8 *crates/hydracache-server/src/imap_value_plane_tests.rs
+7bce00489a907c9b8bd0fee648bb4279174d605d9cb98ff33a8e947f1a158564 *crates/hydracache-server/src/imap_partition_damage_tests.rs
+   Compiling hydracache-server v0.74.1 
+    Finished `test` profile [unoptimized] target(s) in 46.28s
+     Running unittests src\lib.rs (target\debug\deps\hydracache_server-93468c5a418663c6.exe)
+
+running 9 tests
+test imap_value_plane::tests::partition_damage::plan024_a1_unreadable_transfer_is_not_ready ... FAILED
+test imap_value_plane::tests::partition_damage::plan024_a2_all_partitions_damaged_promotes_nothing ... ok
+test imap_value_plane::tests::partition_damage::plan024_a2_bad_partition_after_healthy_one ... FAILED
+test imap_value_plane::tests::partition_damage::plan024_a2_bad_partition_before_healthy_one ... FAILED
+test imap_value_plane::tests::partition_damage::plan024_a2_bad_partitions_do_not_use_wave_slots ... ok
+test imap_value_plane::tests::partition_damage::plan024_a2_damaged_wave_head_waits_for_cancel ... ok
+test imap_value_plane::tests::partition_damage::plan024_a2_dead_drain_source_waits_for_cancel ... ok
+test imap_value_plane::tests::partition_damage::plan024_a2_failed_store_read_promotes_nothing ... ok
+test imap_value_plane::tests::partition_damage::plan024_a2_unfinished_install_stays_local ... ok
+
+failures:
+
+---- imap_value_plane::tests::partition_damage::plan024_a1_unreadable_transfer_is_not_ready stdout ----
+
+thread 'imap_value_plane::tests::partition_damage::plan024_a1_unreadable_transfer_is_not_ready' (9736) panicked at crates\hydracache-server\src\imap_partition_damage_tests.rs:321:13:
+assertion failed: !evidence.readiness.ready
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- imap_value_plane::tests::partition_damage::plan024_a2_bad_partition_after_healthy_one stdout ----
+
+thread 'imap_value_plane::tests::partition_damage::plan024_a2_bad_partition_after_healthy_one' (21952) panicked at crates\hydracache-server\src\imap_partition_damage_tests.rs:403:5:
+assertion `left == right` failed
+  left: UnderReplicated
+ right: CatchingUp
+
+---- imap_value_plane::tests::partition_damage::plan024_a2_bad_partition_before_healthy_one stdout ----
+
+thread 'imap_value_plane::tests::partition_damage::plan024_a2_bad_partition_before_healthy_one' (42472) panicked at crates\hydracache-server\src\imap_partition_damage_tests.rs:403:5:
+assertion `left == right` failed
+  left: UnderReplicated
+ right: CatchingUp
+
+
+failures:
+    imap_value_plane::tests::partition_damage::plan024_a1_unreadable_transfer_is_not_ready
+    imap_value_plane::tests::partition_damage::plan024_a2_bad_partition_after_healthy_one
+    imap_value_plane::tests::partition_damage::plan024_a2_bad_partition_before_healthy_one
+
+test result: FAILED. 6 passed; 3 failed; 0 ignored; 0 measured; 367 filtered out; finished in 1.26s
+
+error: test failed, to rerun pass `-p hydracache-server --lib`
+exit 101

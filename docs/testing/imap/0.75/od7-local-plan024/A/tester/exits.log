@@ -1,0 +1,20 @@
+HEAD 2dc73b64065506f3acf64aeaf06c2a8a128d32b5
+manifest 3c51676935102665eb4697c89016ee4d7ee36b9f92d8addc635a85ce4153db63 Cargo.lock f3816825dcdf2d45a477fe41328bd723fbeecad8ba852d685d77a3133455671e
+mode filter exit running passed failed ignored filtered_out status
+default plan024_ 0 9 9 0 0 367 PASS
+default plan022_ 0 58 58 0 0 318 PASS
+default plan020_ 0 33 33 0 0 343 PASS
+default plan019_ 0 10 10 0 0 366 PASS
+default partition_recovery 0 1 1 0 0 375 PASS
+default primary_policy 0 1 1 0 0 375 PASS
+default imap_ops 0 5 5 0 0 371 PASS
+default replica_snapshot 0 0 0 0 0 376 NOT_RUN
+trace plan024_ 0 9 9 0 0 452 PASS
+trace plan022_ 0 59 59 0 0 402 PASS
+trace plan020_ 0 33 33 0 0 428 PASS
+trace plan019_ 0 11 11 0 0 450 PASS
+trace partition_recovery 0 1 1 0 0 460 PASS
+trace primary_policy 0 1 1 0 0 460 PASS
+trace imap_ops 0 5 5 0 0 456 PASS
+trace replica_snapshot 0 0 0 0 0 461 NOT_RUN
+source identity before/after PASS
