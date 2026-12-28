@@ -13,14 +13,14 @@ use hydracache_client_hc2::adapter::{AdapterConnection, ConnectionControl, Trans
 use hydracache_client_hc2::wire::client_envelope;
 use hydracache_client_hc2::wire::server_envelope;
 use hydracache_client_hc2::wire::{
-    invocation_request, invocation_response, CacheEvent, HandshakeAck, InvocationResponse,
-    MutationResult, PutRequest, ResponseMeta, ServerEnvelope, SessionHeartbeat, SubscriptionAck,
-    ValueResult,
+    batch_item, invocation_request, invocation_response, BatchItem, BatchRequest, BatchResult,
+    CacheEvent, CompareAndSetRequest, HandshakeAck, InvocationResponse, MutationResult, PutRequest,
+    ResponseMeta, ServerEnvelope, SessionHeartbeat, SubscriptionAck, ValueResult,
 };
 use hydracache_client_hc2::{
-    ClientConfig, ClientError, ErrorCode, InvocationRetryPolicy, ReconnectEndpoint,
-    ReconnectPolicy, RecoveringHc2Client, RequestOptions, RetryAdvice, SubscriptionEvent,
-    TransportKind, HC2_GENERATION,
+    BatchOperation, ClientConfig, ClientError, ErrorCode, Hc2Client, InvocationRetryPolicy,
+    ReconnectEndpoint, ReconnectPolicy, RecoveringHc2Client, RequestOptions, RetryAdvice,
+    SubscriptionEvent, TransportKind, HC2_GENERATION,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -34,6 +34,7 @@ struct ScriptState {
     fail_connects_remaining: AtomicUsize,
     received_generations: Mutex<Vec<u64>>,
     received_puts: Mutex<Vec<(PutRequest, Bytes)>>,
+    received_operations: Mutex<Vec<invocation_request::Operation>>,
     put_epochs: Mutex<Vec<u64>>,
 }
 
@@ -123,6 +124,9 @@ impl TransportAdapter for ScriptedAdapter {
                                 if inbound_tx.send(Ok(response)).await.is_err() { return; }
                             }
                             Some(client_envelope::Message::Invocation(invocation)) => {
+                                if let Some(operation) = &invocation.operation {
+                                    state.received_operations.lock().unwrap().push(operation.clone());
+                                }
                                 if let Some(invocation_request::Operation::Put(put)) = &invocation.operation {
                                     let meta = invocation.meta.as_ref().expect("PUT metadata");
                                     state.put_epochs.lock().unwrap().push(meta.topology_epoch);
@@ -147,6 +151,17 @@ impl TransportAdapter for ScriptedAdapter {
                                             found: true,
                                             value: Bytes::from_static(b"value"),
                                             expires_at_unix_ms: 0,
+                                        })
+                                    }
+                                    Some(invocation_request::Operation::Batch(batch)) => {
+                                        invocation_response::Result::Batch(BatchResult {
+                                            items: batch.items.iter().map(|_| InvocationResponse {
+                                                meta: Some(ok_meta()),
+                                                result: Some(invocation_response::Result::Mutation(
+                                                    MutationResult { applied: true }
+                                                )),
+                                            }).collect(),
+                                            receipts: Vec::new(),
                                         })
                                     }
                                     _ => invocation_response::Result::Mutation(MutationResult { applied: true }),
@@ -355,6 +370,170 @@ async fn initial_handshake_reset_selects_the_next_endpoint_without_operation_rep
     assert_eq!(reset.connections.load(Ordering::Acquire), 1);
     assert_eq!(healthy.connections.load(Ordering::Acquire), 1);
     client.close();
+}
+
+#[tokio::test]
+async fn plan021_legacy_cas_duration_rejected_before_send() {
+    let ordinary_state = Arc::new(ScriptState::new());
+    let recovering_state = Arc::new(ScriptState::new());
+    let config = ClientConfig::new("plan021", "tenant-a");
+    let client = Hc2Client::connect(
+        &ScriptedAdapter {
+            state: Arc::clone(&ordinary_state),
+        },
+        config.clone(),
+    )
+    .await
+    .unwrap();
+    let (reconnect, retry) = policies();
+    let recovering = RecoveringHc2Client::connect(
+        vec![endpoint("plan021", Arc::clone(&recovering_state))],
+        config,
+        reconnect,
+        retry,
+    )
+    .await
+    .unwrap();
+    let key = Bytes::from_static(b"k");
+    let old = Bytes::from_static(b"A");
+    let new = Bytes::from_static(b"B");
+    let batch = |ttl| {
+        vec![
+            BatchOperation::Put {
+                key: Bytes::from_static(b"first"),
+                value: Bytes::from_static(b"X"),
+                ttl: Some(Duration::from_millis(1)),
+            },
+            BatchOperation::CompareAndSet {
+                key: key.clone(),
+                expected: old.clone(),
+                replacement: new.clone(),
+                ttl,
+            },
+        ]
+    };
+    let mut observed = Vec::new();
+    for nanos in [1, 1_000_000, 1_000_001] {
+        let ttl = Some(Duration::from_nanos(nanos));
+        observed.push((
+            nanos,
+            client
+                .compare_and_set(key.clone(), old.clone(), new.clone(), ttl, None)
+                .await
+                .map(|_| ()),
+            client.batch(batch(ttl), None).await.map(|_| ()),
+            recovering
+                .compare_and_set(key.clone(), old.clone(), new.clone(), ttl, None)
+                .await
+                .map(|_| ()),
+            recovering.batch(batch(ttl), None).await.map(|_| ()),
+        ));
+    }
+    let sends = || {
+        [
+            ordinary_state.completions.load(Ordering::Acquire),
+            recovering_state.completions.load(Ordering::Acquire),
+        ]
+    };
+    eprintln!(
+        "positive TTLs (ns), single/batch, ordinary/recovering: {observed:?}; sends={:?}",
+        sends()
+    );
+    let excessive = Some(Duration::from_secs(3650 * 24 * 60 * 60 + 1));
+    for result in [
+        client
+            .compare_and_set(key.clone(), old.clone(), new.clone(), excessive, None)
+            .await
+            .map(|_| ()),
+        client.batch(batch(excessive), None).await.map(|_| ()),
+        recovering
+            .compare_and_set(key.clone(), old.clone(), new.clone(), excessive, None)
+            .await
+            .map(|_| ()),
+        recovering.batch(batch(excessive), None).await.map(|_| ()),
+    ] {
+        assert_eq!(result.unwrap_err().code(), ErrorCode::InvalidRequest);
+    }
+    assert_eq!(sends(), [0, 0]);
+    assert_eq!(client.metrics().submitted, 0);
+    assert_eq!(recovering_state.connections.load(Ordering::Acquire), 1);
+    for (nanos, single, batch, recovering_single, recovering_batch) in observed {
+        for result in [single, batch, recovering_single, recovering_batch] {
+            let error = result.expect_err("positive legacy CAS TTL must be rejected");
+            assert_eq!(error.code(), ErrorCode::Unsupported, "{nanos} ns");
+            assert_eq!(error.retry_advice(), RetryAdvice::Never);
+        }
+    }
+    for ttl in [None, Some(Duration::ZERO)] {
+        assert!(
+            client
+                .compare_and_set(key.clone(), old.clone(), new.clone(), ttl, None)
+                .await
+                .unwrap()
+                .applied
+        );
+        assert!(
+            recovering
+                .compare_and_set(key.clone(), old.clone(), new.clone(), ttl, None)
+                .await
+                .unwrap()
+                .applied
+        );
+        for results in [
+            client.batch(batch(ttl), None).await.unwrap(),
+            recovering.batch(batch(ttl), None).await.unwrap(),
+        ] {
+            assert_eq!(results.len(), 2);
+            assert!(results.iter().all(|item| item
+                .mutation
+                .as_ref()
+                .is_some_and(|mutation| mutation.applied)));
+        }
+    }
+    assert_eq!(sends(), [4, 4]);
+    let cas = CompareAndSetRequest {
+        key: key.clone(),
+        expected: old.clone(),
+        replacement: new.clone(),
+        ttl_ms: 0,
+    };
+    let single = invocation_request::Operation::CompareAndSet(cas.clone());
+    let mixed = invocation_request::Operation::Batch(BatchRequest {
+        items: vec![
+            BatchItem {
+                item_id: 1,
+                operation: Some(batch_item::Operation::Put(PutRequest {
+                    key: Bytes::from_static(b"first"),
+                    value: Bytes::from_static(b"X"),
+                    ttl_ms: 1,
+                })),
+            },
+            BatchItem {
+                item_id: 2,
+                operation: Some(batch_item::Operation::CompareAndSet(cas)),
+            },
+        ],
+    });
+    for (mode, state) in [
+        ("ordinary", &ordinary_state),
+        ("recovering", &recovering_state),
+    ] {
+        assert_eq!(
+            state.received_operations.lock().unwrap().as_slice(),
+            [single.clone(), mixed.clone(), single.clone(), mixed.clone()],
+            "{mode} zero-TTL CAS operations"
+        );
+    }
+    assert!(
+        client
+            .put(key, new, Some(Duration::from_millis(2)), None)
+            .await
+            .unwrap()
+            .applied
+    );
+    assert_eq!(ordinary_state.received_puts.lock().unwrap()[0].0.ttl_ms, 2);
+    client.close();
+    recovering.close();
 }
 
 #[tokio::test]

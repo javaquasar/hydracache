@@ -101,6 +101,23 @@ Use homogeneous builds. An older member can refuse a large image or the
 compatible backup for rollback. The limits govern encoded data, without
 promising physical free space or bounded completion time.
 
+### Legacy HC/2 compare-and-set TTL (28 December 2026)
+
+The HC/2 protobuf field `CompareAndSetRequest.ttl_ms = 4` retains its existing
+encoding and generation policy. A nonzero field produces `Unsupported/Never`
+before the operation or any item in the enclosing Batch is applied. The Rust
+and Java SDKs reject valid positive compare-and-set durations before encoding or
+sending the invocation, including sub-millisecond durations. Their existing
+duration bounds still apply.
+
+Older Rust and Java SDKs truncate sub-millisecond TTLs such as 1 ns to zero.
+An upgraded server receives the same bytes as an explicitly zero TTL and
+cannot recover the original duration. A successful zero-TTL compare-and-set
+still replaces the value with a persistent entry. A mismatch preserves the
+value and its TTL. An older local server paired with an older client can still
+clear the TTL even when the request carries a nonzero field. Ordinary PUT TTL
+conversion and existing successful replies retain their behavior.
+
 ### Existing artifacts
 
 The opt-in W10d journal and replica apply payload use staged format `2` for an absolute expiry

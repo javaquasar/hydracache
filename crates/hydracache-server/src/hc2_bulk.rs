@@ -270,6 +270,45 @@ mod tests {
     }
 
     #[test]
+    fn plan021_distributed_batch_rejects_legacy_cas_ttl_with_or_without_clock() {
+        use hydracache_client_hc2::wire::{CompareAndSetRequest, PutRequest};
+
+        for ttl_configured in [false, true] {
+            let batch = |ttl_ms| BatchRequest {
+                items: vec![
+                    BatchItem {
+                        item_id: 1,
+                        operation: Some(batch_item::Operation::Put(PutRequest {
+                            key: Bytes::from_static(b"first"),
+                            value: Bytes::from_static(b"X"),
+                            ttl_ms: 0,
+                        })),
+                    },
+                    BatchItem {
+                        item_id: 2,
+                        operation: Some(batch_item::Operation::CompareAndSet(
+                            CompareAndSetRequest {
+                                key: Bytes::from_static(b"k"),
+                                expected: Bytes::from_static(b"A"),
+                                replacement: Bytes::from_static(b"B"),
+                                ttl_ms,
+                            },
+                        )),
+                    },
+                ],
+            };
+            assert!(normalize(batch(0), Default::default(), ttl_configured).is_ok());
+            let (code, detail) =
+                normalize(batch(500), Default::default(), ttl_configured).unwrap_err();
+            let response = wire_error(code, detail);
+            assert!(response.result.is_none());
+            let meta = response.meta.unwrap();
+            assert_eq!(meta.error(), StableErrorCode::StableErrorUnsupported);
+            assert_eq!(meta.retry(), RetryDirective::Never);
+        }
+    }
+
+    #[test]
     fn replay_ids_are_stable_ordered_and_cannot_alias_public_tokens() {
         let id = item_identity(b"w10e:4:nonce", Some("4"), 0);
         assert_eq!(id, item_identity(b"w10e:4:nonce", Some("4"), 0));

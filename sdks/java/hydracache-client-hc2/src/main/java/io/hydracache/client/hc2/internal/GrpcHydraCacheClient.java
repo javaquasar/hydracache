@@ -116,36 +116,56 @@ public final class GrpcHydraCacheClient implements HydraCacheClient {
   private final LongAdder events = new LongAdder();
   private final LongAdder listenerFailures = new LongAdder();
 
-  private GrpcHydraCacheClient(HydraCacheClientConfig config) throws Exception {
+  private GrpcHydraCacheClient(HydraCacheClientConfig config, ManagedChannel channel) {
     this.config = config;
+    this.invocationPermits = new Semaphore(config.maxPendingInvocations());
+    this.subscriptionPermits = new Semaphore(config.maxSubscriptions());
+    this.sessionPermits = new Semaphore(config.maxSessions());
+    this.channel = channel;
     this.scheduler = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(runnable -> {
       Thread thread = new Thread(runnable, "hydracache-hc2-deadlines");
       thread.setDaemon(true);
       return thread;
     });
-    this.invocationPermits = new Semaphore(config.maxPendingInvocations());
-    this.subscriptionPermits = new Semaphore(config.maxSubscriptions());
-    this.sessionPermits = new Semaphore(config.maxSessions());
+    try {
+      var stub = ClientPlaneAlphaGrpc.newStub(channel);
+      this.outbound = stub.open(new InboundObserver());
+    } catch (RuntimeException | Error failure) {
+      scheduler.shutdownNow();
+      throw failure;
+    }
+  }
+
+  private static ManagedChannel openChannel(HydraCacheClientConfig config) throws Exception {
     URI endpoint = config.endpoint();
     InetAddress reachableAddress = preflightReachable(endpoint, config.connectTimeout());
     var sslContext = GrpcSslContexts.forClient()
         .trustManager(config.trustCertificate().toFile())
         .keyManager(config.clientCertificate().toFile(), config.clientPrivateKey().toFile())
         .build();
-    this.channel = NettyChannelBuilder.forAddress(
+    return NettyChannelBuilder.forAddress(
             new InetSocketAddress(reachableAddress, endpoint.getPort()))
         .sslContext(sslContext)
         .overrideAuthority(config.serverName())
         .maxInboundMessageSize(config.maxInboundMessageBytes())
         .build();
-    var stub = ClientPlaneAlphaGrpc.newStub(channel);
-    this.outbound = stub.open(new InboundObserver());
   }
 
   public static HydraCacheClient connect(HydraCacheClientConfig config) {
+    return connect(config, () -> openChannel(config));
+  }
+
+  @FunctionalInterface
+  interface ChannelFactory {
+    ManagedChannel open() throws Exception;
+  }
+
+  static HydraCacheClient connect(HydraCacheClientConfig config, ChannelFactory channelFactory) {
+    ManagedChannel channel = null;
     GrpcHydraCacheClient client = null;
     try {
-      client = new GrpcHydraCacheClient(config);
+      channel = channelFactory.open();
+      client = new GrpcHydraCacheClient(config, channel);
       long correlation = client.nextCorrelation();
       client.handshakeCorrelation = correlation;
       client.send(ClientEnvelope.newBuilder()
@@ -204,6 +224,8 @@ public final class GrpcHydraCacheClient implements HydraCacheClient {
     } catch (Exception error) {
       if (client != null) client.close();
       throw new HydraCacheException(ErrorCode.UNAVAILABLE, RetryAdvice.NEVER, "HC/2 channel setup failed", error);
+    } finally {
+      if (client == null && channel != null) channel.shutdownNow();
     }
   }
 
@@ -261,10 +283,11 @@ public final class GrpcHydraCacheClient implements HydraCacheClient {
     requireBytes(key, "key", 1, 1024 * 1024);
     requireBytes(expected, "expected", 0, 16 * 1024 * 1024);
     requireBytes(replacement, "replacement", 0, 16 * 1024 * 1024);
+    if (legacyCasHasTtl(ttl)) return rejectedLegacyCasTtl();
     return mutation(InvocationRequest.newBuilder().setMeta(meta(options))
         .setCompareAndSet(CompareAndSetRequest.newBuilder()
             .setKey(ByteString.copyFrom(key)).setExpected(ByteString.copyFrom(expected))
-            .setReplacement(ByteString.copyFrom(replacement)).setTtlMs(ttlMillis(ttl)))
+            .setReplacement(ByteString.copyFrom(replacement)))
         .build(), options);
   }
 
@@ -359,9 +382,10 @@ public final class GrpcHydraCacheClient implements HydraCacheClient {
       } else if (operation instanceof BatchOperation.Delete delete) {
         item.setDelete(DeleteRequest.newBuilder().setKey(ByteString.copyFrom(delete.key())));
       } else if (operation instanceof BatchOperation.CompareAndSet cas) {
+        if (legacyCasHasTtl(cas.ttl())) return rejectedLegacyCasTtl();
         item.setCompareAndSet(CompareAndSetRequest.newBuilder()
             .setKey(ByteString.copyFrom(cas.key())).setExpected(ByteString.copyFrom(cas.expected()))
-            .setReplacement(ByteString.copyFrom(cas.replacement())).setTtlMs(ttlMillis(cas.ttl())));
+            .setReplacement(ByteString.copyFrom(cas.replacement())));
       } else {
         throw new IllegalArgumentException("unsupported batch operation");
       }
@@ -861,10 +885,25 @@ public final class GrpcHydraCacheClient implements HydraCacheClient {
 
   private static long ttlMillis(Duration ttl) {
     if (ttl == null) return 0;
+    validateTtl(ttl);
+    return ttl.toMillis();
+  }
+
+  private static void validateTtl(Duration ttl) {
     if (ttl.isNegative() || ttl.compareTo(Duration.ofDays(3650)) > 0) {
       throw new IllegalArgumentException("TTL must be nonnegative and at most ten years");
     }
-    return ttl.toMillis();
+  }
+
+  private static boolean legacyCasHasTtl(Duration ttl) {
+    if (ttl == null) return false;
+    validateTtl(ttl);
+    return !ttl.isZero();
+  }
+
+  private static <T> CompletableFuture<T> rejectedLegacyCasTtl() {
+    return CompletableFuture.failedFuture(
+        local(ErrorCode.UNSUPPORTED, "legacy compare-and-set does not support a positive TTL"));
   }
 
   private static void requireBytes(byte[] value, String name, int min, int max) {

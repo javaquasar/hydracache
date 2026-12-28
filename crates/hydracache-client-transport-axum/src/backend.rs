@@ -222,13 +222,27 @@ impl ClientSurfaceDispatcher {
     }
 
     fn admit(&self, identity: &ClientIdentity, envelope: &ClientRequestEnvelope) -> bool {
+        if self
+            .validate_verified_tenant(identity, envelope.request_id.as_str())
+            .is_err()
+        {
+            return false;
+        }
+        self.edge.record_dispatch();
+        true
+    }
+
+    /// Validate and audit tenant binding for an adapter-verified identity before dispatch.
+    pub fn validate_verified_tenant(
+        &self,
+        identity: &ClientIdentity,
+        request_id: &str,
+    ) -> Result<(), ClientSurfaceError> {
         let profiling = self.edge.profile_instrumentation.enabled();
         let started = profiling.then(Instant::now);
-        let validation = self.edge.validate_tenant_identity(
-            identity,
-            CLIENT_DATA_PATH,
-            Some(envelope.request_id.as_str()),
-        );
+        let validation =
+            self.edge
+                .validate_tenant_identity(identity, CLIENT_DATA_PATH, Some(request_id));
         if let Some(started) = started {
             self.edge
                 .profile_instrumentation
@@ -239,11 +253,7 @@ impl ClientSurfaceDispatcher {
                 .identity_validation_nanoseconds
                 .fetch_add(elapsed_nanoseconds(started), Ordering::Relaxed);
         }
-        if validation.is_err() {
-            return false;
-        }
-        self.edge.record_dispatch();
-        true
+        validation
     }
 
     fn validate_request(

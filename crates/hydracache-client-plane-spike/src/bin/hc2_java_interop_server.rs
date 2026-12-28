@@ -165,29 +165,19 @@ impl ClientPlaneAlpha for InteropService {
                         break;
                     }
                     Some(client_envelope::Message::Invocation(invocation)) if handshaken => {
-                        service.invocations.fetch_add(1, Ordering::SeqCst);
-                        if is_delayed_probe(&invocation) {
-                            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                        }
-                        let response = apply_invocation(&service.store, invocation);
-                        if send(
-                            &tx,
-                            envelope.generation,
-                            envelope.correlation_id,
-                            server_envelope::Message::Invocation(response),
-                        )
-                        .await
-                        .is_err()
+                        if service
+                            .handle_invocation(
+                                &tx,
+                                envelope.generation,
+                                envelope.correlation_id,
+                                invocation,
+                                &mut subscriptions,
+                            )
+                            .await
+                            .is_err()
                         {
                             break;
                         }
-                        emit_matching_events(
-                            &service,
-                            &tx,
-                            envelope.generation,
-                            &mut subscriptions,
-                        )
-                        .await;
                     }
                     Some(client_envelope::Message::Cancel(cancel)) if handshaken => {
                         cancelled.insert(cancel.correlation_id);
@@ -266,6 +256,38 @@ impl ClientPlaneAlpha for InteropService {
     }
 }
 
+impl InteropService {
+    async fn handle_invocation(
+        &self,
+        tx: &mpsc::Sender<Result<ServerEnvelope, Status>>,
+        generation: u32,
+        correlation_id: u64,
+        invocation: wire::InvocationRequest,
+        subscriptions: &mut BTreeMap<u64, (Vec<u8>, u64)>,
+    ) -> Result<(), mpsc::error::SendError<Result<ServerEnvelope, Status>>> {
+        self.invocations.fetch_add(1, Ordering::SeqCst);
+        if is_delayed_probe(&invocation) {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        let response = apply_invocation(&self.store, invocation);
+        let rejected_legacy_cas = response
+            .meta
+            .as_ref()
+            .is_some_and(|meta| meta.error() == StableErrorCode::StableErrorUnsupported);
+        send(
+            tx,
+            generation,
+            correlation_id,
+            server_envelope::Message::Invocation(response),
+        )
+        .await?;
+        if !rejected_legacy_cas {
+            emit_matching_events(self, tx, generation, subscriptions).await;
+        }
+        Ok(())
+    }
+}
+
 fn is_delayed_probe(invocation: &wire::InvocationRequest) -> bool {
     matches!(
         invocation.operation.as_ref(),
@@ -303,6 +325,23 @@ fn apply_invocation(
     invocation: wire::InvocationRequest,
 ) -> InvocationResponse {
     use wire::invocation_request::Operation;
+    let legacy_cas_has_ttl = |cas: &wire::CompareAndSetRequest| cas.ttl_ms != 0;
+    let unsupported = match invocation.operation.as_ref() {
+        Some(Operation::CompareAndSet(cas)) => legacy_cas_has_ttl(cas),
+        Some(Operation::Batch(batch)) => batch.items.iter().any(|item| {
+            matches!(
+                &item.operation,
+                Some(batch_item::Operation::CompareAndSet(cas)) if legacy_cas_has_ttl(cas)
+            )
+        }),
+        _ => false,
+    };
+    if unsupported {
+        return error_result(
+            StableErrorCode::StableErrorUnsupported,
+            "legacy compare-and-set does not support a positive TTL",
+        );
+    }
     let mut store = store.lock().expect("interop store lock");
     match invocation.operation {
         Some(Operation::Get(get)) => get_result(&store, &get.key),
@@ -486,6 +525,112 @@ async fn emit_matching_events(
         {
             service.events.fetch_add(1, Ordering::SeqCst);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wire::invocation_request::Operation;
+
+    #[tokio::test]
+    async fn plan021_peer_rejects_legacy_ttl_without_events() {
+        let service = InteropService {
+            accepted: Arc::new(AtomicBool::new(false)),
+            store: Arc::new(Mutex::new(Store::default())),
+            invocations: Arc::new(AtomicU64::new(0)),
+            events: Arc::new(AtomicU64::new(0)),
+            closed: Arc::new(Mutex::new(None)),
+        };
+        let (tx, mut rx) = mpsc::channel(16);
+        let put = |key: &[u8], value: &[u8], ttl_ms| wire::PutRequest {
+            key: key.to_vec(),
+            value: value.to_vec(),
+            ttl_ms,
+        };
+        let cas = wire::CompareAndSetRequest {
+            key: b"k".to_vec(),
+            expected: b"A".to_vec(),
+            replacement: b"B".to_vec(),
+            ttl_ms: 500,
+        };
+        let batch = wire::BatchRequest {
+            items: vec![
+                wire::BatchItem {
+                    item_id: 1,
+                    operation: Some(batch_item::Operation::Put(put(b"other", b"X", 0))),
+                },
+                wire::BatchItem {
+                    item_id: 2,
+                    operation: Some(batch_item::Operation::CompareAndSet(cas.clone())),
+                },
+            ],
+        };
+        let cases = [
+            (2, Operation::Put(put(b"k", b"A", 1_000))),
+            (4, Operation::CompareAndSet(cas)),
+            (5, Operation::Batch(batch)),
+        ];
+        let mut subscriptions = BTreeMap::from([(1, (Vec::new(), 0))]);
+        for (id, operation) in cases {
+            service
+                .handle_invocation(
+                    &tx,
+                    GENERATION,
+                    id,
+                    wire::InvocationRequest {
+                        meta: Some(wire::RequestMeta {
+                            tenant: "interop".into(),
+                            ..Default::default()
+                        }),
+                        operation: Some(operation),
+                    },
+                    &mut subscriptions,
+                )
+                .await
+                .unwrap();
+        }
+        let mut responses = BTreeMap::new();
+        let mut events = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            let frame = frame.unwrap();
+            match frame.message.unwrap() {
+                server_envelope::Message::Invocation(response) => {
+                    assert!(
+                        responses.insert(frame.correlation_id, response).is_none(),
+                        "duplicate response for correlation ID {}",
+                        frame.correlation_id
+                    );
+                }
+                server_envelope::Message::Event(event) => events.push(event),
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+        let values = service.store.lock().unwrap().values.clone();
+        eprintln!("peer replies={responses:?}; values={values:?}; events={events:?}");
+        assert_eq!(values, BTreeMap::from([(b"k".to_vec(), b"A".to_vec())]));
+        assert_eq!(service.events.load(Ordering::SeqCst), 1);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].value, b"A");
+        assert_eq!(subscriptions[&1].1, 1);
+        assert_eq!(service.invocations.load(Ordering::SeqCst), 3);
+        let rejected = InvocationResponse {
+            meta: Some(ResponseMeta {
+                error: StableErrorCode::StableErrorUnsupported as i32,
+                retry: RetryDirective::Never as i32,
+                safe_detail: "legacy compare-and-set does not support a positive TTL".into(),
+                topology_epoch: 1,
+            }),
+            result: None,
+        };
+        assert_eq!(
+            responses,
+            BTreeMap::from([
+                (2, mutation_result(true)),
+                (4, rejected.clone()),
+                (5, rejected)
+            ])
+        );
     }
 }
 

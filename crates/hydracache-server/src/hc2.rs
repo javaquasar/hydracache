@@ -15,9 +15,10 @@ use hydracache_client_hc2::wire::invocation_request;
 use hydracache_client_hc2::wire::invocation_response;
 use hydracache_client_hc2::wire::server_envelope;
 use hydracache_client_hc2::wire::{
-    BatchResult, CacheEvent, Capability, ClientEnvelope, EventGap, HandshakeAck, InvocationRequest,
-    InvocationResponse, LockOwnershipResult, LockResult, MutationResult, RequestMeta, ResponseMeta,
-    ServerEnvelope, SessionHeartbeat, SessionLost, StableErrorCode, SubscriptionAck, ValueResult,
+    batch_item, BatchResult, CacheEvent, Capability, ClientEnvelope, CompareAndSetRequest,
+    EventGap, HandshakeAck, InvocationRequest, InvocationResponse, LockOwnershipResult, LockResult,
+    MutationResult, RequestMeta, ResponseMeta, ServerEnvelope, SessionHeartbeat, SessionLost,
+    StableErrorCode, SubscriptionAck, ValueResult,
 };
 use hydracache_client_hc2::{is_supported_hc2_generation, HC2_GENERATION, HC2_MINIMUM_GENERATION};
 use hydracache_client_protocol::{
@@ -1105,6 +1106,15 @@ async fn dispatch_invocation_async(
                 "operation is outside the distributed HC/2 profile",
             );
         }
+    } else if local_operation_has_legacy_cas_ttl(&operation) {
+        if service
+            .state
+            .validate_verified_tenant(&identity, &correlation_id.to_string())
+            .is_err()
+        {
+            return wire_error(StableErrorCode::StableErrorUnauthorized, "request rejected");
+        }
+        return legacy_cas_ttl_rejected();
     }
     if let invocation_request::Operation::Batch(batch) = operation {
         let mut items = Vec::with_capacity(batch.items.len());
@@ -1244,6 +1254,33 @@ fn scoped_identity(bytes: &[u8]) -> Option<String> {
     Some(token.to_owned())
 }
 
+const LEGACY_CAS_TTL_UNSUPPORTED: &str = "legacy compare-and-set does not support a positive TTL";
+
+fn legacy_cas_has_ttl(cas: &CompareAndSetRequest) -> bool {
+    cas.ttl_ms != 0
+}
+
+fn local_operation_has_legacy_cas_ttl(operation: &invocation_request::Operation) -> bool {
+    use invocation_request::Operation;
+    match operation {
+        Operation::CompareAndSet(cas) => legacy_cas_has_ttl(cas),
+        Operation::Batch(batch) => batch.items.iter().any(|item| {
+            matches!(
+                &item.operation,
+                Some(batch_item::Operation::CompareAndSet(cas)) if legacy_cas_has_ttl(cas)
+            )
+        }),
+        _ => false,
+    }
+}
+
+fn legacy_cas_ttl_rejected() -> InvocationResponse {
+    wire_error(
+        StableErrorCode::StableErrorUnsupported,
+        LEGACY_CAS_TTL_UNSUPPORTED,
+    )
+}
+
 fn admitted_distributed_operation(
     operation: &invocation_request::Operation,
     ttl_configured: bool,
@@ -1252,7 +1289,7 @@ fn admitted_distributed_operation(
     match operation {
         Operation::Get(_) | Operation::Delete(_) | Operation::RemoveIfValue(_) => true,
         Operation::Put(value) => value.ttl_ms == 0 || ttl_configured,
-        Operation::CompareAndSet(value) => value.ttl_ms == 0,
+        Operation::CompareAndSet(value) => !legacy_cas_has_ttl(value),
         _ => false,
     }
 }
@@ -1271,20 +1308,12 @@ fn dispatch_invocation(
         .expect("local characterization dispatcher must complete in one poll")
 }
 
-fn batch_operation(
-    operation: hydracache_client_hc2::wire::batch_item::Operation,
-) -> invocation_request::Operation {
+fn batch_operation(operation: batch_item::Operation) -> invocation_request::Operation {
     match operation {
-        hydracache_client_hc2::wire::batch_item::Operation::Get(value) => {
-            invocation_request::Operation::Get(value)
-        }
-        hydracache_client_hc2::wire::batch_item::Operation::Put(value) => {
-            invocation_request::Operation::Put(value)
-        }
-        hydracache_client_hc2::wire::batch_item::Operation::Delete(value) => {
-            invocation_request::Operation::Delete(value)
-        }
-        hydracache_client_hc2::wire::batch_item::Operation::CompareAndSet(value) => {
+        batch_item::Operation::Get(value) => invocation_request::Operation::Get(value),
+        batch_item::Operation::Put(value) => invocation_request::Operation::Put(value),
+        batch_item::Operation::Delete(value) => invocation_request::Operation::Delete(value),
+        batch_item::Operation::CompareAndSet(value) => {
             invocation_request::Operation::CompareAndSet(value)
         }
     }
@@ -1310,6 +1339,9 @@ fn to_client_request(
             ns,
             key: structured_key(&value.key)?,
         },
+        invocation_request::Operation::CompareAndSet(value) if legacy_cas_has_ttl(&value) => {
+            return Err(LEGACY_CAS_TTL_UNSUPPORTED);
+        }
         invocation_request::Operation::CompareAndSet(value) => ClientRequest::CompareAndSet {
             ns,
             key: structured_key(&value.key)?,
@@ -1655,6 +1687,412 @@ mod tests {
             idempotency_key: Bytes::new(),
             tenant: "tenant-a".to_owned(),
             topology_epoch: 1,
+        }
+    }
+
+    fn plan021_local(isolated: bool) -> (Arc<ClientSurfaceState>, Hc2ClientPlaneService) {
+        use hydracache::{ConsumerIsolation, NamespaceQuota, Tenant, TenantRoster};
+
+        let state = Arc::new(if isolated {
+            let roster = TenantRoster::new(vec![
+                Tenant::new("tenant-a")
+                    .unwrap()
+                    .allow_client("verified-peer")
+                    .namespace("hc2", NamespaceQuota::new(1024, 8)),
+                Tenant::new("tenant-b")
+                    .unwrap()
+                    .allow_client("other-peer")
+                    .namespace("hc2", NamespaceQuota::new(1024, 8)),
+            ])
+            .unwrap();
+            ClientSurfaceState::with_isolation(
+                Default::default(),
+                ConsumerIsolation::new(roster, Default::default()),
+            )
+            .unwrap()
+        } else {
+            ClientSurfaceState::new(Default::default()).unwrap()
+        });
+        state.set_cache_time_for_tests(Some(10_000));
+        let service = Hc2ClientPlaneService::new(Arc::clone(&state), "plan021");
+        (state, service)
+    }
+
+    fn plan021_wire_call(
+        service: &Hc2ClientPlaneService,
+        operation: invocation_request::Operation,
+    ) -> InvocationResponse {
+        plan021_wire_call_for(service, "tenant-a", 1, operation)
+    }
+
+    fn plan021_wire_call_for(
+        service: &Hc2ClientPlaneService,
+        tenant: &str,
+        correlation_id: u64,
+        operation: invocation_request::Operation,
+    ) -> InvocationResponse {
+        let request = InvocationRequest {
+            meta: Some(RequestMeta {
+                tenant: tenant.to_owned(),
+                ..meta()
+            }),
+            operation: Some(operation),
+        };
+        // Old clients can still send these exact protobuf fields.
+        dispatch_invocation(
+            service,
+            "verified-peer",
+            correlation_id,
+            InvocationRequest::decode(request.encode_to_vec().as_slice()).unwrap(),
+        )
+    }
+
+    fn plan021_put(key: &'static [u8], value: &'static [u8], ttl_ms: u64) -> PutRequest {
+        PutRequest {
+            key: Bytes::from_static(key),
+            value: Bytes::from_static(value),
+            ttl_ms,
+        }
+    }
+
+    fn plan021_cas(expected: &'static [u8], ttl_ms: u64) -> CompareAndSetRequest {
+        CompareAndSetRequest {
+            key: Bytes::from_static(b"k"),
+            expected: Bytes::from_static(expected),
+            replacement: Bytes::from_static(b"B"),
+            ttl_ms,
+        }
+    }
+
+    fn plan021_read(
+        state: &ClientSurfaceState,
+        key: &[u8],
+    ) -> (Option<Vec<u8>>, hydracache_client_protocol::TtlState) {
+        let identity = ClientIdentity::new("verified-peer", "tenant-a").unwrap();
+        let ns = Namespace::new("hc2").unwrap();
+        let key = structured_key(key).unwrap();
+        let read = |request| {
+            state
+                .dispatch_verified_request(&identity, ClientRequestEnvelope::new("probe", request))
+                .result
+                .unwrap()
+        };
+        let ClientResponse::Value { value } = read(ClientRequest::Get {
+            ns: ns.clone(),
+            key: key.clone(),
+        }) else {
+            panic!("expected value");
+        };
+        let ClientResponse::Ttl { state } = read(ClientRequest::GetTtl { ns, key }) else {
+            panic!("expected TTL");
+        };
+        (value, state)
+    }
+
+    fn plan021_assert_rejected(response: InvocationResponse) {
+        let meta = response.meta.unwrap();
+        assert_eq!(meta.error(), StableErrorCode::StableErrorUnsupported);
+        assert_eq!(
+            meta.retry(),
+            hydracache_client_hc2::wire::RetryDirective::Never
+        );
+        assert!(response.result.is_none());
+    }
+
+    fn plan021_mutation_events(
+        state: &ClientSurfaceState,
+    ) -> hydracache_client_transport_axum::ClientSurfaceMutationSubscriber {
+        state
+            .subscribe_mutations(&ClientIdentity::new("verified-peer", "tenant-a").unwrap())
+            .unwrap()
+    }
+
+    fn plan021_event_count(
+        mut events: hydracache_client_transport_axum::ClientSurfaceMutationSubscriber,
+    ) -> usize {
+        use futures_util::FutureExt;
+        std::iter::from_fn(|| events.recv().now_or_never().map(Result::unwrap)).count()
+    }
+
+    const PLAN021_APPLIED: &[u8] = b"\x0a\x04\x10\x01\x20\x01\xb2\x06\x02\x08\x01";
+    const PLAN021_NOT_APPLIED: &[u8] = b"\x0a\x04\x10\x01\x20\x01\xb2\x06\x00";
+
+    fn plan021_seed(service: &Hc2ClientPlaneService) {
+        use invocation_request::Operation;
+        let put = plan021_wire_call(service, Operation::Put(plan021_put(b"k", b"A", 1_000)));
+        assert_eq!(put.encode_to_vec(), PLAN021_APPLIED);
+    }
+
+    #[test]
+    fn plan021_legacy_ttl_rejections_preserve_tenant_auth_audit_and_quota() {
+        use hydracache_client_hc2::wire::{BatchItem, BatchRequest, RetryDirective};
+        use hydracache_client_protocol::TtlState;
+        use hydracache_client_transport_axum::CLIENT_DATA_PATH;
+        use hydracache_observability::AuditEvent;
+        use invocation_request::Operation;
+
+        let (state, service) = plan021_local(true);
+        plan021_seed(&service);
+        let events = plan021_mutation_events(&state);
+        let owner = ClientIdentity::new("verified-peer", "tenant-a").unwrap();
+        let other_owner = ClientIdentity::new("other-peer", "tenant-b").unwrap();
+        let other_events = state.subscribe_mutations(&other_owner).unwrap();
+        let quota_before = state.tenant_status(&owner).unwrap();
+        let other_quota_before = state.tenant_status(&other_owner).unwrap();
+        let audit_before = state.audit_events_for_tests();
+        let cas = plan021_cas(b"A", 500);
+        let operations = [
+            Operation::CompareAndSet(cas.clone()),
+            Operation::Batch(BatchRequest {
+                items: vec![
+                    BatchItem {
+                        item_id: 1,
+                        operation: Some(batch_item::Operation::Put(plan021_put(b"other", b"X", 0))),
+                    },
+                    BatchItem {
+                        item_id: 2,
+                        operation: Some(batch_item::Operation::CompareAndSet(cas)),
+                    },
+                ],
+            }),
+        ];
+        let denied = [2, 3]
+            .into_iter()
+            .zip(operations.clone())
+            .map(|(id, op)| {
+                let response = plan021_wire_call_for(&service, "tenant-b", id, op);
+                assert!(response.result.is_none());
+                let meta = response.meta.unwrap();
+                (meta.error(), meta.retry())
+            })
+            .collect::<Vec<_>>();
+        for operation in operations {
+            plan021_assert_rejected(plan021_wire_call(&service, operation));
+        }
+        assert_eq!(
+            denied,
+            vec![
+                (
+                    StableErrorCode::StableErrorUnauthorized,
+                    RetryDirective::Never
+                );
+                2
+            ]
+        );
+        assert_eq!(
+            &state.audit_events_for_tests()[audit_before.len()..],
+            [2, 3].map(|id| AuditEvent::AuthFailure {
+                tenant: Some("tenant-b".to_owned()),
+                route: CLIENT_DATA_PATH.to_owned(),
+                request_id: Some(id.to_string()),
+            })
+        );
+        assert_eq!(state.tenant_status(&owner).unwrap(), quota_before);
+        assert_eq!(
+            state.tenant_status(&other_owner).unwrap(),
+            other_quota_before
+        );
+        assert_eq!(state.state_mutations(), 1);
+        assert_eq!(plan021_event_count(events), 0);
+        assert_eq!(plan021_event_count(other_events), 0);
+        assert_eq!(plan021_read(&state, b"other"), (None, TtlState::Missing));
+        assert_eq!(
+            plan021_read(&state, b"k"),
+            (Some(b"A".to_vec()), TtlState::ExpiresIn { ttl_ms: 1_000 })
+        );
+    }
+
+    #[test]
+    fn plan021_legacy_cas_ttl_rejected_before_apply() {
+        use hydracache_client_protocol::TtlState;
+        use invocation_request::Operation;
+        let check = |isolated| {
+            let (state, service) = plan021_local(isolated);
+            let events = plan021_mutation_events(&state);
+            plan021_seed(&service);
+            state.advance_cache_time_for_tests(25);
+            let response =
+                plan021_wire_call(&service, Operation::CompareAndSet(plan021_cas(b"A", 500)));
+            let stored = plan021_read(&state, b"k");
+            let mutations = state.state_mutations();
+            let events = plan021_event_count(events);
+            state.advance_cache_time_for_tests(975);
+            (
+                response,
+                stored,
+                mutations,
+                events,
+                plan021_read(&state, b"k"),
+            )
+        };
+        let observed = [check(false), check(true)];
+        eprintln!("single CAS, isolation off/on: {observed:?}");
+        for (response, stored, mutations, events, expired) in observed {
+            plan021_assert_rejected(response);
+            assert_eq!(
+                stored,
+                (Some(b"A".to_vec()), TtlState::ExpiresIn { ttl_ms: 975 })
+            );
+            assert_eq!(mutations, 1);
+            assert_eq!(events, 1, "only the seed PUT may publish a mutation");
+            assert_eq!(expired, (None, TtlState::Missing));
+        }
+    }
+
+    #[test]
+    fn plan021_legacy_batch_cas_ttl_rejected_before_apply() {
+        use hydracache_client_hc2::wire::{batch_item, BatchItem, BatchRequest};
+        use hydracache_client_protocol::TtlState;
+        use invocation_request::Operation;
+        let check = |isolated| {
+            let (state, service) = plan021_local(isolated);
+            let events = plan021_mutation_events(&state);
+            plan021_seed(&service);
+            state.advance_cache_time_for_tests(25);
+            let response = plan021_wire_call(
+                &service,
+                Operation::Batch(BatchRequest {
+                    items: vec![
+                        BatchItem {
+                            item_id: 1,
+                            operation: Some(batch_item::Operation::Put(plan021_put(
+                                b"other", b"X", 0,
+                            ))),
+                        },
+                        BatchItem {
+                            item_id: 2,
+                            operation: Some(batch_item::Operation::CompareAndSet(plan021_cas(
+                                b"A", 500,
+                            ))),
+                        },
+                    ],
+                }),
+            );
+            (
+                response,
+                plan021_read(&state, b"other"),
+                plan021_read(&state, b"k"),
+                state.state_mutations(),
+                plan021_event_count(events),
+            )
+        };
+        let observed = [check(false), check(true)];
+        eprintln!("batch CAS, isolation off/on: {observed:?}");
+        for (response, first, stored, mutations, events) in observed {
+            assert_eq!(
+                first,
+                (None, TtlState::Missing),
+                "first PUT must not be applied"
+            );
+            plan021_assert_rejected(response);
+            assert_eq!(
+                stored,
+                (Some(b"A".to_vec()), TtlState::ExpiresIn { ttl_ms: 975 })
+            );
+            assert_eq!(mutations, 1);
+            assert_eq!(events, 1, "only the seed PUT may publish a mutation");
+        }
+    }
+
+    #[test]
+    fn plan021_legacy_cas_ttl_mismatch_also_rejected() {
+        use invocation_request::Operation;
+        for isolated in [false, true] {
+            let (state, service) = plan021_local(isolated);
+            plan021_seed(&service);
+            let events = plan021_mutation_events(&state);
+            plan021_assert_rejected(plan021_wire_call(
+                &service,
+                Operation::CompareAndSet(plan021_cas(b"wrong", 500)),
+            ));
+            assert_eq!(
+                plan021_read(&state, b"k"),
+                (
+                    Some(b"A".to_vec()),
+                    hydracache_client_protocol::TtlState::ExpiresIn { ttl_ms: 1_000 }
+                )
+            );
+            assert_eq!(state.state_mutations(), 1);
+            assert_eq!(plan021_event_count(events), 0);
+        }
+    }
+
+    #[test]
+    fn plan021_legacy_zero_cas_keeps_projection() {
+        use hydracache_client_hc2::wire::{batch_item, BatchItem, BatchRequest};
+        use hydracache_client_protocol::TtlState;
+        use invocation_request::Operation;
+        for isolated in [false, true] {
+            let (state, service) = plan021_local(isolated);
+            plan021_seed(&service);
+            let miss =
+                plan021_wire_call(&service, Operation::CompareAndSet(plan021_cas(b"wrong", 0)));
+            assert_eq!(miss.encode_to_vec(), PLAN021_NOT_APPLIED);
+            assert_eq!(
+                plan021_read(&state, b"k"),
+                (Some(b"A".to_vec()), TtlState::ExpiresIn { ttl_ms: 1_000 })
+            );
+            let hit = plan021_wire_call(&service, Operation::CompareAndSet(plan021_cas(b"A", 0)));
+            assert_eq!(hit.encode_to_vec(), PLAN021_APPLIED);
+            assert_eq!(
+                plan021_read(&state, b"k"),
+                (Some(b"B".to_vec()), TtlState::Persistent)
+            );
+            assert_eq!(state.state_mutations(), 2);
+
+            plan021_seed(&service);
+            let batch = plan021_wire_call(
+                &service,
+                Operation::Batch(BatchRequest {
+                    items: vec![BatchItem {
+                        item_id: 1,
+                        operation: Some(batch_item::Operation::CompareAndSet(plan021_cas(b"A", 0))),
+                    }],
+                }),
+            );
+            assert_eq!(
+                batch.encode_to_vec(),
+                b"\x0a\x04\x10\x01\x20\x01\xba\x06\x0d\x0a\x0b\x0a\x04\x10\x01\x20\x01\xb2\x06\x02\x08\x01"
+            );
+            assert_eq!(
+                plan021_read(&state, b"k"),
+                (Some(b"B".to_vec()), TtlState::Persistent)
+            );
+        }
+    }
+
+    #[test]
+    fn plan021_legacy_rounded_zero_is_indistinguishable() {
+        use hydracache_client_protocol::TtlState;
+        use invocation_request::Operation;
+        let old_millis = |ttl: Duration| u64::try_from(ttl.as_millis()).unwrap();
+        let rounded = plan021_cas(b"A", old_millis(Duration::from_nanos(1)));
+        let zero = plan021_cas(b"A", old_millis(Duration::ZERO));
+        let old_bytes = b"\x0a\x01k\x12\x01A\x1a\x01B";
+        assert_eq!(rounded.encode_to_vec(), old_bytes);
+        assert_eq!(zero.encode_to_vec(), old_bytes);
+        let (state, service) = plan021_local(false);
+        plan021_seed(&service);
+        let response = plan021_wire_call(&service, Operation::CompareAndSet(rounded));
+        assert_eq!(response.encode_to_vec(), PLAN021_APPLIED);
+        assert_eq!(
+            plan021_read(&state, b"k"),
+            (Some(b"B".to_vec()), TtlState::Persistent)
+        );
+    }
+
+    #[test]
+    fn plan021_distributed_legacy_cas_ttl_is_always_unsupported() {
+        use invocation_request::Operation;
+        for ttl_configured in [false, true] {
+            assert!(!admitted_distributed_operation(
+                &Operation::CompareAndSet(plan021_cas(b"A", 1)),
+                ttl_configured
+            ));
+            assert!(admitted_distributed_operation(
+                &Operation::CompareAndSet(plan021_cas(b"A", 0)),
+                ttl_configured
+            ));
         }
     }
 

@@ -58,6 +58,13 @@ public final class HydraMap<K, V> {
     return replace(key, expected, replacement, Duration.ZERO);
   }
 
+  /**
+   * Replaces a matching value using legacy HC/2 compare-and-set. A zero TTL makes a
+   * successful replacement persistent. A mismatch returns {@code false}.
+   *
+   * @throws io.hydracache.client.hc2.HydraCacheException with code {@code UNSUPPORTED}
+   *     and retry advice {@code NEVER} for a positive TTL within the valid duration range
+   */
   public boolean replace(K key, V expected, V replacement, Duration ttl) {
     Objects.requireNonNull(ttl, "ttl");
     if (ttl.isNegative()) throw new IllegalArgumentException("ttl must be nonnegative");

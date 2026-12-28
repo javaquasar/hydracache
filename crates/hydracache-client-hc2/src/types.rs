@@ -438,10 +438,29 @@ pub(crate) fn validate_value(value: &Bytes) -> Result<(), ClientError> {
 
 pub(crate) fn ttl_millis(ttl: Option<Duration>) -> Result<u64, ClientError> {
     let Some(ttl) = ttl else { return Ok(0) };
+    validate_ttl(ttl)?;
+    u64::try_from(ttl.as_millis()).map_err(|_| invalid("TTL cannot be represented in milliseconds"))
+}
+
+fn validate_ttl(ttl: Duration) -> Result<(), ClientError> {
     if ttl > Duration::from_secs(3650 * 24 * 60 * 60) {
         return Err(invalid("TTL exceeds ten years"));
     }
-    u64::try_from(ttl.as_millis()).map_err(|_| invalid("TTL cannot be represented in milliseconds"))
+    Ok(())
+}
+
+pub(crate) fn validate_legacy_cas_ttl(ttl: Option<Duration>) -> Result<(), ClientError> {
+    if let Some(ttl) = ttl {
+        validate_ttl(ttl)?;
+        if !ttl.is_zero() {
+            return Err(ClientError::new(
+                ErrorCode::Unsupported,
+                RetryAdvice::Never,
+                "legacy compare-and-set does not support a positive TTL",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn valid_duration(value: Duration) -> bool {

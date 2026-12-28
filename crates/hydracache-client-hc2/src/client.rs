@@ -9,7 +9,7 @@ use prost::Message;
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 
 use crate::adapter::{ConnectionControl, TransportAdapter};
-use crate::types::{invalid, ttl_millis, validate_key, validate_value};
+use crate::types::{invalid, ttl_millis, validate_key, validate_legacy_cas_ttl, validate_value};
 use crate::wire::client_envelope;
 use crate::wire::server_envelope;
 use crate::wire::{
@@ -374,7 +374,7 @@ impl Hc2Client {
         validate_key(&key)?;
         validate_value(&expected)?;
         validate_value(&replacement)?;
-        let ttl_ms = ttl_millis(ttl)?;
+        validate_legacy_cas_ttl(ttl)?;
         self.mutation(
             invocation(client_envelope_request_meta(
                 &self.handle.runtime,
@@ -384,7 +384,7 @@ impl Hc2Client {
                 key,
                 expected,
                 replacement,
-                ttl_ms,
+                ttl_ms: 0,
             }),
             options,
         )
@@ -584,11 +584,12 @@ impl Hc2Client {
                     validate_key(&key)?;
                     validate_value(&expected)?;
                     validate_value(&replacement)?;
+                    validate_legacy_cas_ttl(ttl)?;
                     crate::wire::batch_item::Operation::CompareAndSet(CompareAndSetRequest {
                         key,
                         expected,
                         replacement,
-                        ttl_ms: ttl_millis(ttl)?,
+                        ttl_ms: 0,
                     })
                 }
             };
