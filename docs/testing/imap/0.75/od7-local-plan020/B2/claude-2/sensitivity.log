@@ -1,0 +1,184 @@
+copy matches
+== clean
+test result: ok. 43 passed; 0 failed; 0 ignored; 0 measured; 262 filtered out; finished in 5.52s
+== 1 echo not compared
+73c73
+<                 || !echo.is_ok_and(|echo| echo == request)
+---
+>                 || echo.is_err()
+test imap_value_plane::tests::epoch_reply::put_confirmation::proof::plan020_exact_images_and_echo_required ... FAILED
+test imap_value_plane::tests::epoch_reply::put_confirmation::proof::revalidate::plan020_exact_images_and_echo_required_on_both_slots ... FAILED
+thread 'imap_value_plane::tests::epoch_reply::put_confirmation::proof::plan020_exact_images_and_echo_required' (27683) panicked at crates/hydracache-server/src/imap_put_confirmation_proof_tests.rs:137:35:
+thread 'imap_value_plane::tests::epoch_reply::put_confirmation::proof::revalidate::plan020_exact_images_and_echo_required_on_both_slots' (27736) panicked at crates/hydracache-server/src/imap_put_confirmation_proof_tests.rs:137:35:
+test result: FAILED. 41 passed; 2 failed; 0 ignored; 0 measured; 262 filtered out; finished in 5.58s
+error: test failed, to rerun pass `-p hydracache-server --lib`
+error: 1 target failed:
+== 2 only the first backup
+61c61
+<         for target in &mutation.backups {
+---
+>         for target in mutation.backups.iter().take(1) {
+test imap_value_plane::tests::epoch_reply::put_confirmation::proof::revalidate::plan020_exact_images_and_echo_required_on_both_slots ... FAILED
+test imap_value_plane::tests::epoch_reply::put_confirmation::proof::revalidate::plan020_revalidate_after_second_epoch_change ... FAILED
+thread 'imap_value_plane::tests::epoch_reply::put_confirmation::proof::revalidate::plan020_exact_images_and_echo_required_on_both_slots' (28925) panicked at crates/hydracache-server/src/imap_put_confirmation_proof_tests.rs:137:35:
+thread 'imap_value_plane::tests::epoch_reply::put_confirmation::proof::revalidate::plan020_revalidate_after_second_epoch_change' (28938) panicked at crates/hydracache-server/src/imap_put_confirmation_proof_tests.rs:137:35:
+test result: FAILED. 41 passed; 2 failed; 0 ignored; 0 measured; 262 filtered out; finished in 7.09s
+error: test failed, to rerun pass `-p hydracache-server --lib`
+error: 1 target failed:
+== 3 failed probe ends the attempt loop
+75c75
+<                 return Ok(None);
+---
+>                 return Err(ambiguous());
+test imap_value_plane::tests::epoch_reply::put_confirmation::proof::plan020_exact_images_and_echo_required ... FAILED
+test imap_value_plane::tests::epoch_reply::put_confirmation::proof::plan020_retry_proofs_only ... FAILED
+test imap_value_plane::tests::epoch_reply::put_confirmation::proof::revalidate::plan020_exact_images_and_echo_required_on_both_slots ... FAILED
+test imap_value_plane::tests::epoch_reply::put_confirmation::proof::revalidate::plan020_revalidate_after_second_epoch_change ... FAILED
+test imap_value_plane::tests::epoch_reply::put_confirmation::proof::deadlines::plan020_final_deadline_and_cancellation ... FAILED
+test imap_value_plane::tests::epoch_reply::put_confirmation::transitions::plan020_multiple_disjoint_transitions ... FAILED
+thread 'imap_value_plane::tests::epoch_reply::put_confirmation::proof::plan020_exact_images_and_echo_required' (30001) panicked at crates/hydracache-server/src/imap_put_confirmation_proof_tests.rs:404:13:
+thread 'imap_value_plane::tests::epoch_reply::put_confirmation::proof::plan020_retry_proofs_only' (30007) panicked at crates/hydracache-server/src/imap_put_confirmation_proof_tests.rs:320:9:
+thread 'imap_value_plane::tests::epoch_reply::put_confirmation::proof::revalidate::plan020_exact_images_and_echo_required_on_both_slots' (30038) panicked at crates/hydracache-server/src/imap_put_confirmation_revalidate_tests.rs:152:13:
+thread 'imap_value_plane::tests::epoch_reply::put_confirmation::proof::revalidate::plan020_revalidate_after_second_epoch_change' (30050) panicked at crates/hydracache-server/src/imap_put_confirmation_revalidate_tests.rs:92:5:
+thread 'imap_value_plane::tests::epoch_reply::put_confirmation::proof::deadlines::plan020_final_deadline_and_cancellation' (29991) panicked at crates/hydracache-server/src/imap_put_confirmation_deadline_tests.rs:217:25:
+thread 'imap_value_plane::tests::epoch_reply::put_confirmation::transitions::plan020_multiple_disjoint_transitions' (30120) panicked at crates/hydracache-server/src/imap_put_confirmation_transition_tests.rs:285:17:
+test result: FAILED. 37 passed; 6 failed; 0 ignored; 0 measured; 262 filtered out; finished in 5.91s
+error: test failed, to rerun pass `-p hydracache-server --lib`
+error: 1 target failed:
+== 4 no final deadline
+111c111
+<             if now >= deadline {
+---
+>             if false {
+test imap_value_plane::tests::epoch_reply::put_confirmation::proof::deadlines::plan020_final_deadline_and_cancellation ... FAILED
+thread 'imap_value_plane::tests::epoch_reply::put_confirmation::proof::deadlines::plan020_final_deadline_and_cancellation' (31105) panicked at crates/hydracache-server/src/imap_put_confirmation_deadline_tests.rs:107:5:
+test result: FAILED. 42 passed; 1 failed; 0 ignored; 0 measured; 262 filtered out; finished in 5.62s
+error: test failed, to rerun pass `-p hydracache-server --lib`
+error: 1 target failed:
+== 5 local image not checked
+92d91
+<         self.check_installed(mutation)?;
+test imap_value_plane::tests::epoch_reply::put_confirmation::proof::revalidate::plan020_confirmation_rejects_replaced_pending_and_leader ... FAILED
+thread 'imap_value_plane::tests::epoch_reply::put_confirmation::proof::revalidate::plan020_confirmation_rejects_replaced_pending_and_leader' (32326) panicked at crates/hydracache-server/src/imap_put_confirmation_revalidate_tests.rs:241:9:
+test result: FAILED. 42 passed; 1 failed; 0 ignored; 0 measured; 262 filtered out; finished in 4.99s
+error: test failed, to rerun pass `-p hydracache-server --lib`
+error: 1 target failed:
+== 6 no storage wait
+87,91c87
+<         let _storage = lane
+<             .storage
+<             .acquire(deadline)
+<             .await
+<             .map_err(|_| ambiguous())?;
+---
+>         let _storage = lane.storage.try_lock().map_err(|_| ambiguous())?;
+test imap_value_plane::tests::epoch_reply::put_confirmation::proof::deadlines::plan020_final_deadline_and_cancellation ... FAILED
+test imap_value_plane::tests::epoch_reply::put_confirmation::proof::revalidate::plan020_confirmation_rechecks_applied_cut ... FAILED
+test imap_value_plane::tests::epoch_reply::put_confirmation::proof::revalidate::plan020_revalidate_after_second_epoch_change ... FAILED
+test imap_value_plane::tests::epoch_reply::put_cutover::plan020_historical_reply_after_fresh_proof ... FAILED
+thread 'imap_value_plane::tests::epoch_reply::put_confirmation::proof::deadlines::plan020_final_deadline_and_cancellation' (33460) panicked at crates/hydracache-server/src/imap_put_confirmation_deadline_tests.rs:92:9:
+thread 'imap_value_plane::tests::epoch_reply::put_confirmation::proof::revalidate::plan020_confirmation_rechecks_applied_cut' (33479) panicked at crates/hydracache-server/src/imap_put_confirmation_revalidate_tests.rs:306:21:
+thread 'imap_value_plane::tests::epoch_reply::put_confirmation::proof::revalidate::plan020_revalidate_after_second_epoch_change' (33525) panicked at crates/hydracache-server/src/imap_put_confirmation_revalidate_tests.rs:83:21:
+thread 'imap_value_plane::tests::epoch_reply::put_cutover::plan020_historical_reply_after_fresh_proof' (33660) panicked at crates/hydracache-server/src/imap_put_cutover_tests.rs:717:9:
+test result: FAILED. 39 passed; 4 failed; 0 ignored; 0 measured; 262 filtered out; finished in 5.11s
+error: test failed, to rerun pass `-p hydracache-server --lib`
+error: 1 target failed:
+== 7 retry treated as success
+119c119
+<             RaftPutCheck::Retry => Ok(None),
+---
+>             RaftPutCheck::Retry => Ok(Some(Instant::now())),
+test imap_value_plane::tests::epoch_reply::put_confirmation::proof::revalidate::plan020_revalidate_after_second_epoch_change ... FAILED
+thread 'imap_value_plane::tests::epoch_reply::put_confirmation::proof::revalidate::plan020_revalidate_after_second_epoch_change' (34716) panicked at crates/hydracache-server/src/imap_put_confirmation_revalidate_tests.rs:92:5:
+test result: FAILED. 42 passed; 1 failed; 0 ignored; 0 measured; 262 filtered out; finished in 6.74s
+error: test failed, to rerun pass `-p hydracache-server --lib`
+error: 1 target failed:
+== 8 failed ReadIndex ends the loop
+85c85
+<             return Ok(None);
+---
+>             return Err(ambiguous());
+test imap_value_plane::tests::epoch_reply::put_confirmation::proof::plan020_retry_proofs_only ... FAILED
+thread 'imap_value_plane::tests::epoch_reply::put_confirmation::proof::plan020_retry_proofs_only' (35808) panicked at crates/hydracache-server/src/imap_put_confirmation_proof_tests.rs:320:9:
+test result: FAILED. 42 passed; 1 failed; 0 ignored; 0 measured; 262 filtered out; finished in 6.69s
+error: test failed, to rerun pass `-p hydracache-server --lib`
+error: 1 target failed:
+== 9 no retry pause
+5c5
+< const RETRY_DELAY: Duration = Duration::from_millis(5);
+---
+> const RETRY_DELAY: Duration = Duration::from_millis(1);
+test imap_value_plane::tests::epoch_reply::put_confirmation::proof::plan020_exact_images_and_echo_required ... FAILED
+test imap_value_plane::tests::epoch_reply::put_confirmation::proof::plan020_retry_proofs_only ... FAILED
+thread 'imap_value_plane::tests::epoch_reply::put_confirmation::proof::plan020_exact_images_and_echo_required' (36993) panicked at crates/hydracache-server/src/imap_put_confirmation_proof_tests.rs:421:9:
+thread 'imap_value_plane::tests::epoch_reply::put_confirmation::proof::plan020_retry_proofs_only' (36996) panicked at crates/hydracache-server/src/imap_put_confirmation_proof_tests.rs:332:9:
+test result: FAILED. 41 passed; 2 failed; 0 ignored; 0 measured; 262 filtered out; finished in 5.74s
+error: test failed, to rerun pass `-p hydracache-server --lib`
+error: 1 target failed:
+== 10 no scope check
+96d95
+<                 || watch.scope != self.event_scope()
+test result: ok. 43 passed; 0 failed; 0 ignored; 0 measured; 262 filtered out; finished in 7.95s
+== 11 no placement or role check
+99,106d98
+<                 || !admitted(view, &mutation.owner)
+<                 || !mutation.backups.iter().all(|role| admitted(view, role))
+<                 || !self
+<                     .replica
+<                     .placement(view, prefix.partition)
+<                     .is_some_and(|placement| {
+<                         placement.primary == mutation.owner && placement.backups == mutation.backups
+<                     })
+test result: ok. 43 passed; 0 failed; 0 ignored; 0 measured; 262 filtered out; finished in 3.69s
+== 12 epoch not rechecked after echo
+72,73c72
+<             if self.confirmation_epoch(watch, prefix, deadline)? != epoch
+<                 || !echo.is_ok_and(|echo| echo == request)
+---
+>             if !echo.is_ok_and(|echo| echo == request)
+test result: ok. 43 passed; 0 failed; 0 ignored; 0 measured; 262 filtered out; finished in 4.51s
+== 13 ingress deadline ignored
+579c579
+<             if confirmable && reply.outcome.is_ok() && Instant::now() >= deadline {
+---
+>             if false {
+test imap_value_plane::tests::epoch_reply::route_tests::plan020_forwarded_reply_preserves_ingress_deadline ... FAILED
+thread 'imap_value_plane::tests::epoch_reply::route_tests::plan020_forwarded_reply_preserves_ingress_deadline' (42477) panicked at crates/hydracache-server/src/imap_put_route_tests.rs:184:5:
+test result: FAILED. 42 passed; 1 failed; 0 ignored; 0 measured; 262 filtered out; finished in 5.76s
+error: test failed, to rerun pass `-p hydracache-server --lib`
+error: 1 target failed:
+== 14 ingress registration kept
+565d564
+<             drop(watch);
+test result: ok. 43 passed; 0 failed; 0 ignored; 0 measured; 262 filtered out; finished in 5.20s
+== 15 identified PUT admitted
+588,589c588
+<     envelope.idempotency_key.is_none()
+<         && matches!(envelope.request, ClientRequest::Put { ttl_ms: None, .. })
+---
+>     matches!(envelope.request, ClientRequest::Put { ttl_ms: None, .. })
+test imap_value_plane::tests::epoch_reply::route_tests::plan020_forwarded_reply_preserves_ingress_deadline ... FAILED
+thread 'imap_value_plane::tests::epoch_reply::route_tests::plan020_forwarded_reply_preserves_ingress_deadline' (44834) panicked at crates/hydracache-server/src/imap_put_route_tests.rs:184:5:
+test result: FAILED. 42 passed; 1 failed; 0 ignored; 0 measured; 262 filtered out; finished in 5.40s
+error: test failed, to rerun pass `-p hydracache-server --lib`
+error: 1 target failed:
+== 16 reused pending admitted
+1829,1830c1829
+<             !reused_pending
+<                 && watch.partition == prefix.partition
+---
+>             watch.partition == prefix.partition
+test imap_value_plane::tests::epoch_reply::put_confirmation::transitions::costs::plan020_exclusions_and_ordinary_cost ... FAILED
+thread 'imap_value_plane::tests::epoch_reply::put_confirmation::transitions::costs::plan020_exclusions_and_ordinary_cost' (45386) panicked at crates/hydracache-server/src/imap_put_confirmation_cost_tests.rs:255:5:
+test result: FAILED. 42 passed; 1 failed; 0 ignored; 0 measured; 262 filtered out; finished in 5.55s
+error: test failed, to rerun pass `-p hydracache-server --lib`
+error: 1 target failed:
+== 17 any epoch change succeeds
+2064,2065c2064
+<                     self.confirm_after_epoch_change(lane, &mutation, prefix, watch, deadline)
+<                         .await?;
+---
+>                     let _ = watch;
+thread 'rustc' (46371) panicked at /rustc-dev/4a4ef493e3a1488c6e321570238084b38948f6db/library/alloc/src/vec/mod.rs:2873:36:
+error: the compiler unexpectedly panicked. this is a bug.
+error: could not compile `hydracache-server` (lib test); 1 warning emitted

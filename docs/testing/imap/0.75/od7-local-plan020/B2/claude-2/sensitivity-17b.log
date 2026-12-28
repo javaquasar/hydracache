@@ -1,0 +1,35 @@
+copy matches
+== 17b refused confirmation still succeeds
+2064,2065c2064,2065
+<                     self.confirm_after_epoch_change(lane, &mutation, prefix, watch, deadline)
+<                         .await?;
+---
+>                     let _ = self.confirm_after_epoch_change(lane, &mutation, prefix, watch, deadline)
+>                         .await;
+test imap_value_plane::tests::epoch_reply::put_confirmation::proof::deadlines::plan020_final_deadline_and_cancellation ... FAILED
+test imap_value_plane::tests::epoch_reply::put_confirmation::proof::plan020_exact_images_and_echo_required ... FAILED
+test imap_value_plane::tests::epoch_reply::put_confirmation::proof::revalidate::plan020_confirmation_rejects_replaced_pending_and_leader ... FAILED
+test imap_value_plane::tests::epoch_reply::put_confirmation::proof::revalidate::plan020_confirmation_rechecks_applied_cut ... FAILED
+test imap_value_plane::tests::epoch_reply::put_confirmation::proof::revalidate::plan020_exact_images_and_echo_required_on_both_slots ... FAILED
+test imap_value_plane::tests::epoch_reply::put_confirmation::proof::revalidate::plan020_writer_blocks_handoff_until_decision ... FAILED
+test imap_value_plane::tests::epoch_reply::put_confirmation::proof::revalidate::plan020_revalidate_after_second_epoch_change ... FAILED
+test imap_value_plane::tests::epoch_reply::put_confirmation::transitions::plan020_capture_without_replace_preserves_confirmation ... FAILED
+test imap_value_plane::tests::epoch_reply::put_confirmation::transitions::plan020_own_transition_or_aba_refuses ... FAILED
+test imap_value_plane::tests::epoch_reply::put_cutover::plan020_delayed_controls_against_put ... FAILED
+test imap_value_plane::tests::epoch_reply::put_cutover::plan020_historical_reply_after_fresh_proof ... FAILED
+test imap_value_plane::tests::epoch_reply::put_cutover::plan020_old_owner_cannot_certify_after_cutover ... FAILED
+thread 'imap_value_plane::tests::epoch_reply::put_confirmation::proof::deadlines::plan020_final_deadline_and_cancellation' (47724) panicked at crates/hydracache-server/src/imap_put_confirmation_deadline_tests.rs:107:5:
+thread 'imap_value_plane::tests::epoch_reply::put_confirmation::proof::plan020_exact_images_and_echo_required' (47739) panicked at crates/hydracache-server/src/imap_put_confirmation_proof_tests.rs:418:9:
+thread 'imap_value_plane::tests::epoch_reply::put_confirmation::proof::revalidate::plan020_confirmation_rejects_replaced_pending_and_leader' (47750) panicked at crates/hydracache-server/src/imap_put_confirmation_revalidate_tests.rs:241:9:
+thread 'imap_value_plane::tests::epoch_reply::put_confirmation::proof::revalidate::plan020_confirmation_rechecks_applied_cut' (47749) panicked at crates/hydracache-server/src/imap_put_confirmation_revalidate_tests.rs:377:13:
+thread 'imap_value_plane::tests::epoch_reply::put_confirmation::proof::revalidate::plan020_exact_images_and_echo_required_on_both_slots' (47758) panicked at crates/hydracache-server/src/imap_put_confirmation_revalidate_tests.rs:158:9:
+thread 'imap_value_plane::tests::epoch_reply::put_confirmation::proof::revalidate::plan020_writer_blocks_handoff_until_decision' (47778) panicked at crates/hydracache-server/src/imap_put_confirmation_revalidate_tests.rs:718:9:
+thread 'imap_value_plane::tests::epoch_reply::put_confirmation::proof::revalidate::plan020_revalidate_after_second_epoch_change' (47759) panicked at crates/hydracache-server/src/imap_put_confirmation_revalidate_tests.rs:107:9:
+thread 'imap_value_plane::tests::epoch_reply::put_confirmation::transitions::plan020_capture_without_replace_preserves_confirmation' (47792) panicked at crates/hydracache-server/src/imap_put_confirmation_transition_tests.rs:799:9:
+thread 'imap_value_plane::tests::epoch_reply::put_confirmation::transitions::plan020_own_transition_or_aba_refuses' (47836) panicked at crates/hydracache-server/src/imap_put_confirmation_transition_tests.rs:575:9:
+thread 'imap_value_plane::tests::epoch_reply::put_cutover::plan020_delayed_controls_against_put' (47843) panicked at crates/hydracache-server/src/imap_put_cutover_tests.rs:1135:5:
+thread 'imap_value_plane::tests::epoch_reply::put_cutover::plan020_historical_reply_after_fresh_proof' (47854) panicked at crates/hydracache-server/src/imap_put_cutover_tests.rs:753:9:
+thread 'imap_value_plane::tests::epoch_reply::put_cutover::plan020_old_owner_cannot_certify_after_cutover' (47898) panicked at crates/hydracache-server/src/imap_put_cutover_tests.rs:844:9:
+test result: FAILED. 31 passed; 12 failed; 0 ignored; 0 measured; 262 filtered out; finished in 5.45s
+error: test failed, to rerun pass `-p hydracache-server --lib`
+error: 1 target failed:
