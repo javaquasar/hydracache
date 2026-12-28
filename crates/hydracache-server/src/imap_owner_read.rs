@@ -465,7 +465,7 @@ async fn request_read_index_inner<'a, S: RaftLogStore>(
     raft: &'a RaftMetadataRuntime<S>,
     transport: &Arc<dyn RaftMessageSink>,
     deadline: Instant,
-    m3: Option<m3_read_trace::Attempt>,
+    m3: Option<m3_read_trace::Attempt<'_>>,
 ) -> Result<RaftReadIndexProof<'a, S>, ClientErrorEnvelope> {
     observed_read_index_attempt(
         transport,
@@ -496,7 +496,7 @@ async fn observed_read_index_attempt<'a, S, F, E>(
         RaftReadIndexError,
     >,
     complete: impl FnOnce(RaftReadIndexRequest<'a, S>) -> F,
-    mut m3: Option<m3_read_trace::Attempt>,
+    mut m3: Option<m3_read_trace::Attempt<'_>>,
     put_attempt: Option<bool>,
 ) -> Result<RaftReadIndexProof<'a, S>, ReadIndexAttemptError<E>>
 where
@@ -647,7 +647,34 @@ pub(crate) async fn request_put_confirmation<'a, S: RaftLogStore>(
     candidate: &mut hydracache_cluster_raft::RaftPutCandidate,
     transport: &Arc<dyn RaftMessageSink>,
     deadline: Instant,
+    #[cfg(feature = "od7-read-trace")] trace: Option<(
+        &str,
+        &mut crate::imap_value_plane::confirmation_trace::ConfirmationAttempt,
+    )>,
 ) -> Result<RaftReadIndexProof<'a, S>, ClientErrorEnvelope> {
+    #[cfg(feature = "od7-read-trace")]
+    {
+        let m3 = trace.and_then(|(context, attempt)| {
+            let read = m3_read_trace::Attempt::confirmation(
+                context,
+                attempt.attempt,
+                &mut attempt.context,
+            );
+            attempt.read_index_entered = read.is_some();
+            read
+        });
+        observed_read_index_attempt(
+            transport,
+            deadline,
+            |observe| watch.begin_confirmation(candidate, observe),
+            RaftReadIndexRequest::complete,
+            m3,
+            Some(false),
+        )
+        .await
+        .map_err(ClientErrorEnvelope::from)
+    }
+    #[cfg(not(feature = "od7-read-trace"))]
     read_index_attempt(
         transport,
         deadline,

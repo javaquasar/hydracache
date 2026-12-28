@@ -14,7 +14,7 @@ pub(in crate::imap_value_plane) mod probe;
 mod route_fixture;
 
 #[path = "imap_put_confirmation_tests.rs"]
-mod put_confirmation;
+pub(super) mod put_confirmation;
 
 #[path = "imap_put_replay_tests.rs"]
 mod put_replay;

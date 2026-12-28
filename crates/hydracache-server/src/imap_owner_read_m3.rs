@@ -1,4 +1,4 @@
-//! Initial owner ReadIndex evidence for the clean process fixture.
+//! Owner ReadIndex evidence for the clean process fixture.
 
 use std::io::Write;
 
@@ -9,28 +9,67 @@ use serde_json::{json, Value};
 
 use super::{RaftReadIndexError, ReadIndexAttemptError};
 
-pub(super) struct Attempt {
-    generation: u64,
-    correlation: u64,
+pub(super) struct Attempt<'a> {
+    invocation: Option<(u64, u64)>,
     observation: Option<ReadIndexObservation>,
     begin_error: Option<&'static str>,
     finished: bool,
+    context: Option<&'a mut Option<String>>,
+    #[cfg(test)]
+    capture: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
 }
 
-impl Attempt {
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static CAPTURE: tokio::sync::mpsc::UnboundedSender<Value>;
+}
+
+impl<'a> Attempt<'a> {
     pub(super) fn start(previous: Option<[u8; 16]>) -> Option<Self> {
-        let (generation, correlation) = crate::hc2::m3_writer_invocation()?;
+        Self::entered(
+            || match previous {
+                Some(context) => json!({"stage":"entered", "refresh_of":context_hex(context)}),
+                None => json!({"stage":"entered"}),
+            },
+            None,
+        )
+    }
+
+    pub(super) fn confirmation(
+        confirmation_of: &str,
+        attempt: u64,
+        context: &'a mut Option<String>,
+    ) -> Option<Self> {
+        Self::entered(
+            || json!({"stage":"entered", "confirmation_of":confirmation_of, "attempt":attempt}),
+            Some(context),
+        )
+    }
+
+    fn entered(
+        record: impl FnOnce() -> Value,
+        context: Option<&'a mut Option<String>>,
+    ) -> Option<Self> {
+        let invocation = crate::hc2::m3_writer_invocation();
+        #[cfg(test)]
+        let capture = CAPTURE.try_with(Clone::clone).ok();
+        #[cfg(test)]
+        let enabled = invocation.is_some() || capture.is_some();
+        #[cfg(not(test))]
+        let enabled = invocation.is_some();
+        if !enabled {
+            return None;
+        }
         let attempt = Self {
-            generation,
-            correlation,
+            invocation,
             observation: None,
             begin_error: None,
             finished: false,
+            context,
+            #[cfg(test)]
+            capture,
         };
-        attempt.emit(match previous {
-            Some(context) => json!({"stage":"entered", "refresh_of":context_hex(context)}),
-            None => json!({"stage":"entered"}),
-        });
+        attempt.emit(record());
         Some(attempt)
     }
 
@@ -44,8 +83,12 @@ impl Attempt {
 
     pub(super) fn issued(&mut self, observation: ReadIndexObservation) {
         let snapshot = observation.snapshot();
+        let context = context_hex(snapshot.context);
+        if let Some(record) = self.context.as_deref_mut() {
+            *record = Some(context.clone());
+        }
         self.emit(json!({
-            "stage":"issued", "context":context_hex(snapshot.context),
+            "stage":"issued", "context":context,
             "authority":authority(snapshot.issued),
         }));
         self.observation = Some(observation);
@@ -106,16 +149,20 @@ impl Attempt {
 
     fn emit(&self, record: Value) {
         // The fixture detects missing rows, including a failed diagnostic write.
-        let _ = writeln!(
-            std::io::stderr().lock(),
-            "HYDRACACHE_M3_READ_INDEX {} {} {record}",
-            self.generation,
-            self.correlation,
-        );
+        if let Some((generation, correlation)) = self.invocation {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "HYDRACACHE_M3_READ_INDEX {generation} {correlation} {record}",
+            );
+        }
+        #[cfg(test)]
+        if let Some(capture) = &self.capture {
+            let _ = capture.send(record);
+        }
     }
 }
 
-impl Drop for Attempt {
+impl Drop for Attempt<'_> {
     fn drop(&mut self) {
         if !self.finished {
             self.emit_finish("cancelled");

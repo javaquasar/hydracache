@@ -1,0 +1,23 @@
+diff --git a/crates/hydracache-server/tests/support/imap_m3_read_index_trace.rs b/crates/hydracache-server/tests/support/imap_m3_read_index_trace.rs
+--- a/crates/hydracache-server/tests/support/imap_m3_read_index_trace.rs
++++ b/crates/hydracache-server/tests/support/imap_m3_read_index_trace.rs
+@@ -1232,1 +1232,19 @@
++
++    #[test]
++    fn plan020_baseline_confirmation_chain() {
++        let mut steps = success_events();
++        steps.pop();
++        steps.pop();
++        steps.extend([
++            event("certificate", "epoch_changed_exact", Some((3, 6))),
++            event("certificate", "confirmed_after_epoch_change", Some((3, 7))),
++            event("decision", "success", None),
++        ]);
++        let put = path(Some((3, 5)), steps);
++        assert_eq!(
++            validate_put_path(&put, Some(Outcome::Completed)).map(|(_, step)| step),
++            Ok(("certificate", "confirmed_after_epoch_change"))
++        );
++    }
++
+     fn path(authority: Option<(u64, u64)>, events: Vec<Value>) -> PutPath {

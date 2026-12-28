@@ -10,7 +10,7 @@ use super::*;
 use crate::imap_hc2_route::RoutedValueBackend;
 
 #[path = "imap_put_confirmation_proof_tests.rs"]
-mod proof;
+pub(in crate::imap_value_plane::tests) mod proof;
 #[path = "imap_put_confirmation_transition_tests.rs"]
 mod transitions;
 

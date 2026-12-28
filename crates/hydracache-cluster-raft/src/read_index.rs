@@ -521,6 +521,17 @@ impl<'a, S: RaftLogStore> RaftReadIndexProof<'a, S> {
         (self.authority.term, self.authority.epoch.value())
     }
 
+    /// Proof index and authority that PUT confirmation matches under the apply lock.
+    #[cfg(feature = "od7-read-trace")]
+    #[doc(hidden)]
+    pub fn trace_confirmation(&self) -> (u64, u64, u64) {
+        (
+            self.index.get(),
+            self.authority.leader,
+            self.authority.configuration_index,
+        )
+    }
+
     #[cfg(feature = "od7-read-trace")]
     #[doc(hidden)]
     pub fn trace_fence_checks(&self) -> RaftFenceTrace {

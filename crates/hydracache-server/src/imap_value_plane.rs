@@ -52,6 +52,9 @@ use crate::value_plane_subscription::{
 #[path = "imap_value_audit.rs"]
 pub(crate) mod audit;
 #[cfg(feature = "od7-read-trace")]
+#[path = "imap_put_confirmation_trace.rs"]
+pub(crate) mod confirmation_trace;
+#[cfg(feature = "od7-read-trace")]
 #[path = "imap_od7_lane_extension.rs"]
 pub(crate) mod od7_lane_extension;
 #[path = "imap_value_pending.rs"]
@@ -105,6 +108,8 @@ pub(crate) struct PutRouteWatch<'a, S: RaftLogStore> {
     guard: RaftPutWatch<'a, S>,
     partition: PartitionId,
     scope: [u8; 32],
+    #[cfg(feature = "od7-read-trace")]
+    epoch: ClusterEpoch,
 }
 
 pub(crate) struct CheckedPutRoute<'a, S: RaftLogStore> {
@@ -1480,6 +1485,8 @@ impl<S: RaftLogStore> ValueBackend<S> {
             guard,
             partition,
             scope: self.event_scope(),
+            #[cfg(feature = "od7-read-trace")]
+            epoch: snapshot.epoch,
         });
         Some((snapshot, watch))
     }
@@ -1925,6 +1932,8 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     &mutation,
                     prefix,
                     wire_version,
+                    #[cfg(feature = "od7-read-trace")]
+                    trace.as_deref_mut().map(put_path::Trace::acks),
                 )
                 .await;
                 let confirmed = matches!(ack, ExactAck::Confirmed);
@@ -2118,8 +2127,20 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     {
                         return Err(ambiguous());
                     }
-                    self.confirm_after_epoch_change(lane, &mutation, prefix, watch, deadline)
-                        .await?;
+                    self.confirm_after_epoch_change(
+                        lane,
+                        &mutation,
+                        prefix,
+                        watch,
+                        deadline,
+                        #[cfg(feature = "od7-read-trace")]
+                        trace.as_deref_mut().map(|trace| (trace, prior)),
+                    )
+                    .await?;
+                    #[cfg(feature = "od7-read-trace")]
+                    if let Some(trace) = trace.as_deref_mut() {
+                        trace.confirmation_succeeded();
+                    }
                     return Ok(outcome);
                 }
                 if snapshot.value_prefixes.get(&prefix.partition) == Some(&prefix) {
@@ -2170,6 +2191,9 @@ impl<S: RaftLogStore> ValueBackend<S> {
         .await;
         #[cfg(feature = "od7-read-trace")]
         if result.is_err() {
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.expire_confirmation();
+            }
             put_path!(trace, "deadline", "expired");
             stage("value_write_deadline");
             crate::imap_od7_lane_probe::deadline("h2_outer_write_expired", deadline);
@@ -2178,12 +2202,16 @@ impl<S: RaftLogStore> ValueBackend<S> {
     }
 
     fn check_installed(&self, mutation: &Mutation) -> Result<(), ClientErrorEnvelope> {
-        #[cfg(test)]
-        pending::journal_cost::read();
-        match self.replica.journal.has_pending(mutation) {
+        match self.has_installed(mutation) {
             Ok(true) => Ok(()),
             _ => Err(ambiguous()),
         }
+    }
+
+    fn has_installed(&self, mutation: &Mutation) -> CacheResult<bool> {
+        #[cfg(test)]
+        pending::journal_cost::read();
+        self.replica.journal.has_pending(mutation)
     }
 
     fn allows_installed(

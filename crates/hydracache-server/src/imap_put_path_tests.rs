@@ -54,6 +54,106 @@ fn copies(fixture: &Fixture) -> (u64, u64) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn plan020_confirmation_trace_records_attempts() {
+    use super::epoch_reply::put_confirmation::proof::capture_confirmation_trace;
+    use confirmation_trace::{LocalImage, Outcome, ProbeResponse};
+
+    for (case, expected, decision) in [
+        ("ordinary", &[][..], "success"),
+        ("two-transitions", &[Outcome::Confirmed], "success"),
+        ("refused", &[Outcome::Rejected], "ambiguous"),
+        ("expired", &[Outcome::Expired], "ambiguous"),
+        ("image-absent", &[Outcome::Rejected], "ambiguous"),
+        ("image-unreadable", &[Outcome::Rejected], "ambiguous"),
+        ("cancelled", &[Outcome::Cancelled], "cancelled"),
+        (
+            "refresh-retry",
+            &[Outcome::Retry, Outcome::Confirmed],
+            "success",
+        ),
+    ] {
+        let (path, reads) = capture_confirmation_trace(case).await;
+        assert_eq!(path.events.last().unwrap().outcome, decision, "{case}");
+        assert_eq!(path.refreshed, case == "refresh-retry");
+        assert_eq!(
+            path.confirmations
+                .iter()
+                .map(|attempt| attempt.outcome)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        for (index, attempt) in path.confirmations.iter().enumerate() {
+            assert_eq!(attempt.attempt, index as u64 + 1);
+            assert_eq!(attempt.transitions, attempt.epoch - attempt.route_epoch);
+            assert!(attempt.effect_index < attempt.last_transition_index);
+            assert!(attempt.last_transition_index <= attempt.candidate_index);
+            assert_eq!(attempt.acks.len(), 1);
+            assert_eq!(attempt.acks[0].prefix, attempt.prefix);
+            assert_eq!(attempt.acks[0].replica, attempt.original_roles.backups[0]);
+            assert_eq!(attempt.read_index_entered, attempt.context.is_some());
+            if attempt.read_index_entered {
+                let entered = reads
+                    .iter()
+                    .position(|row| row["attempt"] == attempt.attempt)
+                    .unwrap();
+                assert_eq!(
+                    reads[entered]["confirmation_of"].as_str(),
+                    path.proof_context.as_deref()
+                );
+                assert_eq!(
+                    reads[entered + 1]["context"].as_str(),
+                    attempt.context.as_deref()
+                );
+                assert_eq!(
+                    reads[entered + 2]["context"].as_str(),
+                    attempt.context.as_deref()
+                );
+                assert_ne!(attempt.context, path.proof_context);
+            }
+            if attempt.outcome == Outcome::Confirmed {
+                assert!(
+                    matches!(attempt.probes[0].response, Some(ProbeResponse::Echo {
+                    required: Some(prefix), epoch, ..
+                }) if prefix == attempt.prefix && epoch == attempt.epoch)
+                );
+                let cut = attempt.decision.as_ref().unwrap();
+                assert!(cut.remaining_ns > 0);
+                assert!(cut.continuous && cut.no_own_task && cut.admitted && cut.scope_matches);
+                assert_eq!(cut.roles, attempt.original_roles);
+                assert_eq!(cut.prefix, attempt.prefix);
+                assert_eq!(cut.epoch, attempt.epoch);
+                assert_eq!(cut.applied, cut.commit);
+                assert_eq!(attempt.local_image, Some(LocalImage::Exact));
+                assert!(attempt.proof_index.unwrap() <= cut.applied);
+                assert_eq!(
+                    path.events[path.events.len() - 2].epoch,
+                    Some(attempt.epoch)
+                );
+            } else {
+                let image = match case {
+                    "image-absent" => Some(LocalImage::Absent),
+                    "image-unreadable" => Some(LocalImage::Unreadable),
+                    _ => None,
+                };
+                assert_eq!(attempt.local_image, image, "{case}");
+                assert!(attempt.decision.is_none());
+                assert_eq!(attempt.proof_index.is_some(), image.is_some(), "{case}");
+            }
+        }
+        if case == "two-transitions" {
+            assert_eq!(path.confirmations[0].transitions, 2);
+        }
+        if case == "cancelled" {
+            assert_eq!(reads.last().unwrap()["outcome"], "cancelled");
+        }
+        eprintln!(
+            "PLAN020_B3_TRACE {}",
+            serde_json::json!({"case":case, "owner":reads, "put_path":path})
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn plan019_deadline_path() {
     let fixture = Fixture::new(1).await;
     assert_eq!(
@@ -305,10 +405,11 @@ async fn plan012_put_path_observes_exact_certificate_after_epoch_changes() {
             ("proposal", "admitted"),
             ("certificate", "waiting"),
             ("certificate", "epoch_changed_exact"),
+            ("certificate", "confirmed_after_epoch_change"),
             ("decision", "success"),
         ],
     );
-    let certificate = &path.events[path.events.len() - 2];
+    let certificate = &path.events[path.events.len() - 3];
     assert_eq!(path.start_epoch, Some(prefix.epoch.value()));
     assert_eq!(certificate.epoch, Some(snapshot.epoch.value()));
     assert_eq!(certificate.term, Some(snapshot.term));

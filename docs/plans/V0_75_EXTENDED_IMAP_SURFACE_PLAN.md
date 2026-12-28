@@ -1,14 +1,14 @@
 # HydraCache 0.75.0 Extended IMap Surface Plan
 
-**27 December 2026 · [Current execution plan 019](0.75/PLAN-019.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan019-status).**
+**27 December 2026 · [PUT confirmation plan 020](0.75/PLAN-020.md) · [Plan versions and readiness](V0_75_RELEASE_READINESS.md#plan-versions) · [Release dependency diagram](../testing/imap/0.75/release-roadmap.md) · [Current OD-7 status](../testing/imap/0.75/od7-pipeline-status.md#plan019-status).**
 
-### Execution order after PLAN-019
+### Owner decisions for 0.75
 
-[PLAN-019](0.75/PLAN-019.md) rejects a successful anonymous PUT reply at or after its deadline and lets a direct PUT renew its read proof once before installation. The reply after a later epoch change is unchanged. The owner still has to confirm the [reply rule, the v2 deferral and the M3 limit](../testing/imap/0.75/od7-owner-decisions-20261227/README.md). M3, W10i and I5 remain open.
+[PLAN-019](0.75/PLAN-019.md) rejects a successful anonymous PUT reply at or after its deadline and lets a direct PUT renew its read proof once before installation. On 27 December 2026 the owner [approved](../testing/imap/0.75/od7-owner-decisions-20261227/README.md) confirmation of the original PUT after unrelated epoch advances under the W10c proof and deadline conditions. [PLAN-020](0.75/PLAN-020.md) implements that decision. StartV2, PromoteV2 and CancelV2 are deferred beyond 0.75. Clean M3 requires zero unknown PUT outcomes with one writer and with two writers. Each writer continues issuing operations through drain completion. M3, OD-7, W10i and I5 remain open.
 
 ### Execution order after V4.7u
 
-The owner selected StartV2. [PLAN-018](0.75/PLAN-018.md) and [observations](../testing/imap/0.75/od7-read-refusal-analysis.md#plan018-evidence) show that owner transfer is a second decision. A delayed v1 promotion survived a change of term or voting configuration. Even a timeout can precede a transfer. Review the [compatibility proposal](../COMPAT.md#od7-start-v2) for the group barrier, historical authority, a destination receipt tied to the accepted wave and a durable outcome per key. Agree on legacy and recovery handling before preparing disabled v2 readers and vectors. Keep v1 unchanged in use. Prove pending ingress outcomes and both restored value copies before enabling protected transfer. M3, W10i and I5 remain open.
+StartV2 is a post-0.75 proposal. [PLAN-018](0.75/PLAN-018.md) and [observations](../testing/imap/0.75/od7-read-refusal-analysis.md#plan018-evidence) show that owner transfer is a second decision. A delayed v1 promotion survived a change of term or voting configuration. Even a timeout can precede a transfer. The [compatibility proposal](../COMPAT.md#od7-start-v2) records the group barrier, historical authority, a destination receipt tied to the accepted wave and a durable outcome per key for the deferred work. M3, W10i and I5 remain open.
 
 ### Execution order after V4.7t
 
@@ -869,7 +869,7 @@ Stable failure mapping is part of the API contract:
 | owner and required backup acknowledge exact record | `applied_acknowledged` | replay returns stored identical outcome without mutation/event |
 | same identity with different digest | `idempotency_conflict` | terminal |
 | newer epoch fences request before apply | `stale_epoch`/owner advice | bounded same-identity reroute |
-| newer epoch appears after apply | stored outcome is authoritative only if promotion/recovery proves its record; otherwise `outcome_unknown` | same identity; never client-side guess |
+| newer epoch appears after apply | for an in-flight anonymous point PUT without TTL, apply the W10c confirmation rule below. Otherwise require promotion or recovery proof of the stored outcome or report `outcome_unknown` | no automatic anonymous retry. For identified operations preserve the same identity |
 | record/wire checksum or future version mismatch | compatibility/corruption error and readiness degradation | terminal until operator repair/compatible binary |
 | listener watermark continuity cannot be proved | explicit `gap` with affected partitions | caller repairs state, then explicitly resumes |
 
@@ -1112,9 +1112,30 @@ PUT and invalidation. It serializes each partition's writes and bounds concurren
 the member. The owner flushes a pending record before it sends the exact mutation to every
 required backup. A backup validates the owner, epoch, scope, target generation and predecessor
 before atomically applying and flushing its journal. The owner matches the typed acknowledgement's
-replica and SHA-256 certificate before it publishes the next partition prefix in Raft. It returns
-success after observing that certificate in the local applied view. The durable journal binds the
-scope and retains bounded retry identities. Historical rows carry checksums.
+replica and SHA-256 certificate before it publishes the next partition prefix in Raft.
+
+The owner returns success after observing the exact applied certificate in the installation epoch,
+subject to the applicable reply deadline. An in-flight unconditional anonymous point PUT without
+TTL may also return its original result after one or more unrelated epoch advances. It must have
+installed a fresh mutation, received the exact durable acknowledgements from every required backup
+and observed its first effective predecessor-to-certificate transition during this invocation.
+
+From the first trusted owner route through confirmation, the owner, ordered backup identities and
+generations, scope, Raft term, leader and voting configuration must remain valid and unchanged. Any
+involvement in an unfinished transfer, effective reassignment or intervening change to this
+partition’s certificate other than the expected transition disqualifies confirmation. In a single
+attempt, every required backup must prove the original certified prefix in the candidate epoch
+before a fresh Safe ReadIndex covers that candidate. Under storage exclusion and the Raft apply
+lock, verify the original local mutation, current exact certificate, placement, authority and fully
+applied commit watermark. Decide strictly before the original owner deadline. The forwarding
+ingress must also decide before its original deadline.
+
+Only proof collection may repeat within that deadline. Never combine attempts, reinstall, replicate
+again or resubmit the mutation for confirmation. Return the original version and installation epoch.
+Missing evidence after installation means `outcome_unknown`. This exception excludes reused pending
+mutations, restarted invocations, identified, conditional, expiring and bulk writes.
+
+The durable journal binds the scope and retains bounded retry identities. Historical rows carry checksums.
 
 GET uses its own Raft ReadIndex. Under the partition lane and Raft apply lock, it checks that the
 local journal covers the current certificate before looking up a key. A pending write remains
@@ -1328,17 +1349,26 @@ satisfies the frozen promotion rule.
   value-plane drop/delay/duplicate rules rather than abusing Raft-only fault rules;
 - run each schedule with fixed seeds, then replay its emitted schedule and require the same logical
   history/digest;
-- add a split-direction case where the old owner sees clients but not quorum and a new owner sees
-  quorum; assert the old side cannot acknowledge and cannot serve an authoritative read, while the
-  new owner accepts writes (`isolated_old_owner_cannot_serve_reads_real_process`);
+- add a split-direction case where the former owner can reach clients but has lost quorum. It must
+  not authorize a new mutation or serve an authoritative read using stale ownership. The new owner
+  must preserve the certified prefix or a certified successor and may resume writes only after the
+  required backup proof (`isolated_old_owner_cannot_serve_reads_real_process`).
 - run `HYDRACACHE_RUN_DAEMON_PROCESS_E2E=1 cargo test -p hydracache-server --test
   hc2_value_failover --locked -- --nocapture`;
 - run the history through the existing/reused linearizability checker and retain the minimized
   schedule on failure.
 
-**Tests:** kill, pause and isolate the owner before dispatch, after local apply, after one replica
-apply, after quorum acknowledgement and before response. Assert no lost acknowledged write, no
-duplicate mutation, no two conditional winners, no stale-owner success and bounded recovery time.
+**Tests:** Kill, pause and isolate the owner before dispatch, after local apply, after one replica
+apply, after quorum acknowledgement and before response. Distinguish certificate application,
+ownership transfer, acknowledgement decision and client receipt. A former owner may report the
+original effect of a still-live invocation if every required replica durably acknowledged that exact
+mutation and its certificate became effective before transfer. The original deadlines and W10c
+proof requirements still apply. If an epoch change after installation requires confirmation and
+the responding owner has observed a transition affecting the partition during the invocation, the
+anonymous PUT confirmation path must report `outcome_unknown`. Pending data, an earlier invocation
+or a restarted runtime cannot authorize this response. Require zero lost acknowledged writes,
+duplicate mutations, dual conditional winners and unauthorized stale-owner decisions, with bounded
+recovery time.
 
 **Staged W10e implementation.** The candidate uses a fresh Raft ReadIndex and its durable
 journal to prove the exact committed partition certificate before proposing a cutover. Raft
@@ -2682,8 +2712,13 @@ pattern with HydraCache's production daemons, packaged clients and test harness.
   Measure recovery from the observed injection to sustained
   correct reads and fresh successful writes. Report goodput, p99/p99.9, rejection, timeout and
   unknown counts for healthy, degraded, transfer and recovered windows. Require zero lost or wrong
-  acknowledged mutations, duplicate effects, stale-owner acknowledgements and resurrected records,
-  with every fault reached and the frozen progress and recovery budgets met. Expected-red canaries
+  acknowledged mutations, duplicate effects, unauthorized stale-owner acknowledgements and
+  resurrected records, with every fault reached and the frozen progress and recovery budgets met.
+  Count a former owner’s reply as authorized only when the history proves the W10c and W10e
+  conditions for the original invocation. Record the certificate, transfer, decision and receipt
+  separately. In clean M3, require zero unknown PUT outcomes in both the one-writer and two-writer
+  runs. Each writer must keep issuing operations through drain completion. Stopping at the first
+  unknown outcome cannot satisfy this gate. Expected-red canaries
   remove a ledger segment, drop one acknowledged key, corrupt a digest or omit a required cutover.
 
 **Minimum named regression cases:**

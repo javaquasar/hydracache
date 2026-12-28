@@ -1,0 +1,19 @@
+unchanged | compile ['0'] | ['test result: ok. 28 passed; 0 failed; 0 ignored'] | []
+timeout rule | compile ['0'] | ['test result: FAILED. 27 passed; 1 failed; 0 ignored'] |
+lost authority | compile ['0'] | ['test result: FAILED. 27 passed; 1 failed; 0 ignored'] |
+observed epoch | compile ['0'] | ['test result: FAILED. 27 passed; 1 failed; 0 ignored'] |
+room for transitions | compile ['0'] | ['test result: FAILED. 26 passed; 2 failed; 0 ignored'] |
+delivered index | compile ['0'] | ['test result: FAILED. 25 passed; 3 failed; 0 ignored'] |
+candidate order | compile ['0'] | ['test result: FAILED. 27 passed; 1 failed; 0 ignored'] |
+local image | compile ['0'] | ['test result: FAILED. 25 passed; 3 failed; 0 ignored'] |
+cancel after image | compile ['0'] | ['test result: FAILED. 27 passed; 1 failed; 0 ignored'] |
+same-epoch retry | compile ['0'] | ['test result: FAILED. 27 passed; 1 failed; 0 ignored'] |
+wrong echo explains retry | compile ['0'] | ['test result: FAILED. 27 passed; 1 failed; 0 ignored'] |
+pause between attempts | compile ['0'] | ['test result: FAILED. 26 passed; 2 failed; 0 ignored'] |
+expired without time | compile ['0'] | ['test result: FAILED. 27 passed; 1 failed; 0 ignored'] |
+prior version | compile ['0'] | ['test result: FAILED. 26 passed; 2 failed; 0 ignored'] |
+prior epoch | compile ['0'] | ['test result: FAILED. 27 passed; 1 failed; 0 ignored'] |
+cancel only while waiting | compile ['0'] | ['test result: FAILED. 27 passed; 1 failed; 0 ignored'] |
+final epoch | compile ['0'] | ['test result: FAILED. 26 passed; 2 failed; 0 ignored'] |
+retry after exact image | compile ['0'] | ['test result: FAILED. 27 passed; 1 failed; 0 ignored'] |
+backup count | compile ['0'] | ['test result: FAILED. 27 passed; 1 failed; 0 ignored'] |

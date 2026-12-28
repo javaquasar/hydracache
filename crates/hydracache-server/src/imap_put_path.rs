@@ -3,11 +3,14 @@
 use std::io::Write;
 
 use hydracache_client_protocol::ClientErrorEnvelope;
-use hydracache_cluster_raft::{RaftFenceRefusal, RaftFenceTrace, RaftPartitionSnapshot};
+use hydracache_cluster_raft::{
+    RaftFenceRefusal, RaftFenceTrace, RaftPartitionSnapshot, RaftPutCandidate,
+};
 use serde::Serialize;
 use tokio::time::Instant;
 
-use super::AMBIGUOUS_DETAIL;
+use super::confirmation_trace::{Ack, ConfirmationAttempt, Outcome, ProbeSlot, Role, Roles};
+use super::{Mutation, PartitionMember, PartitionValuePrefix, AMBIGUOUS_DETAIL};
 
 pub(super) fn stamp(snapshot: &RaftPartitionSnapshot) -> (u64, u64) {
     (snapshot.term, snapshot.epoch.value())
@@ -30,6 +33,7 @@ pub(super) struct Path {
     pub(super) refreshed: bool,
     pub(super) proof_context: Option<String>,
     pub(super) fence_refusal: Option<RaftFenceRefusal>,
+    pub(super) confirmations: Vec<ConfirmationAttempt>,
 }
 
 pub(super) struct Trace {
@@ -38,6 +42,7 @@ pub(super) struct Trace {
     path: Option<Path>,
     reply_term_changed: bool,
     fence_checks: Option<RaftFenceTrace>,
+    acks: Vec<Ack>,
     #[cfg(test)]
     capture: Option<tokio::sync::mpsc::UnboundedSender<Path>>,
 }
@@ -65,6 +70,7 @@ impl Trace {
             }),
             reply_term_changed: false,
             fence_checks: None,
+            acks: Vec::new(),
             #[cfg(test)]
             capture,
         })
@@ -84,6 +90,79 @@ impl Trace {
 
     pub(super) fn track_fence(&mut self, checks: RaftFenceTrace) {
         self.fence_checks = Some(checks);
+    }
+
+    pub(super) fn acks(&mut self) -> &mut Vec<Ack> {
+        &mut self.acks
+    }
+
+    pub(super) fn confirmation(
+        &mut self,
+        candidate: &RaftPutCandidate,
+        mutation: &Mutation,
+        prefix: PartitionValuePrefix,
+        prior: Option<PartitionValuePrefix>,
+        route_epoch: u64,
+    ) -> (&str, &mut ConfirmationAttempt) {
+        let path = self.path.as_mut().expect("active PUT path");
+        let attempts = &mut path.confirmations;
+        attempts.push(ConfirmationAttempt {
+            attempt: attempts.len() as u64 + 1,
+            partition: prefix.partition.value(),
+            route_epoch,
+            install_epoch: prefix.epoch.value(),
+            epoch: candidate.epoch().value(),
+            prefix: prefix.into(),
+            prior: prior.map(Into::into),
+            effect_index: candidate.effect_index(),
+            candidate_index: candidate.index(),
+            transitions: candidate.transitions(),
+            last_transition_index: candidate.last_transition_index(),
+            original_roles: roles(&mutation.owner, &mutation.backups),
+            acks: self.acks.clone(),
+            probes: (0..mutation.backups.len())
+                .map(|slot| ProbeSlot {
+                    slot,
+                    response: None,
+                })
+                .collect(),
+            read_index_entered: false,
+            context: None,
+            proof_index: None,
+            local_image: None,
+            decision: None,
+            outcome: Outcome::Cancelled,
+        });
+        (
+            path.proof_context.as_deref().expect("initial PUT barrier"),
+            attempts.last_mut().expect("new confirmation attempt"),
+        )
+    }
+
+    pub(super) fn expire_confirmation(&mut self) {
+        if let Some(attempt) = self
+            .path
+            .as_mut()
+            .and_then(|path| path.confirmations.last_mut())
+        {
+            if attempt.outcome == Outcome::Cancelled {
+                attempt.outcome = Outcome::Expired;
+            }
+        }
+    }
+
+    pub(super) fn confirmation_succeeded(&mut self) {
+        let attempt = self
+            .path
+            .as_ref()
+            .and_then(|path| path.confirmations.last())
+            .expect("recorded confirmation attempt");
+        let decision = attempt.decision.as_ref().expect("recorded strict decision");
+        self.record(
+            "certificate",
+            "confirmed_after_epoch_change",
+            Some((decision.term, decision.epoch)),
+        );
     }
 
     pub(super) fn observe_reply_term(&mut self, authority: (u64, u64)) {
@@ -156,5 +235,21 @@ impl Drop for Trace {
         if self.path.is_some() {
             self.complete("cancelled");
         }
+    }
+}
+
+impl From<&PartitionMember> for Role {
+    fn from(identity: &PartitionMember) -> Self {
+        Self {
+            node: crate::grid_host::raft_node_id(&identity.node),
+            generation: identity.generation.value(),
+        }
+    }
+}
+
+pub(super) fn roles(owner: &PartitionMember, backups: &[PartitionMember]) -> Roles {
+    Roles {
+        owner: owner.into(),
+        backups: backups.iter().map(Into::into).collect(),
     }
 }

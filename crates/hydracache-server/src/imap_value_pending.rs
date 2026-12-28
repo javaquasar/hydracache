@@ -99,6 +99,7 @@ pub(super) async fn apply_exact_replica(
     mutation: &Mutation,
     prefix: PartitionValuePrefix,
     version: u16,
+    #[cfg(feature = "od7-read-trace")] capture: Option<&mut Vec<super::confirmation_trace::Ack>>,
 ) -> ExactAck {
     let ack = transport
         .apply(ReplicaApply {
@@ -113,7 +114,17 @@ pub(super) async fn apply_exact_replica(
         prefix,
     };
     match ack {
-        Ok(ack) if ack == expected => ExactAck::Confirmed,
+        Ok(ack) if ack == expected => {
+            #[cfg(feature = "od7-read-trace")]
+            if let Some(capture) = capture {
+                capture.push(super::confirmation_trace::Ack {
+                    version: ack.version,
+                    replica: (&ack.replica).into(),
+                    prefix: ack.prefix.into(),
+                });
+            }
+            ExactAck::Confirmed
+        }
         Ok(_) => ExactAck::Mismatch,
         Err(_) => ExactAck::Failed,
     }
@@ -318,9 +329,16 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     return Ok(());
                 }
                 let transport = self.value_transport.as_ref().ok_or(CompletionRefused)?;
-                let ack =
-                    apply_exact_replica(transport.as_ref(), target, mutation, prefix, version)
-                        .await;
+                let ack = apply_exact_replica(
+                    transport.as_ref(),
+                    target,
+                    mutation,
+                    prefix,
+                    version,
+                    #[cfg(feature = "od7-read-trace")]
+                    None,
+                )
+                .await;
                 #[cfg(test)]
                 if matches!(ack, ExactAck::Confirmed) {
                     if let Ok(gate) = test_point::AFTER_ACK.try_with(Arc::clone) {

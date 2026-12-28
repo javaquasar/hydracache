@@ -11,6 +11,13 @@ use serde_json::{json, Value};
 
 use super::{writer_generation, Evidence, WriterResult, WriterSeed, MAX_ATTEMPTS, PORTS};
 
+#[path = "../../src/imap_put_confirmation_trace.rs"]
+mod confirmation;
+
+use confirmation::{
+    ConfirmationAttempt, LocalImage, Outcome as ConfirmationOutcome, ProbeResponse, Role,
+};
+
 const PREFIX: &str = "HYDRACACHE_M3_READ_INDEX ";
 const PUT_PATH_PREFIX: &str = "HYDRACACHE_M3_PUT_PATH ";
 const REPLY_PREFIX: &str = "HYDRACACHE_M3_REPLY ";
@@ -46,6 +53,8 @@ struct PutPath {
     refreshed: bool,
     #[serde(deserialize_with = "required_nullable")]
     proof_context: Option<String>,
+    #[serde(default)]
+    confirmations: Vec<ConfirmationAttempt>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -96,6 +105,10 @@ enum Event {
     Entered {
         #[serde(skip_serializing_if = "Option::is_none")]
         refresh_of: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        confirmation_of: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        attempt: Option<u64>,
     },
     Issued {
         context: String,
@@ -329,6 +342,7 @@ struct OwnerAttempt<'a> {
     outcome: Outcome,
     issued: Option<Authority>,
     retired: Option<Authority>,
+    index: Option<u64>,
 }
 
 fn validate_owner(
@@ -345,7 +359,14 @@ fn validate_owner(
     if rows.windows(2).any(|pair| pair[0].line >= pair[1].line) {
         return Err("missing_or_repeated_owner_stage");
     }
-    if !matches!(rows[0].event, Event::Entered { refresh_of: None }) {
+    if !matches!(
+        rows[0].event,
+        Event::Entered {
+            refresh_of: None,
+            confirmation_of: None,
+            attempt: None,
+        }
+    ) {
         return Err("missing_or_repeated_owner_stage");
     }
     let second = rows[1..]
@@ -357,7 +378,12 @@ fn validate_owner(
         return Ok(vec![first]);
     }
     let next = validate_attempt(&rows[second..], applied)?;
-    let Event::Entered { refresh_of } = &rows[second].event else {
+    let Event::Entered {
+        refresh_of,
+        confirmation_of: None,
+        attempt: None,
+    } = &rows[second].event
+    else {
         return Err("missing_or_repeated_owner_stage");
     };
     if first.outcome != Outcome::Unavailable
@@ -473,12 +499,14 @@ fn validate_attempt(rows: &[OwnerRow], applied: bool) -> Result<OwnerAttempt<'_>
         outcome: *outcome,
         issued: issued_authority,
         retired: *retired_authority,
+        index: *index,
     })
 }
 
 #[derive(Clone, Copy)]
 struct WriterAttempt<'a> {
     writer_slot: u8,
+    partition: u32,
     seq: u64,
     outcome: &'a str,
     error_code: Option<&'a str>,
@@ -534,8 +562,7 @@ impl PutEvent {
     }
 }
 
-// M3's clean writer partitions each have one backup. A valid path therefore
-// has one backup branch, or explicitly terminates before reaching it.
+// The path grammar permits another backup pair. The fixture checks its exact count.
 fn valid_put_transition(previous: PutStep<'_>, next: PutStep<'_>) -> bool {
     if next == ("deadline", "expired") {
         return matches!(
@@ -543,7 +570,10 @@ fn valid_put_transition(previous: PutStep<'_>, next: PutStep<'_>) -> bool {
             ("local_authority", "accepted")
                 | ("backup", "started" | "confirmed")
                 | ("proposal", "started" | "admitted")
-                | ("certificate", "waiting" | "term_changed" | "observed")
+                | (
+                    "certificate",
+                    "waiting" | "term_changed" | "observed" | "epoch_changed_exact"
+                )
         );
     }
     matches!(
@@ -622,7 +652,7 @@ fn valid_put_transition(previous: PutStep<'_>, next: PutStep<'_>) -> bool {
             )
             | (
                 ("backup", "confirmed"),
-                ("proposal", "started") | ("backup", "gate_refused")
+                ("proposal", "started") | ("backup", "gate_refused" | "started")
             )
             | (
                 ("proposal", "started"),
@@ -652,6 +682,10 @@ fn valid_put_transition(previous: PutStep<'_>, next: PutStep<'_>) -> bool {
                         | "epoch_changed_without_exact"
                         | "progress_closed"
                 )
+            )
+            | (
+                ("certificate", "epoch_changed_exact"),
+                ("certificate", "confirmed_after_epoch_change")
             )
             | (
                 ("certificate", "observed"),
@@ -692,51 +726,54 @@ fn valid_put_decision(last: PutStep<'_>, decision: &str) -> bool {
                 )
                 | ("local_install", "busy"),
             "before_apply"
-        ) | (("certificate", "observed"), "success")
-            | (
-                ("prepare", "identity_epoch_refused") | ("local_install", "snapshot_capacity"),
-                "refused"
-            )
-            | (
-                ("local_install", "failed")
-                    | ("local_flush", "gate_refused" | "failed")
-                    | ("local_authority", "image_unverified" | "refused")
-                    | (
-                        "backup",
-                        "transport_missing" | "failed" | "mismatch" | "gate_refused"
-                    )
-                    | (
-                        "proposal",
-                        "subscription_refused"
-                            | "storage_unavailable"
-                            | "deadline_expired"
-                            | "image_unverified"
-                            | "refused"
-                            | "runtime_unknown"
-                            | "gate_refused"
-                    )
-                    | (
-                        "certificate",
-                        "snapshot_unavailable"
-                            | "epoch_changed_exact"
-                            | "epoch_changed_without_exact"
-                            | "progress_closed"
-                            | "gate_refused"
-                            | "validation_refused"
-                            | "deadline_expired"
-                    )
-                    | ("deadline", "expired"),
-                "ambiguous"
-            )
-            | (
-                ("read_index", "started")
-                    | ("readiness", "started" | "checked")
-                    | ("local_install", "pending")
-                    | ("backup", "started" | "confirmed")
-                    | ("proposal", "started" | "admitted")
-                    | ("certificate", "waiting" | "term_changed" | "observed"),
-                "cancelled"
-            )
+        ) | (
+            ("certificate", "observed" | "confirmed_after_epoch_change"),
+            "success"
+        ) | (
+            ("prepare", "identity_epoch_refused") | ("local_install", "snapshot_capacity"),
+            "refused"
+        ) | (
+            ("local_install", "failed")
+                | ("local_flush", "gate_refused" | "failed")
+                | ("local_authority", "image_unverified" | "refused")
+                | (
+                    "backup",
+                    "transport_missing" | "failed" | "mismatch" | "gate_refused"
+                )
+                | (
+                    "proposal",
+                    "subscription_refused"
+                        | "storage_unavailable"
+                        | "deadline_expired"
+                        | "image_unverified"
+                        | "refused"
+                        | "runtime_unknown"
+                        | "gate_refused"
+                )
+                | (
+                    "certificate",
+                    "snapshot_unavailable"
+                        | "epoch_changed_exact"
+                        | "epoch_changed_without_exact"
+                        | "progress_closed"
+                        | "gate_refused"
+                        | "validation_refused"
+                        | "deadline_expired"
+                )
+                | ("deadline", "expired"),
+            "ambiguous"
+        ) | (
+            ("read_index", "started")
+                | ("readiness", "started" | "checked")
+                | ("local_install", "pending")
+                | ("backup", "started" | "confirmed")
+                | ("proposal", "started" | "admitted")
+                | (
+                    "certificate",
+                    "waiting" | "term_changed" | "observed" | "epoch_changed_exact"
+                ),
+            "cancelled"
+        )
     )
 }
 
@@ -761,6 +798,9 @@ fn valid_put_observation(event: &PutEvent, start: Option<(u64, u64)>) -> bool {
         ("certificate", "epoch_changed_exact" | "epoch_changed_without_exact") => observed
             .zip(start)
             .is_some_and(|(observed, start)| observed.1 != start.1),
+        ("certificate", "confirmed_after_epoch_change") => observed
+            .zip(start)
+            .is_some_and(|(observed, start)| observed.0 == start.0 && observed.1 > start.1),
         ("certificate", "observed") => observed
             .zip(start)
             .is_some_and(|(observed, start)| observed.1 == start.1),
@@ -982,10 +1022,422 @@ fn validate_reply(
     }
 }
 
+/// `RETRY_DELAY` between two confirmation attempts of the server.
+const CONFIRMATION_PAUSE_NS: u64 = 5_000_000;
+
+fn validate_backup_count(path: &PutPath, expected: usize) -> Result<(), &'static str> {
+    let count = |stage, outcome| {
+        path.events
+            .iter()
+            .filter(|event| event.step() == (stage, outcome))
+            .count()
+    };
+    if count("backup", "started") > expected
+        || (count("proposal", "started") == 1 && count("backup", "confirmed") != expected)
+    {
+        return Err("invalid_backup_count");
+    }
+    Ok(())
+}
+
+fn exact_echo(attempt: &ConfirmationAttempt, role: &Role, response: &ProbeResponse) -> bool {
+    matches!(
+        response,
+        ProbeResponse::Echo { target, epoch, partition, required, wave: None }
+            if target == role && *epoch == attempt.epoch
+                && *partition == attempt.partition && *required == Some(attempt.prefix)
+    )
+}
+
+fn validate_confirmation_replicas(
+    attempt: &ConfirmationAttempt,
+    backups: usize,
+    owner: u64,
+    fixture_nodes: Option<&[u64; 3]>,
+) -> Result<(), &'static str> {
+    let roles = &attempt.original_roles;
+    let mut nodes = BTreeSet::new();
+    if roles.owner.node != owner
+        || roles.backups.len() != backups
+        || !std::iter::once(&roles.owner)
+            .chain(&roles.backups)
+            .all(|role| {
+                role.node != 0
+                    && role.generation != 0
+                    && nodes.insert(role.node)
+                    && fixture_nodes.is_none_or(|members| members.contains(&role.node))
+            })
+    {
+        return Err("invalid_confirmation_roles");
+    }
+    if attempt.acks.len() != backups
+        || attempt.acks.iter().zip(&roles.backups).any(|(ack, role)| {
+            // A fresh mutation includes the cached decision, so ReplicaApply uses v2.
+            ack.version != 2 || ack.replica != *role || ack.prefix != attempt.prefix
+        })
+    {
+        return Err("invalid_confirmation_ack");
+    }
+    if attempt.probes.len() != backups {
+        return Err("invalid_confirmation_echo");
+    }
+    let mut exact = true;
+    for (slot, (probe, role)) in attempt.probes.iter().zip(&roles.backups).enumerate() {
+        if probe.slot != slot || (!exact && probe.response.is_some()) {
+            return Err("invalid_confirmation_echo");
+        }
+        exact = probe
+            .response
+            .as_ref()
+            .is_some_and(|response| exact_echo(attempt, role, response));
+    }
+    if !exact && (attempt.read_index_entered || attempt.outcome == ConfirmationOutcome::Confirmed) {
+        return Err("invalid_confirmation_echo");
+    }
+    Ok(())
+}
+
+fn validate_confirmation_read<'a>(
+    rows: &mut &'a [OwnerRow],
+    attempt: &ConfirmationAttempt,
+    initial: &OwnerAttempt<'_>,
+    authority: Authority,
+) -> Result<Option<OwnerAttempt<'a>>, &'static str> {
+    if !attempt.read_index_entered {
+        if attempt.context.is_some()
+            || attempt.proof_index.is_some()
+            || attempt.outcome == ConfirmationOutcome::Confirmed
+        {
+            return Err("missing_confirmation_read");
+        }
+        return Ok(None);
+    }
+    let [entered, tail @ ..] = *rows else {
+        return Err("missing_confirmation_read");
+    };
+    if !matches!(
+        &entered.event,
+        Event::Entered { refresh_of: None, confirmation_of: Some(context), attempt: Some(number) }
+            if Some(context.as_str()) == initial.context && *number == attempt.attempt
+    ) {
+        return Err("invalid_confirmation_link");
+    }
+    let count = if matches!(
+        tail.first().map(|row| &row.event),
+        Some(Event::Issued { .. })
+    ) {
+        3
+    } else {
+        2
+    };
+    let (group, rest) = rows
+        .split_at_checked(count)
+        .ok_or("missing_confirmation_read")?;
+    if rest
+        .first()
+        .is_some_and(|row| !matches!(row.event, Event::Entered { .. }))
+    {
+        return Err("missing_or_repeated_owner_stage");
+    }
+    let read = validate_attempt(group, attempt.outcome == ConfirmationOutcome::Confirmed)?;
+    if read.context != attempt.context.as_deref() {
+        return Err("confirmation_context_mismatch");
+    }
+    if read.issued.is_some_and(|issued| issued != authority) {
+        return Err("confirmation_authority_mismatch");
+    }
+    // Only epoch growth keeps the watch. Any other change clears it for good.
+    let revoked = read
+        .issued
+        .zip(read.retired)
+        .is_some_and(|(issued, retired)| {
+            retired.epoch < issued.epoch
+                || retired
+                    != Authority {
+                        epoch: retired.epoch,
+                        ..issued
+                    }
+        });
+    if (read.outcome == Outcome::Timeout && attempt.outcome != ConfirmationOutcome::Expired)
+        || (revoked
+            && matches!(
+                attempt.outcome,
+                ConfirmationOutcome::Retry | ConfirmationOutcome::Confirmed
+            ))
+    {
+        return Err("invalid_confirmation_outcome");
+    }
+    if attempt.proof_index != read.index.filter(|_| read.outcome == Outcome::Completed)
+        || attempt
+            .proof_index
+            .is_some_and(|index| index < attempt.candidate_index)
+    {
+        return Err("confirmation_index_mismatch");
+    }
+    if read.outcome == Outcome::Cancelled
+        && !matches!(
+            attempt.outcome,
+            ConfirmationOutcome::Cancelled | ConfirmationOutcome::Expired
+        )
+    {
+        return Err("invalid_confirmation_outcome");
+    }
+    *rows = rest;
+    Ok(Some(read))
+}
+
+fn validate_confirmation<'a>(
+    path: &PutPath,
+    writer: WriterAttempt<'_>,
+    initial_reads: &[OwnerAttempt<'_>],
+    mut rows: &'a [OwnerRow],
+    fixture_nodes: Option<&[u64; 3]>,
+    backups: usize,
+) -> Result<Vec<&'a str>, &'static str> {
+    use ConfirmationOutcome::{Cancelled, Confirmed, Expired, Rejected, Retry};
+
+    let [steps @ .., decision] = path.events.as_slice() else {
+        return Err("missing_put_decision");
+    };
+    let terminal = &steps[steps.len() - 1];
+    let confirmed = terminal.step() == ("certificate", "confirmed_after_epoch_change");
+    validate_backup_count(path, backups)?;
+    let Some(first) = path.confirmations.first() else {
+        return if confirmed || !rows.is_empty() {
+            Err("missing_confirmation_evidence")
+        } else {
+            Ok(Vec::new())
+        };
+    };
+    let observed = steps
+        .iter()
+        .find(|event| event.step() == ("certificate", "epoch_changed_exact"))
+        .ok_or("missing_confirmation_observation")?;
+    let observation_epoch = observed.epoch.ok_or("missing_confirmation_observation")?;
+    let initial = initial_reads
+        .last()
+        .ok_or("missing_confirmation_initial_proof")?;
+    let used = initial.issued.ok_or("missing_confirmation_initial_proof")?;
+    if confirmed
+        && (observed.term != Some(used.term)
+            || steps
+                .iter()
+                .any(|event| event.step() == ("certificate", "term_changed")))
+    {
+        return Err("confirmation_authority_mismatch");
+    }
+    let mut contexts = Vec::new();
+    let mut previous: Option<&ConfirmationAttempt> = None;
+    // The latest epoch and applied index that an earlier attempt observed.
+    // Whether the previous attempt could end in a retry at an unchanged epoch.
+    let mut retry_explained = true;
+    // Whether Raft itself refused the final cut after the exact image.
+    let mut retried_by_raft = false;
+    let (mut seen_epoch, mut seen_index) = (observation_epoch, first.effect_index);
+    for (index, attempt) in path.confirmations.iter().enumerate() {
+        let last = index + 1 == path.confirmations.len();
+        if attempt.attempt != index as u64 + 1
+            || (!last && attempt.outcome != Retry)
+            || (last
+                && match (decision.outcome.as_str(), attempt.outcome) {
+                    ("success", Confirmed) => !confirmed,
+                    ("ambiguous", Retry | Rejected | Expired)
+                    | ("cancelled", Retry | Cancelled) => false,
+                    _ => true,
+                })
+        {
+            return Err("invalid_confirmation_outcome");
+        }
+        if attempt.partition != writer.partition
+            || attempt.prefix.partition != writer.partition
+            || attempt.prefix.epoch != attempt.install_epoch
+            || attempt.prefix != first.prefix
+            || attempt.prior != first.prior
+            || attempt.prefix.version == 0
+            || attempt.prior.is_some_and(|prior| {
+                prior.partition != attempt.partition
+                    || prior.epoch > attempt.route_epoch
+                    || prior.version == 0
+                    || prior.version.checked_add(1) != Some(attempt.prefix.version)
+                    || prior.digest != attempt.prefix.previous
+            })
+            || (attempt.prior.is_none()
+                && (attempt.prefix.version != 1 || attempt.prefix.previous != [0; 32]))
+        {
+            return Err("invalid_confirmation_prefix");
+        }
+        if Some(attempt.install_epoch) != path.start_epoch
+            || attempt.route_epoch != first.route_epoch
+            || attempt.route_epoch > attempt.install_epoch
+            || (path.refreshed
+                && Some(attempt.route_epoch) != initial_reads[0].issued.map(|a| a.epoch))
+            || attempt.install_epoch >= observation_epoch
+            || attempt.epoch < seen_epoch
+            || attempt.epoch.checked_sub(attempt.route_epoch) != Some(attempt.transitions)
+        {
+            return Err("invalid_confirmation_epoch");
+        }
+        // Each entry changes the epoch at most once, so the transitions since the
+        // effect or the previous attempt need as many indices of their own.
+        let (from_epoch, unchanged) = previous.map_or((attempt.install_epoch, None), |last| {
+            (last.epoch, Some(last.last_transition_index))
+        });
+        let since = attempt.epoch - from_epoch;
+        if initial
+            .index
+            .is_none_or(|index| index >= attempt.effect_index)
+            || attempt.effect_index != first.effect_index
+            || attempt.last_transition_index > attempt.candidate_index
+            || attempt.candidate_index < seen_index
+            || if since == 0 {
+                Some(attempt.last_transition_index) != unchanged
+                    || (retried_by_raft && attempt.candidate_index == seen_index)
+            } else {
+                attempt
+                    .last_transition_index
+                    .checked_sub(seen_index)
+                    .is_none_or(|indices| indices < since)
+            }
+        {
+            return Err("invalid_confirmation_indices");
+        }
+        if since == 0 && !retry_explained {
+            return Err("unexplained_confirmation_retry");
+        }
+        previous = Some(attempt);
+        seen_epoch = attempt.epoch;
+        seen_index = attempt.candidate_index;
+        if attempt.original_roles != first.original_roles {
+            return Err("invalid_confirmation_roles");
+        }
+        validate_confirmation_replicas(attempt, backups, used.node, fixture_nodes)?;
+        let read = validate_confirmation_read(
+            &mut rows,
+            attempt,
+            initial,
+            Authority {
+                epoch: attempt.epoch,
+                ..used
+            },
+        )?;
+        if let Some(read) = &read {
+            contexts.extend(read.context);
+            if let Some(retired) = read.retired {
+                seen_epoch = seen_epoch.max(retired.epoch);
+            }
+        }
+        // ReadIndex delivery means that this index was applied before the epoch grew.
+        seen_index = seen_index.max(attempt.proof_index.unwrap_or(0));
+        if attempt.local_image.is_some() && attempt.proof_index.is_none() {
+            return Err("missing_confirmation_read");
+        }
+        // The server refuses at once without the exact image, and nothing after
+        // this check waits, so the caller cannot cancel there.
+        if match attempt.local_image {
+            None => false,
+            Some(LocalImage::Exact) => attempt.outcome == Cancelled,
+            Some(LocalImage::Absent | LocalImage::Unreadable) => {
+                attempt.decision.is_some() || !matches!(attempt.outcome, Rejected | Expired)
+            }
+        } {
+            return Err("invalid_confirmation_local_image");
+        }
+        let wrong_echo = attempt
+            .probes
+            .iter()
+            .zip(&attempt.original_roles.backups)
+            .any(|(probe, role)| {
+                probe
+                    .response
+                    .as_ref()
+                    .is_some_and(|response| !exact_echo(attempt, role, response))
+            });
+        // The server waits only for an echo, the fresh proof or the storage lane.
+        let waiting = match &read {
+            None => !wrong_echo && attempt.probes.iter().any(|probe| probe.response.is_none()),
+            Some(read) => {
+                read.outcome == Outcome::Cancelled
+                    || (attempt.proof_index.is_some() && attempt.local_image.is_none())
+            }
+        };
+        if attempt.outcome == Cancelled && !waiting {
+            return Err("invalid_confirmation_outcome");
+        }
+        retried_by_raft = attempt.local_image.is_some();
+        retry_explained = wrong_echo
+            || attempt.local_image.is_some()
+            || read
+                .as_ref()
+                .is_some_and(|read| read.outcome != Outcome::Completed);
+        // Each earlier attempt was followed by the full pause.
+        let pauses = index as u64 * CONFIRMATION_PAUSE_NS;
+        let too_early = |remaining_ns: u64| {
+            remaining_ns.saturating_add(pauses) >= (observed.remaining_us + 1).saturating_mul(1000)
+        };
+        if last
+            && (too_early(decision.remaining_us.saturating_mul(1000))
+                || (attempt.outcome == Expired && decision.remaining_us != 0))
+        {
+            return Err("invalid_confirmation_deadline");
+        }
+        if let Some(final_cut) = &attempt.decision {
+            if final_cut.prefix != attempt.prefix
+                || final_cut.roles != attempt.original_roles
+                || !final_cut.continuous
+                || !final_cut.no_own_task
+                || !final_cut.admitted
+                || !final_cut.scope_matches
+                || attempt.local_image != Some(LocalImage::Exact)
+            {
+                return Err("invalid_confirmation_final_cut");
+            }
+            // The server reads this epoch under the lock of the strict decision.
+            if final_cut.epoch != attempt.epoch {
+                return Err("invalid_confirmation_epoch");
+            }
+            if final_cut.term != used.term
+                || Some(final_cut.leader) != used.leader
+                || final_cut.configuration_index != used.configuration_index
+            {
+                return Err("confirmation_authority_mismatch");
+            }
+            if attempt
+                .proof_index
+                .is_none_or(|index| index > final_cut.applied)
+                || final_cut.applied != final_cut.commit
+            {
+                return Err("invalid_confirmation_indices");
+            }
+            if attempt.outcome == Confirmed {
+                if terminal.epoch != Some(attempt.epoch) {
+                    return Err("invalid_confirmation_epoch");
+                }
+                if final_cut.remaining_ns == 0
+                    || too_early(final_cut.remaining_ns)
+                    || !(terminal.remaining_us..=observed.remaining_us)
+                        .contains(&(final_cut.remaining_ns / 1000))
+                {
+                    return Err("invalid_confirmation_deadline");
+                }
+            } else if attempt.outcome != Expired || final_cut.remaining_ns != 0 {
+                return Err("invalid_confirmation_outcome");
+            }
+        } else if attempt.outcome == Confirmed {
+            return Err("missing_confirmation_final_cut");
+        }
+    }
+    if !rows.is_empty() {
+        return Err("unexpected_confirmation_read");
+    }
+    Ok(contexts)
+}
+
 fn validate_server<'a>(
     attempt: WriterAttempt<'_>,
     sdk: &RequestStages,
     rows: &'a InvocationRows,
+    fixture_nodes: Option<&[u64; 3]>,
+    backups: usize,
 ) -> Result<Vec<&'a str>, &'static str> {
     let path = match rows.put_path.as_slice() {
         [] => return Err("missing_put_path"),
@@ -997,20 +1449,46 @@ fn validate_server<'a>(
         [reply] => reply,
         _ => return Err("repeated_hc2_reply"),
     };
-    if path.member_slot != attempt.writer_slot || reply.member_slot != attempt.writer_slot {
+    if path.member_slot != attempt.writer_slot
+        || reply.member_slot != attempt.writer_slot
+        || rows
+            .owner
+            .iter()
+            .any(|row| row.member_slot != attempt.writer_slot)
+    {
         return Err("wrong_owner");
+    }
+    if rows
+        .owner
+        .windows(2)
+        .any(|pair| pair[0].line >= pair[1].line)
+    {
+        return Err("missing_or_repeated_owner_stage");
     }
     if rows.owner.iter().any(|row| row.line >= path.line) || path.line >= reply.line {
         return Err("invalid_server_trace_order");
     }
-    let reads = if rows.owner.is_empty() {
+    let confirmation = rows
+        .owner
+        .iter()
+        .position(|row| {
+            matches!(
+                row.event,
+                Event::Entered {
+                    confirmation_of: Some(_),
+                    ..
+                } | Event::Entered {
+                    attempt: Some(_),
+                    ..
+                }
+            )
+        })
+        .unwrap_or(rows.owner.len());
+    let (initial, confirmation) = rows.owner.split_at(confirmation);
+    let reads = if initial.is_empty() {
         Vec::new()
     } else {
-        validate_owner(
-            attempt.writer_slot,
-            attempt.outcome == "applied",
-            &rows.owner,
-        )?
+        validate_owner(attempt.writer_slot, attempt.outcome == "applied", initial)?
     };
     if path.record.refreshed != (reads.len() == 2) {
         return Err("read_index_refresh_path_mismatch");
@@ -1040,7 +1518,19 @@ fn validate_server<'a>(
         return Err("read_index_put_path_mismatch");
     }
     validate_reply(decision, last, read_outcome, &reply.record, sdk, attempt)?;
-    Ok(reads.into_iter().filter_map(|read| read.context).collect())
+    let confirmations = validate_confirmation(
+        &path.record,
+        attempt,
+        &reads,
+        confirmation,
+        fixture_nodes,
+        backups,
+    )?;
+    Ok(reads
+        .into_iter()
+        .filter_map(|read| read.context)
+        .chain(confirmations)
+        .collect())
 }
 
 fn sdk_record(row: &RequestStages) -> Value {
@@ -1057,6 +1547,7 @@ fn reconcile<'a>(
     mut owner: OwnerRecords,
     mut errors: Vec<Value>,
     fixture_nodes: Option<[u64; 3]>,
+    backups: usize,
 ) -> Value {
     let member_nodes = validate_member_nodes(&owner, fixture_nodes.as_ref());
     let mut calls = Vec::new();
@@ -1084,16 +1575,17 @@ fn reconcile<'a>(
                 if let Err(error) = sdk_completion(row, attempt) {
                     errors.push(json!({"error":error, "writer_slot":writer_slot, "seq":seq}));
                 }
-                let error = match validate_server(attempt, row, &rows) {
-                    Ok(read_contexts) => {
-                        let mut repeated = false;
-                        for context in read_contexts {
-                            repeated |= !contexts.insert(context.to_owned());
+                let error =
+                    match validate_server(attempt, row, &rows, fixture_nodes.as_ref(), backups) {
+                        Ok(read_contexts) => {
+                            let mut repeated = false;
+                            for context in read_contexts {
+                                repeated |= !contexts.insert(context.to_owned());
+                            }
+                            repeated.then_some("repeated_raft_context")
                         }
-                        repeated.then_some("repeated_raft_context")
-                    }
-                    Err(error) => Some(error),
-                };
+                        Err(error) => Some(error),
+                    };
                 (Some(id), rows, error)
             }
             Ok((_, id)) => (
@@ -1133,6 +1625,9 @@ fn reconcile<'a>(
     json!({"complete":errors.is_empty(), "calls":calls, "errors":errors, "member_raft_nodes":fixture_nodes})
 }
 
+/// The clean fixture keeps one backup of each partition.
+const CLEAN_BACKUPS: usize = 1;
+
 pub(super) fn save(
     evidence: &mut Evidence,
     process_root: &Path,
@@ -1145,6 +1640,7 @@ pub(super) fn save(
     let attempts = writers.iter().zip(results).flat_map(|(writer, result)| {
         result.attempts.iter().map(|attempt| WriterAttempt {
             writer_slot: writer.slot,
+            partition: writer.partition,
             seq: attempt["seq"].as_u64().unwrap(),
             outcome: attempt["outcome"].as_str().unwrap(),
             error_code: attempt["error_code"].as_str(),
@@ -1152,7 +1648,14 @@ pub(super) fn save(
             peer_rejected: attempt["sdk_peer_rejected"] == true,
         })
     });
-    let report = reconcile(sdk, attempts, owner, errors, Some(fixture_nodes));
+    let report = reconcile(
+        sdk,
+        attempts,
+        owner,
+        errors,
+        Some(fixture_nodes),
+        CLEAN_BACKUPS,
+    );
     let complete = report["complete"] == true;
     std::fs::write(evidence.root.join("m3-read-index.json"), report.to_string())?;
     evidence.record(
@@ -1176,7 +1679,7 @@ mod tests {
         owner: OwnerRecords,
         errors: Vec<Value>,
     ) -> Value {
-        super::reconcile(sdk, attempts, owner, errors, None)
+        super::reconcile(sdk, attempts, owner, errors, None, CLEAN_BACKUPS)
     }
 
     const CONTEXT_ONE: &str = "00000000000000000000000000000001";
@@ -1186,6 +1689,7 @@ mod tests {
     const fn attempt(writer_slot: u8, outcome: &'static str) -> WriterAttempt<'static> {
         WriterAttempt {
             writer_slot,
+            partition: if writer_slot == 1 { 149 } else { 78 },
             seq: 1,
             outcome,
             error_code: None,
@@ -1940,6 +2444,8 @@ mod tests {
         };
         row.owner[0].event = Event::Entered {
             refresh_of: Some(PREVIOUS.to_owned()),
+            confirmation_of: None,
+            attempt: None,
         };
         for entry in &mut row.owner {
             entry.line += 3;
@@ -1964,6 +2470,783 @@ mod tests {
             report["calls"][0]["put_path"][0]["proof_context"],
             CONTEXT_ONE
         );
+    }
+
+    const CONFIRM_1: &str = "000000000000000000000000000000a1";
+    const CONFIRM_2: &str = "000000000000000000000000000000a2";
+
+    fn confirmation_rows(backups: &[u64]) -> OwnerRecords {
+        let mut records = refreshed_rows();
+        let row = records.get_mut(&(writer_generation(1), 7)).unwrap();
+        let path = &mut row.put_path[0].record;
+        let roles = json!({
+            "owner":{"node":1, "generation":1},
+            "backups": backups.iter().map(|node| json!({"node":node, "generation":2})).collect::<Vec<_>>(),
+        });
+        let prefix = json!({
+            "partition":149, "epoch":5, "version":1, "previous":vec![0; 32], "digest":vec![3; 32],
+        });
+        let prior = Value::Null;
+        for (number, epoch, transition, candidate, proof, context) in
+            [(1, 7, 20, 21, 22, CONFIRM_1), (2, 8, 23, 23, 24, CONFIRM_2)]
+        {
+            let authority = authority(1, epoch);
+            let mut proof_rows = owner_rows(1, context);
+            proof_rows[0].event = serde_json::from_value(json!({
+                "stage":"entered", "confirmation_of":CONTEXT_ONE, "attempt":number,
+            }))
+            .unwrap();
+            proof_rows[1].event = Event::Issued {
+                context: context.to_owned(),
+                authority,
+            };
+            if let Event::Finished {
+                index,
+                retired_authority,
+                ..
+            } = &mut proof_rows[2].event
+            {
+                *index = Some(proof);
+                *retired_authority = Some(authority);
+            }
+            for entry in &mut proof_rows {
+                entry.line += row.owner.len();
+            }
+            row.owner.extend(proof_rows);
+            let reserves = roles["backups"].as_array().unwrap();
+            let acks: Vec<_> = reserves
+                .iter()
+                .map(|replica| json!({"version":2, "replica":replica, "prefix":prefix}))
+                .collect();
+            let probes: Vec<_> = reserves.iter().enumerate().map(|(slot, target)| {
+                json!({"slot":slot, "response":{"echo":{
+                    "target":target, "epoch":epoch, "partition":149, "required":prefix, "wave":null,
+                }}})
+            }).collect();
+            path.confirmations.push(serde_json::from_value(json!({
+                "attempt":number, "partition":149, "route_epoch":4, "install_epoch":5,
+                "epoch":epoch, "prefix":prefix, "prior":prior, "effect_index":18,
+                "candidate_index":candidate, "transitions":epoch - 4,
+                "last_transition_index":transition, "original_roles":roles, "acks":acks,
+                "probes":probes, "read_index_entered":true, "context":context, "proof_index":proof,
+                "local_image":if number == 2 { Some("exact") } else { None },
+                "decision":if number == 2 { json!({
+                    "term":3, "epoch":epoch, "leader":1, "configuration_index":2, "applied":25, "commit":25,
+                    "continuous":true, "no_own_task":true, "admitted":true, "scope_matches":true,
+                    "roles":roles, "prefix":prefix, "remaining_ns":100_890,
+                }) } else { Value::Null },
+                "outcome":if number == 2 { "confirmed" } else { "retry" },
+            })).unwrap());
+        }
+        let last = path.events.len() - 2;
+        // The second attempt follows a pause of 5 ms.
+        for event in &mut path.events[..last] {
+            event.remaining_us = 5_100;
+        }
+        path.events.splice(
+            last..=last,
+            [
+                serde_json::from_value(event("certificate", "epoch_changed_exact", Some((3, 7))))
+                    .unwrap(),
+                serde_json::from_value(event(
+                    "certificate",
+                    "confirmed_after_epoch_change",
+                    Some((3, 8)),
+                ))
+                .unwrap(),
+            ],
+        );
+        path.events[last].remaining_us = 5_100;
+        if backups.len() == 2 {
+            second_backup(row);
+        }
+        row.put_path[0].line = row.owner.len() + 1;
+        row.reply[0].line = row.owner.len() + 2;
+        records
+    }
+
+    fn second_backup(row: &mut InvocationRows) {
+        let events = &mut row.put_path[0].record.events;
+        let at = 1 + events
+            .iter()
+            .position(|event| event.step() == ("backup", "confirmed"))
+            .unwrap();
+        let remaining_us = events[at - 1].remaining_us;
+        events.splice(
+            at..at,
+            ["started", "confirmed"].map(|outcome| PutEvent {
+                remaining_us,
+                ..serde_json::from_value(event("backup", outcome, None)).unwrap()
+            }),
+        );
+    }
+
+    fn confirmation_call(records: &mut OwnerRecords) -> &mut InvocationRows {
+        records.get_mut(&(writer_generation(1), 7)).unwrap()
+    }
+
+    fn confirmation_error(records: OwnerRecords, reason: &str) {
+        let report = reconcile(capture(0), CALLS, records, Vec::new());
+        assert_eq!(report["complete"], false, "{report}");
+        assert_eq!(
+            report["errors"],
+            json!([{"error":reason, "writer_slot":1, "seq":1}]),
+            "{report}",
+        );
+    }
+
+    #[test]
+    fn plan020_trace_accepts_confirmation_after_refresh() {
+        for backups in [&[2][..], &[2, 3]] {
+            let mut records = confirmation_rows(backups);
+            // The other writer has the same number of backups and an ordinary PUT.
+            if backups.len() == 2 {
+                second_backup(records.get_mut(&(writer_generation(2), 7)).unwrap());
+            }
+            let count = backups.len();
+            let report = super::reconcile(capture(0), CALLS, records, Vec::new(), None, count);
+            assert_eq!(report["complete"], true, "{report}");
+        }
+        let report = super::reconcile(
+            capture(0),
+            CALLS,
+            confirmation_rows(&[2, 3]),
+            Vec::new(),
+            Some([3, 1, 2]),
+            CLEAN_BACKUPS,
+        );
+        assert_eq!(report["complete"], false, "{report}");
+        assert_eq!(
+            report["errors"][0]["error"], "invalid_backup_count",
+            "{report}"
+        );
+
+        let mut records = confirmation_rows(&[2]);
+        let row = confirmation_call(&mut records);
+        row.owner.remove(7);
+        row.owner[7].event = serde_json::from_value(json!({
+            "stage":"finished", "outcome":"begin_busy", "retired_authority":null,
+        }))
+        .unwrap();
+        let retry = &mut row.put_path[0].record.confirmations[0];
+        retry.context = None;
+        retry.proof_index = None;
+        let report = reconcile(capture(0), CALLS, records, Vec::new());
+        assert_eq!(report["complete"], true, "{report}");
+    }
+
+    #[test]
+    fn plan020_trace_rejects_mixed_proofs() {
+        let mut records = confirmation_rows(&[2]);
+        let row = confirmation_call(&mut records);
+        row.put_path[0].record.confirmations[1].context = Some(CONFIRM_1.to_owned());
+        confirmation_error(records, "confirmation_context_mismatch");
+
+        let mut records = confirmation_rows(&[2]);
+        let row = confirmation_call(&mut records);
+        let Event::Entered {
+            confirmation_of, ..
+        } = &mut row.owner[9].event
+        else {
+            panic!()
+        };
+        *confirmation_of = Some(PREVIOUS.to_owned());
+        confirmation_error(records, "invalid_confirmation_link");
+
+        let mut records = confirmation_rows(&[2]);
+        confirmation_call(&mut records).owner[9].member_slot = 2;
+        confirmation_error(records, "wrong_owner");
+
+        let mut records = confirmation_rows(&[2]);
+        let other = records.get_mut(&(writer_generation(2), 7)).unwrap();
+        other.owner = owner_rows(2, CONFIRM_2);
+        other.put_path[0].record.proof_context = Some(CONFIRM_2.to_owned());
+        let report = reconcile(capture(0), CALLS, records, Vec::new());
+        assert_eq!(report["complete"], false, "{report}");
+        assert_eq!(
+            report["errors"][0]["error"], "repeated_raft_context",
+            "{report}"
+        );
+
+        let mut records = confirmation_rows(&[2]);
+        let row = confirmation_call(&mut records);
+        let Event::Issued { authority, .. } = &mut row.owner[10].event else {
+            panic!()
+        };
+        authority.node = 2;
+        let report = reconcile(capture(0), CALLS, records, Vec::new());
+        assert_eq!(report["complete"], false, "{report}");
+        assert_eq!(
+            report["errors"][0]["error"], "invalid_owner_termination",
+            "{report}"
+        );
+        assert_eq!(
+            report["errors"][1]["error"], "raft_node_slot_mismatch",
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn plan020_trace_rejects_missing_or_late_evidence() {
+        for (field, replacement, reason) in [
+            (
+                "/probes/0/response/echo/required",
+                Value::Null,
+                "invalid_confirmation_echo",
+            ),
+            (
+                "/probes/0/response/echo/epoch",
+                json!(7),
+                "invalid_confirmation_echo",
+            ),
+            (
+                "/probes/0/response/echo/target/generation",
+                json!(3),
+                "invalid_confirmation_echo",
+            ),
+            ("/probes/0/slot", json!(1), "invalid_confirmation_echo"),
+            (
+                "/acks/0/prefix/version",
+                json!(2),
+                "invalid_confirmation_ack",
+            ),
+            ("/prefix/version", json!(2), "invalid_confirmation_prefix"),
+            ("/partition", json!(78), "invalid_confirmation_prefix"),
+            ("/epoch", json!(7), "invalid_confirmation_epoch"),
+            ("/transitions", json!(3), "invalid_confirmation_epoch"),
+            (
+                "/last_transition_index",
+                json!(18),
+                "invalid_confirmation_indices",
+            ),
+            ("/candidate_index", json!(25), "confirmation_index_mismatch"),
+            ("/proof_index", json!(23), "confirmation_index_mismatch"),
+            (
+                "/decision/commit",
+                json!(26),
+                "invalid_confirmation_indices",
+            ),
+            // The epoch grew while the owner waited for storage.
+            ("/decision/epoch", json!(9), "invalid_confirmation_epoch"),
+            (
+                "/decision/term",
+                json!(4),
+                "confirmation_authority_mismatch",
+            ),
+            (
+                "/decision/leader",
+                json!(2),
+                "confirmation_authority_mismatch",
+            ),
+            (
+                "/decision/configuration_index",
+                json!(3),
+                "confirmation_authority_mismatch",
+            ),
+            (
+                "/decision/continuous",
+                json!(false),
+                "invalid_confirmation_final_cut",
+            ),
+            (
+                "/decision/no_own_task",
+                json!(false),
+                "invalid_confirmation_final_cut",
+            ),
+            (
+                "/decision/admitted",
+                json!(false),
+                "invalid_confirmation_final_cut",
+            ),
+            (
+                "/decision/scope_matches",
+                json!(false),
+                "invalid_confirmation_final_cut",
+            ),
+            (
+                "/local_image",
+                Value::Null,
+                "invalid_confirmation_final_cut",
+            ),
+            (
+                "/local_image",
+                json!("absent"),
+                "invalid_confirmation_local_image",
+            ),
+            (
+                "/local_image",
+                json!("unreadable"),
+                "invalid_confirmation_local_image",
+            ),
+            // The first proof delivered index 22 at the previous epoch.
+            (
+                "/last_transition_index",
+                json!(22),
+                "invalid_confirmation_indices",
+            ),
+            (
+                "/decision/remaining_ns",
+                json!(0),
+                "invalid_confirmation_deadline",
+            ),
+            (
+                "/decision/remaining_ns",
+                json!(99_999),
+                "invalid_confirmation_deadline",
+            ),
+            ("/decision", Value::Null, "missing_confirmation_final_cut"),
+            ("/attempt", json!(3), "invalid_confirmation_outcome"),
+        ] {
+            let mut records = confirmation_rows(&[2]);
+            let attempt = &mut confirmation_call(&mut records).put_path[0]
+                .record
+                .confirmations[1];
+            let mut value = serde_json::to_value(&*attempt).unwrap();
+            *value.pointer_mut(field).unwrap() = replacement;
+            *attempt = serde_json::from_value(value).unwrap();
+            confirmation_error(records, reason);
+        }
+
+        for (mutate, reason) in [
+            (0, "missing_confirmation_read"),
+            (1, "missing_or_repeated_owner_stage"),
+            (2, "missing_or_repeated_owner_stage"),
+            (3, "invalid_put_path_order"),
+            (4, "missing_confirmation_evidence"),
+        ] {
+            let mut records = confirmation_rows(&[2]);
+            let row = confirmation_call(&mut records);
+            match mutate {
+                0 => {
+                    row.owner.pop();
+                }
+                1 => {
+                    let duplicate = serde_json::to_value(&row.owner[10].event).unwrap();
+                    row.owner.insert(
+                        10,
+                        OwnerRow {
+                            member_slot: 1,
+                            line: row.owner[10].line,
+                            event: serde_json::from_value(duplicate).unwrap(),
+                        },
+                    );
+                }
+                2 => row.owner.swap(9, 10),
+                3 => {
+                    row.put_path[0].record.events.remove(17);
+                }
+                4 => row.put_path[0].record.confirmations.clear(),
+                _ => unreachable!(),
+            }
+            confirmation_error(records, reason);
+        }
+
+        let mut records = confirmation_rows(&[2]);
+        let row = confirmation_call(&mut records);
+        let path = &mut row.put_path[0].record;
+        let last = path.events.len() - 2;
+        path.events[last].remaining_us = 0;
+        path.events[last + 1].remaining_us = 0;
+        path.confirmations[1]
+            .decision
+            .as_mut()
+            .unwrap()
+            .remaining_ns = 1;
+        assert_eq!(
+            reconcile(capture(0), CALLS, records, Vec::new())["complete"],
+            true
+        );
+    }
+
+    fn first_confirmation(records: &mut OwnerRecords) -> &mut ConfirmationAttempt {
+        &mut confirmation_call(records).put_path[0].record.confirmations[0]
+    }
+
+    #[test]
+    fn plan020_trace_forbids_retry_without_exact_image() {
+        let mut records = confirmation_rows(&[2]);
+        first_confirmation(&mut records).local_image = Some(LocalImage::Exact);
+        let report = reconcile(capture(0), CALLS, records, Vec::new());
+        assert_eq!(report["complete"], true, "{report}");
+
+        for image in [LocalImage::Absent, LocalImage::Unreadable] {
+            let mut records = confirmation_rows(&[2]);
+            first_confirmation(&mut records).local_image = Some(image);
+            confirmation_error(records, "invalid_confirmation_local_image");
+        }
+    }
+
+    /// Replace the first fresh proof with one that ended without an index.
+    fn end_first_proof(
+        outcome: Outcome,
+        caller: Caller,
+        retirement: Retirement,
+        retired: Authority,
+    ) -> OwnerRecords {
+        let mut records = confirmation_rows(&[2]);
+        let issued = authority(1, 7);
+        confirmation_call(&mut records).owner[8].event = Event::Finished {
+            context: Some(CONFIRM_1.to_owned()),
+            outcome,
+            caller: Some(caller),
+            retirement: Some(retirement),
+            index: None,
+            authority_changes: Some(retired.changes_from(issued)),
+            retired_authority: Some(retired),
+        };
+        first_confirmation(&mut records).proof_index = None;
+        records
+    }
+
+    #[test]
+    fn plan020_trace_forbids_success_after_deadline_or_lost_authority() {
+        let issued = authority(1, 7);
+        let changed = |retired| {
+            end_first_proof(
+                Outcome::Unavailable,
+                Caller::ChannelClosed,
+                Retirement::AuthorityChanged,
+                retired,
+            )
+        };
+        // Another partition's transition keeps the authority of this PUT.
+        let report = reconcile(capture(0), CALLS, changed(authority(1, 8)), Vec::new());
+        assert_eq!(report["complete"], true, "{report}");
+        // The next attempt cannot return to an epoch before the observed one.
+        confirmation_error(changed(authority(1, 9)), "invalid_confirmation_epoch");
+
+        for retired in [
+            Authority {
+                term: issued.term + 1,
+                ..issued
+            },
+            Authority {
+                leader: Some(2),
+                ..issued
+            },
+            Authority {
+                leader: None,
+                eligible: false,
+                ..issued
+            },
+            Authority {
+                configuration_index: issued.configuration_index + 1,
+                ..issued
+            },
+            Authority {
+                eligible: false,
+                ..issued
+            },
+            Authority {
+                term: issued.term + 1,
+                epoch: 8,
+                ..issued
+            },
+            Authority { epoch: 6, ..issued },
+        ] {
+            confirmation_error(changed(retired), "invalid_confirmation_outcome");
+        }
+
+        confirmation_error(
+            end_first_proof(
+                Outcome::Timeout,
+                Caller::TimedOut,
+                Retirement::CallerDropped,
+                issued,
+            ),
+            "invalid_confirmation_outcome",
+        );
+        let mut records = confirmation_rows(&[2]);
+        let row = confirmation_call(&mut records);
+        row.owner.remove(7);
+        row.owner[7].event = serde_json::from_value(json!({
+            "stage":"finished", "outcome":"timeout", "retired_authority":null,
+        }))
+        .unwrap();
+        let first = first_confirmation(&mut records);
+        first.context = None;
+        first.proof_index = None;
+        confirmation_error(records, "invalid_confirmation_outcome");
+    }
+
+    #[test]
+    fn plan020_trace_needs_an_index_for_each_transition() {
+        // Two transitions follow the effect at index 18.
+        for (last, reason) in [(20, None), (19, Some("invalid_confirmation_indices"))] {
+            let mut records = confirmation_rows(&[2]);
+            first_confirmation(&mut records).last_transition_index = last;
+            if let Some(reason) = reason {
+                confirmation_error(records, reason);
+            } else {
+                let report = reconcile(capture(0), CALLS, records, Vec::new());
+                assert_eq!(report["complete"], true, "{report}");
+            }
+        }
+        // The next candidate was taken after the first proof delivered index 22.
+        let mut records = confirmation_rows(&[2]);
+        let path = &mut confirmation_call(&mut records).put_path[0].record;
+        let [first, second] = path.confirmations.as_mut_slice() else {
+            panic!()
+        };
+        first.proof_index = Some(24);
+        second.candidate_index = 24;
+        second.last_transition_index = 24;
+        let Event::Finished { index, .. } = &mut confirmation_call(&mut records).owner[8].event
+        else {
+            panic!()
+        };
+        *index = Some(24);
+        confirmation_error(records, "invalid_confirmation_indices");
+    }
+
+    #[test]
+    fn plan020_trace_orders_attempts_in_one_epoch() {
+        for (candidate, image, reason) in [
+            (23, Some(LocalImage::Exact), None),
+            // Raft retries after the exact image only while a later entry is not applied.
+            (
+                22,
+                Some(LocalImage::Exact),
+                Some("invalid_confirmation_indices"),
+            ),
+            // A wrong echo also explains a retry. The first cut was at index 21.
+            (21, None, None),
+            (
+                21,
+                Some(LocalImage::Exact),
+                Some("invalid_confirmation_indices"),
+            ),
+            // After its proof the server skips the image only when the epoch grew.
+            (22, None, Some("unexplained_confirmation_retry")),
+        ] {
+            let mut records = confirmation_rows(&[2]);
+            let row = confirmation_call(&mut records);
+            let current = authority(1, 7);
+            if let Event::Issued { authority, .. } = &mut row.owner[10].event {
+                *authority = current;
+            }
+            if let Event::Finished {
+                retired_authority, ..
+            } = &mut row.owner[11].event
+            {
+                *retired_authority = Some(current);
+            }
+            let path = &mut row.put_path[0].record;
+            let confirmed = path.events.len() - 2;
+            path.events[confirmed].epoch = Some(7);
+            path.confirmations[0].local_image = image;
+            let second = &mut path.confirmations[1];
+            second.epoch = 7;
+            second.transitions = 3;
+            second.last_transition_index = 20;
+            second.candidate_index = candidate;
+            let Some(ProbeResponse::Echo { epoch, .. }) = &mut second.probes[0].response else {
+                panic!()
+            };
+            *epoch = 7;
+            second.decision.as_mut().unwrap().epoch = 7;
+            if candidate == 21 && image.is_none() {
+                stop_at_probe(row, Some(ProbeResponse::Error));
+            }
+            // The first proof delivered index 22, so an earlier cut is not a new one.
+            if let Some(reason) = reason {
+                confirmation_error(records, reason);
+            } else {
+                let report = reconcile(capture(0), CALLS, records, Vec::new());
+                assert_eq!(report["complete"], true, "{report}");
+            }
+        }
+    }
+
+    /// End the first attempt at its probe, before a fresh proof.
+    fn stop_at_probe(row: &mut InvocationRows, response: Option<ProbeResponse>) {
+        row.owner.drain(6..9);
+        let first = &mut row.put_path[0].record.confirmations[0];
+        first.probes[0].response = response;
+        first.read_index_entered = false;
+        first.context = None;
+        first.proof_index = None;
+    }
+
+    #[test]
+    fn plan020_trace_allows_cancellation_only_while_the_server_waits() {
+        for (image, probe, reason) in [
+            (None, None, None),
+            (
+                Some(LocalImage::Exact),
+                None,
+                Some("invalid_confirmation_local_image"),
+            ),
+            // The probe is still in flight, or its answer has already ended the attempt.
+            (None, Some(None), None),
+            (
+                None,
+                Some(Some(ProbeResponse::Error)),
+                Some("invalid_confirmation_outcome"),
+            ),
+        ] {
+            let mut records = confirmation_rows(&[2]);
+            let row = confirmation_call(&mut records);
+            row.owner.truncate(9);
+            row.put_path[0].line = 10;
+            row.reply[0].line = 11;
+            row.reply[0].record = serde_json::from_value(json!({
+                "error":null, "retry":null, "kind":"cancelled", "applied":null, "cancelled":true,
+            }))
+            .unwrap();
+            let path = &mut row.put_path[0].record;
+            let end = path.events.len() - 2;
+            path.events.splice(
+                end..,
+                [serde_json::from_value(event("decision", "cancelled", None)).unwrap()],
+            );
+            path.confirmations.truncate(1);
+            path.confirmations[0].outcome = ConfirmationOutcome::Cancelled;
+            path.confirmations[0].local_image = image;
+            if let Some(response) = probe {
+                stop_at_probe(row, response);
+            }
+            let mut sdk = capture(0);
+            let timing = &mut sdk.rows[sdk_slot(1, 1)];
+            timing.grpc_decoded_response_ns = None;
+            timing.invoke_done_ns = None;
+            let calls = [attempt(1, "local_timeout"), attempt(2, "applied")];
+            let report = reconcile(sdk, calls, records, Vec::new());
+            let expected = reason.map_or(
+                json!([]),
+                |reason| json!([{"error":reason, "writer_slot":1, "seq":1}]),
+            );
+            assert_eq!(report["errors"], expected, "{report}");
+        }
+    }
+
+    #[test]
+    fn plan020_trace_rejects_an_extra_backup_before_the_proposal() {
+        let mut path = path(Some((3, 5)), success_events());
+        path.events.truncate(14);
+        for outcome in ["started", "failed"] {
+            path.events
+                .push(serde_json::from_value(event("backup", outcome, None)).unwrap());
+        }
+        assert_eq!(validate_backup_count(&path, 2), Ok(()));
+        assert_eq!(validate_backup_count(&path, 1), Err("invalid_backup_count"));
+    }
+
+    #[test]
+    fn plan020_trace_counts_the_pause_between_attempts() {
+        // 5 100 us remained at the observation, rounded down.
+        for (remaining_ns, valid) in [(100_999, true), (101_000, false)] {
+            let mut records = confirmation_rows(&[2]);
+            let path = &mut confirmation_call(&mut records).put_path[0].record;
+            path.confirmations[1]
+                .decision
+                .as_mut()
+                .unwrap()
+                .remaining_ns = remaining_ns;
+            if valid {
+                let report = reconcile(capture(0), CALLS, records, Vec::new());
+                assert_eq!(report["complete"], true, "{report}");
+            } else {
+                confirmation_error(records, "invalid_confirmation_deadline");
+            }
+        }
+    }
+
+    #[test]
+    fn plan020_trace_requires_a_real_predecessor() {
+        let successor = |version: u64, epoch: u64| {
+            let prior = json!({
+                "partition":149, "epoch":epoch, "version":version,
+                "previous":vec![0; 32], "digest":vec![9; 32],
+            });
+            let prefix = json!({
+                "partition":149, "epoch":5, "version":version + 1,
+                "previous":vec![9; 32], "digest":vec![3; 32],
+            });
+            let mut records = confirmation_rows(&[2]);
+            for attempt in &mut confirmation_call(&mut records).put_path[0]
+                .record
+                .confirmations
+            {
+                let mut value = serde_json::to_value(&*attempt).unwrap();
+                value["prior"] = prior.clone();
+                for field in [
+                    "/prefix",
+                    "/acks/0/prefix",
+                    "/probes/0/response/echo/required",
+                    "/decision/prefix",
+                ] {
+                    if let Some(slot) = value.pointer_mut(field) {
+                        *slot = prefix.clone();
+                    }
+                }
+                *attempt = serde_json::from_value(value).unwrap();
+            }
+            records
+        };
+        // The route was registered at epoch 4 and refreshed to epoch 5.
+        let report = reconcile(capture(0), CALLS, successor(1, 4), Vec::new());
+        assert_eq!(report["complete"], true, "{report}");
+        confirmation_error(successor(0, 4), "invalid_confirmation_prefix");
+        confirmation_error(successor(1, 5), "invalid_confirmation_prefix");
+    }
+
+    #[test]
+    fn plan020_trace_checks_expected_backups_without_confirmation() {
+        let run = |backups, second: bool, refused: bool| {
+            let mut records = two_writers();
+            let mut calls = CALLS;
+            let mut sdk = capture(0);
+            for slot in [1, 2] {
+                let row = records.get_mut(&(writer_generation(slot), 7)).unwrap();
+                if second {
+                    second_backup(row);
+                }
+            }
+            if refused {
+                let row = records.get_mut(&(writer_generation(1), 7)).unwrap();
+                let events = &mut row.put_path[0].record.events;
+                let end = events.len() - 2;
+                events.splice(
+                    end..,
+                    [
+                        event("certificate", "epoch_changed_exact", Some((3, 6))),
+                        event("decision", "ambiguous", None),
+                    ]
+                    .map(|event| serde_json::from_value(event).unwrap()),
+                );
+                row.reply[0].record = reply(
+                    ReplyKind::None,
+                    Some(StableErrorCode::StableErrorUnavailable as i32),
+                    None,
+                );
+                sdk.rows[sdk_slot(1, 1)].invoke_done_ns = None;
+                calls[0] = WriterAttempt {
+                    error_code: Some("Unavailable"),
+                    retry_advice: Some("Never"),
+                    peer_rejected: true,
+                    ..attempt(1, "sdk_error")
+                };
+            }
+            super::reconcile(sdk, calls, records, Vec::new(), None, backups)
+        };
+        for refused in [false, true] {
+            for (backups, second) in [(1, false), (2, true)] {
+                let report = run(backups, second, refused);
+                assert_eq!(report["complete"], true, "{report}");
+            }
+            for (backups, second) in [(2, false), (1, true)] {
+                let report = run(backups, second, refused);
+                assert_eq!(report["complete"], false, "{report}");
+                assert_eq!(
+                    report["errors"],
+                    json!([1, 2].map(
+                        |slot| json!({"error":"invalid_backup_count", "writer_slot":slot, "seq":1})
+                    )),
+                    "{report}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1994,6 +3277,8 @@ mod tests {
                 let mut third = owner_rows(1, CONTEXT_TWO);
                 third[0].event = Event::Entered {
                     refresh_of: Some(CONTEXT_ONE.to_owned()),
+                    confirmation_of: None,
+                    attempt: None,
                 };
                 for entry in &mut third {
                     entry.line += 6;
@@ -2006,6 +3291,8 @@ mod tests {
             |r| {
                 r.owner[3].event = Event::Entered {
                     refresh_of: Some(CONTEXT_TWO.to_owned()),
+                    confirmation_of: None,
+                    attempt: None,
                 }
             },
             |r| {
@@ -2119,6 +3406,7 @@ mod tests {
             refreshed_rows(),
             Vec::new(),
             Some(expected),
+            CLEAN_BACKUPS,
         );
         assert_eq!(report["complete"], true, "{report}");
 
@@ -2128,7 +3416,14 @@ mod tests {
             let mut records = refreshed_rows();
             let first = records.get_mut(&(writer_generation(1), 7)).unwrap();
             substitute_raft_node(&mut first.owner, node);
-            let report = super::reconcile(capture(0), CALLS, records, Vec::new(), fixture);
+            let report = super::reconcile(
+                capture(0),
+                CALLS,
+                records,
+                Vec::new(),
+                fixture,
+                CLEAN_BACKUPS,
+            );
             assert_eq!(report["complete"], false, "{report}");
             assert_eq!(
                 report["errors"][0]["error"], "raft_node_slot_mismatch",

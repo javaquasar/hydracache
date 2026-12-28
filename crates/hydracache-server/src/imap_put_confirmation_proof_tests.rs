@@ -355,6 +355,154 @@ fn poll_once<F: Future>(op: Pin<&mut F>) -> std::task::Poll<F::Output> {
     op.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
 }
 
+#[cfg(feature = "od7-read-trace")]
+pub(in crate::imap_value_plane::tests) async fn capture_confirmation_trace(
+    case: &str,
+) -> (put_path::Path, Vec<serde_json::Value>) {
+    use crate::imap_owner_read::m3_read_trace;
+
+    let mut group = Group::new().await;
+    let mut probes = track_probes(&mut group);
+    let Group {
+        mut cluster,
+        fixture,
+        backend,
+        mut messages,
+        unrelated,
+    } = group;
+    let (before, watch) = backend.watch_put_route(fixture.partition).unwrap();
+    assert!(watch.is_some());
+    let route = CheckedPutRoute {
+        epoch: before.epoch,
+        watch,
+    };
+    let (paths, mut path_rows) = mpsc::unbounded_channel();
+    let (reads, mut read_rows) = mpsc::unbounded_channel();
+    let (proposed, release) = fixture.owner.pause_put_reply();
+    let input = ClientRequestEnvelope::new("confirmation-trace", put(b"first"));
+    let deadline = Instant::now() + Duration::from_millis(40);
+    let mut operation = Box::pin(put_path::CAPTURE.scope(
+        paths,
+        m3_read_trace::CAPTURE.scope(
+            reads,
+            backend.write_at_direct_route("tenant", &input, 1024, deadline, route, |view| {
+                (view.epoch.value() == before.epoch.value() + 1
+                    && fixture
+                        .owner
+                        .placement(view, fixture.partition)
+                        .is_some_and(|roles| roles.primary == fixture.owner.local))
+                .then_some(view.epoch)
+            }),
+        ),
+    ));
+    let initial = next_quorum(operation.as_mut(), &mut messages).await;
+    let active = if case == "refresh-retry" {
+        start_wave(&mut cluster, &fixture.owner, unrelated);
+        let fresh = next_quorum(operation.as_mut(), &mut messages).await;
+        assert_ne!(quorum_context(&fresh), quorum_context(&initial));
+        cluster.drain_until_idle([fresh]);
+        Some(backend.raft.partition_snapshot().unwrap().epoch)
+    } else {
+        cluster.drain_until_idle([initial]);
+        None
+    };
+    let prefix = tokio::select! {
+        reply = &mut operation => panic!("write completed before proposal: {reply:?}"),
+        prefix = proposed => prefix.unwrap(),
+    };
+    cluster.drain_until_idle(backend.raft.take_outbound_messages());
+    cluster.tick_node(1);
+    assert_first_effect(&cluster, &fixture, prefix);
+
+    if case == "ordinary" {
+        release.send(()).unwrap();
+        assert_eq!(
+            operation.await,
+            Ok((ClientResponse::Stored, Some(prefix.into())))
+        );
+    } else {
+        let first = if let Some(active) = active {
+            cancel_wave(&mut cluster, active)
+        } else {
+            start_wave(&mut cluster, &fixture.owner, unrelated);
+            let started = backend.raft.partition_snapshot().unwrap().epoch;
+            cancel_wave(&mut cluster, started)
+        };
+        release.send(()).unwrap();
+        let replica = &fixture.transport.replicas[0];
+        let probe = next_probe(operation.as_mut(), &mut probes, replica, prefix, first).await;
+        match case {
+            "refused" => {
+                cluster.request_leadership_transfer(1, 2).unwrap();
+                cluster.tick_node(2);
+                probe.answer.send(ProbeAnswer::Lost).unwrap();
+                assert_eq!(operation.await, Err(ambiguous()));
+            }
+            "expired" => {
+                tokio::time::advance(Duration::from_millis(40)).await;
+                assert_eq!(operation.await, Err(ambiguous()));
+                drop(probe);
+            }
+            "cancelled" => {
+                probe.answer.send(ProbeAnswer::Exact).unwrap();
+                let _held = next_quorum(operation.as_mut(), &mut messages).await;
+                drop(operation);
+            }
+            "image-absent" | "image-unreadable" => {
+                probe.answer.send(ProbeAnswer::Exact).unwrap();
+                let fresh = next_quorum(operation.as_mut(), &mut messages).await;
+                cluster.drain_until_idle([fresh]);
+                let journal = &fixture.owner.journal;
+                if case == "image-unreadable" {
+                    journal.fail_reads_for_test(Some(prefix.partition));
+                } else {
+                    let last = fixture.transport.last.lock().unwrap().clone().unwrap();
+                    let mut other = last.mutation;
+                    other.previous = prefix.digest;
+                    other.record = next_record(
+                        prefix.partition,
+                        first,
+                        Some(prefix),
+                        Some(b"other".to_vec()),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        journal.apply(Some(prefix), other, true).unwrap(),
+                        ApplyResult::Flushed
+                    );
+                }
+                assert_eq!(operation.await, Err(ambiguous()), "{case}");
+                journal.fail_reads_for_test(None);
+            }
+            "two-transitions" | "refresh-retry" => {
+                let probe = if case == "refresh-retry" {
+                    probe.answer.send(ProbeAnswer::WrongEcho).unwrap();
+                    assert!(poll_once(operation.as_mut()).is_pending());
+                    start_wave(&mut cluster, &fixture.owner, unrelated);
+                    let next = backend.raft.partition_snapshot().unwrap().epoch;
+                    tokio::time::advance(Duration::from_millis(5)).await;
+                    next_probe(operation.as_mut(), &mut probes, replica, prefix, next).await
+                } else {
+                    probe
+                };
+                probe.answer.send(ProbeAnswer::Exact).unwrap();
+                let fresh = next_quorum(operation.as_mut(), &mut messages).await;
+                cluster.drain_until_idle([fresh]);
+                assert_eq!(
+                    operation.await,
+                    Ok((ClientResponse::Stored, Some(prefix.into())))
+                );
+            }
+            _ => panic!("unknown trace case {case}"),
+        }
+    }
+
+    let path = path_rows.try_recv().expect("owner path");
+    assert!(path_rows.try_recv().is_err());
+    let reads = std::iter::from_fn(|| read_rows.try_recv().ok()).collect();
+    (path, reads)
+}
+
 #[tokio::test(start_paused = true)]
 async fn plan020_exact_images_and_echo_required() {
     for fault in [
