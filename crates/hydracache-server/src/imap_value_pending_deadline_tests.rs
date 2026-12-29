@@ -1059,7 +1059,7 @@ async fn plan022_batch_keeps_item_identity_and_order() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn plan022_completion_cannot_rearm_put_watch() {
+async fn plan027_only_direct_completion_rearms_put_watch() {
     for leader in [false, true] {
         for forwarded in [false, true] {
             let mut group = Group::new().await;
@@ -1096,7 +1096,7 @@ async fn plan022_completion_cannot_rearm_put_watch() {
                                 epoch: p.epoch,
                                 watch,
                             },
-                            |_, _| panic!("unexpected refresh"),
+                            |view, _| (view.epoch == p.epoch).then_some(view.epoch),
                         )
                         .await
                 }
@@ -1114,7 +1114,15 @@ async fn plan022_completion_cannot_rearm_put_watch() {
             cluster.tick_node(cluster.leader_id().unwrap());
             start_wave(&mut cluster, &fixture.owner, unrelated);
             resume.send(()).unwrap();
-            assert_eq!(attempt.await, Err(ambiguous()));
+            let reply = drive(&mut cluster, &mut messages, attempt.as_mut()).await;
+            assert_eq!(
+                reply,
+                if forwarded {
+                    Err(ambiguous())
+                } else {
+                    Ok((ClientResponse::Stored, Some(q.into())))
+                }
+            );
             let view = backend.raft.partition_snapshot().unwrap();
             assert_eq!(view.value_prefixes[&q.partition], q);
             assert!(view.epoch > q.epoch);

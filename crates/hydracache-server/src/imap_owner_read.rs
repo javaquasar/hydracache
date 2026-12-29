@@ -686,6 +686,97 @@ pub(crate) async fn request_put_confirmation<'a, S: RaftLogStore>(
     .map_err(ClientErrorEnvelope::from)
 }
 
+pub(crate) async fn request_predecessor_read_index<'a, S: RaftLogStore>(
+    raft: &'a RaftMetadataRuntime<S>,
+    transport: &Arc<dyn RaftMessageSink>,
+    deadline: Instant,
+    #[cfg(feature = "od7-read-trace")] mut trace: Option<(
+        &str,
+        &mut crate::imap_value_plane::confirmation_trace::PredecessorRead,
+    )>,
+) -> Result<RaftReadIndexProof<'a, S>, ClientErrorEnvelope> {
+    #[cfg(feature = "od7-read-trace")]
+    let result = {
+        let m3 = trace.as_mut().and_then(|(context, record)| {
+            m3_read_trace::Attempt::continuation(context, 0, &mut record.context)
+        });
+        observed_read_index_attempt(
+            transport,
+            deadline,
+            |observe| {
+                if observe {
+                    raft.begin_read_index_observed()
+                } else {
+                    raft.begin_read_index()
+                }
+            },
+            RaftReadIndexRequest::complete,
+            m3,
+            Some(false),
+        )
+        .await
+    };
+    #[cfg(not(feature = "od7-read-trace"))]
+    let result = read_index_attempt(
+        transport,
+        deadline,
+        true,
+        || raft.begin_read_index(),
+        RaftReadIndexRequest::complete,
+    )
+    .await;
+    if Instant::now() >= deadline {
+        return Err(deadline_exceeded());
+    }
+    let proof = result.map_err(ClientErrorEnvelope::from)?;
+    #[cfg(feature = "od7-read-trace")]
+    if let Some((_, record)) = trace {
+        record.proof_index = Some(proof.trace_confirmation().0);
+        record
+            .context
+            .get_or_insert_with(|| m3_read_trace::context_hex(proof.trace_context()));
+    }
+    Ok(proof)
+}
+
+pub(crate) async fn request_put_continuation<'a, S: RaftLogStore>(
+    watch: &hydracache_cluster_raft::RaftPutWatch<'a, S>,
+    permit: &mut hydracache_cluster_raft::RaftPutContinuation,
+    transport: &Arc<dyn RaftMessageSink>,
+    deadline: Instant,
+    #[cfg(feature = "od7-read-trace")] trace: Option<(
+        &str,
+        &mut crate::imap_value_plane::confirmation_trace::ContinuationAttempt,
+    )>,
+) -> Result<RaftReadIndexProof<'a, S>, ClientErrorEnvelope> {
+    #[cfg(feature = "od7-read-trace")]
+    {
+        let m3 = trace.and_then(|(context, attempt)| {
+            m3_read_trace::Attempt::continuation(context, attempt.attempt, &mut attempt.context)
+        });
+        observed_read_index_attempt(
+            transport,
+            deadline,
+            |observe| watch.begin_continuation(permit, observe),
+            RaftReadIndexRequest::complete,
+            m3,
+            Some(false),
+        )
+        .await
+        .map_err(ClientErrorEnvelope::from)
+    }
+    #[cfg(not(feature = "od7-read-trace"))]
+    read_index_attempt(
+        transport,
+        deadline,
+        true,
+        || watch.begin_continuation(permit, false),
+        RaftReadIndexRequest::complete,
+    )
+    .await
+    .map_err(ClientErrorEnvelope::from)
+}
+
 enum ReadIndexAttemptError<E> {
     Begin,
     Complete(E),

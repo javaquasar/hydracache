@@ -162,6 +162,18 @@ pub struct RaftFenceRefusal {
     pub precondition: bool,
 }
 
+impl RaftFenceRefusal {
+    /// This refusal can be reconsidered with a fresh watched PUT proof.
+    pub fn permits_put_continuation(&self) -> bool {
+        (self.epoch_changed || self.configuration_changed)
+            && !self.term_changed
+            && !self.leader_changed
+            && !self.ineligible
+            && !self.behind
+            && !self.precondition
+    }
+}
+
 #[cfg(feature = "od7-read-trace")]
 impl RaftFenceTrace {
     /// Only a stamp. A leader, configuration or eligibility change can also
@@ -688,6 +700,14 @@ impl<'a, S: RaftLogStore> RaftReadIndexProof<'a, S> {
         &self,
         action: impl FnOnce(Arc<RaftPartitionSnapshot>, NonZeroU64) -> T,
     ) -> Result<T, RaftReadIndexError> {
+        self.inspect_snapshot_classified(action)
+            .map_err(|_| RaftReadIndexError::Unavailable)
+    }
+
+    fn inspect_snapshot_classified<T>(
+        &self,
+        action: impl FnOnce(Arc<RaftPartitionSnapshot>, NonZeroU64) -> T,
+    ) -> Result<T, RaftFenceRefusal> {
         #[cfg(feature = "od7-read-trace")]
         let lock_started = trace::start();
         let mut state = self
@@ -697,12 +717,14 @@ impl<'a, S: RaftLogStore> RaftReadIndexProof<'a, S> {
             .expect("raft metadata state poisoned");
         #[cfg(feature = "od7-read-trace")]
         let lock_ns = trace::elapsed_ns(lock_started);
-        self.check_authority(&state)?;
+        if let Some(reason) = self.authority_refusal(&state) {
+            return Err(reason);
+        }
         #[cfg(feature = "od7-read-trace")]
         let snapshot_started = trace::start();
         let snapshot = state
             .cached_partition_snapshot()
-            .ok_or(RaftReadIndexError::Unavailable)?;
+            .ok_or_else(|| self.refusal(&state, false))?;
         #[cfg(feature = "od7-read-trace")]
         let snapshot_ns = trace::elapsed_ns(snapshot_started);
         let result = action(snapshot, self.index);
@@ -720,9 +742,20 @@ impl<'a, S: RaftLogStore> RaftReadIndexProof<'a, S> {
 }
 
 impl<S: RaftLogStore> RaftValueWriteFence<'_, S> {
+    /// Leader that issued the proof carried by this fence.
+    pub fn leader_id(&self) -> u64 {
+        self.0.leader_id()
+    }
+
     /// Configuration in which this fence can admit a proposal.
     pub fn configuration_index(&self) -> u64 {
         self.0.authority.configuration_index
+    }
+
+    #[cfg(feature = "od7-read-trace")]
+    #[doc(hidden)]
+    pub fn trace_fence_checks(&self) -> RaftFenceTrace {
+        self.0.trace_fence_checks()
     }
 
     /// Revalidate the exact write against the current applied view before
@@ -735,6 +768,24 @@ impl<S: RaftLogStore> RaftValueWriteFence<'_, S> {
             Ok(())
         } else {
             Err(RaftReadIndexError::Unavailable)
+        }
+    }
+
+    /// Revalidate an observed PUT and distinguish a stale proof from a failed prerequisite.
+    pub fn check_for_put(
+        &self,
+        ready: impl FnOnce(&RaftPartitionSnapshot) -> bool,
+    ) -> Result<(), RaftFenceRefusal> {
+        if self
+            .0
+            .inspect_snapshot_classified(|snapshot, _| ready(&snapshot))?
+        {
+            Ok(())
+        } else {
+            Err(RaftFenceRefusal {
+                precondition: true,
+                ..RaftFenceRefusal::default()
+            })
         }
     }
 

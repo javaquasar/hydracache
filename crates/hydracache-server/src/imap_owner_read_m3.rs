@@ -46,6 +46,17 @@ impl<'a> Attempt<'a> {
         )
     }
 
+    pub(super) fn continuation(
+        initial: &str,
+        attempt: u64,
+        context: &'a mut Option<String>,
+    ) -> Option<Self> {
+        Self::entered(
+            || json!({"stage":"entered", "continuation_of":initial, "attempt":attempt}),
+            Some(context),
+        )
+    }
+
     fn entered(
         record: impl FnOnce() -> Value,
         context: Option<&'a mut Option<String>>,

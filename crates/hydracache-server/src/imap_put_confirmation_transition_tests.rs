@@ -391,29 +391,32 @@ async fn plan020_joint_commit_preserves_effect_order() {
         }
         release.send(()).unwrap();
         let reply = drive(&mut cluster, &mut messages, op.as_mut()).await;
-        if put_first {
-            assert_eq!(reply, Ok((ClientResponse::Stored, Some(prefix.into()))));
-            assert_effect(&cluster, &fixture, prefix, &[b"seed", b"next"]);
-        } else {
-            assert_eq!(reply, Err(ambiguous()));
-            assert_single_prefix_proposal(&cluster, prefix);
-            let last = fixture.transport.last.lock().unwrap().clone().unwrap();
-            assert_eq!(last.mutation.certificate(), prefix);
-            for copy in [&fixture.owner, &fixture.transport.replicas[0]] {
-                assert!(copy.journal.has_pending(&last.mutation).unwrap());
-                assert_eq!(
-                    copy.assert_put_history(prior, &[b"seed"]),
-                    fixture.owner.assert_put_history(prior, &[b"seed"])
-                );
-            }
+        let certified = view(&cluster).value_prefixes[&fixture.partition];
+        assert_eq!(reply, Ok((ClientResponse::Stored, Some(certified.into()))));
+        assert_eq!(certified.version, prefix.version);
+        assert_eq!(certified.previous, prior.digest);
+        assert_eq!(
+            certified.epoch,
+            if put_first { prefix.epoch } else { epoch }
+        );
+        assert_eq!(fixture.owner.owner_applies(), if put_first { 2 } else { 3 });
+        assert_single_prefix_proposal(&cluster, certified);
+        let hash = fixture
+            .owner
+            .assert_put_history(certified, &[b"seed", b"next"]);
+        for replica in &fixture.transport.replicas {
+            assert_eq!(replica.replica_applies(), if put_first { 2 } else { 3 });
+            assert_eq!(
+                replica.assert_put_history(certified, &[b"seed", b"next"]),
+                hash
+            );
         }
-        let value: &[u8] = if put_first { b"next" } else { b"seed" };
         assert_read(
             &mut cluster,
             &backend,
             &mut messages,
-            Some(expected),
-            Some(value),
+            Some(certified),
+            Some(b"next"),
         )
         .await;
         eprintln!(

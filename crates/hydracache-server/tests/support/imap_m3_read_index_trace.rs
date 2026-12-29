@@ -15,7 +15,8 @@ use super::{writer_generation, Evidence, WriterResult, WriterSeed, MAX_ATTEMPTS,
 mod confirmation;
 
 use confirmation::{
-    ConfirmationAttempt, LocalImage, Outcome as ConfirmationOutcome, ProbeResponse, Role,
+    ConfirmationAttempt, ContinuationAttempt, LocalImage, Outcome as ConfirmationOutcome,
+    ProbeResponse, Role,
 };
 
 const PREFIX: &str = "HYDRACACHE_M3_READ_INDEX ";
@@ -57,12 +58,18 @@ struct PutPath {
     proof_context: Option<String>,
     #[serde(default)]
     confirmations: Vec<ConfirmationAttempt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    continuations: Vec<ContinuationAttempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    predecessor_read: Option<confirmation::PredecessorRead>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     continuity: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     decision_remaining_ns: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     replica_acks: Vec<confirmation::Ack>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    replica_applies: Vec<confirmation::ReplicaApplyAttempt>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -115,6 +122,8 @@ enum Event {
         refresh_of: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         confirmation_of: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        continuation_of: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         attempt: Option<u64>,
     },
@@ -372,6 +381,7 @@ fn validate_owner(
         Event::Entered {
             refresh_of: None,
             confirmation_of: None,
+            continuation_of: None,
             attempt: None,
         }
     ) {
@@ -389,6 +399,7 @@ fn validate_owner(
     let Event::Entered {
         refresh_of,
         confirmation_of: None,
+        continuation_of: None,
         attempt: None,
     } = &rows[second].event
     else {
@@ -572,10 +583,59 @@ impl PutEvent {
 
 // The path grammar permits another backup pair. The fixture checks its exact count.
 fn valid_put_transition(previous: PutStep<'_>, next: PutStep<'_>) -> bool {
+    if next.0 == "continuation" {
+        return matches!(
+            (previous, next.1),
+            (
+                ("local_authority" | "proposal", "refused")
+                    | ("backup", "failed")
+                    | ("certificate", "epoch_changed_without_exact")
+                    | (
+                        "continuation",
+                        "fenced"
+                            | "cut_changed"
+                            | "cut_refused"
+                            | "read_index_refused"
+                            | "coverage_refused",
+                    ),
+                "retain" | "reinstall" | "permit_refused" | "cut_unchanged",
+            ) | (
+                ("continuation", "retain" | "reinstall" | "coverage_exact"),
+                "coverage_exact"
+                    | "coverage_refused"
+                    | "read_index_refused"
+                    | "snapshot_unavailable"
+                    | "cut_changed"
+                    | "route_refused"
+                    | "storage_unavailable"
+                    | "image_unverified"
+                    | "cut_refused"
+                    | "install_failed"
+                    | "flush_started"
+                    | "ready"
+                    | "fenced",
+            ) | (
+                ("continuation", "flush_started"),
+                "durable" | "flush_failed"
+            ) | (
+                ("continuation", "durable"),
+                "ready" | "fenced" | "image_unverified"
+            )
+        );
+    }
+    if previous == ("continuation", "ready") {
+        return matches!(
+            next,
+            ("backup", "started" | "transport_missing") | ("deadline", "expired")
+        );
+    }
     if next == ("deadline", "expired") {
         return matches!(
             previous,
-            ("local_authority", "accepted")
+            ("local_authority", "accepted" | "refused")
+                | ("continuation", _)
+                | ("proposal", "refused")
+                | ("certificate", "epoch_changed_without_exact")
                 | ("backup", "started" | "confirmed")
                 | ("proposal", "started" | "admitted")
                 | (
@@ -615,6 +675,7 @@ fn valid_put_transition(previous: PutStep<'_>, next: PutStep<'_>) -> bool {
                             | "refreshed_route_refused"
                             | "deadline_expired"
                             | "predecessor_uncertified"
+                            | "predecessor_route_refused"
                     )
             )
             | (("route", "updated_under_proof"), ("prepare", "started"))
@@ -642,7 +703,13 @@ fn valid_put_transition(previous: PutStep<'_>, next: PutStep<'_>) -> bool {
             )
             | (
                 ("prepare", "predecessor_finished"),
-                ("prepare", "storage_busy") | ("authority", "accepted" | "refused")
+                (
+                    "prepare",
+                    "storage_busy"
+                        | "predecessor_uncertified"
+                        | "predecessor_route_refused"
+                        | "refreshed_route_refused"
+                ) | ("authority", "accepted" | "refused")
             )
             | (
                 ("local_install", "started"),
@@ -723,6 +790,13 @@ fn valid_put_transition(previous: PutStep<'_>, next: PutStep<'_>) -> bool {
                 ("certificate", "observed"),
                 (
                     "certificate",
+                    "epoch_changed_exact" | "configuration_changed_exact"
+                )
+            )
+            | (
+                ("certificate", "observed"),
+                (
+                    "certificate",
                     "gate_refused" | "validation_refused" | "deadline_expired"
                 )
             )
@@ -746,6 +820,7 @@ fn valid_put_decision(last: PutStep<'_>, decision: &str) -> bool {
                         | "deadline_expired"
                         | "predecessor_failed"
                         | "predecessor_uncertified"
+                        | "predecessor_route_refused"
                         | "roster_refused"
                         | "route_epoch_refused"
                         | "placement_missing"
@@ -800,7 +875,23 @@ fn valid_put_decision(last: PutStep<'_>, decision: &str) -> bool {
                         | "validation_refused"
                         | "deadline_expired"
                 )
-                | ("deadline", "expired"),
+                | ("deadline", "expired")
+                | (
+                    "continuation",
+                    "ready"
+                        | "fenced"
+                        | "permit_refused"
+                        | "cut_unchanged"
+                        | "cut_refused"
+                        | "route_refused"
+                        | "snapshot_unavailable"
+                        | "coverage_refused"
+                        | "storage_unavailable"
+                        | "image_unverified"
+                        | "read_index_refused"
+                        | "install_failed"
+                        | "flush_failed"
+                ),
             "ambiguous"
         ) | (
             ("read_index", "started")
@@ -808,6 +899,7 @@ fn valid_put_decision(last: PutStep<'_>, decision: &str) -> bool {
                 | ("local_install", "pending")
                 | ("backup", "started" | "confirmed")
                 | ("proposal", "started" | "admitted")
+                | ("continuation", "retain" | "reinstall" | "coverage_exact")
                 | (
                     "certificate",
                     "waiting"
@@ -865,6 +957,8 @@ fn valid_fence_refusal(
         (stage @ ("authority" | "local_authority" | "proposal"), "refused") => stage,
         // Finishing the earlier write can consume the first authority check.
         ("prepare", "predecessor_failed") => return true,
+        // The owner rechecks its authority after a refused backup.
+        ("backup", "failed") => return refusal.is_none_or(|refusal| !refusal.precondition),
         _ => return refusal.is_none(),
     };
     let Some((observed, start)) = event.authority().zip(start) else {
@@ -951,19 +1045,33 @@ fn validate_put_path(
         return Err("unexplained_put_decision");
     }
     let start = path.start_term.zip(path.start_epoch);
+    let mut prepared = path
+        .continuations
+        .iter()
+        .filter_map(|attempt| attempt.prepared.as_ref());
+    let mut event_start = start;
     if !path
         .events
         .windows(2)
         .all(|pair| pair[0].remaining_us >= pair[1].remaining_us)
-        || !path
-            .events
-            .iter()
-            .all(|event| valid_put_observation(event, start))
+        || !path.events.iter().all(|event| {
+            if matches!(event.step(), ("continuation", "ready" | "fenced")) {
+                let Some(cut) = prepared.next() else {
+                    return false;
+                };
+                event_start = Some((cut.term, cut.epoch));
+            }
+            valid_put_observation(event, event_start)
+        })
         || path.start_term.is_some() != path.start_epoch.is_some()
     {
         return Err("invalid_put_path_observation");
     }
-    if !valid_fence_refusal(steps.last().unwrap(), start, path.fence_refusal.as_ref()) {
+    let initial_end = steps
+        .iter()
+        .position(|event| event.stage == "continuation")
+        .unwrap_or(steps.len());
+    if !valid_fence_refusal(&steps[initial_end - 1], start, path.fence_refusal.as_ref()) {
         return Err("invalid_fence_refusal");
     }
     let started = steps
@@ -1116,16 +1224,18 @@ fn validate_reply(
 const CONFIRMATION_PAUSE_NS: u64 = 5_000_000;
 
 fn validate_backup_count(path: &PutPath, expected: usize) -> Result<(), &'static str> {
-    let count = |stage, outcome| {
-        path.events
-            .iter()
-            .filter(|event| event.step() == (stage, outcome))
-            .count()
-    };
-    if count("backup", "started") > expected
-        || (count("proposal", "started") == 1 && count("backup", "confirmed") != expected)
-    {
-        return Err("invalid_backup_count");
+    for events in path.events.split(|event| event.stage == "continuation") {
+        let count = |stage, outcome| {
+            events
+                .iter()
+                .filter(|event| event.step() == (stage, outcome))
+                .count()
+        };
+        if count("backup", "started") > expected
+            || (count("proposal", "started") == 1 && count("backup", "confirmed") != expected)
+        {
+            return Err("invalid_backup_count");
+        }
     }
     Ok(())
 }
@@ -1137,6 +1247,428 @@ fn exact_echo(attempt: &ConfirmationAttempt, role: &Role, response: &ProbeRespon
             if target == role && *epoch == attempt.epoch
                 && *partition == attempt.partition && *required == Some(attempt.prefix)
     )
+}
+
+fn validate_predecessor_read<'a>(
+    path: &PutPath,
+    initial: Option<&OwnerAttempt<'a>>,
+    rows: &'a [OwnerRow],
+    partition: u32,
+) -> Result<(Option<OwnerAttempt<'a>>, &'a [OwnerRow]), &'static str> {
+    let Some(record) = &path.predecessor_read else {
+        return Ok((None, rows));
+    };
+    let completed = path
+        .events
+        .iter()
+        .any(|event| event.step() == ("prepare", "predecessor_finished"));
+    let [entered, next, ..] = rows else {
+        return Err("missing_predecessor_read");
+    };
+    if !matches!(&entered.event, Event::Entered {
+        continuation_of: Some(context), refresh_of: None, confirmation_of: None, attempt: Some(0),
+    } if Some(context.as_str()) == path.proof_context.as_deref())
+    {
+        return Err("invalid_predecessor_link");
+    }
+    let count = if matches!(next.event, Event::Issued { .. }) {
+        3
+    } else {
+        2
+    };
+    let (group, tail) = rows
+        .split_at_checked(count)
+        .ok_or("missing_predecessor_read")?;
+    let read = validate_attempt(group, completed)?;
+    let used = initial
+        .and_then(|read| read.issued)
+        .ok_or("missing_predecessor_initial_read")?;
+    if record.prefix.partition != partition
+        || record.prefix.version == 0
+        || record.prefix.epoch != used.epoch
+        || read.context != record.context.as_deref()
+        || read
+            .context
+            .is_some_and(|context| Some(context) == path.proof_context.as_deref())
+        || (completed && record.proof_index != read.index)
+        || read
+            .issued
+            .is_some_and(|authority| authority.node != used.node)
+    {
+        return Err("invalid_predecessor_read");
+    }
+    Ok((Some(read), tail))
+}
+
+fn validate_continuation_applies(path: &PutPath) -> Result<(), &'static str> {
+    let Some(first) = path.continuations.first() else {
+        return Ok(());
+    };
+    if path.replica_applies.len()
+        != path
+            .events
+            .iter()
+            .filter(|event| event.step() == ("backup", "started"))
+            .count()
+    {
+        return Err("invalid_continuation_apply_count");
+    }
+    let mut applies = path.replica_applies.iter().peekable();
+    for number in 0..=path.continuations.len() {
+        let expected = if number == 0 {
+            Some(first.installed)
+        } else {
+            path.continuations[number - 1]
+                .prepared
+                .as_ref()
+                .map(|cut| cut.prefix)
+        };
+        let matching = path
+            .continuations
+            .get(number)
+            .map_or(path.replica_acks.as_slice(), |attempt| {
+                attempt.previous_acks.as_slice()
+            });
+        let mut acknowledged = 0;
+        while applies
+            .peek()
+            .is_some_and(|apply| apply.attempt == number as u64)
+        {
+            let apply = applies.next().expect("peeked ReplicaApply");
+            if apply.slot != acknowledged
+                || apply.expected.version != 2
+                || Some(apply.expected.prefix) != expected
+                || first.roles.backups.get(apply.slot) != Some(&apply.expected.replica)
+            {
+                return Err("invalid_continuation_apply");
+            }
+            if apply.response.as_ref() == Some(&apply.expected) {
+                if matching.get(acknowledged) != apply.response.as_ref() {
+                    return Err("invalid_continuation_apply_ack");
+                }
+                acknowledged += 1;
+            } else {
+                break;
+            }
+        }
+        if acknowledged != matching.len() {
+            return Err("invalid_continuation_apply_ack");
+        }
+    }
+    if applies.next().is_some() {
+        return Err("invalid_continuation_apply");
+    }
+    let outcomes = path
+        .events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| event.step() == ("backup", "started"))
+        .map(|(position, _)| path.events.get(position + 1).map(PutEvent::step));
+    for (apply, outcome) in path.replica_applies.iter().zip(outcomes) {
+        let exact = apply.response.as_ref() == Some(&apply.expected);
+        // An undecodable reply is a mismatch without a recorded response.
+        let matches = match outcome {
+            Some(("backup", "confirmed")) => exact,
+            Some(("backup", "failed")) => apply.response.is_none(),
+            Some(("backup", "mismatch")) => !exact,
+            _ => apply.response.is_none(),
+        };
+        if !matches {
+            return Err("invalid_continuation_apply_outcome");
+        }
+    }
+    Ok(())
+}
+
+fn validate_continuations<'a>(
+    path: &PutPath,
+    initial: Option<&OwnerAttempt<'a>>,
+    mut rows: &'a [OwnerRow],
+    partition: u32,
+    backups: usize,
+) -> Result<(Vec<OwnerAttempt<'a>>, &'a [OwnerRow]), &'static str> {
+    let events = &path.events;
+    let mut starts = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| matches!(event.step(), ("continuation", "retain" | "reinstall")));
+    let mut reads = Vec::new();
+    let mut contexts: BTreeSet<_> = initial.and_then(|read| read.context).into_iter().collect();
+    let mut image_number = 1;
+    let mut current = None;
+    let mut previous: Option<&ContinuationAttempt> = None;
+    let mut authorised: Option<&confirmation::Decision> = None;
+    for (number, attempt) in path.continuations.iter().enumerate() {
+        let (position, step) = starts.next().ok_or("missing_continuation_event")?;
+        let initial = initial.ok_or("missing_continuation_initial_read")?;
+        let used = initial.issued.ok_or("missing_continuation_initial_read")?;
+        let configuration =
+            authorised.map_or(used.configuration_index, |cut| cut.configuration_index);
+        let installed = attempt.installed;
+        let reinstall = attempt.epoch > installed.epoch;
+        if attempt.attempt != number as u64 + 1
+            || attempt.image != image_number
+            || (number == 0 && installed.epoch != used.epoch)
+            || current.is_some_and(|expected| expected != installed)
+            || previous.is_some_and(|last| {
+                last.prior != attempt.prior
+                    || last.roles != attempt.roles
+                    || last.epoch > attempt.epoch
+                    || last.configuration_index > attempt.configuration_index
+                    || (last.epoch, last.configuration_index)
+                        == (attempt.epoch, attempt.configuration_index)
+                    || last.candidate_index > attempt.candidate_index
+            })
+            || installed.partition != partition
+            || installed.version == 0
+            || attempt.prior.map_or(
+                installed.version != 1 || installed.previous != [0; 32],
+                |prior| {
+                    prior.partition != installed.partition
+                        || prior.epoch > installed.epoch
+                        || prior.version.checked_add(1) != Some(installed.version)
+                        || prior.digest != installed.previous
+                },
+            )
+            || attempt.configuration_before != configuration
+            || attempt.configuration_index < configuration
+            || attempt.configuration_index > attempt.candidate_index
+            || attempt.last_transition_index > attempt.candidate_index
+            || (reinstall && attempt.last_transition_index == 0)
+            || (reinstall != (step.outcome == "reinstall"))
+            || (!reinstall
+                && (attempt.epoch != installed.epoch
+                    || attempt.configuration_index <= configuration))
+        {
+            return Err("invalid_continuation_cut");
+        }
+        let trigger = events
+            .get(..position)
+            .and_then(|earlier| earlier.last())
+            .ok_or("missing_continuation_event")?
+            .step();
+        let expired = trigger == ("certificate", "epoch_changed_without_exact");
+        if let Some((epoch, index)) = attempt.invalidated {
+            if !reinstall
+                || epoch <= installed.epoch
+                || epoch > attempt.epoch
+                || index == 0
+                || index > attempt.last_transition_index
+                || (!expired
+                    && !previous.is_some_and(|last| {
+                        last.invalidated == attempt.invalidated && last.prepared.is_none()
+                    }))
+            {
+                return Err("invalid_continuation_expiry");
+            }
+        } else if expired {
+            return Err("invalid_continuation_expiry");
+        }
+        if number == 0
+            && !expired
+            && !path
+                .fence_refusal
+                .as_ref()
+                .is_some_and(RaftFenceRefusal::permits_put_continuation)
+        {
+            return Err("invalid_continuation_refusal");
+        }
+        let mut nodes = BTreeSet::new();
+        if attempt.roles.owner.node != used.node
+            || attempt.roles.backups.len() != backups
+            || !std::iter::once(&attempt.roles.owner)
+                .chain(&attempt.roles.backups)
+                .all(|role| role.node != 0 && role.generation != 0 && nodes.insert(role.node))
+        {
+            return Err("invalid_continuation_roles");
+        }
+        let ack_count = if expired || trigger == ("proposal", "refused") {
+            backups
+        } else if trigger == ("backup", "failed") {
+            // Only the backups before the refused one had confirmed the image.
+            events[..position]
+                .iter()
+                .rev()
+                .take_while(|event| event.stage == "backup")
+                .filter(|event| event.outcome == "confirmed")
+                .count()
+                .min(backups)
+        } else {
+            0
+        };
+        if !exact_continuation_acks(
+            &attempt.previous_acks,
+            &attempt.roles.backups[..ack_count],
+            installed,
+        ) {
+            return Err("invalid_continuation_ack");
+        }
+        let [entered, next, ..] = rows else {
+            return Err("missing_continuation_read");
+        };
+        if !matches!(&entered.event, Event::Entered {
+            continuation_of: Some(context), refresh_of: None, confirmation_of: None, attempt: Some(index),
+        } if Some(context.as_str()) == path.proof_context.as_deref() && *index == attempt.attempt)
+        {
+            return Err("invalid_continuation_link");
+        }
+        let count = if matches!(next.event, Event::Issued { .. }) {
+            3
+        } else {
+            2
+        };
+        let (group, tail) = rows
+            .split_at_checked(count)
+            .ok_or("missing_continuation_read")?;
+        rows = tail;
+        let read = validate_attempt(group, attempt.prepared.is_some())?;
+        if read.context != attempt.context.as_deref()
+            || read
+                .context
+                .is_some_and(|context| !contexts.insert(context))
+            || read.issued.is_some_and(|issued| {
+                issued
+                    != Authority {
+                        epoch: attempt.epoch,
+                        configuration_index: attempt.configuration_index,
+                        ..used
+                    }
+            })
+            || attempt.proof_index != read.index.filter(|_| read.outcome == Outcome::Completed)
+            || attempt
+                .proof_index
+                .is_some_and(|index| index < attempt.candidate_index)
+        {
+            return Err("invalid_continuation_read");
+        }
+
+        let mut exact = true;
+        if attempt.probes.len() > backups
+            || (!attempt.probes.is_empty() && attempt.proof_index.is_none())
+        {
+            return Err("invalid_continuation_coverage");
+        }
+        for (slot, (probe, role)) in attempt
+            .probes
+            .iter()
+            .zip(&attempt.roles.backups)
+            .enumerate()
+        {
+            if probe.slot != slot || !exact || probe.response.is_none() {
+                return Err("invalid_continuation_coverage");
+            }
+            exact = matches!(&probe.response, Some(ProbeResponse::Echo {
+                target, epoch, partition, required, wave: None,
+            }) if target == role && *epoch == attempt.epoch && *partition == installed.partition
+                && *required == attempt.prior);
+        }
+        if attempt.local_image_exact && (!exact || attempt.probes.len() != backups) {
+            return Err("invalid_continuation_coverage");
+        }
+        if let Some(cut) = &attempt.prepared {
+            if !attempt.local_image_exact
+                || cut.roles != attempt.roles
+                || !cut.continuous
+                || !cut.no_own_task
+                || !cut.admitted
+                || !cut.scope_matches
+                || cut.term != used.term
+                || Some(cut.leader) != used.leader
+                || cut.epoch != attempt.epoch
+                || cut.configuration_index != attempt.configuration_index
+                || cut.applied != cut.commit
+                || attempt.proof_index.is_none_or(|index| index > cut.applied)
+                || cut.remaining_ns == 0
+                || cut.remaining_ns / 1000 > step.remaining_us
+                || cut.prefix
+                    != (confirmation::Prefix {
+                        epoch: attempt.epoch,
+                        digest: cut.prefix.digest,
+                        ..installed
+                    })
+                || (cut.prefix.digest != installed.digest) != reinstall
+                || (!reinstall && attempt.durable)
+            {
+                return Err("invalid_continuation_install");
+            }
+            authorised = Some(cut);
+            current = Some(cut.prefix);
+            image_number += u64::from(attempt.durable);
+        } else {
+            if attempt.durable {
+                return Err("invalid_continuation_install");
+            }
+            current = Some(installed);
+        }
+        reads.push(read);
+        previous = Some(attempt);
+    }
+    if starts.next().is_some() {
+        return Err("missing_continuation_evidence");
+    }
+    validate_continuation_applies(path)?;
+    if let Some(last) = previous.filter(|_| {
+        events
+            .last()
+            .is_some_and(|event| event.outcome == "success")
+    }) {
+        let cut = last
+            .prepared
+            .as_ref()
+            .ok_or("missing_continuation_install")?;
+        if (cut.epoch > last.installed.epoch && !last.durable)
+            || path
+                .decision_remaining_ns
+                .is_none_or(|remaining| remaining == 0)
+            || !exact_continuation_acks(&path.replica_acks, &last.roles.backups, cut.prefix)
+        {
+            return Err("invalid_continuation_ack_or_deadline");
+        }
+        let watch = path
+            .continuity
+            .as_ref()
+            .ok_or("missing_continuation_effect")?;
+        let proposal = &watch["proposal"];
+        let proposed = serde_json::from_value::<confirmation::Prefix>(proposal["prefix"].clone())
+            .map_err(|_| "missing_continuation_effect")?;
+        let proof_context = serde_json::from_value::<[u8; 16]>(proposal["proof_context"].clone())
+            .ok()
+            .map(|bytes| format!("{:032x}", u128::from_be_bytes(bytes)));
+        if !matches!(watch["phase"].as_str(), Some("applied" | "consumed"))
+            || (watch["phase"] == "consumed" && path.confirmations.is_empty())
+            || watch["effect_index"]
+                .as_u64()
+                .is_none_or(|index| index <= cut.applied)
+            || proposal["entered"] != true
+            || proposal["result"] != "submitted"
+            || proposal["cut"]["configuration_index"] != cut.configuration_index
+            || proposal["cut"]["epoch"] != cut.epoch
+            || proposal["cut"]["term"] != cut.term
+            || proposal["cut"]["leader"] != cut.leader
+            || proposal["cut"]["applied"]
+                .as_u64()
+                .is_none_or(|index| index < cut.applied)
+            || proposal["cut"]["applied"] != proposal["cut"]["commit"]
+            || proposal.get("prior") != Some(&json!(last.prior))
+            || proof_context != last.context
+            || proposed != cut.prefix
+        {
+            return Err("invalid_continuation_effect");
+        }
+    }
+    Ok((reads, rows))
+}
+
+fn exact_continuation_acks(
+    acks: &[confirmation::Ack],
+    roles: &[Role],
+    prefix: confirmation::Prefix,
+) -> bool {
+    acks.len() == roles.len()
+        && acks
+            .iter()
+            .zip(roles)
+            .all(|(ack, role)| ack.version == 2 && ack.replica == *role && ack.prefix == prefix)
 }
 
 fn validate_confirmation_replicas(
@@ -1190,7 +1722,7 @@ fn validate_confirmation_replicas(
 fn validate_confirmation_read<'a>(
     rows: &mut &'a [OwnerRow],
     attempt: &ConfirmationAttempt,
-    initial: &OwnerAttempt<'_>,
+    initial_context: Option<&str>,
     authority: Authority,
 ) -> Result<Option<OwnerAttempt<'a>>, &'static str> {
     if !attempt.read_index_entered {
@@ -1207,8 +1739,8 @@ fn validate_confirmation_read<'a>(
     };
     if !matches!(
         &entered.event,
-        Event::Entered { refresh_of: None, confirmation_of: Some(context), attempt: Some(number) }
-            if Some(context.as_str()) == initial.context && *number == attempt.attempt
+        Event::Entered { refresh_of: None, confirmation_of: Some(context), continuation_of: None, attempt: Some(number) }
+            if Some(context.as_str()) == initial_context && *number == attempt.attempt
     ) {
         return Err("invalid_confirmation_link");
     }
@@ -1287,6 +1819,7 @@ fn validate_confirmation<'a>(
     path: &PutPath,
     writer: WriterAttempt<'_>,
     initial_reads: &[OwnerAttempt<'_>],
+    later_read: Option<&OwnerAttempt<'_>>,
     mut rows: &'a [OwnerRow],
     fixture_nodes: Option<&[u64; 3]>,
     backups: usize,
@@ -1325,10 +1858,30 @@ fn validate_confirmation<'a>(
         })
         .ok_or("missing_confirmation_observation")?;
     let observation_epoch = observed.epoch.ok_or("missing_confirmation_observation")?;
-    let initial = initial_reads
-        .last()
+    let initial = later_read
+        .or_else(|| initial_reads.last())
         .ok_or("missing_confirmation_initial_proof")?;
     let used = initial.issued.ok_or("missing_confirmation_initial_proof")?;
+    let successor_epoch = if let Some(predecessor) = &path.predecessor_read {
+        let registration =
+            &path.continuity.as_ref().ok_or("missing_successor_watch")?["registration"];
+        let cut = &registration["cut"];
+        if registration["prior"] != json!(predecessor.prefix)
+            || first.prior != Some(predecessor.prefix)
+            || cut["term"] != used.term
+            || cut["leader"].as_u64() != used.leader
+            || cut["applied"] != cut["commit"]
+            || cut["index"]
+                .as_u64()
+                .zip(predecessor.proof_index)
+                .is_none_or(|(registered, proof)| registered < proof)
+        {
+            return Err("invalid_successor_watch");
+        }
+        Some(cut["epoch"].as_u64().ok_or("missing_successor_watch")?)
+    } else {
+        None
+    };
     let configuration_observed = observed.step() == ("certificate", "configuration_changed_exact");
     if confirmed
         && (observed.term != Some(used.term)
@@ -1392,16 +1945,18 @@ fn validate_confirmation<'a>(
             > previous
                 .and_then(|last| last.configuration_index)
                 .unwrap_or(used.configuration_index);
-        if Some(attempt.install_epoch) != path.start_epoch
+        if attempt.install_epoch != used.epoch
             || attempt.route_epoch != first.route_epoch
-            || path
-                .direct_route_epoch
+            || successor_epoch
+                .or(path.direct_route_epoch)
                 .is_some_and(|epoch| attempt.route_epoch != epoch)
             || attempt.route_epoch > attempt.install_epoch
             || (attempt.route_epoch < attempt.install_epoch
                 && !path.refreshed
-                && path.direct_route_epoch.is_none())
+                && path.direct_route_epoch.is_none()
+                && later_read.is_none())
             || (path.refreshed
+                && successor_epoch.is_none()
                 && Some(attempt.route_epoch) != initial_reads[0].issued.map(|a| a.epoch))
             || if configuration_observed {
                 attempt.install_epoch != observation_epoch
@@ -1454,7 +2009,7 @@ fn validate_confirmation<'a>(
         let read = validate_confirmation_read(
             &mut rows,
             attempt,
-            initial,
+            path.proof_context.as_deref(),
             Authority {
                 epoch: attempt.epoch,
                 configuration_index: configuration,
@@ -1669,10 +2224,20 @@ fn validate_server<'a>(
         return Err("read_index_put_path_mismatch");
     }
     validate_reply(decision, last, read_outcome, &reply.record, sdk, attempt)?;
+    let (predecessor, confirmation) =
+        validate_predecessor_read(&path.record, read, confirmation, attempt.partition)?;
+    let (continuations, confirmation) = validate_continuations(
+        &path.record,
+        predecessor.as_ref().or(read),
+        confirmation,
+        attempt.partition,
+        backups,
+    )?;
     let confirmations = validate_confirmation(
         &path.record,
         attempt,
         &reads,
+        continuations.last().or(predecessor.as_ref()),
         confirmation,
         fixture_nodes,
         backups,
@@ -1680,6 +2245,8 @@ fn validate_server<'a>(
     Ok(reads
         .into_iter()
         .filter_map(|read| read.context)
+        .chain(predecessor.and_then(|read| read.context))
+        .chain(continuations.into_iter().filter_map(|read| read.context))
         .chain(confirmations)
         .collect())
 }
@@ -2004,6 +2571,291 @@ mod tests {
                 (id, rows)
             })
             .collect()
+    }
+
+    fn continued_rows(reinstall: bool) -> OwnerRecords {
+        let mut records = two_writers();
+        let row = records.get_mut(&(writer_generation(1), 7)).unwrap();
+        let path = &mut row.put_path[0].record;
+        let epoch = if reinstall { 6 } else { 5 };
+        let configuration = if reinstall { 2 } else { 18 };
+        let roles =
+            json!({"owner":{"node":1, "generation":1},"backups":[{"node":2, "generation":2}]});
+        let installed = json!({
+            "partition":149, "epoch":5, "version":1, "previous":vec![0; 32], "digest":vec![3; 32],
+        });
+        let mut next = installed.clone();
+        if reinstall {
+            next["epoch"] = json!(epoch);
+            next["digest"] = json!(vec![4; 32]);
+        }
+        let backup = &roles["backups"][0];
+        let context = "000000000000000000000000000000a0";
+        let applied = 20;
+        let configuration_cut = Authority {
+            configuration_index: configuration,
+            ..authority(1, epoch)
+        };
+        let mut read = owner_rows(1, context);
+        read[0].event = serde_json::from_value(json!({
+            "stage":"entered", "continuation_of":CONTEXT_ONE, "attempt":1,
+        }))
+        .unwrap();
+        read[1].event = Event::Issued {
+            context: context.to_owned(),
+            authority: configuration_cut,
+        };
+        if let Event::Finished {
+            index,
+            retired_authority,
+            ..
+        } = &mut read[2].event
+        {
+            *index = Some(19);
+            *retired_authority = Some(configuration_cut);
+        }
+        for record in &mut read {
+            record.line += row.owner.len();
+        }
+        row.owner.extend(read);
+        path.events[15].outcome = "refused".to_owned();
+        path.events[15].epoch = Some(epoch);
+        path.events.truncate(16);
+        let mut refusal = fence_refusal(reinstall, false, false);
+        refusal.configuration_changed = !reinstall;
+        path.fence_refusal = Some(refusal);
+        let start = if reinstall { "reinstall" } else { "retain" };
+        let mut steps = vec![
+            ("continuation", start, None),
+            ("continuation", "coverage_exact", None),
+        ];
+        if reinstall {
+            steps.extend([
+                ("continuation", "flush_started", None),
+                ("continuation", "durable", None),
+            ]);
+        }
+        steps.extend([
+            ("continuation", "ready", None),
+            ("backup", "started", None),
+            ("backup", "confirmed", None),
+            ("proposal", "started", None),
+            ("proposal", "admitted", Some((3, epoch))),
+            ("certificate", "waiting", None),
+            ("certificate", "observed", Some((3, epoch))),
+            ("decision", "success", None),
+        ]);
+        path.events
+            .extend(steps.into_iter().map(|(stage, outcome, authority)| {
+                serde_json::from_value::<PutEvent>(event(stage, outcome, authority)).unwrap()
+            }));
+        path.continuations.push(serde_json::from_value(json!({
+            "attempt":1, "image":1, "installed":installed, "prior":null,
+            "configuration_before":2, "epoch":epoch, "configuration_index":configuration,
+            "candidate_index":18, "invalidated":null,"last_transition_index":if reinstall { 18 } else { 0 }, "roles":roles,
+            "previous_acks":[{"version":2, "replica":backup,"prefix":installed}],
+            "probes":[{"slot":0,"response":{"echo":{
+                "target":backup,"epoch":epoch,"partition":149,"required":null,"wave":null,
+            }}}],
+            "context":context,"proof_index":19,"local_image_exact":true,
+            "prepared":{
+                "term":3,"epoch":epoch,"leader":1,"configuration_index":configuration,
+                "applied":applied,"commit":applied,"continuous":true,"no_own_task":true,
+                "admitted":true,"scope_matches":true,"roles":roles,"prefix":next,"remaining_ns":100_000,
+            },
+            "durable":reinstall,
+        })).unwrap());
+        path.replica_acks =
+            serde_json::from_value(json!([{"version":2,"replica":backup,"prefix":next}])).unwrap();
+        path.replica_applies = [installed.clone(), next.clone()]
+            .into_iter()
+            .enumerate()
+            .map(|(number, prefix)| {
+                let ack = json!({"version":2,"replica":backup,"prefix":prefix});
+                serde_json::from_value(
+                    json!({"attempt":number,"slot":0,"expected":ack,"response":ack}),
+                )
+                .unwrap()
+            })
+            .collect();
+        path.decision_remaining_ns = Some(100_000);
+        path.continuity = Some(json!({
+            "phase":"applied","effect_index":21,"proposal":{
+                "prefix":next,"prior":null,"entered":true,"result":"submitted",
+                "proof_context":160_u128.to_be_bytes(),
+                "cut":{"configuration_index":configuration,"epoch":epoch,"term":3,"leader":1,"applied":applied,"commit":applied},
+            },
+        }));
+        row.put_path[0].line = row.owner.len() + 1;
+        row.reply[0].line = row.owner.len() + 2;
+        records
+    }
+
+    #[test]
+    fn plan027_owner_continuation_validates_both_paths_and_rejects_corruption() {
+        for reinstall in [false, true] {
+            let report = reconcile(capture(0), CALLS, continued_rows(reinstall), Vec::new());
+            assert_eq!(report["complete"], true, "{report}");
+        }
+        for (field, reason) in [
+            ("ack", "invalid_continuation_apply_ack"),
+            ("echoed_ack", "invalid_continuation_apply_ack"),
+            ("coverage", "invalid_continuation_coverage"),
+            ("proof", "invalid_continuation_read"),
+            ("version", "invalid_continuation_install"),
+            ("flush", "invalid_continuation_ack_or_deadline"),
+            ("effect", "invalid_continuation_effect"),
+            ("deadline", "invalid_continuation_ack_or_deadline"),
+        ] {
+            let mut rows = continued_rows(true);
+            let path = &mut confirmation_call(&mut rows).put_path[0].record;
+            let continuation = &mut path.continuations[0];
+            match field {
+                "ack" => path.replica_acks[0].prefix = continuation.installed,
+                "echoed_ack" => {
+                    path.replica_applies[1].response.as_mut().unwrap().prefix =
+                        continuation.installed
+                }
+                "coverage" => continuation.probes[0].response = Some(ProbeResponse::Error),
+                "proof" => continuation.proof_index = Some(17),
+                "version" => continuation.prepared.as_mut().unwrap().prefix.version += 1,
+                "flush" => continuation.durable = false,
+                "effect" => path.continuity.as_mut().unwrap()["effect_index"] = json!(20),
+                "deadline" => path.decision_remaining_ns = Some(0),
+                _ => unreachable!(),
+            }
+            confirmation_error(rows, reason);
+        }
+    }
+
+    #[test]
+    fn plan027_owner_continuation_validates_a_refused_backup() {
+        for (field, reason) in [
+            ("none", ""),
+            ("ack", "invalid_continuation_ack"),
+            ("refusal", "invalid_continuation_refusal"),
+            ("mismatch", "invalid_put_path_order"),
+            ("wrong_reply", "invalid_continuation_apply_outcome"),
+        ] {
+            let mut rows = continued_rows(true);
+            let path = &mut confirmation_call(&mut rows).put_path[0].record;
+            let position = path
+                .events
+                .iter()
+                .position(|event| event.step() == ("backup", "confirmed"))
+                .unwrap();
+            path.events.drain(position + 1..position + 3);
+            path.events[position].outcome = "failed".to_owned();
+            let acks = std::mem::take(&mut path.continuations[0].previous_acks);
+            path.replica_applies[0].response = None;
+            match field {
+                "none" => {
+                    let report = reconcile(capture(0), CALLS, rows, Vec::new());
+                    assert_eq!(report["complete"], true, "{report}");
+                    continue;
+                }
+                "ack" => path.continuations[0].previous_acks = acks,
+                "refusal" => path.fence_refusal = None,
+                "wrong_reply" => {
+                    let mut reply = path.replica_applies[0].expected.clone();
+                    reply.replica.generation += 1;
+                    path.replica_applies[0].response = Some(reply);
+                }
+                "mismatch" => path.events[position].outcome = "mismatch".to_owned(),
+                _ => unreachable!(),
+            }
+            confirmation_error(rows, reason);
+        }
+    }
+
+    #[test]
+    fn plan027_owner_continuation_replays_captured_server_rows() {
+        let Some(file) = std::env::var_os("PLAN027_5A_M3_FIXTURES") else {
+            return;
+        };
+        let data = std::fs::read_to_string(file).unwrap();
+        let mut cases = BTreeSet::new();
+        for row in data.lines() {
+            let row: Value = serde_json::from_str(row).unwrap();
+            let case = row["case"].as_str().unwrap();
+            let path: PutPath = serde_json::from_value(row["path"].clone()).unwrap();
+            // The in-memory cluster uses sequential Raft node IDs. The value
+            // transport still reports the production node ID derived from the member.
+            let reported_node = path
+                .continuations
+                .first()
+                .map(|attempt| attempt.roles.owner.node)
+                .or_else(|| {
+                    path.confirmations
+                        .first()
+                        .map(|attempt| attempt.original_roles.owner.node)
+                });
+            let records: Vec<_> = row["reads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .map(|(i, event)| {
+                    let mut event = event.clone();
+                    if let Some(node) = reported_node {
+                        for authority in ["authority", "retired_authority"] {
+                            if event[authority].is_object() {
+                                event[authority]["node"] = json!(node);
+                            }
+                        }
+                    }
+                    OwnerRow {
+                        member_slot: 1,
+                        line: i + 1,
+                        event: serde_json::from_value(event).unwrap(),
+                    }
+                })
+                .collect();
+            let (initial, followups) = records.split_at(3);
+            let reads = validate_owner(1, false, initial).unwrap();
+            let read = reads.last().unwrap();
+            let observed = validate_put_path(&path, Some(read.outcome));
+            assert!(observed.is_ok(), "{case}: {observed:?}");
+            let partition = path.continuity.as_ref().unwrap()["registration"]["partition"]
+                .as_u64()
+                .unwrap() as u32;
+            let (predecessor, followups) =
+                validate_predecessor_read(&path, Some(read), followups, partition)
+                    .unwrap_or_else(|error| panic!("{case}: {error}"));
+            let (continuations, tail) = validate_continuations(
+                &path,
+                predecessor.as_ref().or(Some(read)),
+                followups,
+                partition,
+                1,
+            )
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
+            let mut writer = attempt(1, "applied");
+            writer.partition = partition;
+            validate_confirmation(
+                &path,
+                writer,
+                &reads,
+                continuations.last().or(predecessor.as_ref()),
+                tail,
+                None,
+                1,
+            )
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
+            assert_eq!(continuations.len(), path.continuations.len(), "{case}");
+            cases.insert(case.to_string());
+        }
+        for case in [
+            "Flush",
+            "Ack",
+            "Configuration",
+            "BackupBehindAfterFlush",
+            "StartBefore",
+            "FirstApplied",
+            "Predecessor",
+        ] {
+            assert!(cases.contains(case), "missing {case}");
+        }
     }
 
     #[test]
@@ -2628,6 +3480,7 @@ mod tests {
         row.owner[0].event = Event::Entered {
             refresh_of: Some(PREVIOUS.to_owned()),
             confirmation_of: None,
+            continuation_of: None,
             attempt: None,
         };
         for entry in &mut row.owner {
@@ -3632,6 +4485,7 @@ mod tests {
                 third[0].event = Event::Entered {
                     refresh_of: Some(CONTEXT_ONE.to_owned()),
                     confirmation_of: None,
+                    continuation_of: None,
                     attempt: None,
                 };
                 for entry in &mut third {
@@ -3646,6 +4500,7 @@ mod tests {
                 r.owner[3].event = Event::Entered {
                     refresh_of: Some(CONTEXT_TWO.to_owned()),
                     confirmation_of: None,
+                    continuation_of: None,
                     attempt: None,
                 }
             },

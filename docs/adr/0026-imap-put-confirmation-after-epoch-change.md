@@ -7,7 +7,8 @@ Accepted on 27 December 2026. [Owner decision](../testing/imap/0.75/od7-owner-de
 PLAN-020 stages A, B1, B2 and B3 passed their stage reviews.
 [PLAN-020 and evidence](../plans/0.75/PLAN-020.md)
 
-Amended on 29 December 2026 by PLAN-027.2 for verified changes of the applied Raft configuration.
+Amended on 29 December 2026 by PLAN-027.2 for verified changes of the applied Raft configuration
+and by PLAN-027.5a for continued authority and epoch changes before a certificate takes effect.
 The 28 December M3 runs recorded seven confirmations after an epoch advance, with an error
 in every run under writes and all acknowledged writes preserved. M3, OD-7, W10i and I5 remain open.
 [Diagnostic runs](../testing/imap/0.75/od7-local-m3-20261228/README.md)
@@ -35,7 +36,9 @@ deadline. Identical anonymous writes can have distinct effects.
 
 ## Decision
 
-Track continuity from the first trusted owner route until the final decision. The eligible
+Track continuity from the first trusted owner route until the final decision. If a direct PUT
+finishes a predecessor under PLAN-022, register the successor against the exact certified
+predecessor under the Raft apply lock after rechecking the route and authority. The eligible
 operation is a live unconditional anonymous point PUT without TTL that installed a fresh
 mutation. It has every required durable acknowledgement for that exact mutation and observes its
 first effective predecessor-to-certificate transition for its installed image during the live
@@ -61,9 +64,19 @@ The owner decides strictly before its original deadline. For a forwarded PUT, th
 also decides strictly before its original deadline. The response carries the version and
 installation epoch of the original effect. Proof collection may repeat within the same deadline.
 Each attempt collects its own backup evidence and barrier. For the accepted image the owner
-renews only confirmation evidence. An image without an accepted certificate remains subject to
-the ordinary proposal fence. A configuration change alone gives no authority for another proposal
-once submission is possible. Missing evidence after installation means `outcome_unknown`.
+renews confirmation evidence. A direct PUT can continue after a proposal refusal attributable to
+a verified authority change before submission, or after an unrelated epoch advance that Raft
+observed before the old proposal could take effect. The owner obtains a fresh Safe ReadIndex for
+the observed attempt. Every original backup proves coverage of the exact predecessor at the
+current epoch. The owner verifies the original pending image, unchanged roles and scope, and the
+applied and committed indices under the apply lock. An epoch advance allows replacing the pending
+image by changing its epoch alone. A configuration-only change retains the image and requires
+proof that submission was never possible. In either case the owner collects a complete new set of
+durable acknowledgements before proposing. At the same epoch a possibly submitted proposal can
+only be observed. The response names the epoch and version of the certificate that took effect.
+Forwarded PUTs currently retain only the applied-certificate confirmation path. PLAN-027.5b
+extends continuation to them. Missing evidence after
+installation means `outcome_unknown`.
 The internal confirmation gives the client no permission to resubmit the anonymous operation.
 Reused pending mutations, restarted invocations, identified, conditional, expiring and bulk
 writes are outside this rule. ADR-0024 governs authoritative reads.
@@ -79,14 +92,17 @@ CancelV2 are deferred beyond 0.75.
 
 The normal path retains its existing RPCs. The live watch adds local registration, configuration
 and placement transition checks, and cleanup. Each confirmation attempt can add one probe per
-synchronous backup and one Safe ReadIndex. The owner can wait for a stable voting configuration
+synchronous backup and one Safe ReadIndex. Each continuation attempt can add the same quorum
+round and predecessor probes, a full durable replica round, and one owner install and flush when
+the epoch advances. An original backup that cannot prove exact coverage leaves the outcome
+unknown at this stage. The owner can wait for a stable voting configuration
 within the original deadline. Waiting and retries hold the partition writer and can delay moves
 or other operations. Lost continuity or incomplete evidence at the deadline leaves the outcome
 unknown. Two durable copies alone do not prove an accepted certificate.
 
-The trace records confirmation attempts and the point of decision. It does not establish
-complete cluster history. Clean M3 requires zero unknown PUT outcomes for one writer and for two
-writers, with each writer issuing operations through drain completion.
+The trace records continuation and confirmation attempts and the point of decision. Complete
+cluster history is a separate acceptance requirement. Clean M3 requires zero unknown PUT outcomes
+for one writer and for two writers, with each writer issuing operations through drain completion.
 
 ## Revisit When
 

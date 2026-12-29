@@ -45,6 +45,7 @@ pub(super) mod journal_cost {
     pub(crate) struct Cost {
         pub(crate) reads: usize,
         pub(crate) installs: usize,
+        pub(crate) decisions: usize,
     }
 
     tokio::task_local! { pub(crate) static COST: Cell<Cost>; }
@@ -53,6 +54,14 @@ pub(super) mod journal_cost {
         let _ = COST.try_with(|cost| {
             let mut value = cost.get();
             value.reads += 1;
+            cost.set(value);
+        });
+    }
+
+    pub(crate) fn decision() {
+        let _ = COST.try_with(|cost| {
+            let mut value = cost.get();
+            value.decisions += 1;
             cost.set(value);
         });
     }
@@ -99,7 +108,10 @@ pub(super) async fn apply_exact_replica(
     mutation: &Mutation,
     prefix: PartitionValuePrefix,
     version: u16,
-    #[cfg(feature = "od7-read-trace")] capture: Option<&mut Vec<super::confirmation_trace::Ack>>,
+    #[cfg(feature = "od7-read-trace")] capture: Option<(
+        &mut Vec<super::confirmation_trace::Ack>,
+        &mut Option<super::confirmation_trace::Ack>,
+    )>,
 ) -> ExactAck {
     let ack = transport
         .apply(ReplicaApply {
@@ -113,19 +125,22 @@ pub(super) async fn apply_exact_replica(
         replica: target.clone(),
         prefix,
     };
-    match ack {
-        Ok(ack) if ack == expected => {
-            #[cfg(feature = "od7-read-trace")]
-            if let Some(capture) = capture {
-                capture.push(super::confirmation_trace::Ack {
-                    version: ack.version,
-                    replica: (&ack.replica).into(),
-                    prefix: ack.prefix.into(),
-                });
-            }
-            ExactAck::Confirmed
+    #[cfg(feature = "od7-read-trace")]
+    if let (Ok(ack), Some((exact, response))) = (&ack, capture) {
+        let received = super::confirmation_trace::Ack {
+            version: ack.version,
+            replica: (&ack.replica).into(),
+            prefix: ack.prefix.into(),
+        };
+        if *ack == expected {
+            exact.push(received.clone());
         }
-        Ok(_) => ExactAck::Mismatch,
+        *response = Some(received);
+    }
+    match ack {
+        Ok(ack) if ack == expected => ExactAck::Confirmed,
+        // A reply that arrived but cannot be read is as untrusted as a wrong one.
+        Ok(_) | Err(CacheError::Decode(_)) => ExactAck::Mismatch,
         Err(_) => ExactAck::Failed,
     }
 }
@@ -284,6 +299,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
         fence: RaftValueWriteFence<'_, S>,
         next: &WriteInput<'_>,
         deadline: Instant,
+        #[cfg(feature = "od7-read-trace")] trace: Option<&mut put_path::Trace>,
     ) -> Result<(RaftReadIndexProof<'_, S>, Option<PromotionWriteCut>), ClientErrorEnvelope> {
         self.finish_anonymous_pending(lane, predecessor, fence, deadline)
             .await
@@ -291,7 +307,14 @@ impl<S: RaftLogStore> ValueBackend<S> {
         if Instant::now() >= deadline {
             return Err(before_apply());
         }
-        let proof = self.request_pending_read_index(deadline).await?;
+        let proof = crate::imap_owner_read::request_predecessor_read_index(
+            &self.raft,
+            &self.raft_transport,
+            deadline,
+            #[cfg(feature = "od7-read-trace")]
+            trace.map(|trace| trace.predecessor_read(predecessor.prefix)),
+        )
+        .await?;
         predecessor
             .check_applied(self, deadline)
             .map_err(|_| before_apply())?;
@@ -419,46 +442,10 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 required: Some(prefix),
                 wave: None,
             };
-            let transport = self.value_transport.as_ref().ok_or(CompletionRefused)?;
-            let echoed = timeout_at(deadline, transport.probe(expected.clone())).await;
-            if Instant::now() >= deadline || !matches!(echoed, Ok(Ok(echo)) if echo == expected) {
+            if self.probe_backup_prefix(&expected, deadline).await.as_ref() != Some(&expected) {
                 return Err(CompletionRefused);
             }
         }
         Ok(())
-    }
-
-    async fn request_pending_read_index(
-        &self,
-        deadline: Instant,
-    ) -> Result<RaftReadIndexProof<'_, S>, ClientErrorEnvelope> {
-        let expired = || {
-            ClientErrorEnvelope::new(
-                ClientErrorCode::DeadlineExceeded,
-                true,
-                "IMap owner read deadline expired",
-            )
-        };
-        // This barrier is independent of the initial PUT proof and its trace.
-        let result = timeout_at(deadline, async {
-            if Instant::now() >= deadline {
-                return Err(expired());
-            }
-            let (request, outbound) = self.raft.begin_read_index().map_err(|_| unavailable())?;
-            let sending = send_raft_messages_with_diagnostics(&self.raft_transport, outbound, None);
-            let proof = request.complete();
-            tokio::pin!(proof);
-            let result = tokio::select! {
-                result = &mut proof => result,
-                _ = sending => proof.await,
-            };
-            result.map_err(|_| unavailable())
-        })
-        .await
-        .map_err(|_| expired())?;
-        if Instant::now() >= deadline {
-            return Err(expired());
-        }
-        result
     }
 }

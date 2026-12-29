@@ -105,6 +105,8 @@ impl<'a> WriteOp<'a> {
         time: Option<Bounds>,
         version: u64,
     ) -> Option<Decision> {
+        #[cfg(test)]
+        crate::imap_value_plane::count_write_decision();
         if let Self::ExpireDue(ticket) = self {
             let due = current.is_some_and(|entry| {
                 entry.record.version == ticket.version

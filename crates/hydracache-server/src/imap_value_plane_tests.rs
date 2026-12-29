@@ -59,6 +59,7 @@ struct PeerTransport {
     replicas: Vec<Arc<ValueReplica>>,
     replica_rafts: Vec<Arc<RaftMetadataRuntime>>,
     corrupt_ack: AtomicBool,
+    undecodable_ack: AtomicBool,
     hold: AtomicBool,
     hold_ack: AtomicBool,
     entered: Semaphore,
@@ -109,6 +110,9 @@ impl ReplicaTransport for PeerTransport {
         if self.hold_ack.load(Ordering::Acquire) {
             self.entered.add_permits(1);
             self.release.acquire().await.unwrap().forget();
+        }
+        if self.undecodable_ack.swap(false, Ordering::AcqRel) {
+            return Err(CacheError::Decode("typed replica ACK missing".into()));
         }
         self.acks.lock().unwrap().push(ack.clone());
         Ok(ack)
@@ -375,6 +379,7 @@ impl Fixture {
             replicas,
             replica_rafts,
             corrupt_ack: AtomicBool::new(false),
+            undecodable_ack: AtomicBool::new(false),
             hold: AtomicBool::new(false),
             hold_ack: AtomicBool::new(false),
             entered: Semaphore::new(0),

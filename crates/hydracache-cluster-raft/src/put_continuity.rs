@@ -99,6 +99,7 @@ pub struct RaftPutObservation(Arc<Mutex<RaftPutDiagnostic>>);
 pub struct RaftPutDiagnostic {
     registration: Registration,
     phase: &'static str,
+    effect_index: Option<u64>,
     revocation: Option<Revocation>,
     proposal: Option<Proposal>,
     last_epoch_transition: Option<EpochTransition>,
@@ -223,6 +224,10 @@ pub struct RaftPutContinuation {
     index: u64,
     begin_attempted: bool,
     context: Option<ReadContext>,
+    #[cfg(feature = "od7-read-trace")]
+    invalidation: Option<(u64, u64)>,
+    #[cfg(feature = "od7-read-trace")]
+    last_transition_index: u64,
 }
 
 /// Outcome at the proposal boundary for a watched PUT.
@@ -270,6 +275,18 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
         local: &PartitionReplicaIdentity,
         sync_backups: usize,
     ) -> Option<(Arc<RaftPartitionSnapshot>, Option<RaftPutWatch<'_, S>>, u64)> {
+        self.watch_put_with_leader_if(p, local, sync_backups, |_, _| true)
+    }
+
+    /// Check the exact successor's prerequisites in the same cut as registration.
+    /// The callback must not reenter Raft.
+    pub fn watch_put_with_leader_if(
+        &self,
+        p: PartitionId,
+        local: &PartitionReplicaIdentity,
+        sync_backups: usize,
+        ready: impl FnOnce(&RaftPartitionSnapshot, u64) -> bool,
+    ) -> Option<(Arc<RaftPartitionSnapshot>, Option<RaftPutWatch<'_, S>>, u64)> {
         let mut state = self.raft.lock().expect("raft metadata state poisoned");
         #[cfg(feature = "od7-read-trace")]
         static NEXT_WATCH: AtomicU64 = AtomicU64::new(1);
@@ -302,6 +319,9 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
             let _: Option<()> = refused!("view_fenced");
         }
         let snapshot = state.cached_partition_snapshot()?;
+        if !ready(&snapshot, state.raw_node.raft.leader_id) {
+            return None;
+        }
         state.check_put_authority();
         let watch = (|| {
             let Some(authority) = state.read_authority() else {
@@ -332,6 +352,7 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
                 RaftPutObservation(Arc::new(Mutex::new(RaftPutDiagnostic {
                     registration,
                     phase: Phase::Watching.label(),
+                    effect_index: None,
                     revocation: None,
                     proposal: None,
                     last_epoch_transition: None,
@@ -539,13 +560,7 @@ impl<'a, S: RaftLogStore> RaftValueWriteFence<'a, S> {
         });
         let preserve = match &result {
             Submitted => true,
-            BeforeProposal(reason) => {
-                (reason.epoch_changed || reason.configuration_changed)
-                    && !reason.term_changed
-                    && !reason.leader_changed
-                    && !reason.ineligible
-                    && !reason.precondition
-            }
+            BeforeProposal(reason) => reason.permits_put_continuation(),
             _ => false,
         };
         if !preserve {
@@ -664,6 +679,17 @@ impl<'a, S: RaftLogStore> RaftPutWatch<'a, S> {
             index: snapshot.applied_index,
             begin_attempted: false,
             context: None,
+            #[cfg(feature = "od7-read-trace")]
+            invalidation: match slot.phase {
+                Phase::ProposalExpired {
+                    invalidated_at,
+                    invalidated_epoch,
+                    ..
+                } => Some((invalidated_epoch.value(), invalidated_at)),
+                _ => None,
+            },
+            #[cfg(feature = "od7-read-trace")]
+            last_transition_index: slot.last_transition_index,
         };
         if !slot.allows_continuation(&snapshot, &permit) {
             return None;
@@ -1036,6 +1062,12 @@ impl RaftPutContinuation {
         self.index
     }
 
+    #[cfg(feature = "od7-read-trace")]
+    #[doc(hidden)]
+    pub fn trace_transition(&self) -> (Option<(u64, u64)>, u64) {
+        (self.invalidation, self.last_transition_index)
+    }
+
     pub(super) fn can_begin<S: RaftLogStore>(
         &self,
         state: &RaftRuntimeState<S>,
@@ -1065,8 +1097,12 @@ impl RaftPutContinuation {
 impl Slot {
     fn set_phase(&mut self, phase: Phase) {
         #[cfg(feature = "od7-read-trace")]
-        self.diagnostic
-            .update(|diagnostic| diagnostic.phase = phase.label());
+        self.diagnostic.update(|diagnostic| {
+            diagnostic.phase = phase.label();
+            if let Phase::Applied(_, index) = phase {
+                diagnostic.effect_index = Some(index);
+            }
+        });
         self.phase = phase;
     }
 

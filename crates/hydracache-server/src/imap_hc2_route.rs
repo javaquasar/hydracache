@@ -387,7 +387,6 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
             || self.authorize(&call.principal, &call.tenant).is_err()
             || self.event_scope() != scope
             || view.term != term
-            || call.epoch.value().checked_add(1) != Some(view.epoch.value())
             || !self.owner.replica.roster_compatible(view)
         {
             return None;

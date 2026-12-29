@@ -118,7 +118,8 @@ async fn plan022_ordinary_write_has_zero_extra_rpcs() {
                 cost,
                 Cost {
                     reads: 3 + usize::from(pinned),
-                    installs: 1
+                    installs: 1,
+                    decisions: 1,
                 }
             );
             // Readiness checks both copies. The older-epoch pending image

@@ -85,11 +85,34 @@ async fn before_proposal(cut: Cut) -> Result<AppliedOutcome, ClientErrorEnvelope
         .store(hold_ack, Ordering::Release);
     let input = ClientRequestEnvelope::new("plan027", put(b"new"));
     let deadline = Instant::now() + WRITE_WAIT;
-    let op = backend.write_at_proven("tenant", &input, 1024, deadline, None);
+    let (route, watch) = backend.watch_put_route(fixture.partition).unwrap();
+    let op = backend.write_at_direct_route(
+        "tenant",
+        &input,
+        1024,
+        deadline,
+        CheckedPutRoute {
+            epoch: route.epoch,
+            watch,
+        },
+        |snapshot, leader| {
+            (leader == Some(1) && snapshot.term == route.term).then_some(snapshot.epoch)
+        },
+    );
     #[cfg(feature = "od7-read-trace")]
     let (capture, mut paths) = tokio::sync::mpsc::unbounded_channel();
     #[cfg(feature = "od7-read-trace")]
-    let op = put_path::CAPTURE.scope(capture, op);
+    let (capture_read, mut reads) = tokio::sync::mpsc::unbounded_channel();
+    #[cfg(feature = "od7-read-trace")]
+    let op = put_path::CAPTURE.scope(
+        capture,
+        crate::imap_owner_read::m3_read_trace::CAPTURE.scope(capture_read, op),
+    );
+    use pending::journal_cost::{Cost, COST};
+    let op = COST.scope(std::cell::Cell::new(Cost::default()), async {
+        let result = op.await;
+        (result, COST.with(std::cell::Cell::get))
+    });
     let mut op = std::pin::pin!(op);
     if hold_ack {
         drive(
@@ -113,57 +136,122 @@ async fn before_proposal(cut: Cut) -> Result<AppliedOutcome, ClientErrorEnvelope
                 before.epoch
             );
         }
+        fixture.transport.hold_ack.store(false, Ordering::Release);
         fixture.transport.release.add_permits(1);
     }
-    let reply = drive(&mut cluster, &mut messages, op.as_mut()).await;
+    let (reply, cost) = drive(&mut cluster, &mut messages, op.as_mut()).await;
     let owner = backend.raft.partition_snapshot().unwrap();
+    let (journal_reads, installs) = match cut {
+        Cut::Flush => (5, 2),
+        Cut::Ack => (6, 2),
+        Cut::Configuration => (5, 1),
+        Cut::BackupBehind | Cut::BackupBehindAfterFlush => (2, 1),
+    };
+    eprintln!(
+        "{cut:?} owner journal reads={} installs={} decisions={}",
+        cost.reads, cost.installs, cost.decisions
+    );
+    assert_eq!(
+        cost,
+        Cost {
+            reads: journal_reads,
+            installs,
+            decisions: 1
+        }
+    );
     let backup = cluster.node(3).partition_snapshot().unwrap();
     assert!(Instant::now() < deadline);
     eprintln!("{cut:?} before={:?} owner={:?}/{}/{} backup={:?}/{}/{} owner_applies={} backup_applies={} ACK={:?} reply={reply:?}", before.epoch, owner.epoch, owner.applied_index, owner.commit_index, backup.epoch, backup.applied_index, backup.commit_index, fixture.owner.owner_applies(), fixture.transport.replicas[0].replica_applies(), fixture.transport.acks.lock().unwrap());
     #[cfg(feature = "od7-read-trace")]
     {
         let path = paths.try_recv().unwrap();
+        let rows: Vec<_> = std::iter::from_fn(|| reads.try_recv().ok()).collect();
+        eprintln!(
+            "PLAN027_5A_M3 {}",
+            serde_json::json!({"case":format!("{cut:?}"), "path":path, "reads": rows})
+        );
+
         if matches!(cut, Cut::Flush | Cut::BackupBehindAfterFlush) {
             event(&path, "local_flush", "durable");
             let refusal = event(&path, "local_authority", "refused");
             assert_eq!(refusal.epoch, Some(before.epoch.value() + 1));
             assert!(path.fence_refusal.unwrap().epoch_changed);
-            assert!(fixture.transport.last.lock().unwrap().is_none());
-            assert!(path.replica_acks.is_empty());
-            assert!(!path.events.iter().any(|event| event.stage == "backup"));
         }
         if hold_ack {
-            event(&path, "backup", "confirmed");
-            let [ack] = path.replica_acks.as_slice() else {
-                panic!("expected one exact ACK: {:?}", path.replica_acks);
-            };
-            let apply = fixture.transport.last.lock().unwrap();
-            let apply = apply.as_ref().unwrap();
-            assert_eq!(ack.version, apply.version);
-            assert_eq!(ack.replica, (&apply.target).into());
-            assert_eq!(
-                serde_json::to_value(ack.prefix).unwrap(),
-                serde_json::to_value(super::super::super::confirmation_trace::Prefix::from(
-                    apply.mutation.certificate()
-                ))
-                .unwrap()
-            );
             let refusal = event(&path, "proposal", "refused");
-            let same_epoch = matches!(cut, Cut::Configuration);
-            assert_eq!(path.start_epoch, Some(before.epoch.value()));
             assert_eq!(refusal.term, Some(before.term));
-            assert_eq!(
-                refusal.epoch,
-                Some(before.epoch.value() + u64::from(!same_epoch))
-            );
             let fence = path.fence_refusal.unwrap();
-            assert_eq!(fence.epoch_changed, !same_epoch);
-            assert_eq!(fence.configuration_changed, same_epoch);
+            assert_eq!(fence.epoch_changed, matches!(cut, Cut::Ack));
+            assert_eq!(
+                fence.configuration_changed,
+                matches!(cut, Cut::Configuration)
+            );
             assert!(!fence.precondition);
-            assert!(!path.events.iter().any(|event| {
-                (event.stage, event.outcome) == ("proposal", "admitted")
-                    || event.stage == "certificate"
-            }));
+        }
+        if !matches!(cut, Cut::BackupBehind) {
+            let [attempt] = path.continuations.as_slice() else {
+                panic!("expected one continuation: {:?}", path.continuations);
+            };
+            assert_eq!(attempt.epoch, owner.epoch.value());
+            assert_eq!(attempt.image, 1);
+            assert_eq!(attempt.previous_acks.len(), usize::from(hold_ack));
+            assert_eq!(attempt.probes.len(), 1);
+            assert_ne!(attempt.context, path.proof_context);
+            if ahead {
+                assert!(attempt.prepared.is_none());
+                event(&path, "continuation", "coverage_refused");
+            } else {
+                assert!(attempt.local_image_exact);
+                assert_eq!(attempt.durable, !matches!(cut, Cut::Configuration));
+                assert_eq!(path.replica_acks.len(), 1);
+                assert_eq!(
+                    path.replica_acks[0].prefix,
+                    attempt.prepared.as_ref().unwrap().prefix
+                );
+            }
+        }
+    }
+    if !ahead && reply.is_ok() {
+        let final_prefix = owner.value_prefixes[&fixture.partition];
+        assert_eq!(
+            reply,
+            Ok((ClientResponse::Stored, Some(final_prefix.into())))
+        );
+        assert_eq!(final_prefix.version, 1);
+        assert_eq!(final_prefix.epoch, owner.epoch);
+        let voters = if matches!(cut, Cut::Configuration) {
+            2
+        } else {
+            3
+        };
+        for voter in 1..=voters {
+            assert_eq!(
+                cluster
+                    .node(voter)
+                    .command_envelopes()
+                    .iter()
+                    .filter(|entry| {
+                        entry.command
+                            == hydracache::RaftMetadataCommand::CommitValuePrefix(final_prefix)
+                    })
+                    .count(),
+                1
+            );
+        }
+        let installs = if matches!(cut, Cut::Configuration) {
+            1
+        } else {
+            2
+        };
+        assert_eq!(fixture.owner.owner_applies(), installs);
+        let acks = fixture.transport.acks.lock().unwrap();
+        assert_eq!(acks.len(), 1 + usize::from(hold_ack));
+        assert_eq!(acks.last().unwrap().prefix, final_prefix);
+        if hold_ack {
+            assert_eq!(
+                acks[0].prefix == final_prefix,
+                matches!(cut, Cut::Configuration)
+            );
         }
     }
     if ahead {
@@ -199,18 +287,27 @@ fn start_wave_on_quorum(
 }
 
 #[tokio::test(start_paused = true)]
-async fn plan027_current_epoch_after_local_flush() {
-    assert_eq!(before_proposal(Cut::Flush).await, Err(ambiguous()));
+async fn plan027_epoch_after_local_flush() {
+    assert_eq!(
+        before_proposal(Cut::Flush).await.unwrap().0,
+        ClientResponse::Stored
+    );
 }
 
 #[tokio::test(start_paused = true)]
-async fn plan027_current_epoch_after_exact_ack() {
-    assert_eq!(before_proposal(Cut::Ack).await, Err(ambiguous()));
+async fn plan027_epoch_after_exact_ack() {
+    assert_eq!(
+        before_proposal(Cut::Ack).await.unwrap().0,
+        ClientResponse::Stored
+    );
 }
 
 #[tokio::test(start_paused = true)]
-async fn plan027_current_configuration_before_first_proposal() {
-    assert_eq!(before_proposal(Cut::Configuration).await, Err(ambiguous()));
+async fn plan027_configuration_before_first_proposal() {
+    assert_eq!(
+        before_proposal(Cut::Configuration).await.unwrap().0,
+        ClientResponse::Stored
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -295,7 +392,12 @@ async fn joint_commit(
     #[cfg(feature = "od7-read-trace")]
     let (capture, mut paths) = tokio::sync::mpsc::unbounded_channel();
     #[cfg(feature = "od7-read-trace")]
-    let op = put_path::CAPTURE.scope(capture, op);
+    let (capture_reads, mut reads) = tokio::sync::mpsc::unbounded_channel();
+    #[cfg(feature = "od7-read-trace")]
+    let op = put_path::CAPTURE.scope(
+        capture,
+        crate::imap_owner_read::m3_read_trace::CAPTURE.scope(capture_reads, op),
+    );
     let mut op = std::pin::pin!(op);
     let prefix = drive(
         &mut cluster,
@@ -406,34 +508,79 @@ async fn joint_commit(
     let reply = drive(&mut cluster, &mut messages, op.as_mut()).await;
     assert!(Instant::now() < deadline);
     assert_single_prefix_proposal(&cluster, prefix);
-    #[cfg(feature = "od7-read-trace")]
-    if !put_first {
-        let path = paths.try_recv().unwrap();
-        event(&path, "certificate", "epoch_changed_without_exact");
-        let path = serde_json::to_value(path).unwrap();
-        let continuity = &path["continuity"];
-        assert_eq!(continuity["candidate_refusal"], "effect_mismatch");
+    if let Ok((ClientResponse::Stored, Some(version))) = &reply {
+        let final_prefix =
+            backend.raft.partition_snapshot().unwrap().value_prefixes[&prefix.partition];
+        assert_eq!(*version, final_prefix.into());
+        assert_eq!(final_prefix.version, prefix.version);
         assert_eq!(
-            continuity["registration"]["cut"]["epoch"],
-            prefix.epoch.value()
+            final_prefix.epoch,
+            if put_first { prefix.epoch } else { cut.epoch }
         );
-        assert_eq!(continuity["revocation"]["reason"], "epoch_before_effect");
-        assert_eq!(continuity["revocation"]["cut"]["index"], end - 1);
+        assert_single_prefix_proposal(&cluster, final_prefix);
+        let last = fixture.transport.last.lock().unwrap().clone().unwrap();
+        let mut original = applied.mutation.clone();
+        original.record.epoch = final_prefix.epoch;
+        assert_eq!(last.mutation, original);
+        assert_eq!(last.mutation.certificate(), final_prefix);
+        assert_eq!(fixture.owner.owner_applies(), if put_first { 2 } else { 3 });
+        let acks = fixture.transport.acks.lock().unwrap();
+        assert_eq!(
+            acks.iter().map(|ack| ack.prefix).collect::<Vec<_>>(),
+            if put_first {
+                vec![prior, prefix]
+            } else {
+                vec![prior, prefix, final_prefix]
+            }
+        );
+        drop(acks);
+        for copy in [&fixture.owner, &fixture.transport.replicas[0]] {
+            copy.assert_put_history(final_prefix, &[b"seed", b"new"]);
+        }
+    }
+    #[cfg(feature = "od7-read-trace")]
+    {
+        let path = paths.try_recv().unwrap();
+        let rows: Vec<_> = std::iter::from_fn(|| reads.try_recv().ok()).collect();
+        let case = if put_first {
+            "FirstApplied"
+        } else {
+            "StartBefore"
+        };
+        if !put_first {
+            event(&path, "certificate", "epoch_changed_without_exact");
+            let [attempt] = path.continuations.as_slice() else {
+                panic!("expected one attempt at the latest epoch");
+            };
+            assert_eq!(attempt.invalidated, Some((first_epoch.value(), end - 1)));
+            assert_eq!(attempt.epoch, cut.epoch.value());
+            assert!(attempt.durable);
+        }
+        eprintln!(
+            "PLAN027_5A_M3 {}",
+            serde_json::json!({"case":case,"path":path,"reads":rows})
+        );
     }
     eprintln!("put_first={put_first} term={} leader=1 indices={}..={end} after={}/{} prior={prior:?} P={prefix:?} certified={expected:?} wave={:?} remaining={:?} reply={reply:?}", cut.term, end - 1, cut.applied_index, cut.commit_index, cut.primary_rebalance.as_ref().map(|wave| wave.id), deadline - Instant::now());
     reply
 }
 
 #[tokio::test(start_paused = true)]
-async fn plan027_current_joint_commit_orders() {
+async fn plan027_start_before_prefix_reinstalls_once() {
     assert!(joint_commit(true, 1).await.is_ok());
-    assert_eq!(joint_commit(false, 1).await, Err(ambiguous()));
+    assert_eq!(
+        joint_commit(false, 1).await.unwrap().0,
+        ClientResponse::Stored
+    );
 }
 
 #[tokio::test(start_paused = true)]
-async fn plan027_current_five_disjoint_transitions() {
+async fn plan027_five_disjoint_transitions() {
     assert!(joint_commit(true, 5).await.is_ok());
-    assert_eq!(joint_commit(false, 5).await, Err(ambiguous()));
+    assert_eq!(
+        joint_commit(false, 5).await.unwrap().0,
+        ClientResponse::Stored
+    );
 }
 
 #[cfg(feature = "od7-read-trace")]
@@ -798,4 +945,904 @@ async fn plan027_trace_distinguishes_deadline_from_revocation() {
     assert_eq!(path["decision_remaining_ns"], 0);
     assert_eq!(path["continuity"]["candidate_refusal"], "deadline_expired");
     assert!(path["continuity"]["revocation"].is_null());
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_watch_after_completing_predecessor() {
+    let Group {
+        mut cluster,
+        fixture,
+        backend,
+        mut messages,
+        unrelated,
+    } = Group::new().await;
+    let (checkpoint, release) = fixture.owner.pause_put_reply();
+    let deadline = Instant::now() + WRITE_WAIT;
+    let first = ClientRequestEnvelope::new("first", put(b"first"));
+    let mut op = Box::pin(backend.write_at_proven("tenant", &first, 1024, deadline, None));
+    let prior = drive(
+        &mut cluster,
+        &mut messages,
+        std::pin::pin!(async {
+            tokio::select! {
+                reply = &mut op => panic!("completed before first proposal: {reply:?}"),
+                prefix = checkpoint => prefix.unwrap(),
+            }
+        }),
+    )
+    .await;
+    drop(op);
+    drop(release);
+    assert_eq!(backend.raft.take_outbound_messages().len(), 1);
+    let second = ClientRequestEnvelope::new("second", put(b"second"));
+    let (checkpoint, release) = fixture.owner.pause_put_reply();
+    let op = backend.write_at_proven("tenant", &second, 1024, deadline, None);
+    #[cfg(feature = "od7-read-trace")]
+    let (capture_path, mut paths) = tokio::sync::mpsc::unbounded_channel();
+    #[cfg(feature = "od7-read-trace")]
+    let (capture_read, mut reads) = tokio::sync::mpsc::unbounded_channel();
+    #[cfg(feature = "od7-read-trace")]
+    let op = put_path::CAPTURE.scope(
+        capture_path,
+        crate::imap_owner_read::m3_read_trace::CAPTURE.scope(capture_read, op),
+    );
+    let mut op = Box::pin(op);
+    let prefix = drive(
+        &mut cluster,
+        &mut messages,
+        std::pin::pin!(async {
+            tokio::select! {
+                reply = &mut op => panic!("completed before second proposal: {reply:?}"),
+                prefix = checkpoint => prefix.unwrap(),
+            }
+        }),
+    )
+    .await;
+    assert_eq!(prefix.previous, prior.digest);
+    assert_eq!(
+        backend.raft.partition_snapshot().unwrap().value_prefixes[&prefix.partition],
+        prior
+    );
+    cluster.drain_until_idle(backend.raft.take_outbound_messages());
+    cluster.tick_node(1);
+    start_wave(&mut cluster, &fixture.owner, unrelated);
+    release.send(()).unwrap();
+    let reply = drive(&mut cluster, &mut messages, op.as_mut()).await;
+    assert_eq!(reply, Ok((ClientResponse::Stored, Some(prefix.into()))));
+    #[cfg(feature = "od7-read-trace")]
+    {
+        let path = paths.try_recv().unwrap();
+        let recorded = serde_json::to_value(&path).unwrap();
+        assert_eq!(
+            recorded["continuity"]["registration"]["prior"],
+            serde_json::to_value(prior).unwrap()
+        );
+        assert_eq!(
+            recorded["predecessor_read"]["prefix"],
+            serde_json::to_value(prior).unwrap()
+        );
+        let rows: Vec<_> = std::iter::from_fn(|| reads.try_recv().ok()).collect();
+        eprintln!(
+            "PLAN027_5A_M3 {}",
+            serde_json::json!({"case":"Predecessor","path":path,"reads":rows})
+        );
+    }
+    assert_single_prefix_proposal(&cluster, prefix);
+    assert_eq!(fixture.owner.owner_applies(), 3); // original, predecessor completion, second PUT
+    fixture
+        .owner
+        .assert_put_history(prefix, &[b"first", b"second"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_configuration_after_submit_waits_for_exact_prefix() {
+    let Group {
+        mut cluster,
+        fixture,
+        backend,
+        mut messages,
+        ..
+    } = Group::new().await;
+    cluster.request_leadership_transfer(1, 3).unwrap();
+    cluster.tick_node(3);
+    assert_eq!(cluster.leader_id(), Some(3));
+    let (checkpoint, release) = fixture.owner.pause_put_reply();
+    let input = ClientRequestEnvelope::new("same-epoch", put(b"new"));
+    let deadline = Instant::now() + WRITE_WAIT;
+    let mut op = Box::pin(backend.write_at_proven("tenant", &input, 1024, deadline, None));
+    let prefix = drive(
+        &mut cluster,
+        &mut messages,
+        std::pin::pin!(async {
+            tokio::select! {
+                reply = &mut op => panic!("completed before proposal: {reply:?}"),
+                prefix = checkpoint => prefix.unwrap(),
+            }
+        }),
+    )
+    .await;
+    let proposal = backend.raft.take_outbound_messages();
+    assert_eq!(proposal.len(), 1);
+    assert_eq!(
+        proposal[0].decode().unwrap().get_msg_type(),
+        MessageType::MsgPropose
+    );
+    cluster.propose_remove_voter(3, 1).unwrap();
+    cluster.tick_node(3);
+    assert_eq!(
+        backend.raft.partition_snapshot().unwrap().epoch,
+        prefix.epoch
+    );
+    release.send(()).unwrap();
+    tokio::select! {
+        reply = &mut op => panic!("completed before application of P: {reply:?}"),
+        packet = messages.recv() => panic!("extra request before application of P: {packet:?}"),
+        () = tokio::time::sleep(Duration::from_millis(20)) => {},
+    }
+    assert_eq!(fixture.owner.owner_applies(), 1);
+    assert_eq!(fixture.transport.acks.lock().unwrap().len(), 1);
+    cluster.drain_until_idle(proposal);
+    cluster.tick_node(3);
+    assert_eq!(
+        drive(&mut cluster, &mut messages, op.as_mut()).await,
+        Ok((ClientResponse::Stored, Some(prefix.into())))
+    );
+    assert_eq!(fixture.owner.owner_applies(), 1);
+    assert_eq!(fixture.transport.acks.lock().unwrap().len(), 1);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReplacementFault {
+    None,
+    LastAck,
+    Flush,
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_reinstall_requires_all_original_backups_and_flush() {
+    for backups in 1..=2 {
+        for fault in [
+            ReplacementFault::None,
+            ReplacementFault::LastAck,
+            ReplacementFault::Flush,
+        ] {
+            let Group {
+                mut cluster,
+                fixture,
+                backend,
+                mut messages,
+                unrelated,
+            } = Group::with_backup_count(backups, |who, config| replica(who, config, scope)).await;
+            fixture.transport.hold_ack.store(true, Ordering::Release);
+            let input = ClientRequestEnvelope::new("all-backups", put(b"new"));
+            let deadline = Instant::now() + WRITE_WAIT;
+            let mut op = Box::pin(backend.write_at_proven("tenant", &input, 1024, deadline, None));
+            async fn wait_for_ack(
+                op: impl std::future::Future<Output = Result<AppliedOutcome, ClientErrorEnvelope>>,
+                transport: &PeerTransport,
+            ) {
+                tokio::select! {
+                    reply = op => panic!("completed before ACK checkpoint: {reply:?}"),
+                    permit = transport.entered.acquire() => permit.unwrap().forget(),
+                }
+            }
+            for slot in 0..backups {
+                // Both copies already installed before we change the epoch at the last ACK.
+                drive(
+                    &mut cluster,
+                    &mut messages,
+                    std::pin::pin!(wait_for_ack(op.as_mut(), &fixture.transport)),
+                )
+                .await;
+                if slot + 1 < backups {
+                    fixture.transport.release.add_permits(1);
+                }
+            }
+            let old = fixture
+                .transport
+                .last
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap()
+                .mutation;
+            start_wave(&mut cluster, &fixture.owner, unrelated);
+            if fault == ReplacementFault::Flush {
+                fixture.owner.journal.before_next_flush(|| {
+                    Err(CacheError::Backend("replacement flush fault".into()))
+                });
+                fixture.transport.hold_ack.store(false, Ordering::Release);
+            } else if fault == ReplacementFault::LastAck && backups == 1 {
+                fixture.transport.corrupt_ack.store(true, Ordering::Release);
+            }
+            fixture.transport.release.add_permits(1);
+            if fault != ReplacementFault::Flush {
+                for slot in 0..backups {
+                    drive(
+                        &mut cluster,
+                        &mut messages,
+                        std::pin::pin!(wait_for_ack(op.as_mut(), &fixture.transport)),
+                    )
+                    .await;
+                    assert!(fixture
+                        .owner
+                        .lane(fixture.partition)
+                        .unwrap()
+                        .writer
+                        .try_acquire()
+                        .is_err());
+                    assert!(backend.raft.take_outbound_messages().is_empty());
+                    if fault == ReplacementFault::LastAck && slot + 2 == backups {
+                        fixture.transport.corrupt_ack.store(true, Ordering::Release);
+                    }
+                    fixture.transport.release.add_permits(1);
+                }
+            }
+            let reply = drive(&mut cluster, &mut messages, op.as_mut()).await;
+            let current = backend.raft.partition_snapshot().unwrap();
+            let acks = fixture.transport.acks.lock().unwrap();
+            assert_eq!(
+                acks.len(),
+                backups
+                    * if fault == ReplacementFault::Flush {
+                        1
+                    } else {
+                        2
+                    }
+            );
+            assert_eq!(
+                fixture.owner.owner_applies(),
+                if fault == ReplacementFault::Flush {
+                    1
+                } else {
+                    2
+                }
+            );
+            if fault == ReplacementFault::None {
+                let certificate = current.value_prefixes[&fixture.partition];
+                assert_eq!(
+                    reply,
+                    Ok((ClientResponse::Stored, Some(certificate.into())))
+                );
+                let mut next = old.clone();
+                next.record.epoch = current.epoch;
+                assert_eq!(certificate, next.certificate());
+                for (ack, backup) in acks[backups..].iter().zip(&next.backups) {
+                    assert_eq!((&ack.replica, ack.prefix), (backup, certificate));
+                }
+                assert_single_prefix_proposal(&cluster, certificate);
+            } else {
+                assert_eq!(reply, Err(ambiguous()), "{fault:?}, {backups} backups");
+                assert!(!current.value_prefixes.contains_key(&fixture.partition));
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_reinstall_keeps_the_original_decision_deadline() {
+    for offset in [-1, 0, 1] {
+        let Group {
+            mut cluster,
+            fixture,
+            backend,
+            mut messages,
+            unrelated,
+        } = Group::new().await;
+        let (checkpoint, release) = fixture.owner.pause_put_reply();
+        fixture.transport.hold_ack.store(true, Ordering::Release);
+        let budget = Duration::from_millis(100);
+        let deadline = Instant::now() + budget;
+        let input = ClientRequestEnvelope::new("reinstall-deadline", put(b"new"));
+        let mut op = Box::pin(backend.write_at_proven("tenant", &input, 1024, deadline, None));
+        drive(
+            &mut cluster,
+            &mut messages,
+            std::pin::pin!(async {
+                tokio::select! {
+                    reply = &mut op => panic!("completed before old ACK: {reply:?}"),
+                    permit = fixture.transport.entered.acquire() => permit.unwrap().forget(),
+                }
+            }),
+        )
+        .await;
+        start_wave(&mut cluster, &fixture.owner, unrelated);
+        fixture.transport.hold_ack.store(false, Ordering::Release);
+        fixture.transport.release.add_permits(1);
+        let prefix = drive(
+            &mut cluster,
+            &mut messages,
+            std::pin::pin!(async {
+                tokio::select! {
+                    reply = &mut op => panic!("completed before replacement proposal: {reply:?}"),
+                    prefix = checkpoint => prefix.unwrap(),
+                }
+            }),
+        )
+        .await;
+        cluster.drain_until_idle(backend.raft.take_outbound_messages());
+        cluster.tick_node(1);
+        assert_eq!(
+            backend.raft.partition_snapshot().unwrap().value_prefixes[&prefix.partition],
+            prefix
+        );
+        let decision_at =
+            (deadline - Duration::from_millis(1)) + Duration::from_millis((offset + 1) as u64);
+        tokio::time::advance(decision_at - Instant::now()).await;
+        release.send(()).unwrap();
+        assert_eq!(
+            op.await,
+            if offset < 0 {
+                Ok((ClientResponse::Stored, Some(prefix.into())))
+            } else {
+                Err(ambiguous())
+            },
+            "D{offset:+}ms"
+        );
+        assert_single_prefix_proposal(&cluster, prefix);
+        assert!(fixture
+            .owner
+            .lane(prefix.partition)
+            .unwrap()
+            .writer
+            .try_acquire()
+            .is_ok());
+    }
+}
+
+fn cancel_wave(cluster: &mut RuntimeRaftCluster) -> ClusterEpoch {
+    let leader = cluster.leader_id().unwrap();
+    let runtime = cluster.node(leader);
+    let view = runtime.partition_snapshot().unwrap();
+    runtime
+        .propose_primary_rebalance(hydracache::PrimaryRebalanceCommand::Cancel {
+            id: view.primary_rebalance.unwrap().id,
+            at_epoch: view.epoch,
+        })
+        .unwrap();
+    cluster.drain_until_idle(runtime.take_outbound_messages());
+    cluster.tick_node(leader);
+    runtime.partition_snapshot().unwrap().epoch
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_continuation_read_index_refused_by_another_epoch() {
+    let Group {
+        mut cluster,
+        fixture,
+        backend,
+        mut messages,
+        unrelated,
+    } = Group::new().await;
+    fixture.transport.hold_ack.store(true, Ordering::Release);
+    let input = ClientRequestEnvelope::new("two-barriers", put(b"new"));
+    let deadline = Instant::now() + WRITE_WAIT;
+    let mut op = Box::pin(backend.write_at_proven("tenant", &input, 1024, deadline, None));
+    drive(
+        &mut cluster,
+        &mut messages,
+        std::pin::pin!(async {
+            tokio::select! {
+                reply = &mut op => panic!("completed before initial ACK: {reply:?}"),
+                permit = fixture.transport.entered.acquire() => permit.unwrap().forget(),
+            }
+        }),
+    )
+    .await;
+    start_wave(&mut cluster, &fixture.owner, unrelated);
+    fixture.transport.hold_ack.store(false, Ordering::Release);
+    fixture.transport.release.add_permits(1);
+    let first = tokio::select! {
+        result = &mut op => panic!("completed before continuation proof: {result:?}"),
+        packet = messages.recv() => packet.unwrap(),
+    };
+    let epoch = cancel_wave(&mut cluster);
+    cluster.drain_until_idle([first.clone()]);
+    let second = tokio::select! {
+        result = &mut op => panic!("completed without a fresh continuation proof: {result:?}"),
+        packet = messages.recv() => packet.unwrap(),
+    };
+    let first = first.decode().unwrap();
+    let second_read = second.decode().unwrap();
+    assert_eq!(first.get_msg_type(), MessageType::MsgReadIndex);
+    assert_eq!(second_read.get_msg_type(), MessageType::MsgReadIndex);
+    assert_ne!(first.entries[0].data, second_read.entries[0].data);
+    assert_eq!(fixture.owner.owner_applies(), 1);
+    cluster.drain_until_idle([second]);
+    let reply = drive(&mut cluster, &mut messages, op.as_mut()).await;
+    let certified = backend.raft.partition_snapshot().unwrap().value_prefixes[&fixture.partition];
+    assert_eq!(reply, Ok((ClientResponse::Stored, Some(certified.into()))));
+    assert_eq!(certified.epoch, epoch);
+    assert_eq!(fixture.owner.owner_applies(), 2);
+    assert_single_prefix_proposal(&cluster, certified);
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_reinstalls_after_each_new_epoch() {
+    let Group {
+        mut cluster,
+        fixture,
+        backend,
+        mut messages,
+        unrelated,
+    } = Group::new().await;
+    fixture.transport.hold_ack.store(true, Ordering::Release);
+    let input = ClientRequestEnvelope::new("repeat-replacement", put(b"new"));
+    let deadline = Instant::now() + WRITE_WAIT;
+    let mut op = Box::pin(backend.write_at_proven("tenant", &input, 1024, deadline, None));
+    let mut previous: Option<Mutation> = None;
+    for attempt in 0..3 {
+        drive(
+            &mut cluster,
+            &mut messages,
+            std::pin::pin!(async {
+                tokio::select! {
+                    reply = &mut op => panic!("completed before ACK {attempt}: {reply:?}"),
+                    permit = fixture.transport.entered.acquire() => permit.unwrap().forget(),
+                }
+            }),
+        )
+        .await;
+        let current = fixture
+            .transport
+            .last
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap()
+            .mutation;
+        if let Some(mut old) = previous.take() {
+            assert_eq!(old.record.epoch.value() + 1, current.record.epoch.value());
+            old.record.epoch = current.record.epoch;
+            assert_eq!(old, current);
+        }
+        assert_eq!(fixture.owner.owner_applies(), attempt + 1);
+        assert!(backend.raft.take_outbound_messages().is_empty());
+        match attempt {
+            0 => start_wave(&mut cluster, &fixture.owner, unrelated),
+            1 => {
+                cancel_wave(&mut cluster);
+            }
+            _ => {}
+        }
+        previous = Some(current);
+        fixture.transport.release.add_permits(1);
+    }
+    let final_prefix = previous.unwrap().certificate();
+    assert_eq!(
+        drive(&mut cluster, &mut messages, op.as_mut()).await,
+        Ok((ClientResponse::Stored, Some(final_prefix.into())))
+    );
+    fixture.owner.assert_put_history(final_prefix, &[b"new"]);
+    assert_single_prefix_proposal(&cluster, final_prefix);
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_epoch_between_backup_slots_reinstalls_same_write() {
+    use pending::journal_cost::{Cost, COST};
+
+    let Group {
+        mut cluster,
+        fixture,
+        backend,
+        mut messages,
+        unrelated,
+    } = Group::with_backup_count(2, |who, config| replica(who, config, scope)).await;
+    fixture.transport.hold_ack.store(true, Ordering::Release);
+    let input = ClientRequestEnvelope::new("plan027-between-slots", put(b"between-slots"));
+    let deadline = Instant::now() + WRITE_WAIT;
+    let mut op = Box::pin(COST.scope(std::cell::Cell::new(Cost::default()), async {
+        let reply = backend
+            .write_at_proven("tenant", &input, 1024, deadline, None)
+            .await;
+        (reply, COST.with(std::cell::Cell::get))
+    }));
+    drive(
+        &mut cluster,
+        &mut messages,
+        std::pin::pin!(async {
+            tokio::select! {
+                reply = &mut op => panic!("completed before first durable ACK: {reply:?}"),
+                permit = fixture.transport.entered.acquire() => permit.unwrap().forget(),
+            }
+        }),
+    )
+    .await;
+    let original = fixture.transport.last.lock().unwrap().clone().unwrap();
+    let replicas = &fixture.transport.replicas;
+    assert_eq!(original.target, original.mutation.backups[0]);
+    assert_eq!(fixture.owner.owner_applies(), 1);
+    assert_eq!(replicas[0].replica_applies(), 1);
+    assert_eq!(replicas[1].replica_applies(), 0);
+
+    start_wave(&mut cluster, &fixture.owner, unrelated);
+    let epoch = backend.raft.partition_snapshot().unwrap().epoch;
+    assert!(epoch > original.mutation.record.epoch);
+    for raft in &fixture.transport.replica_rafts {
+        assert_eq!(raft.partition_snapshot().unwrap().epoch, epoch);
+    }
+    fixture.transport.hold_ack.store(false, Ordering::Release);
+    fixture.transport.release.add_permits(1);
+    let (reply, cost) = drive(&mut cluster, &mut messages, op.as_mut()).await;
+    let mut replacement = original.mutation;
+    replacement.record.epoch = epoch;
+    let expected = replacement.certificate();
+    let acks = fixture.transport.acks.lock().unwrap().clone();
+    let applies: Vec<_> = replicas
+        .iter()
+        .map(|replica| replica.replica_applies())
+        .collect();
+    let current = backend.raft.partition_snapshot().unwrap();
+    eprintln!(
+        "epoch={epoch:?} reply={reply:?} cost={cost:?} durable_applies={applies:?} acks={acks:?} certified={:?}",
+        current.value_prefixes.get(&fixture.partition)
+    );
+    assert_eq!(reply, Ok((ClientResponse::Stored, Some(expected.into()))));
+    assert_eq!((cost.decisions, cost.installs), (1, 2));
+    assert_eq!(expected.version, 1);
+    assert_eq!(fixture.owner.owner_applies(), 2);
+    assert_eq!(applies, [2, 1]);
+    assert_eq!(acks.len(), 3);
+    for (ack, backup) in acks[1..].iter().zip(&replacement.backups) {
+        assert_eq!((&ack.replica, ack.prefix), (backup, expected));
+    }
+    let history = fixture
+        .owner
+        .assert_put_history(expected, &[b"between-slots"]);
+    for replica in replicas {
+        assert_eq!(
+            replica.assert_put_history(expected, &[b"between-slots"]),
+            history
+        );
+    }
+    assert_single_prefix_proposal(&cluster, expected);
+}
+
+async fn wait_for_durable_ack<F: std::future::Future>(
+    cluster: &mut RuntimeRaftCluster,
+    messages: &mut tokio::sync::mpsc::UnboundedReceiver<RaftWireMessage>,
+    transport: &PeerTransport,
+    op: std::pin::Pin<&mut F>,
+) where
+    F::Output: std::fmt::Debug,
+{
+    drive(
+        cluster,
+        messages,
+        std::pin::pin!(async {
+            tokio::select! {
+                reply = op => panic!("completed before durable ACK: {reply:?}"),
+                permit = transport.entered.acquire() => permit.unwrap().forget(),
+            }
+        }),
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_cancelled_replacement_frees_the_partition_and_recovers() {
+    let Group {
+        mut cluster,
+        fixture,
+        backend,
+        mut messages,
+        unrelated,
+    } = Group::new().await;
+    let lane = fixture.owner.lane(fixture.partition).unwrap();
+    fixture.transport.hold_ack.store(true, Ordering::Release);
+    let first = ClientRequestEnvelope::new("plan027-cancel", put(b"cancelled"));
+    let next = ClientRequestEnvelope::new("plan027-queued", put(b"queued"));
+    let deadline = Instant::now() + WRITE_WAIT;
+    let mut op = Box::pin(backend.write_at_proven("tenant", &first, 1024, deadline, None));
+    wait_for_durable_ack(&mut cluster, &mut messages, &fixture.transport, op.as_mut()).await;
+    start_wave(&mut cluster, &fixture.owner, unrelated);
+    fixture.transport.release.add_permits(1);
+    wait_for_durable_ack(&mut cluster, &mut messages, &fixture.transport, op.as_mut()).await;
+    let replacement = fixture.transport.last.lock().unwrap().clone().unwrap();
+    let predecessor = replacement.mutation.certificate();
+    let backup = &fixture.transport.replicas[0];
+    for replica in [&fixture.owner, backup] {
+        assert!(replica.journal.has_pending(&replacement.mutation).unwrap());
+    }
+    // The held partition refuses another write before it applies.
+    assert_eq!(
+        backend
+            .write_at_proven("tenant", &next, 1024, deadline, None)
+            .await,
+        Err(before_apply())
+    );
+    assert!(lane.writer.try_acquire().is_err());
+    assert!(lane.storage.try_lock().is_ok());
+    assert!(messages.try_recv().is_err());
+    drop(op);
+    fixture.transport.hold_ack.store(false, Ordering::Release);
+    assert!(lane.writer.try_acquire().is_ok());
+    assert!(lane.storage.try_lock().is_ok());
+    let mut next = Box::pin(backend.write_at_proven("tenant", &next, 1024, deadline, None));
+    let reply = drive(&mut cluster, &mut messages, next.as_mut()).await;
+    let certified = backend.raft.partition_snapshot().unwrap().value_prefixes[&fixture.partition];
+    assert_eq!(reply, Ok((ClientResponse::Stored, Some(certified.into()))));
+    assert_eq!(certified.epoch, predecessor.epoch);
+    assert_eq!(certified.previous, predecessor.digest);
+    assert_eq!(certified.version, predecessor.version + 1);
+    let history = fixture
+        .owner
+        .assert_put_history(certified, &[b"cancelled", b"queued"]);
+    assert_eq!(
+        backup.assert_put_history(certified, &[b"cancelled", b"queued"]),
+        history
+    );
+    assert_single_prefix_proposal(&cluster, predecessor);
+    assert_single_prefix_proposal(&cluster, certified);
+    assert_eq!(fixture.owner.writes.available_permits(), MAX_WRITES);
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_authorization_revoked_during_a_ack_collection() {
+    let Group {
+        mut cluster,
+        fixture,
+        backend,
+        mut messages,
+        unrelated,
+    } = Group::new().await;
+    fixture.transport.hold_ack.store(true, Ordering::Release);
+    let input = ClientRequestEnvelope::new("plan027-revoke", put(b"restricted"));
+    let authorized = AtomicBool::new(true);
+    let deadline = Instant::now() + WRITE_WAIT;
+    let (route, watch) = backend.watch_put_route(fixture.partition).unwrap();
+    let mut op = Box::pin(backend.write_at_direct_route(
+        "tenant",
+        &input,
+        1024,
+        deadline,
+        CheckedPutRoute {
+            epoch: route.epoch,
+            watch,
+        },
+        |snapshot, _| authorized.load(Ordering::Acquire).then_some(snapshot.epoch),
+    ));
+    wait_for_durable_ack(&mut cluster, &mut messages, &fixture.transport, op.as_mut()).await;
+    start_wave(&mut cluster, &fixture.owner, unrelated);
+    fixture.transport.release.add_permits(1);
+    wait_for_durable_ack(&mut cluster, &mut messages, &fixture.transport, op.as_mut()).await;
+    authorized.store(false, Ordering::Release);
+    fixture.transport.release.add_permits(1);
+    assert_eq!(
+        drive(&mut cluster, &mut messages, op.as_mut()).await,
+        Err(ambiguous())
+    );
+    assert_eq!(fixture.owner.owner_applies(), 2);
+    assert_eq!(fixture.transport.acks.lock().unwrap().len(), 2);
+    assert!(backend.raft.take_outbound_messages().is_empty());
+    assert!(!backend
+        .raft
+        .partition_snapshot()
+        .unwrap()
+        .value_prefixes
+        .contains_key(&fixture.partition));
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_revoked_access_or_wrong_ack_prevents_the_replacement() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Fault {
+        Revoked,
+        WrongGeneration,
+        Undecodable,
+        UndecodableAcrossConfiguration,
+    }
+    for fault in [
+        Fault::Revoked,
+        Fault::WrongGeneration,
+        Fault::Undecodable,
+        Fault::UndecodableAcrossConfiguration,
+    ] {
+        let undecodable = matches!(
+            fault,
+            Fault::Undecodable | Fault::UndecodableAcrossConfiguration
+        );
+        let Group {
+            mut cluster,
+            fixture,
+            backend,
+            mut messages,
+            unrelated,
+        } = Group::new().await;
+        fixture.transport.hold_ack.store(true, Ordering::Release);
+        fixture
+            .transport
+            .corrupt_ack
+            .store(fault == Fault::WrongGeneration, Ordering::Release);
+        fixture
+            .transport
+            .undecodable_ack
+            .store(undecodable, Ordering::Release);
+        let input = ClientRequestEnvelope::new("plan027-no-replacement", put(b"restricted"));
+        let authorized = AtomicBool::new(true);
+        let deadline = Instant::now() + WRITE_WAIT;
+        let (route, watch) = backend.watch_put_route(fixture.partition).unwrap();
+        let mut op = Box::pin(backend.write_at_direct_route(
+            "tenant",
+            &input,
+            1024,
+            deadline,
+            CheckedPutRoute {
+                epoch: route.epoch,
+                watch,
+            },
+            |snapshot, _| authorized.load(Ordering::Acquire).then_some(snapshot.epoch),
+        ));
+        wait_for_durable_ack(&mut cluster, &mut messages, &fixture.transport, op.as_mut()).await;
+        if fault == Fault::UndecodableAcrossConfiguration {
+            cluster.propose_remove_voter(1, 3).unwrap();
+            cluster.tick_node(1);
+        } else {
+            start_wave(&mut cluster, &fixture.owner, unrelated);
+        }
+        authorized.store(fault != Fault::Revoked, Ordering::Release);
+        fixture.transport.hold_ack.store(false, Ordering::Release);
+        fixture.transport.release.add_permits(1);
+        assert_eq!(
+            drive(&mut cluster, &mut messages, op.as_mut()).await,
+            Err(ambiguous()),
+            "{fault:?}"
+        );
+        assert_eq!(fixture.owner.owner_applies(), 1, "{fault:?}");
+        assert_eq!(fixture.transport.replicas[0].replica_applies(), 1);
+        assert!(!backend
+            .raft
+            .partition_snapshot()
+            .unwrap()
+            .value_prefixes
+            .contains_key(&fixture.partition));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_epoch_after_ack_while_waiting_for_proposal_storage() {
+    let Group {
+        mut cluster,
+        fixture,
+        backend,
+        mut messages,
+        unrelated,
+    } = Group::new().await;
+    fixture.transport.hold_ack.store(true, Ordering::Release);
+    let input = ClientRequestEnvelope::new("plan027-proposal-storage", put(b"queued"));
+    let deadline = Instant::now() + WRITE_WAIT;
+    let mut op = Box::pin(backend.write_at_proven("tenant", &input, 1024, deadline, None));
+    wait_for_durable_ack(&mut cluster, &mut messages, &fixture.transport, op.as_mut()).await;
+    let lane = fixture.owner.lane(fixture.partition).unwrap();
+    let storage = lane.storage.try_lock().unwrap();
+    let first = fixture.transport.last.lock().unwrap().clone().unwrap();
+    fixture.transport.hold_ack.store(false, Ordering::Release);
+    fixture.transport.release.add_permits(1);
+    assert!(
+        std::future::poll_fn(|cx| std::task::Poll::Ready(op.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
+    assert_eq!(fixture.transport.acks.lock().unwrap().len(), 1);
+    assert!(backend.raft.take_outbound_messages().is_empty());
+    start_wave(&mut cluster, &fixture.owner, unrelated);
+    drop(storage);
+
+    let reply = drive(&mut cluster, &mut messages, op.as_mut()).await;
+    let current = backend.raft.partition_snapshot().unwrap();
+    let mut replacement = first.mutation;
+    replacement.record.epoch = current.epoch;
+    let expected = replacement.certificate();
+    assert_eq!(reply, Ok((ClientResponse::Stored, Some(expected.into()))));
+    assert_eq!(current.value_prefixes[&fixture.partition], expected);
+    assert_eq!(fixture.owner.owner_applies(), 2);
+    let backup = &fixture.transport.replicas[0];
+    assert_eq!(backup.replica_applies(), 2);
+    assert_eq!(
+        backup.assert_put_history(expected, &[b"queued"]),
+        fixture.owner.assert_put_history(expected, &[b"queued"])
+    );
+    assert_single_prefix_proposal(&cluster, expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_epoch_and_configuration_change_before_or_after_submission() {
+    for submitted in [false, true] {
+        let Group {
+            mut cluster,
+            fixture,
+            backend,
+            mut messages,
+            unrelated,
+        } = Group::new().await;
+        cluster.request_leadership_transfer(1, 3).unwrap();
+        cluster.tick_node(3);
+        assert_eq!(cluster.leader_id(), Some(3));
+        let pause = submitted.then(|| fixture.owner.pause_put_reply());
+        fixture
+            .transport
+            .hold_ack
+            .store(!submitted, Ordering::Release);
+        let input = ClientRequestEnvelope::new("plan027-epoch-and-voters", put(b"both"));
+        let deadline = Instant::now() + WRITE_WAIT;
+        let mut op = Box::pin(backend.write_at_proven("tenant", &input, 1024, deadline, None));
+        let old_packet = if let Some((checkpoint, release)) = pause {
+            let prefix = drive(
+                &mut cluster,
+                &mut messages,
+                std::pin::pin!(async {
+                    tokio::select! {
+                        reply = &mut op => panic!("completed before first submission: {reply:?}"),
+                        prefix = checkpoint => prefix.unwrap(),
+                    }
+                }),
+            )
+            .await;
+            let mut outbound = backend.raft.take_outbound_messages();
+            assert_eq!(outbound.len(), 1);
+            assert_eq!(
+                outbound[0].decode().unwrap().get_msg_type(),
+                MessageType::MsgPropose
+            );
+            Some((prefix, outbound.pop().unwrap(), release))
+        } else {
+            wait_for_durable_ack(&mut cluster, &mut messages, &fixture.transport, op.as_mut())
+                .await;
+            None
+        };
+        let original = fixture.transport.last.lock().unwrap().clone().unwrap();
+        let old = original.mutation.certificate();
+        if let Some((prefix, ..)) = &old_packet {
+            assert_eq!(*prefix, old);
+        }
+        cluster.propose_remove_voter(3, 1).unwrap();
+        cluster.tick_node(3);
+        let epoch =
+            super::super::route_fixture::propose_wave(&mut cluster, &fixture.owner, unrelated);
+        cluster.tick_node(3);
+        assert!(epoch > old.epoch);
+        for node in [2, 3] {
+            let snapshot = cluster.node(node).partition_snapshot().unwrap();
+            assert_eq!(snapshot.epoch, epoch);
+            assert!(!snapshot.value_prefixes.contains_key(&fixture.partition));
+        }
+        if let Some((_, packet, release)) = old_packet {
+            cluster.drain_until_idle([packet]);
+            cluster.tick_node(3);
+            release.send(()).unwrap();
+        } else {
+            fixture.transport.hold_ack.store(false, Ordering::Release);
+            fixture.transport.release.add_permits(1);
+        }
+        let reply = drive(&mut cluster, &mut messages, op.as_mut()).await;
+        let mut next = original.mutation;
+        next.record.epoch = epoch;
+        let expected = next.certificate();
+        assert_eq!(
+            reply,
+            Ok((ClientResponse::Stored, Some(expected.into()))),
+            "submitted={submitted}"
+        );
+        assert_eq!(fixture.owner.owner_applies(), 2);
+        assert_eq!(fixture.transport.acks.lock().unwrap().len(), 2);
+        assert_eq!(
+            fixture.owner.assert_put_history(expected, &[b"both"]),
+            fixture.transport.replicas[0].assert_put_history(expected, &[b"both"])
+        );
+        for node in [2, 3] {
+            let raft = cluster.node(node);
+            assert_eq!(
+                raft.partition_snapshot().unwrap().value_prefixes[&fixture.partition],
+                expected
+            );
+            assert_eq!(
+                raft.command_envelopes()
+                    .iter()
+                    .filter(|entry| entry.command
+                        == hydracache::RaftMetadataCommand::CommitValuePrefix(expected))
+                    .count(),
+                1
+            );
+        }
+    }
 }

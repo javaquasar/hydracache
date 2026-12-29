@@ -1241,19 +1241,34 @@ async fn late_control(kind: Late, put_first: bool) {
     }
 
     release.send(()).unwrap();
-    let expected = if put_first && (!effective || matches!(kind, Late::StartOther | Late::Cancel)) {
+    let continued = !put_first && matches!(kind, Late::StartOther | Late::Cancel);
+    let expected = if continued
+        || (put_first && (!effective || matches!(kind, Late::StartOther | Late::Cancel)))
+    {
         Ok(ClientResponse::Stored)
     } else {
         Err(ambiguous())
     };
     assert_eq!(test.run(reply).await, expected, "{context}");
+    if continued {
+        let certified = test.certificate(1);
+        assert_eq!(
+            (certified.version, certified.previous),
+            (prefix.version, prefix.previous)
+        );
+        assert_eq!(certified.epoch, test.view(1).epoch);
+    }
     let moved_to_b = matches!(kind, Late::Promote | Late::PromoteInWave) && effective;
     let read = if moved_to_b {
         test.b.get()
     } else {
         test.a.get()
     };
-    let value: &[u8] = if put_first { b"two" } else { b"seed" };
+    let value: &[u8] = if put_first || continued {
+        b"two"
+    } else {
+        b"seed"
+    };
     assert_eq!(test.run(read).await, found(value), "{context}");
     if effective && matches!(kind, Late::Replace | Late::ReplaceInWave) {
         // The new backup already holds the image that the command certified.

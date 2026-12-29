@@ -1,0 +1,135 @@
+diff --git a/crates/hydracache-server/src/imap_put_continuation_tests.rs b/crates/hydracache-server/src/imap_put_continuation_tests.rs
+index 3cc7a73df..9dd9ad7db 100644
+--- a/crates/hydracache-server/src/imap_put_continuation_tests.rs
++++ b/crates/hydracache-server/src/imap_put_continuation_tests.rs
+@@ -113,6 +113,7 @@ async fn before_proposal(cut: Cut) -> Result<AppliedOutcome, ClientErrorEnvelope
+                 before.epoch
+             );
+         }
++        fixture.transport.hold_ack.store(false, Ordering::Release);
+         fixture.transport.release.add_permits(1);
+     }
+     let reply = drive(&mut cluster, &mut messages, op.as_mut()).await;
+@@ -199,18 +200,27 @@ fn start_wave_on_quorum(
+ }
+ 
+ #[tokio::test(start_paused = true)]
+-async fn plan027_current_epoch_after_local_flush() {
+-    assert_eq!(before_proposal(Cut::Flush).await, Err(ambiguous()));
++async fn plan027_epoch_after_local_flush() {
++    assert_eq!(
++        before_proposal(Cut::Flush).await.unwrap().0,
++        ClientResponse::Stored
++    );
+ }
+ 
+ #[tokio::test(start_paused = true)]
+-async fn plan027_current_epoch_after_exact_ack() {
+-    assert_eq!(before_proposal(Cut::Ack).await, Err(ambiguous()));
++async fn plan027_epoch_after_exact_ack() {
++    assert_eq!(
++        before_proposal(Cut::Ack).await.unwrap().0,
++        ClientResponse::Stored
++    );
+ }
+ 
+ #[tokio::test(start_paused = true)]
+-async fn plan027_current_configuration_before_first_proposal() {
+-    assert_eq!(before_proposal(Cut::Configuration).await, Err(ambiguous()));
++async fn plan027_configuration_before_first_proposal() {
++    assert_eq!(
++        before_proposal(Cut::Configuration).await.unwrap().0,
++        ClientResponse::Stored
++    );
+ }
+ 
+ #[tokio::test(start_paused = true)]
+@@ -425,15 +435,21 @@ async fn joint_commit(
+ }
+ 
+ #[tokio::test(start_paused = true)]
+-async fn plan027_current_joint_commit_orders() {
++async fn plan027_start_before_prefix_reinstalls_once() {
+     assert!(joint_commit(true, 1).await.is_ok());
+-    assert_eq!(joint_commit(false, 1).await, Err(ambiguous()));
++    assert_eq!(
++        joint_commit(false, 1).await.unwrap().0,
++        ClientResponse::Stored
++    );
+ }
+ 
+ #[tokio::test(start_paused = true)]
+-async fn plan027_current_five_disjoint_transitions() {
++async fn plan027_five_disjoint_transitions() {
+     assert!(joint_commit(true, 5).await.is_ok());
+-    assert_eq!(joint_commit(false, 5).await, Err(ambiguous()));
++    assert_eq!(
++        joint_commit(false, 5).await.unwrap().0,
++        ClientResponse::Stored
++    );
+ }
+ 
+ #[cfg(feature = "od7-read-trace")]
+@@ -799,3 +815,62 @@ async fn plan027_trace_distinguishes_deadline_from_revocation() {
+     assert_eq!(path["continuity"]["candidate_refusal"], "deadline_expired");
+     assert!(path["continuity"]["revocation"].is_null());
+ }
++
++#[tokio::test(start_paused = true)]
++async fn plan027_watch_after_completing_predecessor() {
++    let Group {
++        mut cluster,
++        fixture,
++        backend,
++        mut messages,
++        unrelated,
++    } = Group::new().await;
++    let (checkpoint, release) = fixture.owner.pause_put_reply();
++    let deadline = Instant::now() + WRITE_WAIT;
++    let first = ClientRequestEnvelope::new("first", put(b"first"));
++    let mut op = Box::pin(backend.write_at_proven("tenant", &first, 1024, deadline, None));
++    let prior = drive(
++        &mut cluster,
++        &mut messages,
++        std::pin::pin!(async {
++            tokio::select! {
++                reply = &mut op => panic!("completed before first proposal: {reply:?}"),
++                prefix = checkpoint => prefix.unwrap(),
++            }
++        }),
++    )
++    .await;
++    drop(op);
++    drop(release);
++    assert_eq!(backend.raft.take_outbound_messages().len(), 1);
++    let second = ClientRequestEnvelope::new("second", put(b"second"));
++    let (checkpoint, release) = fixture.owner.pause_put_reply();
++    let mut op = Box::pin(backend.write_at_proven("tenant", &second, 1024, deadline, None));
++    let prefix = drive(
++        &mut cluster,
++        &mut messages,
++        std::pin::pin!(async {
++            tokio::select! {
++                reply = &mut op => panic!("completed before second proposal: {reply:?}"),
++                prefix = checkpoint => prefix.unwrap(),
++            }
++        }),
++    )
++    .await;
++    assert_eq!(prefix.previous, prior.digest);
++    assert_eq!(
++        backend.raft.partition_snapshot().unwrap().value_prefixes[&prefix.partition],
++        prior
++    );
++    cluster.drain_until_idle(backend.raft.take_outbound_messages());
++    cluster.tick_node(1);
++    start_wave(&mut cluster, &fixture.owner, unrelated);
++    release.send(()).unwrap();
++    let reply = drive(&mut cluster, &mut messages, op.as_mut()).await;
++    assert_eq!(reply, Ok((ClientResponse::Stored, Some(prefix.into()))));
++    assert_single_prefix_proposal(&cluster, prefix);
++    assert_eq!(fixture.owner.owner_applies(), 3); // original, predecessor completion, second PUT
++    fixture
++        .owner
++        .assert_put_history(prefix, &[b"first", b"second"]);
++}

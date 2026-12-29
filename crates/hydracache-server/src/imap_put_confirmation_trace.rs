@@ -34,6 +34,37 @@ pub(crate) struct ConfirmationAttempt {
     pub(crate) outcome: Outcome,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PredecessorRead {
+    pub(crate) prefix: Prefix,
+    pub(crate) context: Option<String>,
+    pub(crate) proof_index: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ContinuationAttempt {
+    pub(crate) attempt: u64,
+    pub(crate) image: u64,
+    pub(crate) installed: Prefix,
+    pub(crate) prior: Option<Prefix>,
+    pub(crate) configuration_before: u64,
+    pub(crate) epoch: u64,
+    pub(crate) configuration_index: u64,
+    pub(crate) candidate_index: u64,
+    pub(crate) invalidated: Option<(u64, u64)>,
+    pub(crate) last_transition_index: u64,
+    pub(crate) roles: Roles,
+    pub(crate) previous_acks: Vec<Ack>,
+    pub(crate) probes: Vec<ProbeSlot>,
+    pub(crate) context: Option<String>,
+    pub(crate) proof_index: Option<u64>,
+    pub(crate) local_image_exact: bool,
+    pub(crate) prepared: Option<Decision>,
+    pub(crate) durable: bool,
+}
+
 /// The owner's pending image after the fresh proof. A failed read proves nothing
 /// about the image, so it is not recorded as an absent one.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -114,6 +145,15 @@ pub(crate) struct Ack {
     pub(crate) version: u16,
     pub(crate) replica: Role,
     pub(crate) prefix: Prefix,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReplicaApplyAttempt {
+    pub(crate) attempt: u64,
+    pub(crate) slot: usize,
+    pub(crate) expected: Ack,
+    pub(crate) response: Option<Ack>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

@@ -10,7 +10,10 @@ use hydracache_cluster_raft::{
 use serde::Serialize;
 use tokio::time::Instant;
 
-use super::confirmation_trace::{Ack, ConfirmationAttempt, Outcome, ProbeSlot, Role, Roles};
+use super::confirmation_trace::{
+    Ack, ConfirmationAttempt, ContinuationAttempt, Outcome, PredecessorRead, ProbeSlot,
+    ReplicaApplyAttempt, Role, Roles,
+};
 use super::{Mutation, PartitionMember, PartitionValuePrefix, AMBIGUOUS_DETAIL};
 
 pub(super) fn stamp(snapshot: &RaftPartitionSnapshot) -> (u64, u64) {
@@ -37,7 +40,13 @@ pub(super) struct Path {
     pub(super) proof_context: Option<String>,
     pub(super) fence_refusal: Option<RaftFenceRefusal>,
     pub(super) confirmations: Vec<ConfirmationAttempt>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) continuations: Vec<ContinuationAttempt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) predecessor_read: Option<PredecessorRead>,
     pub(super) replica_acks: Vec<Ack>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) replica_applies: Vec<ReplicaApplyAttempt>,
     pub(super) continuity: Continuity,
     pub(super) decision_remaining_ns: u64,
 }
@@ -65,6 +74,7 @@ pub(super) struct Trace {
     fence_checks: Option<RaftFenceTrace>,
     acks: Vec<Ack>,
     watch: Option<RaftPutObservation>,
+    image: u64,
     #[cfg(test)]
     capture: Option<tokio::sync::mpsc::UnboundedSender<Path>>,
 }
@@ -94,6 +104,7 @@ impl Trace {
             fence_checks: None,
             acks: Vec::new(),
             watch: None,
+            image: 1,
             #[cfg(test)]
             capture,
         })
@@ -122,8 +133,32 @@ impl Trace {
         self.fence_checks = Some(checks);
     }
 
-    pub(super) fn acks(&mut self) -> &mut Vec<Ack> {
-        &mut self.acks
+    pub(super) fn replica_apply(
+        &mut self,
+        slot: usize,
+        target: &PartitionMember,
+        prefix: PartitionValuePrefix,
+        version: u16,
+    ) -> (&mut Vec<Ack>, &mut Option<Ack>) {
+        let path = self.path.as_mut().expect("active PUT path");
+        path.replica_applies.push(ReplicaApplyAttempt {
+            attempt: path.continuations.len() as u64,
+            slot,
+            expected: Ack {
+                version,
+                replica: target.into(),
+                prefix: prefix.into(),
+            },
+            response: None,
+        });
+        (
+            &mut self.acks,
+            &mut path
+                .replica_applies
+                .last_mut()
+                .expect("apply attempt")
+                .response,
+        )
     }
 
     pub(super) fn track_watch(&mut self, watch: RaftPutObservation) {
@@ -155,6 +190,67 @@ impl Trace {
                 ReplicatedSlot::Tombstone { .. } => None,
             },
         });
+    }
+
+    pub(super) fn predecessor_read(
+        &mut self,
+        prefix: PartitionValuePrefix,
+    ) -> (&str, &mut PredecessorRead) {
+        let path = self.path.as_mut().expect("active PUT path");
+        let read = path.predecessor_read.insert(PredecessorRead {
+            prefix: prefix.into(),
+            context: None,
+            proof_index: None,
+        });
+        (
+            path.proof_context.as_deref().expect("initial PUT barrier"),
+            read,
+        )
+    }
+
+    pub(super) fn start_continuation(
+        &mut self,
+        mutation: &Mutation,
+        installed: PartitionValuePrefix,
+        prior: Option<PartitionValuePrefix>,
+        configuration_before: u64,
+        permit: &hydracache_cluster_raft::RaftPutContinuation,
+    ) {
+        let path = self.path.as_mut().expect("active PUT path");
+        let (invalidated, last_transition_index) = permit.trace_transition();
+        path.continuations.push(ContinuationAttempt {
+            attempt: path.continuations.len() as u64 + 1,
+            image: self.image,
+            installed: installed.into(),
+            prior: prior.map(Into::into),
+            configuration_before,
+            epoch: permit.epoch().value(),
+            configuration_index: permit.configuration_index(),
+            candidate_index: permit.index(),
+            invalidated,
+            last_transition_index,
+            roles: roles(&mutation.owner, &mutation.backups),
+            previous_acks: std::mem::take(&mut self.acks),
+            probes: Vec::new(),
+            context: None,
+            proof_index: None,
+            local_image_exact: false,
+            prepared: None,
+            durable: false,
+        });
+    }
+
+    pub(super) fn continuation(&mut self) -> (&str, &mut ContinuationAttempt) {
+        let path = self.path.as_mut().expect("active PUT path");
+        (
+            path.proof_context.as_deref().expect("initial PUT barrier"),
+            path.continuations.last_mut().expect("continuation attempt"),
+        )
+    }
+
+    pub(super) fn continuation_durable(&mut self) {
+        self.image += 1;
+        self.continuation().1.durable = true;
     }
 
     pub(super) fn confirmation(

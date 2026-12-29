@@ -1062,6 +1062,17 @@ payload under the same identity is `idempotency_conflict`. Events are emitted on
 authority that first reaches the frozen publish point; replay returns the stored outcome without a
 second mutation or event.
 
+[PLAN-027.5a](0.75/PLAN-027.md) extends the live owner path for direct anonymous, unconditional
+point PUTs without TTL. After Raft proves that a proposal expired or that a stale fence refused
+before submission, the owner obtains a fresh Safe ReadIndex and proves exact predecessor coverage
+on each original backup. An epoch advance replaces the pending image with the same version and
+decision at the new epoch. A configuration-only change before submission keeps the durable image.
+The owner collects a full new set of durable ACKs before proposing and uses the original deadline.
+An applied certificate requires only PLAN-020 confirmation. A successful PLAN-022 completion
+lets the successor register its own observation against the certified predecessor before its own
+installation. If a required backup cannot prove coverage, the result remains unknown after local
+installation.
+
 The store therefore persists enough outcome metadata to answer four distinct questions after
 recovery: whether the record was decided, whether it became owner-visible, whether the required
 replica proof exists, and whether the client-success contract was reached. Neither a transport
