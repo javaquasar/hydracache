@@ -1731,7 +1731,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
         });
         let mut proof = result?;
         #[cfg(feature = "od7-read-trace")]
-        let fence_checks = trace.as_deref_mut().map(|trace| {
+        let mut fence_checks = trace.as_deref_mut().map(|trace| {
             trace.read_index_completed(proof.trace_authority(), proof.trace_context());
             let checks = proof.trace_fence_checks();
             trace.track_fence(checks.clone());
@@ -1778,6 +1778,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     if completed.as_ref().is_some_and(|predecessor| {
                         !predecessor.certified(self, &snapshot, deadline)
                     }) {
+                        put_path!(trace, "prepare", "predecessor_uncertified");
                         return Err(before_apply());
                     }
                     self.prepare(
@@ -1812,10 +1813,15 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     pending,
                     next,
                 } => {
-                    pending.flush().map_err(|_| before_apply())?;
+                    pending.flush().map_err(|_| {
+                        put_path!(trace, "prepare", "predecessor_failed");
+                        before_apply()
+                    })?;
                     self.replica.owner_applies.fetch_add(1, Ordering::Relaxed);
-                    self.check_installed(&predecessor.mutation)
-                        .map_err(|_| before_apply())?;
+                    self.check_installed(&predecessor.mutation).map_err(|_| {
+                        put_path!(trace, "prepare", "predecessor_failed");
+                        before_apply()
+                    })?;
                     drop(_guard);
                     // This invocation's put watch was created at the old prior.
                     watch = None;
@@ -1826,7 +1832,17 @@ impl<S: RaftLogStore> ValueBackend<S> {
                         &next,
                         deadline,
                     ))
-                    .await?;
+                    .await
+                    .inspect_err(|_| {
+                        put_path!(trace, "prepare", "predecessor_failed");
+                    })?;
+                    #[cfg(feature = "od7-read-trace")]
+                    if let Some(trace) = trace.as_deref_mut() {
+                        let checks = proof.trace_fence_checks();
+                        trace.track_fence(checks.clone());
+                        fence_checks = Some(checks);
+                    }
+                    put_path!(trace, "prepare", "predecessor_finished");
                     input = next;
                     completed = Some(predecessor);
                     continue;
@@ -1998,6 +2014,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
             stage("value_prefix_proposal");
             #[cfg(feature = "od7-read-trace")]
             crate::imap_od7_lane_probe::deadline("h2_proposal_remaining", deadline);
+            let proposal_configuration = fence.configuration_index();
             #[cfg(all(test, feature = "od7-read-trace"))]
             let mut probe = None;
             #[cfg(all(test, feature = "od7-read-trace"))]
@@ -2113,7 +2130,14 @@ impl<S: RaftLogStore> ValueBackend<S> {
             let _ = send_raft_messages_with_diagnostics(&self.raft_transport, outbound, None).await;
             put_path!(trace, "certificate", "waiting");
             loop {
-                let snapshot = self.raft.partition_snapshot().ok_or_else(|| {
+                let cut = if strict_reply {
+                    self.raft.put_reply_snapshot(proposal_configuration)
+                } else {
+                    self.raft
+                        .partition_snapshot()
+                        .map(|snapshot| (snapshot, false))
+                };
+                let (snapshot, configuration_changed) = cut.ok_or_else(|| {
                     put_path!(trace, "certificate", "snapshot_unavailable");
                     ambiguous()
                 })?;
@@ -2123,11 +2147,17 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 }
                 #[cfg(all(test, feature = "od7-read-trace"))]
                 tests::epoch_reply::probe::polling::sample(&snapshot, prefix);
-                if snapshot.epoch != prefix.epoch {
+                let exact = snapshot.value_prefixes.get(&prefix.partition) == Some(&prefix);
+                // Without a watch the write keeps its ordinary reply in the same epoch.
+                if snapshot.epoch != prefix.epoch
+                    || (configuration_changed && exact && watch.is_some())
+                {
                     put_path!(
                         trace,
                         "certificate",
-                        if snapshot.value_prefixes.get(&prefix.partition) == Some(&prefix) {
+                        if snapshot.epoch == prefix.epoch {
+                            "configuration_changed_exact"
+                        } else if exact {
                             "epoch_changed_exact"
                         } else {
                             "epoch_changed_without_exact"
@@ -2140,21 +2170,17 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     }
                     #[cfg(feature = "od7-read-trace")]
                     if let Some(trace) = trace.as_deref_mut() {
-                        if snapshot.epoch < prefix.epoch
-                            || snapshot.value_prefixes.get(&prefix.partition) != Some(&prefix)
-                        {
+                        if snapshot.epoch < prefix.epoch || !exact {
                             trace.refuse_candidate("effect_mismatch");
                         } else if watch.is_none() {
                             trace.refuse_candidate("missing_watch");
                         }
                     }
                     let watch = watch.as_mut().ok_or_else(ambiguous)?;
-                    if snapshot.epoch < prefix.epoch
-                        || snapshot.value_prefixes.get(&prefix.partition) != Some(&prefix)
-                    {
+                    if snapshot.epoch < prefix.epoch || !exact {
                         return Err(ambiguous());
                     }
-                    self.confirm_after_epoch_change(
+                    self.confirm_after_authority_change(
                         lane,
                         &mutation,
                         prefix,
@@ -2170,7 +2196,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     }
                     return Ok(outcome);
                 }
-                if snapshot.value_prefixes.get(&prefix.partition) == Some(&prefix) {
+                if exact {
                     put_path!(
                         trace,
                         "certificate",

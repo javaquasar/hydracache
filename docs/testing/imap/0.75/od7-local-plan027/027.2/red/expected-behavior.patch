@@ -1,0 +1,1069 @@
+diff --git a/crates/hydracache-cluster-raft/src/put_continuity.rs b/crates/hydracache-cluster-raft/src/put_continuity.rs
+index 4e955467e..1d23322ab 100644
+--- a/crates/hydracache-cluster-raft/src/put_continuity.rs
++++ b/crates/hydracache-cluster-raft/src/put_continuity.rs
+@@ -1558,6 +1558,264 @@ mod tests {
+         }
+     }
+ 
++    fn plan027_apply_conf(runtime: &RaftMetadataRuntime, change: ConfChangeV2) -> u64 {
++        runtime
++            .raft
++            .lock()
++            .unwrap()
++            .raw_node
++            .propose_conf_change(vec![], change)
++            .unwrap();
++        runtime.drain_ready().unwrap();
++        snapshot(runtime).applied_index
++    }
++
++    fn plan027_set_learner(runtime: &RaftMetadataRuntime, kind: ConfChangeType) -> u64 {
++        let mut change = ConfChangeSingle {
++            node_id: 2,
++            ..ConfChangeSingle::default()
++        };
++        change.set_change_type(kind);
++        plan027_apply_conf(
++            runtime,
++            ConfChangeV2 {
++                changes: vec![change],
++                ..ConfChangeV2::default()
++            },
++        )
++    }
++
++    #[tokio::test]
++    async fn plan027_configuration_round_trip_never_reuses_proof() {
++        let runtime = single(&["a", "b", "c"]).await;
++        runtime.propose_value_prefix(prefix(&runtime, Q)).unwrap();
++        let mut watched = watch(&runtime, P, 1);
++        let (prefix, effect) = propose(&mut watched).await;
++        start(&runtime, vec![task(&runtime, Q)]);
++        let mut old = watched.candidate().unwrap();
++        let proof = confirmation(&watched, &mut old).await;
++        let context = proof.context;
++        let mut unissued = watched.candidate().unwrap();
++        let before = runtime
++            .raft
++            .lock()
++            .unwrap()
++            .raw_node
++            .raft
++            .prs()
++            .conf()
++            .to_conf_state();
++        let add = plan027_set_learner(&runtime, ConfChangeType::AddLearnerNode);
++        let remove = plan027_set_learner(&runtime, ConfChangeType::RemoveNode);
++        let after = runtime
++            .raft
++            .lock()
++            .unwrap()
++            .raw_node
++            .raft
++            .prs()
++            .conf()
++            .to_conf_state();
++        assert_eq!(before, after);
++        assert_eq!((add, remove), (old.index() + 1, old.index() + 2));
++        assert_eq!(snapshot(&runtime).value_prefixes[&P], prefix);
++        assert!(
++            watched.intact(),
++            "a verified configuration round trip revoked the watch"
++        );
++        assert!(matches!(
++            watched.begin_confirmation(&mut unissued, false),
++            Err(RaftReadIndexError::Unavailable)
++        ));
++        assert_ne!(
++            watched.confirm(old, proof, |_, _| panic!("old proof reached the callback")),
++            RaftPutCheck::Confirmed
++        );
++
++        let mut fresh = watched.candidate().unwrap();
++        assert_eq!(fresh.transitions(), 1);
++        assert_eq!(fresh.effect_index(), effect);
++        assert_eq!(fresh.index(), remove);
++        let proof = confirmation(&watched, &mut fresh).await;
++        assert_ne!(proof.context, context);
++        assert_eq!(proof.authority.configuration_index, remove);
++        assert_eq!(
++            watched.confirm(fresh, proof, |view, index| {
++                assert_eq!(view.applied_index, view.commit_index);
++                assert_eq!(index.get(), remove);
++                true
++            }),
++            RaftPutCheck::Confirmed
++        );
++    }
++
++    #[tokio::test]
++    async fn plan027_empty_v2_leave_is_not_a_stable_cut_until_applied() {
++        use raft::Storage;
++
++        let runtime = single(&["a", "b"]).await;
++        let mut watched = watch(&runtime, P, 1);
++        let (_, effect) = propose(&mut watched).await;
++        let mut add = ConfChangeSingle {
++            node_id: 2,
++            ..ConfChangeSingle::default()
++        };
++        add.set_change_type(ConfChangeType::AddNode);
++        let mut change = ConfChangeV2 {
++            changes: vec![add],
++            ..ConfChangeV2::default()
++        };
++        change.set_transition(ConfChangeTransition::Implicit);
++        let joint_index = plan027_apply_conf(&runtime, change);
++        let term = snapshot(&runtime).term;
++        // Acknowledge only through the generated leave. A later blank entry,
++        // if generated while the tracker is still joint, cannot commit here.
++        let mut ack = RaftMessage {
++            from: 2,
++            to: 1,
++            term,
++            index: joint_index + 1,
++            ..RaftMessage::default()
++        };
++        ack.set_msg_type(MessageType::MsgAppendResponse);
++        runtime
++            .step(RaftWireMessage::encode(&ack).unwrap())
++            .unwrap();
++        let state = runtime.raft.lock().unwrap();
++        let store = &state.raw_node.raft.raft_log.store;
++        let conf = state.raw_node.raft.prs().conf().to_conf_state();
++        let entries = store.retained_entries().unwrap();
++        let joint = entries
++            .iter()
++            .find(|entry| entry.index == joint_index)
++            .unwrap();
++        let leave = entries
++            .iter()
++            .find(|entry| entry.index == joint_index + 1)
++            .unwrap();
++        assert_eq!(joint.index, effect + 1);
++        assert!(!joint.data.is_empty());
++        assert_eq!(leave.index, joint.index + 1);
++        assert_eq!(leave.get_entry_type(), EntryType::EntryConfChangeV2);
++        assert!(leave.data.is_empty());
++        assert_eq!(state.applied_index, leave.index);
++        assert_eq!(store.initial_state().unwrap().conf_state, conf);
++        assert_eq!(
++            conf.voters_outgoing,
++            vec![1],
++            "the existing runtime skips the empty exit"
++        );
++        assert!(conf.auto_leave);
++        eprintln!(
++            "effect={effect} joint={} empty_leave={} applied={} durable={conf:?}",
++            joint.index, leave.index, state.applied_index
++        );
++        drop(state);
++        assert!(
++            watched.candidate().is_none(),
++            "a skipped leave cannot authorize a confirmation"
++        );
++    }
++
++    #[tokio::test]
++    async fn plan027_same_ready_configuration_and_prefix_are_ordered() {
++        for prefix_first in [true, false] {
++            let runtime = single(&["a", "b"]).await;
++            let mut watched = watch(&runtime, P, 1);
++            let value = prefix(&runtime, P);
++            let effect = {
++                let mut state = runtime.raft.lock().unwrap();
++                watched.slot_mut(&mut state.put_watches).unwrap().phase = Phase::Proposed(value);
++                let index = state.applied_index + 1;
++                let term = state.raw_node.raft.term;
++                let effect = index + u64::from(!prefix_first);
++                let prefix = Entry {
++                    index: effect,
++                    term,
++                    data: command_data(RaftMetadataCommand::CommitValuePrefix(value)),
++                    ..Entry::default()
++                };
++                let mut change = ConfChange {
++                    node_id: 2,
++                    ..ConfChange::default()
++                };
++                change.set_change_type(ConfChangeType::AddLearnerNode);
++                let mut configuration = Entry {
++                    index: index + u64::from(prefix_first),
++                    term,
++                    data: change.write_to_bytes().unwrap(),
++                    ..Entry::default()
++                };
++                configuration.set_entry_type(EntryType::EntryConfChange);
++                let entries = if prefix_first {
++                    vec![prefix, configuration]
++                } else {
++                    vec![configuration, prefix]
++                };
++                let log = &mut state.raw_node.raft.raft_log;
++                log.append(&entries);
++                log.commit_to(index + 1);
++                state.apply_committed_entries(entries).unwrap();
++                assert_eq!(
++                    state.raw_node.raft.prs().conf().to_conf_state().learners,
++                    vec![2]
++                );
++                effect
++            };
++            assert_eq!(snapshot(&runtime).value_prefixes[&P], value);
++            let candidate = watched
++                .candidate()
++                .expect("the same Ready must preserve the exact proposal");
++            assert_eq!(candidate.effect_index(), effect);
++            assert_eq!(candidate.epoch(), value.epoch);
++            assert_eq!(candidate.transitions(), 0);
++        }
++    }
++
++    #[cfg(feature = "test-failpoints")]
++    #[tokio::test]
++    async fn plan027_configuration_save_failure_revokes_all_watches() {
++        let _scenario = fail::FailScenario::setup();
++        let runtime = single(&["a", "b", "c"]).await;
++        runtime.propose_value_prefix(prefix(&runtime, Q)).unwrap();
++        let mut applied = watch(&runtime, P, 1);
++        let watching = watch(&runtime, R, 1);
++        let (_, effect) = propose(&mut applied).await;
++        start(&runtime, vec![task(&runtime, Q)]);
++        let mut candidate = applied.candidate().unwrap();
++        let proof = confirmation(&applied, &mut candidate).await;
++        let mut add = ConfChange {
++            node_id: 2,
++            ..ConfChange::default()
++        };
++        add.set_change_type(ConfChangeType::AddLearnerNode);
++        runtime
++            .raft
++            .lock()
++            .unwrap()
++            .raw_node
++            .propose_conf_change(vec![], add)
++            .unwrap();
++        fail::cfg("raft_before_save_conf_state", "return").unwrap();
++        let failure = runtime.drain_ready().unwrap_err();
++        fail::remove("raft_before_save_conf_state");
++        assert!(failure.to_string().contains("before raft conf state save"));
++        assert!(runtime.snapshot().commit_index > effect);
++        assert!(runtime.partition_snapshot().is_none());
++        assert!(!applied.intact());
++        assert!(!watching.intact());
++        assert_eq!(
++            applied.confirm(candidate, proof, |_, _| panic!(
++                "fenced proof reached callback"
++            )),
++            RaftPutCheck::Rejected
++        );
++        eprintln!(
++            "effect={effect} committed={} failure={failure}",
++            runtime.snapshot().commit_index
++        );
++    }
++
+     #[tokio::test]
+     async fn plan020_membership_preserves_or_breaks_placement() {
+         for backups in 1..=2 {
+diff --git a/crates/hydracache-cluster-raft/tests/plan020_put.rs b/crates/hydracache-cluster-raft/tests/plan020_put.rs
+index 015459ff8..3f64ffa81 100644
+--- a/crates/hydracache-cluster-raft/tests/plan020_put.rs
++++ b/crates/hydracache-cluster-raft/tests/plan020_put.rs
+@@ -4,9 +4,15 @@ use hydracache::{
+     ClusterEpoch, ClusterReplicationStrategy, PartitionId, PartitionReplicaIdentity,
+     PartitionValuePrefix, PrimaryRebalanceCommand, PrimaryTransferTask, RendezvousClusterOwnership,
+ };
+-use hydracache_cluster_raft::{RaftPartitionSnapshot, RaftPutCheck, RaftReadIndexError};
++use hydracache_cluster_raft::{
++    RaftPartitionSnapshot, RaftPutCheck, RaftReadIndexError, RaftWireMessage,
++};
+ use hydracache_cluster_testkit::{RaftFilterAction, RaftPacketFilter, RuntimeRaftCluster};
+-use raft::eraftpb::MessageType;
++use raft::eraftpb::{
++    ConfChangeSingle, ConfChangeTransition, ConfChangeType, ConfChangeV2, Entry, EntryType,
++    Message, MessageType,
++};
++use raft::protocompat::PbMessageExt;
+ use tokio::time::timeout;
+ 
+ const WAIT: Duration = Duration::from_secs(2);
+@@ -41,6 +47,200 @@ fn first(partition: PartitionId, epoch: ClusterEpoch) -> PartitionValuePrefix {
+     }
+ }
+ 
++fn propose_joint_configuration(cluster: &mut RuntimeRaftCluster, change: ConfChangeV2) {
++    let mut entry = Entry {
++        data: change.write_to_bytes().unwrap(),
++        ..Entry::default()
++    };
++    entry.set_entry_type(EntryType::EntryConfChangeV2);
++    let mut proposal = Message {
++        from: 2,
++        to: 1,
++        entries: vec![entry],
++        ..Message::default()
++    };
++    proposal.set_msg_type(MessageType::MsgPropose);
++    let outbound = cluster
++        .node(1)
++        .step(RaftWireMessage::encode(&proposal).unwrap())
++        .unwrap();
++    cluster.drain_until_idle(outbound);
++    cluster.tick_node(1);
++}
++
++fn joint_remove(removed: &[u64]) -> ConfChangeV2 {
++    let changes = removed
++        .iter()
++        .map(|&node_id| {
++            let mut remove = ConfChangeSingle {
++                node_id,
++                ..ConfChangeSingle::default()
++            };
++            remove.set_change_type(ConfChangeType::RemoveNode);
++            remove
++        })
++        .collect();
++    let mut change = ConfChangeV2 {
++        changes,
++        ..ConfChangeV2::default()
++    };
++    change.set_transition(ConfChangeTransition::Explicit);
++    change
++}
++
++#[tokio::test]
++async fn plan027_joint_configuration_waits_for_stable_voters() {
++    let mut cluster = RuntimeRaftCluster::with_voters([1, 2, 3, 4]);
++    cluster.campaign(1);
++    for member in ["a", "b", "c"] {
++        cluster.join_member(1, member).await.unwrap();
++    }
++    cluster.tick_node(1);
++    let leader = cluster.node(1);
++    let before = leader.partition_snapshot().unwrap();
++    let [local, _] = roles(&before, P);
++    let mut watch = leader.watch_put(P, &local, 1).unwrap().1.unwrap();
++    let (read, messages) = leader.begin_read_index().unwrap();
++    cluster.drain_until_idle(messages);
++    let (_, fence) = timeout(WAIT, read.complete())
++        .await
++        .unwrap()
++        .unwrap()
++        .with_value_write_fence(|_, _| ())
++        .unwrap();
++    let prefix = first(P, before.epoch);
++    fence
++        .propose_watched(&mut watch, prefix, None, |_| true)
++        .unwrap();
++    cluster.drain_until_idle(leader.take_outbound_messages());
++    cluster.tick_node(1);
++    let effect = leader.partition_snapshot().unwrap().applied_index;
++    propose_joint_configuration(&mut cluster, joint_remove(&[3, 4]));
++    let joint = leader.partition_snapshot().unwrap();
++    assert_eq!(joint.applied_index, effect + 1);
++    assert_eq!(joint.value_prefixes[&P], prefix);
++
++    // Incoming {1,2}, outgoing {1,2,3,4}. In each round only
++    // one side has a majority until the other heartbeat ACKs arrive.
++    for peers in [vec![2], vec![3, 4]] {
++        let (request, messages) = leader.begin_read_index().unwrap();
++        let (early, late): (Vec<_>, Vec<_>) = messages.into_iter().partition(|packet| {
++            let message = packet.decode().unwrap();
++            assert_eq!(message.get_msg_type(), MessageType::MsgHeartbeat);
++            peers.contains(&message.to)
++        });
++        assert_eq!(early.len(), peers.len());
++        cluster.drain_until_idle(early);
++        let mut proof = std::pin::pin!(request.complete());
++        tokio::select! {
++            biased;
++            _ = proof.as_mut() => panic!("a single side of joint consensus completed ReadIndex"),
++            _ = std::future::ready(()) => {}
++        }
++        cluster.drain_until_idle(late);
++        timeout(WAIT, proof)
++            .await
++            .unwrap()
++            .unwrap()
++            .with_snapshot(|_, index| assert_eq!(index.get(), joint.applied_index))
++            .unwrap();
++    }
++    assert!(watch.intact(), "joint entry must retain the observation");
++    assert!(
++        watch.candidate().is_none(),
++        "joint state cannot confirm the PUT"
++    );
++
++    propose_joint_configuration(
++        &mut cluster,
++        ConfChangeV2 {
++            context: vec![1],
++            ..ConfChangeV2::default()
++        },
++    );
++    let mut candidate = watch.candidate().expect("explicit leave applied");
++    assert_eq!(candidate.index(), joint.applied_index + 1);
++    assert_eq!(candidate.effect_index(), effect);
++    let (read, messages) = watch.begin_confirmation(&mut candidate, false).unwrap();
++    cluster.drain_until_idle(messages);
++    let proof = timeout(WAIT, read.complete()).await.unwrap().unwrap();
++    assert_eq!(
++        watch.confirm(candidate, proof, |view, index| {
++            assert_eq!(view.applied_index, view.commit_index);
++            assert_eq!(index.get(), joint.applied_index + 1);
++            true
++        }),
++        RaftPutCheck::Confirmed
++    );
++}
++
++#[tokio::test]
++async fn plan027_removed_leader_revokes_owner_and_follower() {
++    plan027_remove_and_revoke(1, false).await;
++}
++
++#[tokio::test]
++async fn plan027_outgoing_only_leader_cannot_confirm() {
++    plan027_remove_and_revoke(1, true).await;
++}
++
++#[tokio::test]
++async fn plan027_removed_owner_cannot_confirm() {
++    plan027_remove_and_revoke(2, false).await;
++}
++
++async fn plan027_remove_and_revoke(removed: u64, joint: bool) {
++    let mut cluster = RuntimeRaftCluster::three_node();
++    cluster.campaign(1);
++    for member in ["a", "b", "c"] {
++        cluster.join_member(1, member).await.unwrap();
++    }
++    cluster.tick_node(1);
++    let leader = cluster.node(1);
++    let follower = cluster.node(2);
++    let before = follower.partition_snapshot().unwrap();
++    let [local, _] = roles(&before, P);
++    let (_, mut leader_watch) = leader.watch_put(P, &local, 1).unwrap();
++    let (_, mut follower_watch) = follower.watch_put(P, &local, 1).unwrap();
++    let mut leader_watch = leader_watch.take().unwrap();
++    let mut follower_watch = follower_watch.take().unwrap();
++    let (read, messages) = follower.begin_read_index().unwrap();
++    cluster.drain_until_idle(messages);
++    let (_, fence) = timeout(WAIT, read.complete())
++        .await
++        .unwrap()
++        .unwrap()
++        .with_value_write_fence(|_, _| ())
++        .unwrap();
++    let prefix = first(P, before.epoch);
++    fence
++        .propose_watched(&mut follower_watch, prefix, None, |_| true)
++        .unwrap();
++    cluster.drain_until_idle(follower.take_outbound_messages());
++    cluster.tick_node(1);
++    let effect = follower.partition_snapshot().unwrap();
++    assert_eq!(effect.value_prefixes[&P], prefix);
++
++    if joint {
++        propose_joint_configuration(&mut cluster, joint_remove(&[removed]));
++    } else {
++        cluster.propose_remove_voter(1, removed).unwrap();
++    }
++    cluster.tick_node(1);
++    let after = follower.partition_snapshot().unwrap();
++    assert_eq!((after.term, after.epoch), (effect.term, effect.epoch));
++    assert_eq!(after.applied_index, effect.applied_index + 1);
++    assert_eq!(after.value_prefixes[&P], prefix);
++    assert_eq!(follower.leader_id(), Some(1));
++    assert!(!follower.voter_ids().unwrap().contains(&removed));
++    assert!(!follower_watch.intact());
++    assert!(follower_watch.candidate().is_none());
++    if removed == 1 {
++        assert!(!leader_watch.intact());
++        assert!(leader_watch.candidate().is_none());
++    }
++}
++
+ #[tokio::test]
+ async fn plan020_first_effect_and_joint_commit() {
+     for (owner_voter, put_first) in [(1, true), (2, true), (1, false), (2, false)] {
+diff --git a/crates/hydracache-cluster-raft/tests/read_index_075.rs b/crates/hydracache-cluster-raft/tests/read_index_075.rs
+index 0f91c3873..0f2a12473 100644
+--- a/crates/hydracache-cluster-raft/tests/read_index_075.rs
++++ b/crates/hydracache-cluster-raft/tests/read_index_075.rs
+@@ -351,6 +351,170 @@ async fn read_indexes_cannot_cross_a_voter_change_in_the_same_term() {
+     ));
+ }
+ 
++#[tokio::test]
++async fn plan027_forwarded_read_cannot_complete_on_recounted_old_acks() {
++    let mut cluster = RuntimeRaftCluster::with_voters([1, 2, 3, 4]);
++    cluster.campaign(1);
++    cluster.tick_node(1);
++    let leader = cluster.node(1);
++    let reader = cluster.node(2);
++    let before = reader.partition_snapshot().unwrap();
++    assert_eq!(
++        before.applied_index,
++        leader.partition_snapshot().unwrap().applied_index
++    );
++
++    let (old, requests) = reader.begin_read_index().unwrap();
++    let [request] = requests.as_slice() else {
++        panic!("expected one forwarded request");
++    };
++    let context = request.decode().unwrap().entries[0].data.clone();
++    let mut old = pin!(old.complete());
++    let heartbeats = leader.step(request.clone()).unwrap();
++    let heartbeat = heartbeats
++        .into_iter()
++        .find(|wire| {
++            let message = wire.decode().unwrap();
++            message.to == 3
++                && message.get_msg_type() == MessageType::MsgHeartbeat
++                && message.context == context
++        })
++        .expect("context heartbeat to voter 3");
++    let acks = cluster.node(3).step(heartbeat).unwrap();
++    let ack = acks
++        .into_iter()
++        .find(|wire| {
++            let message = wire.decode().unwrap();
++            message.from == 3
++                && message.get_msg_type() == MessageType::MsgHeartbeatResponse
++                && message.context == context
++        })
++        .expect("real ACK from voter 3");
++    assert!(!leader
++        .step(ack)
++        .unwrap()
++        .iter()
++        .any(|wire| { wire.decode().unwrap().get_msg_type() == MessageType::MsgReadIndexResp }));
++    assert_pending(old.as_mut()).await;
++
++    let filters = cluster.filters();
++    for kind in [MessageType::MsgAppend, MessageType::MsgHeartbeat] {
++        filters.add_filter(
++            RaftPacketFilter::new()
++                .from(1)
++                .to(2)
++                .message_type(kind)
++                .action(RaftFilterAction::Drop),
++        );
++    }
++    let start = cluster.delivered().len();
++    cluster.propose_remove_voter(1, 4).unwrap();
++    let voters = |runtime: &hydracache_cluster_raft::RaftMetadataRuntime| {
++        let mut ids = runtime.voter_ids().unwrap();
++        ids.sort_unstable();
++        ids
++    };
++    assert_eq!(voters(&leader), vec![1, 2, 3]);
++    assert_eq!(voters(&reader), vec![1, 2, 3, 4]);
++    assert_eq!(
++        reader.partition_snapshot().unwrap().applied_index,
++        before.applied_index
++    );
++    let changed = leader.partition_snapshot().unwrap();
++    assert_eq!(changed.term, before.term);
++    assert_eq!(changed.epoch, before.epoch);
++    assert_eq!(changed.applied_index, before.applied_index + 1);
++    let recounted = cluster.delivered()[start..]
++        .iter()
++        .filter_map(|wire| {
++            let message = wire.decode().unwrap();
++            (message.get_msg_type() == MessageType::MsgReadIndexResp
++                && message.to == 2
++                && message.entries[0].data == context)
++                .then_some(message.index)
++        })
++        .collect::<Vec<_>>();
++    assert!(
++        recounted.is_empty(),
++        "old context got a reply at {recounted:?} after K={}",
++        changed.applied_index
++    );
++    assert_pending(old.as_mut()).await;
++
++    filters.recover();
++    cluster.tick_node(1);
++    assert_eq!(voters(&reader), vec![1, 2, 3]);
++    assert!(matches!(old.await, Err(RaftReadIndexError::Unavailable)));
++    let (fresh, requests) = reader.begin_read_index().unwrap();
++    assert_ne!(requests[0].decode().unwrap().entries[0].data, context);
++    cluster.drain_until_idle(requests);
++    timeout(Duration::from_secs(2), fresh.complete())
++        .await
++        .unwrap()
++        .unwrap()
++        .with_snapshot(|_, index| assert!(index.get() >= changed.applied_index))
++        .unwrap();
++}
++
++#[tokio::test]
++async fn plan027_new_configuration_proof_covers_configuration_index() {
++    let mut cluster = RuntimeRaftCluster::with_voters([1, 2, 3, 4, 5]);
++    cluster.campaign(1);
++    cluster.propose_remove_voter(1, 5).unwrap();
++    cluster.tick_node(1);
++    let leader = cluster.node(1);
++    let reader = cluster.node(2);
++    let issued = reader.partition_snapshot().unwrap();
++    assert_eq!(
++        issued.applied_index,
++        leader.partition_snapshot().unwrap().applied_index
++    );
++    assert_eq!(reader.voter_ids().unwrap().len(), 4);
++    let (read, requests) = reader.begin_read_index().unwrap();
++    let context = requests[0].decode().unwrap().entries[0].data.clone();
++    let mut read = pin!(read.complete());
++
++    let filters = cluster.filters();
++    for kind in [MessageType::MsgAppend, MessageType::MsgHeartbeat] {
++        filters.add_filter(
++            RaftPacketFilter::new()
++                .from(1)
++                .to(2)
++                .message_type(kind)
++                .action(RaftFilterAction::Drop),
++        );
++    }
++    cluster.propose_remove_voter(1, 4).unwrap();
++    let newer = leader.partition_snapshot().unwrap();
++    assert_eq!(newer.applied_index, issued.applied_index + 1);
++    assert_eq!((newer.term, newer.epoch), (issued.term, issued.epoch));
++    assert_eq!(leader.voter_ids().unwrap().len(), 3);
++    let start = cluster.delivered().len();
++    cluster.drain_until_idle(requests);
++    let response = cluster.delivered()[start..]
++        .iter()
++        .map(|wire| wire.decode().unwrap())
++        .find(|message| {
++            message.get_msg_type() == MessageType::MsgReadIndexResp
++                && message.to == 2
++                && message.entries[0].data == context
++        })
++        .expect("leader must answer in its already-applied configuration");
++    assert_eq!(response.index, newer.applied_index);
++    assert_eq!(
++        reader.partition_snapshot().unwrap().applied_index,
++        issued.applied_index
++    );
++    assert_pending(read.as_mut()).await;
++    filters.recover();
++    cluster.tick_node(1);
++    assert_eq!(
++        reader.partition_snapshot().unwrap().applied_index,
++        newer.applied_index
++    );
++    assert!(matches!(read.await, Err(RaftReadIndexError::Unavailable)));
++}
++
+ #[tokio::test]
+ async fn committed_value_prefix_requires_exact_predecessor_and_recovers_from_snapshot() {
+     use hydracache::{ClusterEpoch, PartitionId, PartitionValuePrefix};
+diff --git a/crates/hydracache-server/src/imap_put_confirmation_revalidate_tests.rs b/crates/hydracache-server/src/imap_put_confirmation_revalidate_tests.rs
+index 40a7494db..0c8f59a20 100644
+--- a/crates/hydracache-server/src/imap_put_confirmation_revalidate_tests.rs
++++ b/crates/hydracache-server/src/imap_put_confirmation_revalidate_tests.rs
+@@ -1,5 +1,6 @@
+ use super::*;
+ use crate::imap_value_repair::RepairStep;
++use hydracache_cluster_testkit::{RaftFilterAction, RaftPacketFilter};
+ 
+ #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+ enum During {
+@@ -113,6 +114,200 @@ async fn revalidate(when: During, full_retry: bool) {
+     eprintln!("revalidate phase={when:?} full_retry={full_retry} F={epoch:?}->{final_epoch:?} contexts={contexts:02x?}");
+ }
+ 
++#[tokio::test(start_paused = true)]
++async fn plan027_configuration_during_probe_restarts_confirmation() {
++    configuration_revalidate(ConfigurationCut::Probe).await;
++}
++
++#[tokio::test(start_paused = true)]
++async fn plan027_configuration_after_proof_restarts_confirmation() {
++    configuration_revalidate(ConfigurationCut::Proof).await;
++}
++
++#[tokio::test(start_paused = true)]
++async fn plan027_old_context_after_configuration_never_reaches_callback() {
++    configuration_revalidate(ConfigurationCut::Response).await;
++}
++
++#[derive(Clone, Copy)]
++enum ConfigurationCut {
++    Probe,
++    Proof,
++    Response,
++}
++
++async fn configuration_revalidate(cut: ConfigurationCut) {
++    let mut group = Group::new().await;
++    let mut probes = track_probes(&mut group);
++    let Group {
++        mut cluster,
++        fixture,
++        backend,
++        mut messages,
++        unrelated,
++    } = group;
++    cluster.request_leadership_transfer(1, 3).unwrap();
++    cluster.tick_node(3);
++    assert_eq!(cluster.leader_id(), Some(3));
++    let backup = &fixture.transport.replicas[0];
++    let (proposal, release) = fixture.owner.pause_put_reply();
++    let input = ClientRequestEnvelope::new("revalidate-configuration", put(b"first"));
++    let deadline = Instant::now() + WRITE_WAIT;
++    let mut op = std::pin::pin!(backend.write_at_proven("tenant", &input, 1024, deadline, None));
++    let (prefix, initial) =
++        proposed_with_proof(&mut cluster, &backend, &mut messages, op.as_mut(), proposal).await;
++    start_wave(&mut cluster, &fixture.owner, unrelated);
++    let before = backend.raft.partition_snapshot().unwrap();
++    release.send(()).unwrap();
++    let probe = next_probe(op.as_mut(), &mut probes, backup, prefix, before.epoch).await;
++    let filters = cluster.filters();
++    if matches!(cut, ConfigurationCut::Response) {
++        filters.add_filter(
++            RaftPacketFilter::new()
++                .from(3)
++                .to(2)
++                .message_type(MessageType::MsgReadIndexResp)
++                .action(RaftFilterAction::Hold),
++        );
++    }
++    let (held_probe, old_context) = if matches!(cut, ConfigurationCut::Probe) {
++        (Some(probe), None)
++    } else {
++        probe.answer.send(ProbeAnswer::Exact).unwrap();
++        let read = next_quorum(op.as_mut(), &mut messages).await;
++        let context = quorum_context(&read);
++        cluster.drain_until_idle([read]);
++        (None, Some(context))
++    };
++    if matches!(cut, ConfigurationCut::Response) {
++        let held = filters.held();
++        let [response] = held.as_slice() else {
++            panic!("expected exactly one held quorum response");
++        };
++        assert_eq!(
++            &response.decode().unwrap().entries[0].data,
++            old_context.as_ref().unwrap()
++        );
++    }
++    cluster.propose_remove_voter(3, 1).unwrap();
++    cluster.tick_node(3);
++    let changed = backend.raft.partition_snapshot().unwrap();
++    let mut voters = backend.raft.voter_ids().unwrap();
++    voters.sort_unstable();
++    assert_eq!(voters, vec![2, 3]);
++    assert_eq!((changed.term, changed.epoch), (before.term, before.epoch));
++    assert_eq!(changed.applied_index, before.applied_index + 1);
++    if let Some(probe) = held_probe {
++        probe.answer.send(ProbeAnswer::Exact).unwrap();
++    }
++
++    assert!(
++        matches!(poll_once(op.as_mut()), std::task::Poll::Pending),
++        "configuration change must restart the attempt"
++    );
++    assert!(
++        messages.try_recv().is_err(),
++        "an old probe must not issue a new ReadIndex"
++    );
++    tokio::time::advance(Duration::from_millis(5)).await;
++    let fresh = next_probe(op.as_mut(), &mut probes, backup, prefix, changed.epoch).await;
++    fresh.answer.send(ProbeAnswer::Exact).unwrap();
++    let read = next_quorum(op.as_mut(), &mut messages).await;
++    let context = quorum_context(&read);
++    assert_ne!(context, initial);
++    assert_ne!(Some(&context), old_context.as_ref());
++    if matches!(cut, ConfigurationCut::Response) {
++        filters.recover();
++        cluster.drain_until_idle(filters.release_held());
++        assert!(
++            poll_once(op.as_mut()).is_pending(),
++            "late response authorized the new attempt"
++        );
++    }
++    cluster.drain_until_idle([read]);
++    assert_eq!(op.await, Ok((ClientResponse::Stored, Some(prefix.into()))));
++    assert!(probes.try_recv().is_err());
++    assert_eq!(
++        backend.raft.partition_snapshot().unwrap().value_prefixes[&prefix.partition],
++        prefix
++    );
++}
++
++#[tokio::test(start_paused = true)]
++async fn plan027_joint_without_leave_expires_at_original_deadline() {
++    use raft::eraftpb::{
++        ConfChangeSingle, ConfChangeTransition, ConfChangeType, ConfChangeV2, Entry, EntryType,
++        Message,
++    };
++    use raft::protocompat::PbMessageExt;
++
++    let mut group = Group::new().await;
++    let mut probes = track_probes(&mut group);
++    let Group {
++        mut cluster,
++        fixture,
++        backend,
++        mut messages,
++        ..
++    } = group;
++    let leader = cluster.node(1);
++    let (proposal, release) = fixture.owner.pause_put_reply();
++    let input = ClientRequestEnvelope::new("joint-cut", put(b"first"));
++    let deadline = Instant::now() + WRITE_WAIT;
++    let mut op = std::pin::pin!(backend.write_at_proven("tenant", &input, 1024, deadline, None));
++    let (prefix, _) =
++        proposed_with_proof(&mut cluster, &backend, &mut messages, op.as_mut(), proposal).await;
++    let effect = backend.raft.partition_snapshot().unwrap();
++
++    let mut remove = ConfChangeSingle {
++        node_id: 3,
++        ..ConfChangeSingle::default()
++    };
++    remove.set_change_type(ConfChangeType::RemoveNode);
++    let mut joint = ConfChangeV2 {
++        changes: vec![remove],
++        ..ConfChangeV2::default()
++    };
++    joint.set_transition(ConfChangeTransition::Explicit);
++    let mut entry = Entry {
++        data: joint.write_to_bytes().unwrap(),
++        ..Entry::default()
++    };
++    entry.set_entry_type(EntryType::EntryConfChangeV2);
++    let mut message = Message {
++        from: 2,
++        to: 1,
++        entries: vec![entry],
++        ..Message::default()
++    };
++    message.set_msg_type(MessageType::MsgPropose);
++    cluster.drain_until_idle(
++        leader
++            .step(RaftWireMessage::encode(&message).unwrap())
++            .unwrap(),
++    );
++    cluster.tick_node(1);
++    let after = backend.raft.partition_snapshot().unwrap();
++    let mut voters = backend.raft.voter_ids().unwrap();
++    voters.sort_unstable();
++    assert_eq!(voters, vec![1, 2]);
++    assert_eq!((after.term, after.epoch), (effect.term, effect.epoch));
++    assert_eq!(after.applied_index, effect.applied_index + 1);
++    assert_eq!(after.value_prefixes[&prefix.partition], prefix);
++    release.send(()).unwrap();
++    assert!(
++        poll_once(op.as_mut()).is_pending(),
++        "joint configuration must wait for an applied leave"
++    );
++    assert!(messages.try_recv().is_err());
++    assert!(probes.try_recv().is_err());
++    tokio::time::advance(deadline - Instant::now()).await;
++    assert_eq!(op.await, Err(ambiguous()));
++    assert_eq!(Instant::now(), deadline);
++    assert!(messages.try_recv().is_err());
++    assert!(probes.try_recv().is_err());
++}
++
+ #[tokio::test(start_paused = true)]
+ async fn plan020_exact_images_and_echo_required_on_both_slots() {
+     for missing in [ProbeAnswer::EmptyImage, ProbeAnswer::WrongEcho] {
+diff --git a/crates/hydracache-server/src/imap_put_continuation_tests.rs b/crates/hydracache-server/src/imap_put_continuation_tests.rs
+index a00e15b80..5cdf469b6 100644
+--- a/crates/hydracache-server/src/imap_put_continuation_tests.rs
++++ b/crates/hydracache-server/src/imap_put_continuation_tests.rs
+@@ -438,7 +438,7 @@ async fn plan027_current_five_disjoint_transitions() {
+ 
+ #[cfg(feature = "od7-read-trace")]
+ async fn exact_leave(
+-    order: bool,
++    order: Option<bool>,
+     owner_leads: bool,
+     block_watch: bool,
+     expire: bool,
+@@ -481,7 +481,7 @@ async fn exact_leave(
+     let outside = ClusterNodeId::from("a");
+     assert_ne!(placement.primary.node, outside);
+     assert_ne!(placement.backups[0].node, outside);
+-    if !order {
++    if order != Some(true) {
+         cluster.propose_remove_voter(leader, 1).unwrap();
+         cluster.tick_node(leader);
+         assert_eq!(
+@@ -489,26 +489,38 @@ async fn exact_leave(
+             exact.epoch
+         );
+     }
+-    let runtime = cluster.node(leader);
+-    let generation = exact
+-        .members
+-        .iter()
+-        .find(|member| member.node_id == outside)
+-        .unwrap()
+-        .generation;
+-    let mut leave = std::pin::pin!(runtime.leave(&outside, generation));
+-    assert!(futures_util::poll!(leave.as_mut()).is_pending());
+-    cluster.drain_until_idle(runtime.take_outbound_messages());
+-    assert!(leave.await.unwrap().is_some());
+-    cluster.tick_node(leader);
+-    if order {
++    if order.is_some() {
++        let runtime = cluster.node(leader);
++        let generation = exact
++            .members
++            .iter()
++            .find(|member| member.node_id == outside)
++            .unwrap()
++            .generation;
++        let mut leave = std::pin::pin!(runtime.leave(&outside, generation));
++        assert!(futures_util::poll!(leave.as_mut()).is_pending());
++        cluster.drain_until_idle(runtime.take_outbound_messages());
++        assert!(leave.await.unwrap().is_some());
++        cluster.tick_node(leader);
++    }
++    if order == Some(true) {
+         cluster.propose_remove_voter(leader, 1).unwrap();
+         cluster.tick_node(leader);
+     }
+     let after = backend.raft.partition_snapshot().unwrap();
+     assert_eq!(after.term, before.term);
+-    assert_eq!(after.epoch.value(), before.epoch.value() + 1);
+-    assert_eq!(after.applied_index, exact.applied_index + 2);
++    let mut voters = backend.raft.voter_ids().unwrap();
++    voters.sort_unstable();
++    assert_eq!(voters, vec![2, 3]);
++    assert_eq!(cluster.leader_id(), Some(leader));
++    assert_eq!(
++        after.epoch.value(),
++        before.epoch.value() + u64::from(order.is_some())
++    );
++    assert_eq!(
++        after.applied_index,
++        exact.applied_index + 1 + u64::from(order.is_some())
++    );
+     assert_eq!(after.applied_index, after.commit_index);
+     assert_eq!(after.value_prefixes[&prefix.partition], prefix);
+     let current = fixture.owner.placement(&after, prefix.partition).unwrap();
+@@ -523,42 +535,74 @@ async fn exact_leave(
+     release.send(()).unwrap();
+     let reply = drive(&mut cluster, &mut messages, op.as_mut()).await;
+     let path = paths.try_recv().unwrap();
+-    eprintln!("leave_first={order} owner_leads={owner_leads} block_watch={block_watch} term={} leader={leader} P={prefix:?} exact={} after={} reply={reply:?} path={}", after.term, exact.applied_index, after.applied_index, serde_json::to_string(&path).unwrap());
++    eprintln!("leave_first={order:?} owner_leads={owner_leads} block_watch={block_watch} term={} leader={leader} P={prefix:?} exact={} after={} reply={reply:?} path={}", after.term, exact.applied_index, after.applied_index, serde_json::to_string(&path).unwrap());
+     drop(blocked);
+     (reply, path)
+ }
+ 
+ #[cfg(feature = "od7-read-trace")]
+-#[tokio::test(start_paused = true)]
+-async fn plan027_current_exact_leave_then_remove_voter() {
+-    let results = [
+-        exact_leave(true, false, false, false).await,
+-        exact_leave(true, true, false, false).await,
+-    ];
+-    for (reply, path) in results {
+-        assert_eq!(reply, Err(ambiguous()));
+-        assert!(path.confirmations.is_empty());
++async fn assert_confirmed_in_new_configuration(order: Option<bool>) {
++    for owner_leads in [false, true] {
++        let (reply, path) = exact_leave(order, owner_leads, false, false).await;
++        let [attempt] = path.confirmations.as_slice() else {
++            panic!("expected a fresh confirmation in the new configuration, reply={reply:?}");
++        };
++        let decision = attempt.decision.as_ref().expect("confirmation decision");
++        assert_eq!(Some(decision.term), path.start_term);
++        assert_eq!(decision.leader, if owner_leads { 2 } else { 3 });
++        assert_eq!(
++            attempt.epoch,
++            attempt.install_epoch + u64::from(order.is_some())
++        );
++        assert_eq!(
++            decision.configuration_index,
++            attempt.effect_index + if order == Some(true) { 2 } else { 1 }
++        );
++        assert!(attempt.candidate_index >= decision.configuration_index);
++        assert!(attempt.proof_index.unwrap() >= attempt.candidate_index);
++        assert_eq!(decision.applied, decision.commit);
++        assert!(decision.applied >= attempt.proof_index.unwrap());
++        assert!(decision.remaining_ns > 0);
++        assert_ne!(
++            attempt.context.as_deref().expect("confirmation context"),
++            path.proof_context.as_deref().expect("initial context")
++        );
++        assert_eq!(attempt.probes.len(), 1);
++        assert!(matches!(
++            attempt.probes[0].response,
++            Some(super::super::super::confirmation_trace::ProbeResponse::Echo { .. })
++        ));
++        assert_eq!(
++            attempt.outcome,
++            super::super::super::confirmation_trace::Outcome::Confirmed
++        );
++        assert_eq!(reply.unwrap().0, ClientResponse::Stored);
+     }
+ }
+ 
+ #[cfg(feature = "od7-read-trace")]
+ #[tokio::test(start_paused = true)]
+-async fn plan027_current_exact_remove_voter_then_leave() {
+-    let results = [
+-        exact_leave(false, false, false, false).await,
+-        exact_leave(false, true, false, false).await,
+-    ];
+-    for (reply, path) in results {
+-        assert_eq!(reply, Err(ambiguous()));
+-        assert!(path.confirmations.is_empty());
+-    }
++async fn plan027_exact_leave_then_remove_voter() {
++    assert_confirmed_in_new_configuration(Some(true)).await;
++}
++
++#[cfg(feature = "od7-read-trace")]
++#[tokio::test(start_paused = true)]
++async fn plan027_exact_remove_voter_then_leave() {
++    assert_confirmed_in_new_configuration(Some(false)).await;
++}
++
++#[cfg(feature = "od7-read-trace")]
++#[tokio::test(start_paused = true)]
++async fn plan027_configuration_only_requires_new_confirmation() {
++    assert_confirmed_in_new_configuration(None).await;
+ }
+ 
+ #[cfg(feature = "od7-read-trace")]
+ #[tokio::test(start_paused = true)]
+ async fn plan027_trace_distinguishes_missing_watch_and_revocation() {
+-    let (missing_reply, missing) = exact_leave(true, false, true, false).await;
+-    let (revoked_reply, revoked) = exact_leave(true, false, false, false).await;
++    let (missing_reply, missing) = exact_leave(Some(true), false, true, false).await;
++    let (revoked_reply, revoked) = exact_leave(Some(true), false, false, false).await;
+     assert_eq!(missing_reply, Err(ambiguous()));
+     assert_eq!(revoked_reply, Err(ambiguous()));
+     event(&missing, "certificate", "epoch_changed_exact");
+@@ -700,7 +744,7 @@ async fn plan027_trace_records_reused_pending_exclusion() {
+ #[cfg(feature = "od7-read-trace")]
+ #[tokio::test(start_paused = true)]
+ async fn plan027_trace_records_configuration_revocation_before_candidate() {
+-    let (_, path) = exact_leave(false, false, false, false).await;
++    let (_, path) = exact_leave(Some(false), false, false, false).await;
+     assert!(path.confirmations.is_empty());
+     assert_eq!(
+         serde_json::to_value(path).unwrap()["continuity"]["revocation"]["reason"],
+@@ -711,7 +755,7 @@ async fn plan027_trace_records_configuration_revocation_before_candidate() {
+ #[cfg(feature = "od7-read-trace")]
+ #[tokio::test(start_paused = true)]
+ async fn plan027_trace_distinguishes_deadline_from_revocation() {
+-    let (reply, path) = exact_leave(true, false, false, true).await;
++    let (reply, path) = exact_leave(Some(true), false, false, true).await;
+     assert_eq!(reply, Err(ambiguous()));
+     assert!(path.confirmations.is_empty());
+     let path = serde_json::to_value(path).unwrap();

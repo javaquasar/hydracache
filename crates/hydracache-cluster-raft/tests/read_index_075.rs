@@ -352,6 +352,276 @@ async fn read_indexes_cannot_cross_a_voter_change_in_the_same_term() {
 }
 
 #[tokio::test]
+async fn plan027_forwarded_read_cannot_complete_on_recounted_old_acks() {
+    let mut cluster = RuntimeRaftCluster::with_voters([1, 2, 3, 4]);
+    cluster.campaign(1);
+    cluster.tick_node(1);
+    let leader = cluster.node(1);
+    let reader = cluster.node(2);
+    let before = reader.partition_snapshot().unwrap();
+    assert_eq!(
+        before.applied_index,
+        leader.partition_snapshot().unwrap().applied_index
+    );
+
+    let (old, requests) = reader.begin_read_index().unwrap();
+    let [request] = requests.as_slice() else {
+        panic!("expected one forwarded request");
+    };
+    let context = request.decode().unwrap().entries[0].data.clone();
+    let mut old = pin!(old.complete());
+    let heartbeats = leader.step(request.clone()).unwrap();
+    let heartbeat = heartbeats
+        .into_iter()
+        .find(|wire| {
+            let message = wire.decode().unwrap();
+            message.to == 3
+                && message.get_msg_type() == MessageType::MsgHeartbeat
+                && message.context == context
+        })
+        .expect("context heartbeat to voter 3");
+    let acks = cluster.node(3).step(heartbeat).unwrap();
+    let ack = acks
+        .into_iter()
+        .find(|wire| {
+            let message = wire.decode().unwrap();
+            message.from == 3
+                && message.get_msg_type() == MessageType::MsgHeartbeatResponse
+                && message.context == context
+        })
+        .expect("real ACK from voter 3");
+    assert!(!leader
+        .step(ack)
+        .unwrap()
+        .iter()
+        .any(|wire| { wire.decode().unwrap().get_msg_type() == MessageType::MsgReadIndexResp }));
+    assert_pending(old.as_mut()).await;
+
+    let filters = cluster.filters();
+    for kind in [MessageType::MsgAppend, MessageType::MsgHeartbeat] {
+        filters.add_filter(
+            RaftPacketFilter::new()
+                .from(1)
+                .to(2)
+                .message_type(kind)
+                .action(RaftFilterAction::Drop),
+        );
+    }
+    let start = cluster.delivered().len();
+    cluster.propose_remove_voter(1, 4).unwrap();
+    let voters = |runtime: &hydracache_cluster_raft::RaftMetadataRuntime| {
+        let mut ids = runtime.voter_ids().unwrap();
+        ids.sort_unstable();
+        ids
+    };
+    assert_eq!(voters(&leader), vec![1, 2, 3]);
+    assert_eq!(voters(&reader), vec![1, 2, 3, 4]);
+    assert_eq!(
+        reader.partition_snapshot().unwrap().applied_index,
+        before.applied_index
+    );
+    let changed = leader.partition_snapshot().unwrap();
+    assert_eq!(changed.term, before.term);
+    assert_eq!(changed.epoch, before.epoch);
+    assert_eq!(changed.applied_index, before.applied_index + 1);
+    let recounted = cluster.delivered()[start..]
+        .iter()
+        .filter_map(|wire| {
+            let message = wire.decode().unwrap();
+            (message.get_msg_type() == MessageType::MsgReadIndexResp
+                && message.to == 2
+                && message.entries[0].data == context)
+                .then_some(message.index)
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        recounted.is_empty(),
+        "old context got a reply at {recounted:?} after K={}",
+        changed.applied_index
+    );
+    assert_pending(old.as_mut()).await;
+
+    filters.recover();
+    cluster.tick_node(1);
+    assert_eq!(voters(&reader), vec![1, 2, 3]);
+    assert!(matches!(old.await, Err(RaftReadIndexError::Unavailable)));
+    let (fresh, requests) = reader.begin_read_index().unwrap();
+    assert_ne!(requests[0].decode().unwrap().entries[0].data, context);
+    cluster.drain_until_idle(requests);
+    timeout(Duration::from_secs(2), fresh.complete())
+        .await
+        .unwrap()
+        .unwrap()
+        .with_snapshot(|_, index| assert!(index.get() >= changed.applied_index))
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_repeated_forwarded_read_cannot_release_a_newer_read() {
+    for (removes_voter, wait) in [(true, 0), (false, 0), (true, 1001), (false, 1001)] {
+        let mut cluster = if removes_voter {
+            RuntimeRaftCluster::with_voters([1, 2, 3, 4])
+        } else {
+            RuntimeRaftCluster::three_node()
+        };
+        cluster.campaign(1);
+        cluster.tick_node(1);
+        let leader = cluster.node(1);
+        let reader = cluster.node(2);
+        let (old, requests) = reader.begin_read_index().unwrap();
+        let [request] = requests.as_slice() else {
+            panic!("expected one forwarded request");
+        };
+        let heartbeats = leader.step(request.clone()).unwrap();
+        let answer = |voter| {
+            let heartbeat = heartbeats
+                .iter()
+                .find(|wire| wire.decode().unwrap().to == voter)
+                .unwrap();
+            let [ack] = cluster
+                .node(voter)
+                .step(heartbeat.clone())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            ack
+        };
+        let late = answer(3);
+        if removes_voter {
+            cluster.propose_remove_voter(1, 4).unwrap();
+        } else {
+            let ack = answer(2);
+            cluster.drain_until_idle(leader.step(ack).unwrap());
+            timeout(Duration::from_secs(2), old.complete())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        tokio::time::advance(Duration::from_millis(wait)).await;
+        let (new, messages) = leader.begin_read_index().unwrap();
+        let mut new = pin!(new.complete());
+        leader.step(request.clone()).unwrap();
+        leader.step(late).unwrap();
+        assert_pending(new.as_mut()).await;
+
+        cluster.drain_until_idle(messages);
+        timeout(Duration::from_secs(2), new).await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_partial_forwarded_ack_keeps_the_read_order() {
+    let mut cluster = RuntimeRaftCluster::with_voters([1, 2, 3, 4, 5]);
+    cluster.campaign(1);
+    cluster.tick_node(1);
+    let leader = cluster.node(1);
+    let (older, heartbeats) = leader.begin_read_index().unwrap();
+    let reader = cluster.node(2);
+    let (newer, requests) = reader.begin_read_index().unwrap();
+    let [request] = requests.as_slice() else {
+        panic!("expected one forwarded request");
+    };
+    let newer_heartbeats = leader.step(request.clone()).unwrap();
+    let answer = |heartbeats: &[RaftWireMessage], voter| {
+        let heartbeat = heartbeats
+            .iter()
+            .find(|wire| wire.decode().unwrap().to == voter)
+            .unwrap();
+        let [ack] = cluster
+            .node(voter)
+            .step(heartbeat.clone())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        ack
+    };
+
+    // One answer is not a quorum of five, so the newer read stays queued.
+    assert!(leader
+        .step(answer(&newer_heartbeats, 2))
+        .unwrap()
+        .is_empty());
+    let mut replies = leader.step(answer(&heartbeats, 3)).unwrap();
+    replies.extend(leader.step(answer(&heartbeats, 4)).unwrap());
+    assert!(
+        replies.is_empty(),
+        "a quorum for the older read answered the newer one"
+    );
+    timeout(Duration::from_secs(2), older.complete())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut newer = pin!(newer.complete());
+    assert_pending(newer.as_mut()).await;
+
+    cluster.drain_until_idle(newer_heartbeats);
+    timeout(Duration::from_secs(2), newer)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn plan027_new_configuration_proof_covers_configuration_index() {
+    let mut cluster = RuntimeRaftCluster::with_voters([1, 2, 3, 4, 5]);
+    cluster.campaign(1);
+    cluster.propose_remove_voter(1, 5).unwrap();
+    cluster.tick_node(1);
+    let leader = cluster.node(1);
+    let reader = cluster.node(2);
+    let issued = reader.partition_snapshot().unwrap();
+    assert_eq!(
+        issued.applied_index,
+        leader.partition_snapshot().unwrap().applied_index
+    );
+    assert_eq!(reader.voter_ids().unwrap().len(), 4);
+    let (read, requests) = reader.begin_read_index().unwrap();
+    let context = requests[0].decode().unwrap().entries[0].data.clone();
+    let mut read = pin!(read.complete());
+
+    let filters = cluster.filters();
+    for kind in [MessageType::MsgAppend, MessageType::MsgHeartbeat] {
+        filters.add_filter(
+            RaftPacketFilter::new()
+                .from(1)
+                .to(2)
+                .message_type(kind)
+                .action(RaftFilterAction::Drop),
+        );
+    }
+    cluster.propose_remove_voter(1, 4).unwrap();
+    let newer = leader.partition_snapshot().unwrap();
+    assert_eq!(newer.applied_index, issued.applied_index + 1);
+    assert_eq!((newer.term, newer.epoch), (issued.term, issued.epoch));
+    assert_eq!(leader.voter_ids().unwrap().len(), 3);
+    let start = cluster.delivered().len();
+    cluster.drain_until_idle(requests);
+    let response = cluster.delivered()[start..]
+        .iter()
+        .map(|wire| wire.decode().unwrap())
+        .find(|message| {
+            message.get_msg_type() == MessageType::MsgReadIndexResp
+                && message.to == 2
+                && message.entries[0].data == context
+        })
+        .expect("leader must answer in its already-applied configuration");
+    assert_eq!(response.index, newer.applied_index);
+    assert_eq!(
+        reader.partition_snapshot().unwrap().applied_index,
+        issued.applied_index
+    );
+    assert_pending(read.as_mut()).await;
+    filters.recover();
+    cluster.tick_node(1);
+    assert_eq!(
+        reader.partition_snapshot().unwrap().applied_index,
+        newer.applied_index
+    );
+    assert!(matches!(read.await, Err(RaftReadIndexError::Unavailable)));
+}
+
+#[tokio::test]
 async fn committed_value_prefix_requires_exact_predecessor_and_recovers_from_snapshot() {
     use hydracache::{ClusterEpoch, PartitionId, PartitionValuePrefix};
     use hydracache_cluster_raft::RaftMetadataRuntime;

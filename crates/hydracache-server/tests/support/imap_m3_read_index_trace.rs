@@ -578,7 +578,11 @@ fn valid_put_transition(previous: PutStep<'_>, next: PutStep<'_>) -> bool {
                 | ("proposal", "started" | "admitted")
                 | (
                     "certificate",
-                    "waiting" | "term_changed" | "observed" | "epoch_changed_exact"
+                    "waiting"
+                        | "term_changed"
+                        | "observed"
+                        | "epoch_changed_exact"
+                        | "configuration_changed_exact"
                 )
         );
     }
@@ -604,15 +608,21 @@ fn valid_put_transition(previous: PutStep<'_>, next: PutStep<'_>) -> bool {
                 ("authority", "accepted"),
                 (
                     "prepare",
-                    "started" | "refreshed_route_refused" | "deadline_expired"
+                    "started"
+                        | "refreshed_route_refused"
+                        | "deadline_expired"
+                        | "predecessor_uncertified"
                 )
             )
             | (
                 ("prepare", "started"),
+                // PLAN-022 finishes an earlier write first, then prepares again.
                 ("local_install", "started")
                     | (
                         "prepare",
-                        "roster_refused"
+                        "predecessor_finished"
+                            | "predecessor_failed"
+                            | "roster_refused"
                             | "route_epoch_refused"
                             | "placement_missing"
                             | "owner_refused"
@@ -625,6 +635,10 @@ fn valid_put_transition(previous: PutStep<'_>, next: PutStep<'_>) -> bool {
                             | "clock_refused"
                             | "record_refused"
                     )
+            )
+            | (
+                ("prepare", "predecessor_finished"),
+                ("prepare", "storage_busy") | ("authority", "accepted" | "refused")
             )
             | (
                 ("local_install", "started"),
@@ -685,13 +699,21 @@ fn valid_put_transition(previous: PutStep<'_>, next: PutStep<'_>) -> bool {
                     "observed"
                         | "snapshot_unavailable"
                         | "epoch_changed_exact"
+                        | "configuration_changed_exact"
                         | "epoch_changed_without_exact"
                         | "progress_closed"
                 )
             )
             | (
-                ("certificate", "epoch_changed_exact"),
+                (
+                    "certificate",
+                    "epoch_changed_exact" | "configuration_changed_exact"
+                ),
                 ("certificate", "confirmed_after_epoch_change")
+            )
+            | (
+                ("certificate", "configuration_changed_exact"),
+                ("certificate", "confirmed_after_configuration_change")
             )
             | (
                 ("certificate", "observed"),
@@ -718,6 +740,8 @@ fn valid_put_decision(last: PutStep<'_>, decision: &str) -> bool {
                         | "storage_busy"
                         | "refreshed_route_refused"
                         | "deadline_expired"
+                        | "predecessor_failed"
+                        | "predecessor_uncertified"
                         | "roster_refused"
                         | "route_epoch_refused"
                         | "placement_missing"
@@ -733,7 +757,12 @@ fn valid_put_decision(last: PutStep<'_>, decision: &str) -> bool {
                 | ("local_install", "busy"),
             "before_apply"
         ) | (
-            ("certificate", "observed" | "confirmed_after_epoch_change"),
+            (
+                "certificate",
+                "observed"
+                    | "confirmed_after_epoch_change"
+                    | "confirmed_after_configuration_change"
+            ),
             "success"
         ) | (
             ("prepare", "identity_epoch_refused") | ("local_install", "snapshot_capacity"),
@@ -760,6 +789,7 @@ fn valid_put_decision(last: PutStep<'_>, decision: &str) -> bool {
                     "certificate",
                     "snapshot_unavailable"
                         | "epoch_changed_exact"
+                        | "configuration_changed_exact"
                         | "epoch_changed_without_exact"
                         | "progress_closed"
                         | "gate_refused"
@@ -776,7 +806,11 @@ fn valid_put_decision(last: PutStep<'_>, decision: &str) -> bool {
                 | ("proposal", "started" | "admitted")
                 | (
                     "certificate",
-                    "waiting" | "term_changed" | "observed" | "epoch_changed_exact"
+                    "waiting"
+                        | "term_changed"
+                        | "observed"
+                        | "epoch_changed_exact"
+                        | "configuration_changed_exact"
                 ),
             "cancelled"
         )
@@ -807,7 +841,10 @@ fn valid_put_observation(event: &PutEvent, start: Option<(u64, u64)>) -> bool {
         ("certificate", "confirmed_after_epoch_change") => observed
             .zip(start)
             .is_some_and(|(observed, start)| observed.0 == start.0 && observed.1 > start.1),
-        ("certificate", "observed") => observed
+        ("certificate", "confirmed_after_configuration_change") => {
+            observed.is_some() && observed == start
+        }
+        ("certificate", "observed" | "configuration_changed_exact") => observed
             .zip(start)
             .is_some_and(|(observed, start)| observed.1 == start.1),
         _ => observed.is_none(),
@@ -821,6 +858,8 @@ fn valid_fence_refusal(
 ) -> bool {
     let stage = match event.step() {
         (stage @ ("authority" | "local_authority" | "proposal"), "refused") => stage,
+        // Finishing the earlier write can consume the first authority check.
+        ("prepare", "predecessor_failed") => return true,
         _ => return refusal.is_none(),
     };
     let Some((observed, start)) = event.authority().zip(start) else {
@@ -859,6 +898,11 @@ fn validate_put_path(
         || !steps
             .windows(2)
             .all(|pair| valid_put_transition(pair[0].step(), pair[1].step()))
+        || steps
+            .iter()
+            .filter(|event| event.step() == ("prepare", "started"))
+            .count()
+            > 2
     {
         return Err("invalid_put_path_order");
     }
@@ -949,7 +993,10 @@ fn validate_put_path(
                 }
                 (
                     "certificate",
-                    "observed" | "epoch_changed_exact" | "epoch_changed_without_exact",
+                    "observed"
+                    | "epoch_changed_exact"
+                    | "configuration_changed_exact"
+                    | "epoch_changed_without_exact",
                 ) if match changed_term {
                     Some(term) => event.term < Some(term),
                     None => event.term != Some(start_term),
@@ -1152,15 +1199,22 @@ fn validate_confirmation_read<'a>(
     if read.issued.is_some_and(|issued| issued != authority) {
         return Err("confirmation_authority_mismatch");
     }
-    // Only epoch growth keeps the watch. Any other change clears it for good.
+    // A newer epoch or configuration can explain a retry. Confirmation itself
+    // still requires equality with the issued authority.
     let revoked = read
         .issued
         .zip(read.retired)
         .is_some_and(|(issued, retired)| {
             retired.epoch < issued.epoch
+                || retired.configuration_index < issued.configuration_index
                 || retired
                     != Authority {
                         epoch: retired.epoch,
+                        configuration_index: if attempt.configuration_index.is_some() {
+                            retired.configuration_index
+                        } else {
+                            issued.configuration_index
+                        },
                         ..issued
                     }
         });
@@ -1206,7 +1260,13 @@ fn validate_confirmation<'a>(
         return Err("missing_put_decision");
     };
     let terminal = &steps[steps.len() - 1];
-    let confirmed = terminal.step() == ("certificate", "confirmed_after_epoch_change");
+    let confirmed = matches!(
+        terminal.step(),
+        (
+            "certificate",
+            "confirmed_after_epoch_change" | "confirmed_after_configuration_change"
+        )
+    );
     validate_backup_count(path, backups)?;
     let Some(first) = path.confirmations.first() else {
         return if confirmed || !rows.is_empty() {
@@ -1217,13 +1277,22 @@ fn validate_confirmation<'a>(
     };
     let observed = steps
         .iter()
-        .find(|event| event.step() == ("certificate", "epoch_changed_exact"))
+        .find(|event| {
+            matches!(
+                event.step(),
+                (
+                    "certificate",
+                    "epoch_changed_exact" | "configuration_changed_exact"
+                )
+            )
+        })
         .ok_or("missing_confirmation_observation")?;
     let observation_epoch = observed.epoch.ok_or("missing_confirmation_observation")?;
     let initial = initial_reads
         .last()
         .ok_or("missing_confirmation_initial_proof")?;
     let used = initial.issued.ok_or("missing_confirmation_initial_proof")?;
+    let configuration_observed = observed.step() == ("certificate", "configuration_changed_exact");
     if confirmed
         && (observed.term != Some(used.term)
             || steps
@@ -1240,6 +1309,7 @@ fn validate_confirmation<'a>(
     // Whether Raft itself refused the final cut after the exact image.
     let mut retried_by_raft = false;
     let (mut seen_epoch, mut seen_index) = (observation_epoch, first.effect_index);
+    let mut seen_configuration = used.configuration_index;
     for (index, attempt) in path.confirmations.iter().enumerate() {
         let last = index + 1 == path.confirmations.len();
         if attempt.attempt != index as u64 + 1
@@ -1272,12 +1342,29 @@ fn validate_confirmation<'a>(
         {
             return Err("invalid_confirmation_prefix");
         }
+        let configuration = attempt
+            .configuration_index
+            .unwrap_or(used.configuration_index);
+        if configuration < seen_configuration
+            || configuration > attempt.candidate_index
+            || (configuration_observed && configuration <= used.configuration_index)
+        {
+            return Err("confirmation_authority_mismatch");
+        }
+        let configuration_advanced = configuration
+            > previous
+                .and_then(|last| last.configuration_index)
+                .unwrap_or(used.configuration_index);
         if Some(attempt.install_epoch) != path.start_epoch
             || attempt.route_epoch != first.route_epoch
             || attempt.route_epoch > attempt.install_epoch
             || (path.refreshed
                 && Some(attempt.route_epoch) != initial_reads[0].issued.map(|a| a.epoch))
-            || attempt.install_epoch >= observation_epoch
+            || if configuration_observed {
+                attempt.install_epoch != observation_epoch
+            } else {
+                attempt.install_epoch >= observation_epoch
+            }
             || attempt.epoch < seen_epoch
             || attempt.epoch.checked_sub(attempt.route_epoch) != Some(attempt.transitions)
         {
@@ -1293,11 +1380,14 @@ fn validate_confirmation<'a>(
             .index
             .is_none_or(|index| index >= attempt.effect_index)
             || attempt.effect_index != first.effect_index
+            || ((attempt.transitions == 0) != (attempt.last_transition_index == 0))
             || attempt.last_transition_index > attempt.candidate_index
             || attempt.candidate_index < seen_index
             || if since == 0 {
-                Some(attempt.last_transition_index) != unchanged
-                    || (retried_by_raft && attempt.candidate_index == seen_index)
+                unchanged.map_or(
+                    attempt.last_transition_index > attempt.effect_index,
+                    |last| attempt.last_transition_index != last,
+                ) || (retried_by_raft && attempt.candidate_index == seen_index)
             } else {
                 attempt
                     .last_transition_index
@@ -1307,12 +1397,13 @@ fn validate_confirmation<'a>(
         {
             return Err("invalid_confirmation_indices");
         }
-        if since == 0 && !retry_explained {
+        if since == 0 && !configuration_advanced && !retry_explained {
             return Err("unexplained_confirmation_retry");
         }
         previous = Some(attempt);
         seen_epoch = attempt.epoch;
         seen_index = attempt.candidate_index;
+        seen_configuration = configuration;
         if attempt.original_roles != first.original_roles {
             return Err("invalid_confirmation_roles");
         }
@@ -1323,6 +1414,7 @@ fn validate_confirmation<'a>(
             initial,
             Authority {
                 epoch: attempt.epoch,
+                configuration_index: configuration,
                 ..used
             },
         )?;
@@ -1330,6 +1422,7 @@ fn validate_confirmation<'a>(
             contexts.extend(read.context);
             if let Some(retired) = read.retired {
                 seen_epoch = seen_epoch.max(retired.epoch);
+                seen_configuration = seen_configuration.max(retired.configuration_index);
             }
         }
         // ReadIndex delivery means that this index was applied before the epoch grew.
@@ -1403,7 +1496,7 @@ fn validate_confirmation<'a>(
             }
             if final_cut.term != used.term
                 || Some(final_cut.leader) != used.leader
-                || final_cut.configuration_index != used.configuration_index
+                || final_cut.configuration_index != configuration
             {
                 return Err("confirmation_authority_mismatch");
             }
@@ -2086,6 +2179,38 @@ mod tests {
             repeated.insert(index, repeated[index].clone());
             assert!(validate(repeated).is_err(), "repeated event {index}");
         }
+        let mut resumed = success_events();
+        let mut again = success_events()[5..7].to_vec();
+        resumed.splice(7..7, again.iter().cloned());
+        assert_eq!(
+            validate(resumed.clone()),
+            Err("invalid_put_path_order"),
+            "a second preparation needs a finished earlier write"
+        );
+        again.insert(0, event("prepare", "predecessor_finished", None));
+        resumed = success_events();
+        resumed.splice(7..7, again.iter().cloned());
+        assert_eq!(validate(resumed.clone()).as_deref(), Ok("success"));
+        resumed.splice(7..7, again);
+        assert_eq!(validate(resumed), Err("invalid_put_path_order"));
+        let mut busy = success_events()[..7].to_vec();
+        for step in ["predecessor_finished", "storage_busy"] {
+            busy.push(event("prepare", step, None));
+        }
+        busy.push(event("decision", "before_apply", None));
+        assert_eq!(validate(busy).as_deref(), Ok("before_apply"));
+        for step in ["predecessor_failed", "started"] {
+            let mut stopped = success_events()[..7].to_vec();
+            if step != "started" {
+                stopped.push(event("prepare", step, None));
+            }
+            stopped.push(event("decision", "before_apply", None));
+            assert_eq!(
+                validate(stopped).is_ok(),
+                step == "predecessor_failed",
+                "{step}"
+            );
+        }
         let mut reordered = success_events();
         reordered.swap(12, 14);
         assert_eq!(validate(reordered), Err("invalid_put_path_order"));
@@ -2599,6 +2724,78 @@ mod tests {
             json!([{"error":reason, "writer_slot":1, "seq":1}]),
             "{report}",
         );
+    }
+
+    fn configuration_confirmation_rows() -> OwnerRecords {
+        let mut records = confirmation_rows(&[2]);
+        let row = confirmation_call(&mut records);
+        let path = &mut row.put_path[0].record;
+        let terminal = path.events.len() - 2;
+        path.events[terminal - 1].outcome = "configuration_changed_exact".to_owned();
+        path.events[terminal].outcome = "confirmed_after_configuration_change".to_owned();
+        path.events[terminal - 1].epoch = Some(5);
+        path.events[terminal].epoch = Some(5);
+        for (i, attempt) in path.confirmations.iter_mut().enumerate() {
+            let configuration_index = 21 + i as u64 * 2;
+            attempt.configuration_index = Some(configuration_index);
+            attempt.epoch = 5;
+            attempt.transitions = 1;
+            attempt.last_transition_index = 17;
+            let Some(ProbeResponse::Echo { epoch, .. }) = &mut attempt.probes[0].response else {
+                panic!("expected an exact probe");
+            };
+            *epoch = 5;
+            if let Some(decision) = &mut attempt.decision {
+                decision.epoch = 5;
+                decision.configuration_index = configuration_index;
+            }
+            let authority = Authority {
+                configuration_index,
+                ..authority(1, 5)
+            };
+            let Event::Issued {
+                authority: issued, ..
+            } = &mut row.owner[7 + i * 3].event
+            else {
+                panic!("expected ReadIndex issuance");
+            };
+            *issued = authority;
+            let Event::Finished {
+                retired_authority, ..
+            } = &mut row.owner[8 + i * 3].event
+            else {
+                panic!("expected ReadIndex retirement");
+            };
+            *retired_authority = Some(authority);
+        }
+        records
+    }
+
+    #[test]
+    fn plan027_trace_requires_the_candidate_issued_and_final_configuration() {
+        let report = reconcile(
+            capture(0),
+            CALLS,
+            configuration_confirmation_rows(),
+            Vec::new(),
+        );
+        assert_eq!(report["complete"], true, "{report}");
+
+        let mut old = configuration_confirmation_rows();
+        first_confirmation(&mut old).configuration_index = Some(2);
+        confirmation_error(old, "confirmation_authority_mismatch");
+
+        let mut ahead = configuration_confirmation_rows();
+        first_confirmation(&mut ahead).configuration_index = Some(22);
+        confirmation_error(ahead, "confirmation_authority_mismatch");
+
+        let mut old = configuration_confirmation_rows();
+        confirmation_call(&mut old).put_path[0].record.confirmations[1]
+            .decision
+            .as_mut()
+            .unwrap()
+            .configuration_index = 21;
+        confirmation_error(old, "confirmation_authority_mismatch");
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use super::*;
 use crate::imap_value_repair::RepairStep;
+use hydracache_cluster_testkit::{RaftFilterAction, RaftPacketFilter};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum During {
@@ -111,6 +112,200 @@ async fn revalidate(when: During, full_retry: bool) {
     assert_first_effect(&cluster, &fixture, prefix);
     fresh_get(&backend, &mut cluster, prefix, &contexts).await;
     eprintln!("revalidate phase={when:?} full_retry={full_retry} F={epoch:?}->{final_epoch:?} contexts={contexts:02x?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_configuration_during_probe_restarts_confirmation() {
+    configuration_revalidate(ConfigurationCut::Probe).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_configuration_after_proof_restarts_confirmation() {
+    configuration_revalidate(ConfigurationCut::Proof).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_old_context_after_configuration_never_reaches_callback() {
+    configuration_revalidate(ConfigurationCut::Response).await;
+}
+
+#[derive(Clone, Copy)]
+enum ConfigurationCut {
+    Probe,
+    Proof,
+    Response,
+}
+
+async fn configuration_revalidate(cut: ConfigurationCut) {
+    let mut group = Group::new().await;
+    let mut probes = track_probes(&mut group);
+    let Group {
+        mut cluster,
+        fixture,
+        backend,
+        mut messages,
+        unrelated,
+    } = group;
+    cluster.request_leadership_transfer(1, 3).unwrap();
+    cluster.tick_node(3);
+    assert_eq!(cluster.leader_id(), Some(3));
+    let backup = &fixture.transport.replicas[0];
+    let (proposal, release) = fixture.owner.pause_put_reply();
+    let input = ClientRequestEnvelope::new("revalidate-configuration", put(b"first"));
+    let deadline = Instant::now() + WRITE_WAIT;
+    let mut op = std::pin::pin!(backend.write_at_proven("tenant", &input, 1024, deadline, None));
+    let (prefix, initial) =
+        proposed_with_proof(&mut cluster, &backend, &mut messages, op.as_mut(), proposal).await;
+    start_wave(&mut cluster, &fixture.owner, unrelated);
+    let before = backend.raft.partition_snapshot().unwrap();
+    release.send(()).unwrap();
+    let probe = next_probe(op.as_mut(), &mut probes, backup, prefix, before.epoch).await;
+    let filters = cluster.filters();
+    if matches!(cut, ConfigurationCut::Response) {
+        filters.add_filter(
+            RaftPacketFilter::new()
+                .from(3)
+                .to(2)
+                .message_type(MessageType::MsgReadIndexResp)
+                .action(RaftFilterAction::Hold),
+        );
+    }
+    let (held_probe, old_context) = if matches!(cut, ConfigurationCut::Probe) {
+        (Some(probe), None)
+    } else {
+        probe.answer.send(ProbeAnswer::Exact).unwrap();
+        let read = next_quorum(op.as_mut(), &mut messages).await;
+        let context = quorum_context(&read);
+        cluster.drain_until_idle([read]);
+        (None, Some(context))
+    };
+    if matches!(cut, ConfigurationCut::Response) {
+        let held = filters.held();
+        let [response] = held.as_slice() else {
+            panic!("expected exactly one held quorum response");
+        };
+        assert_eq!(
+            &response.decode().unwrap().entries[0].data,
+            old_context.as_ref().unwrap()
+        );
+    }
+    cluster.propose_remove_voter(3, 1).unwrap();
+    cluster.tick_node(3);
+    let changed = backend.raft.partition_snapshot().unwrap();
+    let mut voters = backend.raft.voter_ids().unwrap();
+    voters.sort_unstable();
+    assert_eq!(voters, vec![2, 3]);
+    assert_eq!((changed.term, changed.epoch), (before.term, before.epoch));
+    assert_eq!(changed.applied_index, before.applied_index + 1);
+    if let Some(probe) = held_probe {
+        probe.answer.send(ProbeAnswer::Exact).unwrap();
+    }
+
+    assert!(
+        matches!(poll_once(op.as_mut()), std::task::Poll::Pending),
+        "configuration change must restart the attempt"
+    );
+    assert!(
+        messages.try_recv().is_err(),
+        "an old probe must not issue a new ReadIndex"
+    );
+    tokio::time::advance(Duration::from_millis(5)).await;
+    let fresh = next_probe(op.as_mut(), &mut probes, backup, prefix, changed.epoch).await;
+    fresh.answer.send(ProbeAnswer::Exact).unwrap();
+    let read = next_quorum(op.as_mut(), &mut messages).await;
+    let context = quorum_context(&read);
+    assert_ne!(context, initial);
+    assert_ne!(Some(&context), old_context.as_ref());
+    if matches!(cut, ConfigurationCut::Response) {
+        filters.recover();
+        cluster.drain_until_idle(filters.release_held());
+        assert!(
+            poll_once(op.as_mut()).is_pending(),
+            "late response authorized the new attempt"
+        );
+    }
+    cluster.drain_until_idle([read]);
+    assert_eq!(op.await, Ok((ClientResponse::Stored, Some(prefix.into()))));
+    assert!(probes.try_recv().is_err());
+    assert_eq!(
+        backend.raft.partition_snapshot().unwrap().value_prefixes[&prefix.partition],
+        prefix
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_joint_without_leave_expires_at_original_deadline() {
+    use raft::eraftpb::{
+        ConfChangeSingle, ConfChangeTransition, ConfChangeType, ConfChangeV2, Entry, EntryType,
+        Message,
+    };
+    use raft::protocompat::PbMessageExt;
+
+    let mut group = Group::new().await;
+    let mut probes = track_probes(&mut group);
+    let Group {
+        mut cluster,
+        fixture,
+        backend,
+        mut messages,
+        ..
+    } = group;
+    let leader = cluster.node(1);
+    let (proposal, release) = fixture.owner.pause_put_reply();
+    let input = ClientRequestEnvelope::new("joint-cut", put(b"first"));
+    let deadline = Instant::now() + WRITE_WAIT;
+    let mut op = std::pin::pin!(backend.write_at_proven("tenant", &input, 1024, deadline, None));
+    let (prefix, _) =
+        proposed_with_proof(&mut cluster, &backend, &mut messages, op.as_mut(), proposal).await;
+    let effect = backend.raft.partition_snapshot().unwrap();
+
+    let mut remove = ConfChangeSingle {
+        node_id: 3,
+        ..ConfChangeSingle::default()
+    };
+    remove.set_change_type(ConfChangeType::RemoveNode);
+    let mut joint = ConfChangeV2 {
+        changes: vec![remove],
+        ..ConfChangeV2::default()
+    };
+    joint.set_transition(ConfChangeTransition::Explicit);
+    let mut entry = Entry {
+        data: joint.write_to_bytes().unwrap(),
+        ..Entry::default()
+    };
+    entry.set_entry_type(EntryType::EntryConfChangeV2);
+    let mut message = Message {
+        from: 2,
+        to: 1,
+        entries: vec![entry],
+        ..Message::default()
+    };
+    message.set_msg_type(MessageType::MsgPropose);
+    cluster.drain_until_idle(
+        leader
+            .step(RaftWireMessage::encode(&message).unwrap())
+            .unwrap(),
+    );
+    cluster.tick_node(1);
+    let after = backend.raft.partition_snapshot().unwrap();
+    let mut voters = backend.raft.voter_ids().unwrap();
+    voters.sort_unstable();
+    assert_eq!(voters, vec![1, 2]);
+    assert_eq!((after.term, after.epoch), (effect.term, effect.epoch));
+    assert_eq!(after.applied_index, effect.applied_index + 1);
+    assert_eq!(after.value_prefixes[&prefix.partition], prefix);
+    release.send(()).unwrap();
+    assert!(
+        poll_once(op.as_mut()).is_pending(),
+        "joint configuration must wait for an applied leave"
+    );
+    assert!(messages.try_recv().is_err());
+    assert!(probes.try_recv().is_err());
+    tokio::time::advance(deadline - Instant::now()).await;
+    assert_eq!(op.await, Err(ambiguous()));
+    assert_eq!(Instant::now(), deadline);
+    assert!(messages.try_recv().is_err());
+    assert!(probes.try_recv().is_err());
 }
 
 #[tokio::test(start_paused = true)]

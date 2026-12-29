@@ -168,6 +168,7 @@ impl Trace {
             prior: prior.map(Into::into),
             effect_index: candidate.effect_index(),
             candidate_index: candidate.index(),
+            configuration_index: Some(candidate.configuration_index()),
             transitions: candidate.transitions(),
             last_transition_index: candidate.last_transition_index(),
             original_roles: roles(&mutation.owner, &mutation.backups),
@@ -212,7 +213,11 @@ impl Trace {
         let decision = attempt.decision.as_ref().expect("recorded strict decision");
         self.record(
             "certificate",
-            "confirmed_after_epoch_change",
+            if attempt.epoch == attempt.install_epoch {
+                "confirmed_after_configuration_change"
+            } else {
+                "confirmed_after_epoch_change"
+            },
             Some((decision.term, decision.epoch)),
         );
     }

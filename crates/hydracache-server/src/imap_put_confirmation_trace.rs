@@ -15,6 +15,8 @@ pub(crate) struct ConfirmationAttempt {
     pub(crate) prior: Option<Prefix>,
     pub(crate) effect_index: u64,
     pub(crate) candidate_index: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) configuration_index: Option<u64>,
     pub(crate) transitions: u64,
     pub(crate) last_transition_index: u64,
     pub(crate) original_roles: Roles,

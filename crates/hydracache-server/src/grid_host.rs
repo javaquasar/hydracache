@@ -6070,9 +6070,11 @@ mod tests {
 
         fn acknowledge_latest_read(&self, forwarded: Vec<RaftWireMessage>) -> ClusterOpaqueMessage {
             let [request]: [RaftWireMessage; 1] = forwarded.try_into().unwrap();
-            let heartbeat = self.nodes[&1]
-                .step(request)
-                .unwrap()
+            self.acknowledge_heartbeats(self.nodes[&1].step(request).unwrap())
+        }
+
+        fn acknowledge_heartbeats(&self, heartbeats: Vec<RaftWireMessage>) -> ClusterOpaqueMessage {
+            let heartbeat = heartbeats
                 .into_iter()
                 .find(|message| message.to == 3)
                 .expect("quorum heartbeat to follower 3");
@@ -6117,12 +6119,16 @@ mod tests {
         let second_owner = &fixture.nodes[&3];
         let (first, messages) = first_owner.begin_read_index().unwrap();
         for message in messages {
-            // Leave the first context outstanding at the leader. A quorum for
-            // the second context will release both replies in the same step.
+            // Leave both contexts outstanding at the leader. A quorum for its
+            // own later read will release both replies in the same step.
             assert_eq!(fixture.nodes[&1].step(message).unwrap().len(), 2);
         }
         let (second, messages) = second_owner.begin_read_index().unwrap();
-        let ack = fixture.acknowledge_latest_read(messages);
+        for message in messages {
+            assert_eq!(fixture.nodes[&1].step(message).unwrap().len(), 2);
+        }
+        let (_leader_read, heartbeats) = fixture.nodes[&1].begin_read_index().unwrap();
+        let ack = fixture.acknowledge_heartbeats(heartbeats);
         let sink = Arc::new(CoalescedReadSink {
             followers: BTreeMap::from([
                 (2, Arc::clone(first_owner)),

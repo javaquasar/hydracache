@@ -438,9 +438,10 @@ async fn plan027_current_five_disjoint_transitions() {
 
 #[cfg(feature = "od7-read-trace")]
 async fn exact_leave(
-    order: bool,
+    order: Option<bool>,
     owner_leads: bool,
     block_watch: bool,
+    remove_leader: bool,
     expire: bool,
 ) -> (Result<AppliedOutcome, ClientErrorEnvelope>, put_path::Path) {
     let Group {
@@ -465,11 +466,15 @@ async fn exact_leave(
     assert_eq!(before.applied_index, before.commit_index);
     let (checkpoint, release) = fixture.owner.pause_put_reply();
     let (capture, mut paths) = tokio::sync::mpsc::unbounded_channel();
+    let (read_capture, mut reads) = tokio::sync::mpsc::unbounded_channel();
     let request = ClientRequestEnvelope::new("plan027-c", put(b"exact"));
     let deadline = Instant::now() + WRITE_WAIT;
     let mut op = std::pin::pin!(put_path::CAPTURE.scope(
         capture,
-        backend.write_at_proven("tenant", &request, 1024, deadline, None)
+        crate::imap_owner_read::m3_read_trace::CAPTURE.scope(
+            read_capture,
+            backend.write_at_proven("tenant", &request, 1024, deadline, None),
+        ),
     ));
     let prefix = drive(&mut cluster, &mut messages, std::pin::pin!(async { tokio::select! { result = &mut op => panic!("completed before proposal: {result:?}"), prefix = checkpoint => prefix.unwrap(), } })).await;
     cluster.drain_until_idle(backend.raft.take_outbound_messages());
@@ -481,7 +486,7 @@ async fn exact_leave(
     let outside = ClusterNodeId::from("a");
     assert_ne!(placement.primary.node, outside);
     assert_ne!(placement.backups[0].node, outside);
-    if !order {
+    if order != Some(true) {
         cluster.propose_remove_voter(leader, 1).unwrap();
         cluster.tick_node(leader);
         assert_eq!(
@@ -489,26 +494,38 @@ async fn exact_leave(
             exact.epoch
         );
     }
-    let runtime = cluster.node(leader);
-    let generation = exact
-        .members
-        .iter()
-        .find(|member| member.node_id == outside)
-        .unwrap()
-        .generation;
-    let mut leave = std::pin::pin!(runtime.leave(&outside, generation));
-    assert!(futures_util::poll!(leave.as_mut()).is_pending());
-    cluster.drain_until_idle(runtime.take_outbound_messages());
-    assert!(leave.await.unwrap().is_some());
-    cluster.tick_node(leader);
-    if order {
+    if order.is_some() {
+        let runtime = cluster.node(leader);
+        let generation = exact
+            .members
+            .iter()
+            .find(|member| member.node_id == outside)
+            .unwrap()
+            .generation;
+        let mut leave = std::pin::pin!(runtime.leave(&outside, generation));
+        assert!(futures_util::poll!(leave.as_mut()).is_pending());
+        cluster.drain_until_idle(runtime.take_outbound_messages());
+        assert!(leave.await.unwrap().is_some());
+        cluster.tick_node(leader);
+    }
+    if order == Some(true) {
         cluster.propose_remove_voter(leader, 1).unwrap();
         cluster.tick_node(leader);
     }
     let after = backend.raft.partition_snapshot().unwrap();
     assert_eq!(after.term, before.term);
-    assert_eq!(after.epoch.value(), before.epoch.value() + 1);
-    assert_eq!(after.applied_index, exact.applied_index + 2);
+    let mut voters = backend.raft.voter_ids().unwrap();
+    voters.sort_unstable();
+    assert_eq!(voters, vec![2, 3]);
+    assert_eq!(cluster.leader_id(), Some(leader));
+    assert_eq!(
+        after.epoch.value(),
+        before.epoch.value() + u64::from(order.is_some())
+    );
+    assert_eq!(
+        after.applied_index,
+        exact.applied_index + 1 + u64::from(order.is_some())
+    );
     assert_eq!(after.applied_index, after.commit_index);
     assert_eq!(after.value_prefixes[&prefix.partition], prefix);
     let current = fixture.owner.placement(&after, prefix.partition).unwrap();
@@ -516,6 +533,11 @@ async fn exact_leave(
         (current.primary, current.backups),
         (placement.primary, placement.backups)
     );
+    if remove_leader {
+        cluster.propose_remove_voter(leader, leader).unwrap();
+        cluster.tick_node(leader);
+        assert!(!backend.raft.voter_ids().unwrap().contains(&leader));
+    }
     assert!(Instant::now() < deadline);
     if expire {
         tokio::time::advance(deadline - Instant::now()).await;
@@ -523,42 +545,100 @@ async fn exact_leave(
     release.send(()).unwrap();
     let reply = drive(&mut cluster, &mut messages, op.as_mut()).await;
     let path = paths.try_recv().unwrap();
-    eprintln!("leave_first={order} owner_leads={owner_leads} block_watch={block_watch} term={} leader={leader} P={prefix:?} exact={} after={} reply={reply:?} path={}", after.term, exact.applied_index, after.applied_index, serde_json::to_string(&path).unwrap());
+    if let [attempt] = path.confirmations.as_slice() {
+        let issued = std::iter::from_fn(|| reads.try_recv().ok())
+            .filter(|row| row["stage"] == "issued")
+            .collect::<Vec<_>>();
+        let [initial, confirmation] = issued.as_slice() else {
+            panic!("expected the initial and confirmation reads: {issued:?}");
+        };
+        assert_eq!(initial["context"].as_str(), path.proof_context.as_deref());
+        assert_eq!(confirmation["context"].as_str(), attempt.context.as_deref());
+        assert_eq!(
+            confirmation["authority"]["configuration_index"].as_u64(),
+            attempt.configuration_index
+        );
+    }
+    eprintln!("leave_first={order:?} owner_leads={owner_leads} block_watch={block_watch} term={} leader={leader} P={prefix:?} exact={} after={} reply={reply:?} path={}", after.term, exact.applied_index, after.applied_index, serde_json::to_string(&path).unwrap());
     drop(blocked);
     (reply, path)
 }
 
 #[cfg(feature = "od7-read-trace")]
-#[tokio::test(start_paused = true)]
-async fn plan027_current_exact_leave_then_remove_voter() {
-    let results = [
-        exact_leave(true, false, false, false).await,
-        exact_leave(true, true, false, false).await,
-    ];
-    for (reply, path) in results {
-        assert_eq!(reply, Err(ambiguous()));
-        assert!(path.confirmations.is_empty());
+async fn assert_confirmed_in_new_configuration(order: Option<bool>) {
+    for owner_leads in [false, true] {
+        let (reply, path) = exact_leave(order, owner_leads, false, false, false).await;
+        let [attempt] = path.confirmations.as_slice() else {
+            panic!("expected a fresh confirmation in the new configuration, reply={reply:?}");
+        };
+        let decision = attempt.decision.as_ref().expect("confirmation decision");
+        assert_eq!(Some(decision.term), path.start_term);
+        assert_eq!(decision.leader, if owner_leads { 2 } else { 3 });
+        assert_eq!(
+            attempt.epoch,
+            attempt.install_epoch + u64::from(order.is_some())
+        );
+        assert_eq!(
+            decision.configuration_index,
+            attempt.effect_index + if order == Some(true) { 2 } else { 1 }
+        );
+        assert_eq!(
+            attempt.configuration_index,
+            Some(decision.configuration_index)
+        );
+        assert!(attempt.candidate_index >= decision.configuration_index);
+        assert!(attempt.proof_index.unwrap() >= attempt.candidate_index);
+        assert_eq!(decision.applied, decision.commit);
+        assert!(decision.applied >= attempt.proof_index.unwrap());
+        assert!(decision.remaining_ns > 0);
+        assert_ne!(
+            attempt.context.as_deref().expect("confirmation context"),
+            path.proof_context.as_deref().expect("initial context")
+        );
+        assert_eq!(attempt.probes.len(), 1);
+        assert!(matches!(
+            attempt.probes[0].response,
+            Some(super::super::super::confirmation_trace::ProbeResponse::Echo { .. })
+        ));
+        assert_eq!(
+            attempt.outcome,
+            super::super::super::confirmation_trace::Outcome::Confirmed
+        );
+        assert_eq!(reply.unwrap().0, ClientResponse::Stored);
     }
 }
 
 #[cfg(feature = "od7-read-trace")]
 #[tokio::test(start_paused = true)]
-async fn plan027_current_exact_remove_voter_then_leave() {
-    let results = [
-        exact_leave(false, false, false, false).await,
-        exact_leave(false, true, false, false).await,
-    ];
-    for (reply, path) in results {
-        assert_eq!(reply, Err(ambiguous()));
-        assert!(path.confirmations.is_empty());
-    }
+async fn plan027_exact_leave_then_remove_voter() {
+    assert_confirmed_in_new_configuration(Some(true)).await;
+}
+
+#[cfg(feature = "od7-read-trace")]
+#[tokio::test(start_paused = true)]
+async fn plan027_exact_remove_voter_then_leave() {
+    assert_confirmed_in_new_configuration(Some(false)).await;
+}
+
+#[cfg(feature = "od7-read-trace")]
+#[tokio::test(start_paused = true)]
+async fn plan027_configuration_only_requires_new_confirmation() {
+    assert_confirmed_in_new_configuration(None).await;
+}
+
+#[cfg(feature = "od7-read-trace")]
+#[tokio::test(start_paused = true)]
+async fn plan027_configuration_only_keeps_ordinary_reply_without_watch() {
+    let (reply, path) = exact_leave(None, false, true, false, false).await;
+    assert_eq!(reply.unwrap().0, ClientResponse::Stored);
+    assert!(path.confirmations.is_empty());
 }
 
 #[cfg(feature = "od7-read-trace")]
 #[tokio::test(start_paused = true)]
 async fn plan027_trace_distinguishes_missing_watch_and_revocation() {
-    let (missing_reply, missing) = exact_leave(true, false, true, false).await;
-    let (revoked_reply, revoked) = exact_leave(true, false, false, false).await;
+    let (missing_reply, missing) = exact_leave(Some(true), false, true, false, false).await;
+    let (revoked_reply, revoked) = exact_leave(Some(true), false, false, true, false).await;
     assert_eq!(missing_reply, Err(ambiguous()));
     assert_eq!(revoked_reply, Err(ambiguous()));
     event(&missing, "certificate", "epoch_changed_exact");
@@ -700,7 +780,7 @@ async fn plan027_trace_records_reused_pending_exclusion() {
 #[cfg(feature = "od7-read-trace")]
 #[tokio::test(start_paused = true)]
 async fn plan027_trace_records_configuration_revocation_before_candidate() {
-    let (_, path) = exact_leave(false, false, false, false).await;
+    let (_, path) = exact_leave(Some(false), false, false, true, false).await;
     assert!(path.confirmations.is_empty());
     assert_eq!(
         serde_json::to_value(path).unwrap()["continuity"]["revocation"]["reason"],
@@ -711,14 +791,11 @@ async fn plan027_trace_records_configuration_revocation_before_candidate() {
 #[cfg(feature = "od7-read-trace")]
 #[tokio::test(start_paused = true)]
 async fn plan027_trace_distinguishes_deadline_from_revocation() {
-    let (reply, path) = exact_leave(true, false, false, true).await;
+    let (reply, path) = exact_leave(Some(true), false, false, false, true).await;
     assert_eq!(reply, Err(ambiguous()));
     assert!(path.confirmations.is_empty());
     let path = serde_json::to_value(path).unwrap();
     assert_eq!(path["decision_remaining_ns"], 0);
     assert_eq!(path["continuity"]["candidate_refusal"], "deadline_expired");
-    assert_eq!(
-        path["continuity"]["revocation"]["reason"],
-        "configuration_changed"
-    );
+    assert!(path["continuity"]["revocation"].is_null());
 }

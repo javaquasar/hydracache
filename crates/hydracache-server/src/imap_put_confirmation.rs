@@ -11,7 +11,7 @@ type Trace<'a> = (&'a mut put_path::Trace, Option<PartitionValuePrefix>);
 const RETRY_DELAY: Duration = Duration::from_millis(5);
 
 impl<S: RaftLogStore> ValueBackend<S> {
-    pub(super) async fn confirm_after_epoch_change(
+    pub(super) async fn confirm_after_authority_change(
         &self,
         lane: &Lane,
         mutation: &Mutation,
@@ -39,17 +39,16 @@ impl<S: RaftLogStore> ValueBackend<S> {
             {
                 return Ok(decided);
             }
-            self.confirmation_epoch(watch, prefix, deadline)?;
+            self.check_confirmation_live(watch, deadline)?;
             tokio::time::sleep_until((Instant::now() + RETRY_DELAY).min(deadline)).await;
         }
     }
 
-    fn confirmation_epoch(
+    fn check_confirmation_live(
         &self,
         watch: &PutRouteWatch<'_, S>,
-        prefix: PartitionValuePrefix,
         deadline: Instant,
-    ) -> Result<ClusterEpoch, ClientErrorEnvelope> {
+    ) -> Result<(), ClientErrorEnvelope> {
         if Instant::now() >= deadline {
             #[cfg(feature = "od7-read-trace")]
             watch.guard.note_candidate_refusal("deadline_expired");
@@ -60,13 +59,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
             watch.guard.note_candidate_refusal("revoked");
             return Err(ambiguous());
         }
-        let epoch = self.raft.metadata_snapshot().epoch;
-        if epoch <= prefix.epoch {
-            #[cfg(feature = "od7-read-trace")]
-            watch.guard.note_candidate_refusal("epoch_not_advanced");
-            return Err(ambiguous());
-        }
-        Ok(epoch)
+        Ok(())
     }
 
     async fn confirm_put_once(
@@ -78,7 +71,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
         deadline: Instant,
         #[cfg(feature = "od7-read-trace")] trace: Option<Trace<'_>>,
     ) -> Result<Option<Instant>, ClientErrorEnvelope> {
-        self.confirmation_epoch(watch, prefix, deadline)?;
+        self.check_confirmation_live(watch, deadline)?;
         let Some(mut candidate) = watch.guard.candidate() else {
             return Ok(None);
         };
@@ -89,12 +82,12 @@ impl<S: RaftLogStore> ValueBackend<S> {
         });
         let result = async {
             let transport = self.value_transport.as_ref().ok_or_else(ambiguous)?;
-            if self.confirmation_epoch(watch, prefix, deadline)? != epoch {
-                return Ok(None);
-            }
             #[cfg(feature = "od7-read-trace")]
             let mut probe_slots = trace.as_mut().map(|(_, attempt)| attempt.probes.iter_mut());
             for target in &mutation.backups {
+                if !watch.guard.candidate_current(&candidate) {
+                    return Ok(None);
+                }
                 let request = ReplicaPrefix {
                     target: target.clone(),
                     epoch,
@@ -119,11 +112,15 @@ impl<S: RaftLogStore> ValueBackend<S> {
                             Err(_) => ProbeResponse::Error,
                         });
                 }
-                if self.confirmation_epoch(watch, prefix, deadline)? != epoch
+                self.check_confirmation_live(watch, deadline)?;
+                if !watch.guard.candidate_current(&candidate)
                     || !echo.is_ok_and(|echo| echo == request)
                 {
                     return Ok(None);
                 }
+            }
+            if !watch.guard.candidate_current(&candidate) {
+                return Ok(None);
             }
             let proof = request_put_confirmation(
                 &watch.guard,
@@ -146,7 +143,8 @@ impl<S: RaftLogStore> ValueBackend<S> {
             if let (Some((_, attempt)), Some((index, _, _))) = (&mut trace, proof_stamp) {
                 attempt.proof_index = Some(index);
             }
-            if self.confirmation_epoch(watch, prefix, deadline)? != epoch {
+            self.check_confirmation_live(watch, deadline)?;
+            if !watch.guard.candidate_current(&candidate) {
                 return Ok(None);
             }
             let Ok(proof) = proof else {

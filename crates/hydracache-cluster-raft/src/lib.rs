@@ -2977,54 +2977,20 @@ where
                     }
                 }
                 EntryType::EntryConfChange => {
-                    self.clear_put_watches("configuration_changed", Some(entry.index));
-                    self.reads.configuration_index = entry.index;
                     let change = ConfChange::decode(entry.data.as_ref()).map_err(|error| {
                         CacheError::Decode(format!("failed to decode raft conf change: {error}"))
                     })?;
-                    let conf_state = self
-                        .raw_node
-                        .apply_conf_change(&change)
-                        .map_err(to_cache_error)?;
-                    #[cfg(feature = "test-failpoints")]
-                    fail::fail_point!("canary_raft_skip_save_conf_state", |_| { Ok(()) });
-                    #[cfg(feature = "test-failpoints")]
-                    fail::fail_point!("raft_before_save_conf_state", |_| {
-                        Err(CacheError::Backend(
-                            "injected crash before raft conf state save".to_owned(),
-                        ))
-                    });
-                    self.raw_node
-                        .raft
-                        .raft_log
-                        .store
-                        .save_conf_state(&conf_state)
-                        .map_err(to_cache_error)?;
+                    self.apply_configuration(entry.index, |state| {
+                        state.raw_node.apply_conf_change(&change)
+                    })?;
                 }
                 EntryType::EntryConfChangeV2 => {
-                    self.clear_put_watches("configuration_changed", Some(entry.index));
-                    self.reads.configuration_index = entry.index;
                     let change = ConfChangeV2::decode(entry.data.as_ref()).map_err(|error| {
                         CacheError::Decode(format!("failed to decode raft conf change v2: {error}"))
                     })?;
-                    let conf_state = self
-                        .raw_node
-                        .apply_conf_change(&change)
-                        .map_err(to_cache_error)?;
-                    #[cfg(feature = "test-failpoints")]
-                    fail::fail_point!("canary_raft_skip_save_conf_state", |_| { Ok(()) });
-                    #[cfg(feature = "test-failpoints")]
-                    fail::fail_point!("raft_before_save_conf_state", |_| {
-                        Err(CacheError::Backend(
-                            "injected crash before raft conf state save".to_owned(),
-                        ))
-                    });
-                    self.raw_node
-                        .raft
-                        .raft_log
-                        .store
-                        .save_conf_state(&conf_state)
-                        .map_err(to_cache_error)?;
+                    self.apply_configuration(entry.index, |state| {
+                        state.raw_node.apply_conf_change(&change)
+                    })?;
                 }
             }
             #[cfg(feature = "od7-read-trace")]

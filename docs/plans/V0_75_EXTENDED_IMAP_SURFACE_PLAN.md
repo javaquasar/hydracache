@@ -4,7 +4,7 @@
 
 ### Owner decisions for 0.75
 
-[PLAN-019](0.75/PLAN-019.md) rejects a successful anonymous PUT reply at or after its deadline and lets a direct PUT renew its read proof once before installation. On 27 December 2026 the owner [approved](../testing/imap/0.75/od7-owner-decisions-20261227/README.md) confirmation of the original PUT after unrelated epoch advances under the W10c proof and deadline conditions. [PLAN-020](0.75/PLAN-020.md) implements that decision. StartV2, PromoteV2 and CancelV2 are deferred beyond 0.75. Clean M3 requires zero unknown PUT outcomes with one writer and with two writers. Each writer continues issuing operations through drain completion. M3, OD-7, W10i and I5 remain open.
+[PLAN-019](0.75/PLAN-019.md) rejects a successful anonymous PUT reply at or after its deadline and lets a direct PUT renew its read proof once before installation. On 27 December 2026 the owner [approved](../testing/imap/0.75/od7-owner-decisions-20261227/README.md) confirmation of the original PUT after unrelated epoch advances under the W10c proof and deadline conditions. [PLAN-020](0.75/PLAN-020.md) implements that decision. [PLAN-027.2](0.75/PLAN-027.md#92-этап-0272-наблюдение-при-смене-конфигурации-и-новое-подтверждение-c) extends confirmation to verified applied configuration changes under the same term and leader. StartV2, PromoteV2 and CancelV2 are deferred beyond 0.75. Clean M3 requires zero unknown PUT outcomes with one writer and with two writers. Each writer continues issuing operations through drain completion. M3, OD-7, W10i and I5 remain open.
 
 ### Execution order after V4.7u
 
@@ -869,7 +869,7 @@ Stable failure mapping is part of the API contract:
 | owner and required backup acknowledge exact record | `applied_acknowledged` | replay returns stored identical outcome without mutation/event |
 | same identity with different digest | `idempotency_conflict` | terminal |
 | newer epoch fences request before apply | `stale_epoch`/owner advice | bounded same-identity reroute |
-| newer epoch appears after apply | for an in-flight anonymous point PUT without TTL, apply the W10c confirmation rule below. Otherwise require promotion or recovery proof of the stored outcome or report `outcome_unknown` | no automatic anonymous retry. For identified operations preserve the same identity |
+| newer epoch appears after apply, or the applied configuration changed since proposal admission | for an eligible in-flight anonymous point PUT without TTL, require W10c confirmation. For the newer-epoch case outside W10c, require promotion or recovery proof of the stored outcome or report `outcome_unknown` | no automatic anonymous retry. For identified operations preserve the same identity |
 | record/wire checksum or future version mismatch | compatibility/corruption error and readiness degradation | terminal until operator repair/compatible binary |
 | listener watermark continuity cannot be proved | explicit `gap` with affected partitions | caller repairs state, then explicitly resumes |
 
@@ -1115,25 +1115,29 @@ before atomically applying and flushing its journal. The owner matches the typed
 replica and SHA-256 certificate before it publishes the next partition prefix in Raft.
 
 The owner returns success after observing the exact applied certificate in the installation epoch,
-subject to the applicable reply deadline. An in-flight unconditional anonymous point PUT without
-TTL may also return its original result after one or more unrelated epoch advances. It must have
-installed a fresh mutation, received the exact durable acknowledgements from every required backup
-and observed its first effective predecessor-to-certificate transition during this invocation.
+subject to the applicable reply deadline. For an eligible in-flight unconditional anonymous point
+PUT without TTL, an unrelated epoch advance or a configuration change since proposal admission
+requires confirmation. The live invocation must have installed a fresh mutation, received the
+exact durable acknowledgements from every required backup and observed its first effective
+predecessor-to-certificate transition.
 
-From the first trusted owner route through confirmation, the owner, ordered backup identities and
-generations, scope, Raft term, leader and voting configuration must remain valid and unchanged. Any
-involvement in an unfinished transfer, effective reassignment or intervening change to this
-partition’s certificate other than the expected transition disqualifies confirmation. In a single
-attempt, every required backup must prove the original certified prefix in the candidate epoch
-before a fresh Safe ReadIndex covers that candidate. Under storage exclusion and the Raft apply
-lock, verify the original local mutation, current exact certificate, placement, authority and fully
-applied commit watermark. Decide strictly before the original owner deadline. The forwarding
-ingress must also decide before its original deadline.
+The partition remains eligible from its first trusted owner route through confirmation. Its owner,
+ordered backup identities and generations, scope, Raft term and eligible leader stay the same.
+An unfinished transfer of the partition, reassignment or intervening certificate change rejects
+confirmation. The runtime verifies each applied configuration change and invalidates earlier
+attempts. Confirmation waits for an applied stable voting configuration. Every required backup
+proves the exact certificate in the candidate epoch before a fresh Safe ReadIndex is issued in
+the candidate's configuration. The final applied cut covers the configuration, candidate and
+read indices, retains the candidate's authority and has applied equal to commit. Under storage
+exclusion and the Raft apply lock the owner verifies the original local image, certificate,
+placement, scope, admission and continuity. The owner and forwarding ingress each decide
+strictly before their original deadlines.
 
-Only proof collection may repeat within that deadline. Never combine attempts, reinstall, replicate
-again or resubmit the mutation for confirmation. Return the original version and installation epoch.
-Missing evidence after installation means `outcome_unknown`. This exception excludes reused pending
-mutations, restarted invocations, identified, conditional, expiring and bulk writes.
+Proof collection may repeat within that deadline. Use one attempt's evidence for the accepted
+image and return its original version and installation epoch. Missing evidence after installation
+means `outcome_unknown`. Internal confirmation gives the client no permission to retry the
+anonymous operation. This exception excludes reused pending mutations, restarted invocations,
+identified, conditional, expiring and bulk writes.
 
 The durable journal binds the scope and retains bounded retry identities. Historical rows carry checksums.
 

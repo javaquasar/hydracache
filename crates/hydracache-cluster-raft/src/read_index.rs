@@ -1,6 +1,6 @@
 //! Request-scoped safe ReadIndex for the applied metadata state machine.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU64;
 use std::sync::{Arc, OnceLock};
 
@@ -177,6 +177,18 @@ impl RaftFenceTrace {
 pub struct RaftValueWriteFence<'a, S: RaftLogStore>(RaftReadIndexProof<'a, S>);
 
 impl<S: RaftLogStore> RaftMetadataRuntime<S> {
+    /// Sample the applied view and whether the PUT proposal's configuration has changed.
+    pub fn put_reply_snapshot(
+        &self,
+        proposal_configuration: u64,
+    ) -> Option<(RaftPartitionSnapshot, bool)> {
+        let state = self.raft.lock().expect("raft metadata state poisoned");
+        Some((
+            state.partition_snapshot()?,
+            state.reads.configuration_index != proposal_configuration,
+        ))
+    }
+
     /// Capture an active wave's applied view and voter configuration log index
     /// together on the leader. Skip snapshot materialization with no active head.
     /// The index also fences a configuration change away and back.
@@ -687,6 +699,11 @@ impl<'a, S: RaftLogStore> RaftReadIndexProof<'a, S> {
 }
 
 impl<S: RaftLogStore> RaftValueWriteFence<'_, S> {
+    /// Configuration in which this fence can admit a proposal.
+    pub fn configuration_index(&self) -> u64 {
+        self.0.authority.configuration_index
+    }
+
     /// Revalidate the exact write against the current applied view before
     /// issuing replica requests. The callback must not reenter Raft.
     pub fn check(
@@ -829,7 +846,12 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
         ) {
             #[cfg(feature = "od7-read-trace")]
             let ack = trace::h6::AckStep::begin(&message, &self.raw_node.raft);
-            self.raw_node.step(message).map_err(to_cache_error)?;
+            let queue = self.isolate_forwarded_ack(&message);
+            let stepped = self.raw_node.step(message);
+            if let Some(queue) = queue {
+                self.restore_read_queue(queue);
+            }
+            stepped.map_err(to_cache_error)?;
             #[cfg(feature = "od7-read-trace")]
             if let Some(ack) = ack {
                 ack.finished(&self.raw_node.raft);
@@ -911,6 +933,52 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
             }
             reads.pending_read_index.contains_key(context.as_slice())
         });
+    }
+
+    /// An acknowledgement of a forwarded read must release that read alone.
+    ///
+    /// The request may be a repeat that arrived after a newer read, so an old
+    /// acknowledgement could prove nothing for the entries before it. A local
+    /// context is registered once and still releases the queue up to itself.
+    /// The returned queue must be restored right after the step: its order also
+    /// decides which reads a later quorum for a local context may release.
+    fn isolate_forwarded_ack(&mut self, message: &RaftMessage) -> Option<VecDeque<Vec<u8>>> {
+        if message.get_msg_type() != MessageType::MsgHeartbeatResponse
+            || !<&ReadContext>::try_from(message.context.as_slice())
+                .is_ok_and(|context| self.reads.forwarded.contains_key(context))
+        {
+            return None;
+        }
+        let reads = &mut self.raw_node.raft.read_only;
+        let context = message.context.to_vec();
+        reads
+            .pending_read_index
+            .contains_key(&context)
+            .then(|| std::mem::replace(&mut reads.read_index_queue, VecDeque::from([context])))
+    }
+
+    fn restore_read_queue(&mut self, mut queue: VecDeque<Vec<u8>>) {
+        // Raft drops every pending read when the step ends its leadership.
+        let reads = &mut self.raw_node.raft.read_only;
+        queue.retain(|context| reads.pending_read_index.contains_key(context));
+        reads.read_index_queue = queue;
+    }
+
+    pub(super) fn retire_configuration_read_queue(&mut self) {
+        // RawNode can use the new quorum to advance its old queue during apply.
+        // Already-formed responses retain their original context and index.
+        let pending = &self.reads.pending;
+        let forwarded = std::mem::take(&mut self.reads.forwarded);
+        let queue = &mut self.raw_node.raft.read_only;
+        queue.pending_read_index.retain(|context, _| {
+            <&ReadContext>::try_from(context.as_slice()).is_ok_and(|context| {
+                !pending.contains_key(context) && !forwarded.contains_key(context)
+            })
+        });
+        queue
+            .read_index_queue
+            .retain(|context| queue.pending_read_index.contains_key(context));
+        // finish_read_indexes still retires local reservations as AuthorityChanged.
     }
 
     pub(super) fn record_read_states(&mut self, states: Vec<ReadState>) {

@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hydracache::{
-    ClusterMember, PartitionId, PartitionPromotion, PartitionReplicaIdentity,
+    CacheResult, ClusterMember, PartitionId, PartitionPromotion, PartitionReplicaIdentity,
     PartitionReplicaRepair, PrimaryRebalanceCommand, PrimaryRebalanceWave,
 };
+use raft::eraftpb::ConfState;
 
 use super::{
     one_epoch_later, Arc, Authority, ClusterEpoch, NonZeroU64, PartitionValuePrefix, RaftLogStore,
@@ -31,6 +32,7 @@ type Placement = (PartitionReplicaIdentity, Vec<PartitionReplicaIdentity>);
 pub(crate) struct PutWatches {
     // All live slots share these current Raft coordinates.
     authority: Option<Authority>,
+    joint: bool,
     slots: BTreeMap<PartitionId, Slot>,
 }
 
@@ -43,6 +45,8 @@ struct Slot {
     attempt: u64,
     transitions: u64,
     last_transition_index: u64,
+    configuration_transitions: u64,
+    proposal_configuration: u64,
     #[cfg(feature = "od7-read-trace")]
     diagnostic: RaftPutObservation,
 }
@@ -184,7 +188,7 @@ impl Phase {
     }
 }
 
-/// One attempt to confirm a PUT at an applied cut after its installation epoch.
+/// One attempt to confirm a PUT after an applied epoch or configuration change.
 pub struct RaftPutCandidate {
     partition: PartitionId,
     attempt: PutAttempt,
@@ -285,6 +289,16 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
                 })))
             };
             let token = Arc::new(());
+            if state.put_watches.slots.is_empty() {
+                state.put_watches.joint = !state
+                    .raw_node
+                    .raft
+                    .prs()
+                    .conf()
+                    .to_conf_state()
+                    .voters_outgoing
+                    .is_empty();
+            }
             state.put_watches.authority = Some(authority);
             state.put_watches.slots.insert(
                 p,
@@ -297,6 +311,8 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
                     attempt: 0,
                     transitions: 0,
                     last_transition_index: 0,
+                    configuration_transitions: 0,
+                    proposal_configuration: authority.configuration_index,
                     #[cfg(feature = "od7-read-trace")]
                     diagnostic: diagnostic.clone(),
                 },
@@ -341,6 +357,7 @@ impl<'a, S: RaftLogStore> RaftValueWriteFence<'a, S> {
             {
                 entered = true;
             }
+            let configuration_index = state.reads.configuration_index;
             if let Some(slot) = watch.slot_mut(&mut state.put_watches) {
                 let eligible = watch.partition == prefix.partition
                     && matches!(slot.phase, Phase::Watching)
@@ -348,6 +365,7 @@ impl<'a, S: RaftLogStore> RaftValueWriteFence<'a, S> {
                     && snapshot.applied_index == snapshot.commit_index
                     && slot.matches_snapshot(snapshot, prefix.partition);
                 if eligible {
+                    slot.proposal_configuration = configuration_index;
                     slot.set_phase(Phase::Proposed(prefix));
                 } else {
                     slot.revoke(
@@ -437,6 +455,20 @@ impl<'a, S: RaftLogStore> RaftPutWatch<'a, S> {
         self.slot_mut(&mut state.put_watches).is_some()
     }
 
+    /// Check the exact attempt again after a step that released the Raft lock.
+    pub fn candidate_current(&self, candidate: &RaftPutCandidate) -> bool {
+        let mut state = self
+            .runtime
+            .raft
+            .lock()
+            .expect("raft metadata state poisoned");
+        state.check_put_authority();
+        Arc::ptr_eq(&self.token, &candidate.attempt.token)
+            && state
+                .read_authority()
+                .is_some_and(|authority| candidate.can_begin(&state, authority))
+    }
+
     /// Issue a new candidate and retire every previous attempt for this watch.
     pub fn candidate(&mut self) -> Option<RaftPutCandidate> {
         let mut state = self
@@ -458,6 +490,9 @@ impl<'a, S: RaftLogStore> RaftPutWatch<'a, S> {
         let Some(snapshot) = state.cached_partition_snapshot() else {
             refused!("view_fenced")
         };
+        if state.put_watches.joint {
+            refused!("joint_configuration");
+        }
         #[cfg(feature = "od7-read-trace")]
         let cut = PutWatchCut::capture(&state, None);
         let Some(slot) = self.slot_mut(&mut state.put_watches) else {
@@ -466,11 +501,17 @@ impl<'a, S: RaftLogStore> RaftPutWatch<'a, S> {
         let Phase::Applied(prefix, effect_index) = slot.phase else {
             refused!("phase_not_applied");
         };
-        if snapshot.applied_index != snapshot.commit_index || snapshot.applied_index < effect_index
+        if snapshot.applied_index != snapshot.commit_index
+            || snapshot.applied_index < effect_index
+            || snapshot.applied_index < authority.configuration_index
         {
             refused!("applied_behind");
         }
-        if snapshot.epoch <= prefix.epoch {
+        if snapshot.epoch < prefix.epoch
+            || (snapshot.epoch == prefix.epoch
+                && (slot.configuration_transitions == 0
+                    || authority.configuration_index <= slot.proposal_configuration))
+        {
             refused!("epoch_not_advanced");
         }
         if !slot.matches_effect(&snapshot, prefix) {
@@ -549,6 +590,7 @@ impl<'a, S: RaftLogStore> RaftPutWatch<'a, S> {
                 .is_some_and(|tag| tag.matches(&candidate.attempt))
             || proof.authority != candidate.authority
             || candidate.effect_index > candidate.index
+            || candidate.authority.configuration_index > candidate.index
             || candidate.index > proof.index.get()
         {
             return Rejected;
@@ -566,6 +608,7 @@ impl<'a, S: RaftLogStore> RaftPutWatch<'a, S> {
         let Some(snapshot) = state.cached_partition_snapshot() else {
             return Rejected;
         };
+        let joint = state.put_watches.joint;
         let Some(slot) = self.slot_mut(&mut state.put_watches) else {
             return Rejected;
         };
@@ -579,6 +622,7 @@ impl<'a, S: RaftLogStore> RaftPutWatch<'a, S> {
             return Rejected;
         }
         if authority != candidate.authority
+            || joint
             || snapshot.applied_index != snapshot.commit_index
             || proof.index.get() > snapshot.applied_index
         {
@@ -623,6 +667,12 @@ impl RaftPutCandidate {
         self.authority.epoch
     }
 
+    /// Applied configuration of this candidate and its required ReadIndex.
+    #[cfg(feature = "od7-read-trace")]
+    pub fn configuration_index(&self) -> u64 {
+        self.authority.configuration_index
+    }
+
     /// Applied index of the candidate cut.
     pub fn index(&self) -> u64 {
         self.index
@@ -649,6 +699,7 @@ impl RaftPutCandidate {
         authority: Authority,
     ) -> bool {
         self.authority == authority
+            && !state.put_watches.joint
             && state.put_watches.authority == Some(authority)
             && state
                 .put_watches
@@ -780,6 +831,73 @@ pub(crate) struct PutBefore {
 }
 
 impl<S: RaftLogStore> RaftRuntimeState<S> {
+    pub(crate) fn apply_configuration(
+        &mut self,
+        index: u64,
+        apply: impl FnOnce(&mut Self) -> raft::Result<ConfState>,
+    ) -> CacheResult<()> {
+        self.check_put_authority();
+        let before = self
+            .put_watches
+            .authority
+            .map(|authority| (authority, self.raw_node.raft.prs().conf().clone()));
+        self.retire_configuration_read_queue();
+        let conf = apply(self).map_err(crate::to_cache_error)?;
+        #[cfg(feature = "test-failpoints")]
+        fail::fail_point!("canary_raft_skip_save_conf_state", |_| {
+            self.reads.configuration_index = index;
+            self.clear_put_watches("configuration_changed", Some(index));
+            Ok(())
+        });
+        #[cfg(feature = "test-failpoints")]
+        fail::fail_point!("raft_before_save_conf_state", |_| {
+            Err(hydracache::CacheError::Backend(
+                "injected crash before raft conf state save".to_owned(),
+            ))
+        });
+        self.raw_node
+            .raft
+            .raft_log
+            .store
+            .save_conf_state(&conf)
+            .map_err(crate::to_cache_error)?;
+        self.reads.configuration_index = index;
+        if let Some((old, before)) = before {
+            self.observe_put_configuration(old, &before.to_conf_state(), &conf, index);
+        }
+        Ok(())
+    }
+
+    fn observe_put_configuration(
+        &mut self,
+        old: Authority,
+        before: &ConfState,
+        after: &ConfState,
+        index: u64,
+    ) {
+        let new = Authority {
+            configuration_index: index,
+            ..old
+        };
+        let local = self.raw_node.raft.id;
+        if index <= old.configuration_index
+            || self.read_authority() != Some(new)
+            || !before.voters.contains(&old.leader)
+            || !before.voters.contains(&local)
+            || !after.voters.contains(&old.leader)
+            || !after.voters.contains(&local)
+        {
+            self.clear_put_watches("configuration_changed", Some(index));
+            return;
+        }
+        self.put_watches.authority = Some(new);
+        self.put_watches.joint = !after.voters_outgoing.is_empty();
+        for slot in self.put_watches.slots.values_mut() {
+            // The new authority fences every earlier attempt without changing its effect.
+            slot.configuration_transitions += 1;
+        }
+    }
+
     pub(crate) fn clear_put_watches(&mut self, reason: &'static str, index: Option<u64>) {
         #[cfg(not(feature = "od7-read-trace"))]
         let _ = (reason, index);
@@ -1558,6 +1676,303 @@ mod tests {
         }
     }
 
+    fn plan027_apply_conf(runtime: &RaftMetadataRuntime, change: ConfChangeV2) -> u64 {
+        runtime
+            .raft
+            .lock()
+            .unwrap()
+            .raw_node
+            .propose_conf_change(vec![], change)
+            .unwrap();
+        runtime.drain_ready().unwrap();
+        snapshot(runtime).applied_index
+    }
+
+    fn plan027_set_learner(runtime: &RaftMetadataRuntime, kind: ConfChangeType) -> u64 {
+        let mut change = ConfChangeSingle {
+            node_id: 2,
+            ..ConfChangeSingle::default()
+        };
+        change.set_change_type(kind);
+        plan027_apply_conf(
+            runtime,
+            ConfChangeV2 {
+                changes: vec![change],
+                ..ConfChangeV2::default()
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn plan027_configuration_round_trip_never_reuses_proof() {
+        let runtime = single(&["a", "b", "c"]).await;
+        runtime.propose_value_prefix(prefix(&runtime, Q)).unwrap();
+        let mut watched = watch(&runtime, P, 1);
+        let (prefix, effect) = propose(&mut watched).await;
+        start(&runtime, vec![task(&runtime, Q)]);
+        let mut old = watched.candidate().unwrap();
+        let proof = confirmation(&watched, &mut old).await;
+        let context = proof.context;
+        let mut unissued = watched.candidate().unwrap();
+        let before = runtime
+            .raft
+            .lock()
+            .unwrap()
+            .raw_node
+            .raft
+            .prs()
+            .conf()
+            .to_conf_state();
+        let add = plan027_set_learner(&runtime, ConfChangeType::AddLearnerNode);
+        let remove = plan027_set_learner(&runtime, ConfChangeType::RemoveNode);
+        let after = runtime
+            .raft
+            .lock()
+            .unwrap()
+            .raw_node
+            .raft
+            .prs()
+            .conf()
+            .to_conf_state();
+        assert_eq!(before, after);
+        assert_eq!((add, remove), (old.index() + 1, old.index() + 2));
+        assert_eq!(snapshot(&runtime).value_prefixes[&P], prefix);
+        assert!(
+            watched.intact(),
+            "a verified configuration round trip revoked the watch"
+        );
+        assert!(matches!(
+            watched.begin_confirmation(&mut unissued, false),
+            Err(RaftReadIndexError::Unavailable)
+        ));
+        assert_ne!(
+            watched.confirm(old, proof, |_, _| panic!("old proof reached the callback")),
+            RaftPutCheck::Confirmed
+        );
+
+        // Here the configuration alone separates the latest proof from the cut.
+        let mut latest = watched.candidate().unwrap();
+        let proof = confirmation(&watched, &mut latest).await;
+        plan027_set_learner(&runtime, ConfChangeType::AddLearnerNode);
+        assert_eq!(
+            watched.confirm(latest, proof, |_, _| panic!(
+                "old proof reached the callback"
+            )),
+            RaftPutCheck::Retry
+        );
+        let remove = plan027_set_learner(&runtime, ConfChangeType::RemoveNode);
+
+        let mut fresh = watched.candidate().unwrap();
+        assert_eq!(fresh.transitions(), 1);
+        assert_eq!(fresh.effect_index(), effect);
+        assert_eq!(fresh.index(), remove);
+        let proof = confirmation(&watched, &mut fresh).await;
+        assert_ne!(proof.context, context);
+        assert_eq!(proof.authority.configuration_index, remove);
+        assert_eq!(
+            watched.confirm(fresh, proof, |view, index| {
+                assert_eq!(view.applied_index, view.commit_index);
+                assert_eq!(index.get(), remove);
+                true
+            }),
+            RaftPutCheck::Confirmed
+        );
+    }
+
+    /// A drained node and the leader may both ask to remove the same voter.
+    #[tokio::test]
+    async fn plan027_repeated_voter_removal_keeps_the_watch() {
+        let runtime = single(&["a", "b", "c"]).await;
+        let mut watched = watch(&runtime, P, 1);
+        let (_, effect) = propose(&mut watched).await;
+        plan027_set_learner(&runtime, ConfChangeType::AddLearnerNode);
+        plan027_set_learner(&runtime, ConfChangeType::RemoveNode);
+        let mut old = watched.candidate().unwrap();
+        let proof = confirmation(&watched, &mut old).await;
+
+        let repeated = plan027_set_learner(&runtime, ConfChangeType::RemoveNode);
+        assert!(watched.intact(), "an unchanged voter set revoked the watch");
+        assert_eq!(
+            watched.confirm(old, proof, |_, _| panic!("old proof reached the callback")),
+            RaftPutCheck::Retry
+        );
+        let mut fresh = watched.candidate().unwrap();
+        assert_eq!((fresh.index(), fresh.effect_index()), (repeated, effect));
+        let proof = confirmation(&watched, &mut fresh).await;
+        assert_eq!(proof.authority.configuration_index, repeated);
+        assert_eq!(
+            watched.confirm(fresh, proof, |_, _| true),
+            RaftPutCheck::Confirmed
+        );
+    }
+
+    #[tokio::test]
+    async fn plan027_empty_v2_leave_is_not_a_stable_cut_until_applied() {
+        use raft::Storage;
+
+        let runtime = single(&["a", "b"]).await;
+        let mut watched = watch(&runtime, P, 1);
+        let (_, effect) = propose(&mut watched).await;
+        let mut add = ConfChangeSingle {
+            node_id: 2,
+            ..ConfChangeSingle::default()
+        };
+        add.set_change_type(ConfChangeType::AddNode);
+        let mut change = ConfChangeV2 {
+            changes: vec![add],
+            ..ConfChangeV2::default()
+        };
+        change.set_transition(ConfChangeTransition::Implicit);
+        let joint_index = plan027_apply_conf(&runtime, change);
+        let term = snapshot(&runtime).term;
+        // Acknowledge only through the generated leave. A later blank entry,
+        // if generated while the tracker is still joint, cannot commit here.
+        let mut ack = RaftMessage {
+            from: 2,
+            to: 1,
+            term,
+            index: joint_index + 1,
+            ..RaftMessage::default()
+        };
+        ack.set_msg_type(MessageType::MsgAppendResponse);
+        runtime
+            .step(RaftWireMessage::encode(&ack).unwrap())
+            .unwrap();
+        let state = runtime.raft.lock().unwrap();
+        let store = &state.raw_node.raft.raft_log.store;
+        let conf = state.raw_node.raft.prs().conf().to_conf_state();
+        let entries = store.retained_entries().unwrap();
+        let joint = entries
+            .iter()
+            .find(|entry| entry.index == joint_index)
+            .unwrap();
+        let leave = entries
+            .iter()
+            .find(|entry| entry.index == joint_index + 1)
+            .unwrap();
+        assert_eq!(joint.index, effect + 1);
+        assert!(!joint.data.is_empty());
+        assert_eq!(leave.index, joint.index + 1);
+        assert_eq!(leave.get_entry_type(), EntryType::EntryConfChangeV2);
+        assert!(leave.data.is_empty());
+        assert_eq!(state.applied_index, leave.index);
+        assert_eq!(store.initial_state().unwrap().conf_state, conf);
+        assert_eq!(
+            conf.voters_outgoing,
+            vec![1],
+            "the existing runtime skips the empty exit"
+        );
+        assert!(conf.auto_leave);
+        eprintln!(
+            "effect={effect} joint={} empty_leave={} applied={} durable={conf:?}",
+            joint.index, leave.index, state.applied_index
+        );
+        drop(state);
+        assert!(
+            watched.candidate().is_none(),
+            "a skipped leave cannot authorize a confirmation"
+        );
+    }
+
+    #[tokio::test]
+    async fn plan027_same_ready_configuration_and_prefix_are_ordered() {
+        for prefix_first in [true, false] {
+            let runtime = single(&["a", "b"]).await;
+            let mut watched = watch(&runtime, P, 1);
+            let value = prefix(&runtime, P);
+            let effect = {
+                let mut state = runtime.raft.lock().unwrap();
+                watched.slot_mut(&mut state.put_watches).unwrap().phase = Phase::Proposed(value);
+                let index = state.applied_index + 1;
+                let term = state.raw_node.raft.term;
+                let effect = index + u64::from(!prefix_first);
+                let prefix = Entry {
+                    index: effect,
+                    term,
+                    data: command_data(RaftMetadataCommand::CommitValuePrefix(value)),
+                    ..Entry::default()
+                };
+                let mut change = ConfChange {
+                    node_id: 2,
+                    ..ConfChange::default()
+                };
+                change.set_change_type(ConfChangeType::AddLearnerNode);
+                let mut configuration = Entry {
+                    index: index + u64::from(prefix_first),
+                    term,
+                    data: change.write_to_bytes().unwrap(),
+                    ..Entry::default()
+                };
+                configuration.set_entry_type(EntryType::EntryConfChange);
+                let entries = if prefix_first {
+                    vec![prefix, configuration]
+                } else {
+                    vec![configuration, prefix]
+                };
+                let log = &mut state.raw_node.raft.raft_log;
+                log.append(&entries);
+                log.commit_to(index + 1);
+                state.apply_committed_entries(entries).unwrap();
+                assert_eq!(
+                    state.raw_node.raft.prs().conf().to_conf_state().learners,
+                    vec![2]
+                );
+                effect
+            };
+            assert_eq!(snapshot(&runtime).value_prefixes[&P], value);
+            let candidate = watched
+                .candidate()
+                .expect("the same Ready must preserve the exact proposal");
+            assert_eq!(candidate.effect_index(), effect);
+            assert_eq!(candidate.epoch(), value.epoch);
+            assert_eq!(candidate.transitions(), 0);
+        }
+    }
+
+    #[cfg(feature = "test-failpoints")]
+    #[tokio::test]
+    async fn plan027_configuration_save_failure_revokes_all_watches() {
+        let _scenario = fail::FailScenario::setup();
+        let runtime = single(&["a", "b", "c"]).await;
+        runtime.propose_value_prefix(prefix(&runtime, Q)).unwrap();
+        let mut applied = watch(&runtime, P, 1);
+        let watching = watch(&runtime, R, 1);
+        let (_, effect) = propose(&mut applied).await;
+        start(&runtime, vec![task(&runtime, Q)]);
+        let mut candidate = applied.candidate().unwrap();
+        let proof = confirmation(&applied, &mut candidate).await;
+        let mut add = ConfChange {
+            node_id: 2,
+            ..ConfChange::default()
+        };
+        add.set_change_type(ConfChangeType::AddLearnerNode);
+        runtime
+            .raft
+            .lock()
+            .unwrap()
+            .raw_node
+            .propose_conf_change(vec![], add)
+            .unwrap();
+        fail::cfg("raft_before_save_conf_state", "return").unwrap();
+        let failure = runtime.drain_ready().unwrap_err();
+        fail::remove("raft_before_save_conf_state");
+        assert!(failure.to_string().contains("before raft conf state save"));
+        assert!(runtime.snapshot().commit_index > effect);
+        assert!(runtime.partition_snapshot().is_none());
+        assert!(!applied.intact());
+        assert!(!watching.intact());
+        assert_eq!(
+            applied.confirm(candidate, proof, |_, _| panic!(
+                "fenced proof reached callback"
+            )),
+            RaftPutCheck::Rejected
+        );
+        eprintln!(
+            "effect={effect} committed={} failure={failure}",
+            runtime.snapshot().commit_index
+        );
+    }
+
     #[tokio::test]
     async fn plan020_membership_preserves_or_breaks_placement() {
         for backups in 1..=2 {
@@ -1919,7 +2334,7 @@ mod tests {
         ] {
             let watched = watch(&runtime, P, 1);
             assert!(watched.intact());
-            let (cleared, is_joint) = {
+            let is_joint = {
                 let mut state = runtime.raft.lock().unwrap();
                 let index = state.applied_index + 1;
                 let term = state.raw_node.raft.term;
@@ -1935,14 +2350,10 @@ mod tests {
                 log.commit_to(index);
                 state.apply_committed_entries(vec![entry]).unwrap();
                 let conf = state.raw_node.raft.prs().conf().to_conf_state();
-                (
-                    state.put_watches.slots.is_empty(),
-                    !conf.voters_outgoing.is_empty(),
-                )
+                !conf.voters_outgoing.is_empty()
             };
-            assert!(cleared, "{kind:?}, resulting joint state {joint}");
             assert_eq!(is_joint, joint);
-            assert!(!watched.intact());
+            assert!(watched.intact(), "{kind:?}, resulting joint state {joint}");
         }
         assert_eq!(runtime.voter_ids().unwrap(), vec![1]);
 
