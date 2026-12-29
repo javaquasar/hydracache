@@ -14,6 +14,12 @@ pub(in crate::imap_value_plane::tests) mod proof;
 #[path = "imap_put_confirmation_transition_tests.rs"]
 mod transitions;
 
+#[path = "imap_put_continuation_tests.rs"]
+mod continuation;
+
+#[cfg(feature = "od7-read-trace")]
+use super::super::put_path;
+
 async fn drive<F: Future>(
     cluster: &mut RuntimeRaftCluster,
     messages: &mut UnboundedReceiver<RaftWireMessage>,

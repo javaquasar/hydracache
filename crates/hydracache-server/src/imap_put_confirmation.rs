@@ -20,6 +20,10 @@ impl<S: RaftLogStore> ValueBackend<S> {
         deadline: Instant,
         #[cfg(feature = "od7-read-trace")] mut trace: Option<Trace<'_>>,
     ) -> Result<Instant, ClientErrorEnvelope> {
+        #[cfg(feature = "od7-read-trace")]
+        if let Some((trace, _)) = &mut trace {
+            trace.track_image(mutation, prefix);
+        }
         loop {
             if let Some(decided) = self
                 .confirm_put_once(
@@ -46,11 +50,20 @@ impl<S: RaftLogStore> ValueBackend<S> {
         prefix: PartitionValuePrefix,
         deadline: Instant,
     ) -> Result<ClusterEpoch, ClientErrorEnvelope> {
-        if Instant::now() >= deadline || !watch.guard.intact() {
+        if Instant::now() >= deadline {
+            #[cfg(feature = "od7-read-trace")]
+            watch.guard.note_candidate_refusal("deadline_expired");
+            return Err(ambiguous());
+        }
+        if !watch.guard.intact() {
+            #[cfg(feature = "od7-read-trace")]
+            watch.guard.note_candidate_refusal("revoked");
             return Err(ambiguous());
         }
         let epoch = self.raft.metadata_snapshot().epoch;
         if epoch <= prefix.epoch {
+            #[cfg(feature = "od7-read-trace")]
+            watch.guard.note_candidate_refusal("epoch_not_advanced");
             return Err(ambiguous());
         }
         Ok(epoch)
@@ -154,6 +167,8 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 });
             }
             if !matches!(installed, Ok(true)) {
+                #[cfg(feature = "od7-read-trace")]
+                watch.guard.note_candidate_refusal("local_image_unverified");
                 return Err(ambiguous());
             }
             let mut decided = None;

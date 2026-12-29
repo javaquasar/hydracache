@@ -116,6 +116,9 @@ pub use read_index::diagnostics::{
 };
 #[cfg(feature = "od7-read-trace")]
 #[doc(hidden)]
+pub use read_index::put_continuity::{RaftPutDiagnostic, RaftPutObservation};
+#[cfg(feature = "od7-read-trace")]
+#[doc(hidden)]
 pub use read_index::put_epoch_probe::{
     RaftPutEffectApplyObservation, RaftPutReplyProbe, RaftPutStartApplyObservation,
 };
@@ -1727,7 +1730,7 @@ where
         {
             let mut state = self.raft.lock().expect("raft metadata state poisoned");
             state.cached_partition_snapshot = None;
-            state.clear_put_watches();
+            state.clear_put_watches("committed_state_restored", Some(recovered_applied_index));
             state.commands.clear();
             state.value_prefixes.clear();
             state.value_promotions.clear();
@@ -2461,7 +2464,7 @@ where
         }
 
         self.cached_partition_snapshot = None;
-        self.clear_put_watches();
+        self.clear_put_watches("metadata_snapshot_published", None);
         #[cfg(feature = "od7-read-trace")]
         self.clear_put_effects();
         self.commands = staged.commands;
@@ -2732,7 +2735,7 @@ where
     fn fence_partition_view(&mut self) {
         self.partition_view_fenced = true;
         self.cached_partition_snapshot = None;
-        self.clear_put_watches();
+        self.clear_put_watches("partition_view_fenced", None);
         #[cfg(feature = "od7-read-trace")]
         self.clear_put_effects();
     }
@@ -2757,7 +2760,10 @@ where
             }
 
             if !ready.snapshot().is_empty() {
-                self.clear_put_watches();
+                self.clear_put_watches(
+                    "raft_snapshot_received",
+                    Some(ready.snapshot().get_metadata().index),
+                );
                 store
                     .save_snapshot(ready.snapshot(), 0)
                     .map_err(to_cache_error)?;
@@ -2950,6 +2956,8 @@ where
                             &envelope.command,
                             membership_changed,
                             entry.index,
+                            #[cfg(feature = "od7-read-trace")]
+                            entry.term,
                         );
                         #[cfg(feature = "od7-read-trace")]
                         self.observe_put_effect(
@@ -2969,7 +2977,7 @@ where
                     }
                 }
                 EntryType::EntryConfChange => {
-                    self.clear_put_watches();
+                    self.clear_put_watches("configuration_changed", Some(entry.index));
                     self.reads.configuration_index = entry.index;
                     let change = ConfChange::decode(entry.data.as_ref()).map_err(|error| {
                         CacheError::Decode(format!("failed to decode raft conf change: {error}"))
@@ -2994,7 +3002,7 @@ where
                         .map_err(to_cache_error)?;
                 }
                 EntryType::EntryConfChangeV2 => {
-                    self.clear_put_watches();
+                    self.clear_put_watches("configuration_changed", Some(entry.index));
                     self.reads.configuration_index = entry.index;
                     let change = ConfChangeV2::decode(entry.data.as_ref()).map_err(|error| {
                         CacheError::Decode(format!("failed to decode raft conf change v2: {error}"))
@@ -3028,7 +3036,10 @@ where
     }
 
     fn install_metadata_snapshot(&mut self, snapshot: &Snapshot) -> CacheResult<()> {
-        self.clear_put_watches();
+        self.clear_put_watches(
+            "metadata_snapshot_installed",
+            Some(snapshot.get_metadata().index),
+        );
         if snapshot.data.is_empty() {
             return Ok(());
         }

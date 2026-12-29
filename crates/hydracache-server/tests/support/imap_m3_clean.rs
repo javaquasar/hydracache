@@ -46,6 +46,8 @@ struct WriterResult {
     acknowledged: u64,
     last_acknowledged: Bytes,
     hit_attempt_limit: bool,
+    #[cfg(feature = "od7-read-trace")]
+    hit_admin_timeout: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -217,11 +219,20 @@ where
         acknowledged: 0,
         last_acknowledged: initial_value.clone(),
         hit_attempt_limit: false,
+        #[cfg(feature = "od7-read-trace")]
+        hit_admin_timeout: false,
     };
     let Some(mut put) = put else { return result };
     let stop = posted + ADMIN_TIMEOUT;
     for seq in 1..=MAX_ATTEMPTS {
-        if post_done.get() || failure.get().is_some() || Instant::now() >= stop {
+        if post_done.get() || (!cfg!(feature = "od7-read-trace") && failure.get().is_some()) {
+            break;
+        }
+        if Instant::now() >= stop {
+            #[cfg(feature = "od7-read-trace")]
+            {
+                result.hit_admin_timeout = true;
+            }
             break;
         }
         let value = Bytes::from(format!("m3-writer-{slot}-{seq}"));
@@ -264,6 +275,9 @@ where
             attempt
         };
         result.attempts.push(attempt);
+        if seq == MAX_ATTEMPTS {
+            result.hit_attempt_limit = !post_done.get();
+        }
         if outcome != "applied" && failure.get().is_none() {
             failure.set(Some(WriterFailure {
                 slot,
@@ -271,8 +285,11 @@ where
                 finished_us,
             }));
         }
+        // A disconnected SDK can return without yielding. Give the POST and
+        // the other writer a chance to run even in that case.
+        #[cfg(feature = "od7-read-trace")]
+        tokio::task::consume_budget().await;
     }
-    result.hit_attempt_limit = result.attempts.len() as u64 == MAX_ATTEMPTS && !post_done.get();
     result
 }
 
@@ -285,13 +302,51 @@ fn save_writer(
     seed: &WriterSeed,
     result: &WriterResult,
     response: &AdminResponse,
+    #[cfg(feature = "od7-read-trace")] sdk: &hydracache_client_hc2::od7_pair::Capture,
+    #[cfg(feature = "od7-read-trace")] ingress: SocketAddr,
 ) -> bool {
     let mut file = BufWriter::new(
         File::create(evidence.root.join(format!("writer-{}.jsonl", seed.slot))).unwrap(),
     );
+    #[cfg(not(feature = "od7-read-trace"))]
     for attempt in &result.attempts {
         writeln!(file, "{attempt}").unwrap();
     }
+    #[cfg(feature = "od7-read-trace")]
+    let attempts_valid = {
+        let mut valid = true;
+        let mut previous_finished = 0;
+        let mut correlations = std::collections::BTreeSet::new();
+        let generation = writer_generation(seed.slot);
+        for (index, attempt) in result.attempts.iter().enumerate() {
+            let seq = index as u64 + 1;
+            let value = format!("m3-writer-{}-{seq}", seed.slot);
+            let mut attempt = attempt.clone();
+            let started = attempt["started_us"].as_u64().unwrap();
+            let finished = attempt["finished_us"].as_u64().unwrap();
+            valid &= attempt["seq"] == seq
+                && attempt["writer_slot"] == seed.slot
+                && attempt["partition"] == seed.partition
+                && attempt["value_sha256"] == sha256_hex(value.as_bytes())
+                && previous_finished <= started
+                && started <= finished;
+            previous_finished = finished;
+            let row = sdk
+                .rows
+                .get(read_index_trace::sdk_slot(seed.slot, seq))
+                .filter(|row| row.invoke_submit_ns.is_some());
+            if let Some(row) = row {
+                valid &= row.generation == generation
+                    && row.correlation != 0
+                    && correlations.insert(row.correlation);
+            }
+            attempt["connection_generation"] = json!(generation);
+            attempt["correlation"] = json!(row.map(|row| row.correlation));
+            attempt["ingress"] = json!(ingress);
+            writeln!(file, "{attempt}").unwrap();
+        }
+        valid
+    };
     file.flush().unwrap();
     file.get_ref().sync_data().unwrap();
     let applied_in_post = result
@@ -310,7 +365,14 @@ fn save_writer(
             "hit_attempt_limit":result.hit_attempt_limit
         }),
     );
-    applied_in_post > 0 && !result.hit_attempt_limit
+    #[cfg(feature = "od7-read-trace")]
+    evidence.record("writer_attempt_checks", json!({
+        "writer_slot": seed.slot, "valid": attempts_valid, "hit_admin_timeout": result.hit_admin_timeout
+    }));
+    let passed = applied_in_post > 0 && !result.hit_attempt_limit;
+    #[cfg(feature = "od7-read-trace")]
+    let passed = passed && attempts_valid && !result.hit_admin_timeout;
+    passed
 }
 
 async fn admin_post(http: &reqwest::Client, address: SocketAddr, posted: Instant) -> AdminResponse {
@@ -861,7 +923,16 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
     }));
     let mut writers_overlapped = true;
     for (writer, result) in writers.iter().zip(&results).take(writer_count) {
-        writers_overlapped &= save_writer(&mut evidence, writer, result, &response);
+        writers_overlapped &= save_writer(
+            &mut evidence,
+            writer,
+            result,
+            &response,
+            #[cfg(feature = "od7-read-trace")]
+            &sdk_trace,
+            #[cfg(feature = "od7-read-trace")]
+            cluster.spec.addresses[9 + usize::from(writer.slot)],
+        );
     }
     let writer_failure = writer_failure.get();
     if let Some(failure) = writer_failure {
@@ -988,53 +1059,241 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
     println!("M3 evidence {}", evidence.root.display());
 }
 
-#[tokio::test]
-async fn first_writer_error_stops_both_after_inflight() {
+fn writer_test_error() -> ClientError {
+    ClientError::new(
+        ErrorCode::Unavailable,
+        hydracache_client_hc2::RetryAdvice::Never,
+        "injected writer failure",
+    )
+}
+
+#[cfg(not(feature = "od7-read-trace"))]
+#[tokio::test(start_paused = true)]
+async fn plan027_writers_stop_on_first_error_without_trace() {
     let posted = Instant::now();
     let post_done = Cell::new(false);
     let failure = Cell::new(None);
-    let first_calls = Cell::new(0);
-    let second_started = tokio::sync::Notify::new();
     let seed = Bytes::from_static(b"seed");
-    let first_put = |_, _| {
-        let call = first_calls.get() + 1;
-        first_calls.set(call);
-        let second_started = &second_started;
-        async move {
-            if call == 1 {
-                return Ok(MutationResult { applied: true });
-            }
+    let second_started = &tokio::sync::Notify::new();
+    let first = run_writer(
+        (1, 149, &seed),
+        posted,
+        &post_done,
+        &failure,
+        Some(|seq, _| async move {
+            assert_eq!(seq, 1);
             second_started.notified().await;
-            Err(ClientError::new(
-                ErrorCode::Unavailable,
-                hydracache_client_hc2::RetryAdvice::Never,
-                "injected writer failure",
-            ))
-        }
-    };
-    let second_put = |_, _| async {
-        second_started.notify_one();
-        while failure.get().is_none() {
-            sleep(Duration::from_millis(1)).await;
-        }
-        Ok(MutationResult { applied: true })
-    };
-    let (first, second) = timeout(Duration::from_secs(2), async {
-        tokio::join!(biased;
-            run_writer((1, 149, &seed), posted, &post_done, &failure, Some(first_put)),
-            run_writer((2, 78, &seed), posted, &post_done, &failure, Some(second_put)),
-        )
-    })
-    .await
-    .expect("both writer loops should stop and keep their in-flight receipts");
-    let failure = failure.get().expect("first PUT refusal must stop the arm");
-    assert_eq!((failure.slot, failure.seq), (1, 2));
-    assert_eq!(first.acknowledged, 1);
-    assert_eq!(first.attempts.len(), 2);
-    assert_eq!(first.attempts[1]["outcome"], "sdk_error");
-    assert_eq!(first.attempts[1]["error_code"], "Unavailable");
-    assert_eq!(second.acknowledged, 1);
+            Err(writer_test_error())
+        }),
+    );
+    let failure = &failure;
+    let second = run_writer(
+        (2, 78, &seed),
+        posted,
+        &post_done,
+        failure,
+        Some(|seq, _| async move {
+            assert_eq!(seq, 1);
+            second_started.notify_one();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert!(failure.get().is_some());
+            Ok(MutationResult { applied: true })
+        }),
+    );
+    let (first, second) = tokio::join!(biased; first, second);
+    let failure = failure.get().unwrap();
+    assert_eq!((failure.slot, failure.seq), (1, 1));
+    assert_eq!(first.attempts.len(), 1);
+    assert_eq!(first.attempts[0]["outcome"], "sdk_error");
     assert_eq!(second.attempts.len(), 1);
     assert_eq!(second.attempts[0]["outcome"], "applied");
-    assert!(u128::from(second.attempts[0]["finished_us"].as_u64().unwrap()) >= failure.finished_us);
+    assert!(!post_done.get());
+}
+
+#[cfg(feature = "od7-read-trace")]
+async fn writer_attempt_limit(post_finishes_before_reply: bool) -> WriterResult {
+    let posted = Instant::now();
+    let post_done = &Cell::new(false);
+    let final_reply = &Cell::new(false);
+    let failure = Cell::new(None);
+    let seed = Bytes::from_static(b"seed");
+    let mut writer = std::pin::pin!(run_writer(
+        (1, 149, &seed),
+        posted,
+        post_done,
+        &failure,
+        Some(|seq, _| async move {
+            if seq == MAX_ATTEMPTS {
+                // Force the writer's next consume_budget to yield.
+                while tokio::task::coop::has_budget_remaining() {
+                    tokio::task::consume_budget().await;
+                }
+                if post_finishes_before_reply {
+                    post_done.set(true);
+                }
+                final_reply.set(true);
+            }
+            Ok(MutationResult { applied: true })
+        }),
+    ));
+    let result = std::future::poll_fn(|cx| {
+        let poll = writer.as_mut().poll(cx);
+        if final_reply.get() && !post_done.get() {
+            assert!(
+                poll.is_pending(),
+                "POST must finish at the final budget yield"
+            );
+            post_done.set(true);
+        }
+        poll
+    })
+    .await;
+    assert_eq!(result.acknowledged, MAX_ATTEMPTS);
+    assert_eq!(result.attempts.last().unwrap()["seq"], MAX_ATTEMPTS);
+    result
+}
+
+#[cfg(feature = "od7-read-trace")]
+#[tokio::test(start_paused = true)]
+async fn plan027_writers_latch_attempt_limit_before_yield() {
+    assert!(writer_attempt_limit(false).await.hit_attempt_limit);
+}
+
+#[cfg(feature = "od7-read-trace")]
+#[tokio::test(start_paused = true)]
+async fn plan027_writers_post_done_before_last_reply_does_not_hit_limit() {
+    assert!(!writer_attempt_limit(true).await.hit_attempt_limit);
+}
+
+#[cfg(feature = "od7-read-trace")]
+#[tokio::test(start_paused = true)]
+async fn plan027_writers_continue_after_unknown() {
+    let posted = Instant::now();
+    let post_done = Cell::new(false);
+    let failure = Cell::new(None);
+    let seed = Bytes::from_static(b"seed");
+    let each_retried = tokio::sync::Barrier::new(3);
+    let post_finished = tokio::sync::Barrier::new(3);
+    let writer = |slot| {
+        let each_retried = &each_retried;
+        let post_finished = &post_finished;
+        run_writer(
+            (slot, 149, &seed),
+            posted,
+            &post_done,
+            &failure,
+            Some(move |seq, value| async move {
+                assert_eq!(value, Bytes::from(format!("m3-writer-{slot}-{seq}")));
+                match (slot, seq) {
+                    (1, 1) => Err(writer_test_error()),
+                    (2, 1) => Ok(MutationResult { applied: true }),
+                    (_, 2) => {
+                        each_retried.wait().await;
+                        post_finished.wait().await;
+                        Ok(MutationResult { applied: true })
+                    }
+                    _ => panic!("writer issued another PUT after POST completed"),
+                }
+            }),
+        )
+    };
+    let (first, second, ()) = timeout(Duration::from_secs(2), async {
+        tokio::join!(biased; writer(1), writer(2), async {
+            each_retried.wait().await;
+            post_done.set(true);
+            post_finished.wait().await;
+        })
+    })
+    .await
+    .expect("both writers must issue seq=2 after writer 1 fails");
+    for (slot, result) in [(1, first), (2, second)] {
+        assert_eq!(result.attempts.len(), 2);
+        assert_eq!(result.attempts[1]["seq"], 2);
+        assert_eq!(result.attempts[1]["outcome"], "applied");
+        assert_eq!(
+            result.attempts[1]["value_sha256"],
+            sha256_hex(format!("m3-writer-{slot}-2").as_bytes())
+        );
+    }
+}
+
+#[cfg(feature = "od7-read-trace")]
+#[tokio::test(start_paused = true)]
+async fn plan027_writers_keep_first_error_and_inflight_at_post_completion() {
+    let posted = Instant::now();
+    let post_done = Cell::new(false);
+    let failure = Cell::new(None);
+    let seed = Bytes::from_static(b"seed");
+    let second_started = tokio::sync::Notify::new();
+    let first_retried = tokio::sync::Notify::new();
+    let post_finished = tokio::sync::Barrier::new(3);
+    let first_put = |seq, _| {
+        let second_started = &second_started;
+        let first_retried = &first_retried;
+        let post_finished = &post_finished;
+        async move {
+            match seq {
+                1 => {
+                    second_started.notified().await;
+                    Err(writer_test_error())
+                }
+                2 => {
+                    first_retried.notify_one();
+                    post_finished.wait().await;
+                    Ok(MutationResult { applied: true })
+                }
+                _ => panic!("first writer issued a PUT after POST completed"),
+            }
+        }
+    };
+    let second_put = |seq, _| {
+        let second_started = &second_started;
+        let post_finished = &post_finished;
+        async move {
+            assert_eq!(seq, 1);
+            second_started.notify_one();
+            post_finished.wait().await;
+            Err(writer_test_error())
+        }
+    };
+    let first = run_writer(
+        (1, 149, &seed),
+        posted,
+        &post_done,
+        &failure,
+        Some(first_put),
+    );
+    let second = run_writer(
+        (2, 78, &seed),
+        posted,
+        &post_done,
+        &failure,
+        Some(second_put),
+    );
+    let (first, second, post_finished_us) = timeout(Duration::from_secs(2), async {
+        tokio::join!(biased; first, second, async {
+            first_retried.notified().await;
+            let first = failure.get().expect("first PUT error recorded before retry");
+            assert_eq!((first.slot, first.seq), (1, 1));
+            tokio::time::advance(Duration::from_millis(1)).await;
+            post_done.set(true);
+            let finished_us = posted.elapsed().as_micros();
+            post_finished.wait().await;
+            finished_us
+        })
+    })
+    .await
+    .expect("POST waits until writer 1 has issued its next operation");
+    let first_failure = failure.get().unwrap();
+    assert_eq!((first_failure.slot, first_failure.seq), (1, 1));
+    assert!(first_failure.finished_us < post_finished_us);
+    assert_eq!(first.attempts.len(), 2);
+    assert_eq!(second.attempts.len(), 1);
+    assert_eq!(first.attempts[0]["outcome"], "sdk_error");
+    assert_eq!(first.attempts[1]["outcome"], "applied");
+    assert_eq!(second.attempts[0]["outcome"], "sdk_error");
+    for attempt in [&first.attempts[1], &second.attempts[0]] {
+        assert!(u128::from(attempt["started_us"].as_u64().unwrap()) < post_finished_us);
+        assert!(u128::from(attempt["finished_us"].as_u64().unwrap()) >= post_finished_us);
+    }
 }

@@ -55,6 +55,12 @@ struct PutPath {
     proof_context: Option<String>,
     #[serde(default)]
     confirmations: Vec<ConfirmationAttempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    continuity: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decision_remaining_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    replica_acks: Vec<confirmation::Ack>,
 }
 
 #[derive(Deserialize, Serialize)]

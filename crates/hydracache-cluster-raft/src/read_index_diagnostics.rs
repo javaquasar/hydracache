@@ -7,6 +7,40 @@ use crate::RaftRuntimeRole;
 use super::{Arc, ClusterEpoch, NonZeroU64, RaftLogStore, RaftRuntimeState, ReadContext};
 use raft::ReadOnlyOption;
 
+/// Coordinates sampled while the Raft apply lock is held. During application
+/// `index` identifies the entry being processed and `applied` is the watermark
+/// already published by the runtime.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub(in crate::read_index) struct PutWatchCut {
+    node: u64,
+    term: u64,
+    leader: u64,
+    epoch: u64,
+    configuration_index: u64,
+    applied: u64,
+    commit: u64,
+    index: u64,
+}
+
+impl PutWatchCut {
+    pub(in crate::read_index) fn capture<S: RaftLogStore>(
+        state: &RaftRuntimeState<S>,
+        index: Option<u64>,
+    ) -> Self {
+        let raft = &state.raw_node.raft;
+        Self {
+            node: raft.id,
+            term: raft.term,
+            leader: raft.leader_id,
+            epoch: state.cluster.epoch().value(),
+            configuration_index: state.reads.configuration_index,
+            applied: state.applied_index,
+            commit: raft.raft_log.committed,
+            index: index.unwrap_or(state.applied_index),
+        }
+    }
+}
+
 /// Local Raft and applied metadata fields observed under the apply lock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadIndexAuthority {

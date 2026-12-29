@@ -1,0 +1,57 @@
+--- a/crates/hydracache-server/tests/support/imap_m3_clean.rs
++++ b/crates/hydracache-server/tests/support/imap_m3_clean.rs
+@@ -550,6 +550,27 @@
+         }
+     }
+     (matched, reads)
++}
++
++
++fn acknowledged_checkpoint(result: &WriterResult) -> (u64, &Bytes) {
++    (1 + result.acknowledged, &result.last_acknowledged)
++}
++
++
++// Synthetic receipt for a request with an independently observed effect.
++#[cfg(feature = "od7-read-trace")]
++#[test]
++fn plan027_history_accepts_applied_unknown() {
++    let actual_version = 2;
++    let actual_value = Bytes::from_static(b"m3-writer-1-1");
++    let result = WriterResult {
++        attempts: vec![json!({"seq": 1, "outcome": "sdk_error", "value_sha256": sha256_hex(&actual_value)})],
++        acknowledged: 0,
++        last_acknowledged: Bytes::from_static(b"seed"),
++        hit_attempt_limit: false,
++    };
++    assert_eq!(acknowledged_checkpoint(&result), (actual_version, &actual_value));
+ }
+ 
+ async fn audit_after(
+@@ -601,7 +622,7 @@
+     };
+     for (writer, result) in writers.iter().zip(results) {
+         let slots = [writer.slot, 3 - writer.slot];
+-        let version = 1 + result.acknowledged;
++        let (version, expected_value) = acknowledged_checkpoint(result);
+         let check = audit_pair(
+             cluster,
+             http,
+@@ -616,7 +637,7 @@
+                 let after = json!(checkpoint);
+                 let digest = checkpoint_digest(&after);
+                 let reads =
+-                    audit_reads(cluster, slots, &writer.key, &result.last_acknowledged).await;
++                    audit_reads(cluster, slots, &writer.key, expected_value).await;
+                 let matched = reads.0
+                     && digest.prefix.version == version
+                     && digest.rows == writer.before.rows()
+@@ -631,7 +652,7 @@
+             json!({
+                 "kind":"writer", "writer_slot":writer.slot, "partition":writer.partition,
+                 "slots":slots, "verified":matched, "expected_version":version,
+-                "expected_value_sha256":sha256_hex(&result.last_acknowledged), "receipt":receipt
++                "expected_value_sha256":sha256_hex(expected_value), "receipt":receipt
+             }),
+         );
+         verified &= matched;

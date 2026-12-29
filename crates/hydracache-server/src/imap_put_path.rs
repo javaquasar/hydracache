@@ -4,7 +4,8 @@ use std::io::Write;
 
 use hydracache_client_protocol::ClientErrorEnvelope;
 use hydracache_cluster_raft::{
-    RaftFenceRefusal, RaftFenceTrace, RaftPartitionSnapshot, RaftPutCandidate,
+    RaftFenceRefusal, RaftFenceTrace, RaftPartitionSnapshot, RaftPutCandidate, RaftPutDiagnostic,
+    RaftPutObservation,
 };
 use serde::Serialize;
 use tokio::time::Instant;
@@ -34,6 +35,24 @@ pub(super) struct Path {
     pub(super) proof_context: Option<String>,
     pub(super) fence_refusal: Option<RaftFenceRefusal>,
     pub(super) confirmations: Vec<ConfirmationAttempt>,
+    pub(super) replica_acks: Vec<Ack>,
+    pub(super) continuity: Continuity,
+    pub(super) decision_remaining_ns: u64,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub(super) struct Continuity {
+    candidate_refusal: Option<&'static str>,
+    #[serde(flatten)]
+    watch: Option<RaftPutDiagnostic>,
+    mutation: Option<InstalledImage>,
+}
+
+#[derive(Debug, Serialize)]
+struct InstalledImage {
+    prefix: super::confirmation_trace::Prefix,
+    key_sha256: [u8; 32],
+    value_sha256: Option<[u8; 32]>,
 }
 
 pub(super) struct Trace {
@@ -43,6 +62,7 @@ pub(super) struct Trace {
     reply_term_changed: bool,
     fence_checks: Option<RaftFenceTrace>,
     acks: Vec<Ack>,
+    watch: Option<RaftPutObservation>,
     #[cfg(test)]
     capture: Option<tokio::sync::mpsc::UnboundedSender<Path>>,
 }
@@ -71,6 +91,7 @@ impl Trace {
             reply_term_changed: false,
             fence_checks: None,
             acks: Vec::new(),
+            watch: None,
             #[cfg(test)]
             capture,
         })
@@ -94,6 +115,37 @@ impl Trace {
 
     pub(super) fn acks(&mut self) -> &mut Vec<Ack> {
         &mut self.acks
+    }
+
+    pub(super) fn track_watch(&mut self, watch: RaftPutObservation) {
+        self.watch = Some(watch);
+    }
+
+    pub(super) fn refuse_candidate(&mut self, reason: &'static str) {
+        self.path
+            .as_mut()
+            .expect("active PUT path")
+            .continuity
+            .candidate_refusal
+            .get_or_insert(reason);
+    }
+
+    pub(super) fn track_image(&mut self, mutation: &Mutation, prefix: PartitionValuePrefix) {
+        use crate::imap_value_repair::bytes_digest;
+        use hydracache::ReplicatedSlot;
+
+        self.path
+            .as_mut()
+            .expect("active PUT path")
+            .continuity
+            .mutation = Some(InstalledImage {
+            prefix: prefix.into(),
+            key_sha256: bytes_digest(mutation.key.as_bytes()),
+            value_sha256: match &mutation.record.state {
+                ReplicatedSlot::Value { value, .. } => Some(bytes_digest(value)),
+                ReplicatedSlot::Tombstone { .. } => None,
+            },
+        });
     }
 
     pub(super) fn confirmation(
@@ -214,6 +266,20 @@ impl Trace {
         self.record("decision", outcome, None);
         let mut path = self.path.take().expect("active PUT path");
         path.fence_refusal = self.fence_checks.as_ref().and_then(RaftFenceTrace::refusal);
+        path.replica_acks = std::mem::take(&mut self.acks);
+        path.decision_remaining_ns = self
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
+        if let Some(watch) = &self.watch {
+            let watch = watch.snapshot();
+            path.continuity.candidate_refusal = path
+                .continuity
+                .candidate_refusal
+                .or(watch.candidate_refusal());
+            path.continuity.watch = Some(watch);
+        }
         if let Some((generation, correlation)) = self.invocation {
             if let Ok(line) = serde_json::to_string(&path) {
                 // The fixture treats a missing line as a diagnostic failure.

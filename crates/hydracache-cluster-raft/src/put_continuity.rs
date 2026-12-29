@@ -13,6 +13,18 @@ use super::{
 };
 use crate::primary_rebalance;
 
+#[cfg(feature = "od7-read-trace")]
+use super::diagnostics::PutWatchCut;
+#[cfg(feature = "od7-read-trace")]
+use crate::od7_epoch_trace as trace;
+#[cfg(feature = "od7-read-trace")]
+use serde::Serialize;
+#[cfg(feature = "od7-read-trace")]
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Mutex,
+};
+
 type Placement = (PartitionReplicaIdentity, Vec<PartitionReplicaIdentity>);
 
 #[derive(Default)]
@@ -31,6 +43,8 @@ struct Slot {
     attempt: u64,
     transitions: u64,
     last_transition_index: u64,
+    #[cfg(feature = "od7-read-trace")]
+    diagnostic: RaftPutObservation,
 }
 
 enum Phase {
@@ -56,6 +70,118 @@ pub struct RaftPutWatch<'a, S: RaftLogStore> {
     runtime: &'a RaftMetadataRuntime<S>,
     partition: PartitionId,
     token: Arc<()>,
+    #[cfg(feature = "od7-read-trace")]
+    diagnostic: RaftPutObservation,
+}
+
+/// Shared observation of one live PUT. It survives removal of the Raft slot.
+#[cfg(feature = "od7-read-trace")]
+#[derive(Clone)]
+pub struct RaftPutObservation(Arc<Mutex<RaftPutDiagnostic>>);
+
+/// Registration, first loss and latest observations made under the Raft lock.
+#[cfg(feature = "od7-read-trace")]
+#[derive(Clone, Debug, Serialize)]
+pub struct RaftPutDiagnostic {
+    registration: Registration,
+    phase: &'static str,
+    revocation: Option<Revocation>,
+    proposal: Option<Proposal>,
+    last_epoch_transition: Option<EpochTransition>,
+    #[serde(skip)]
+    candidate_check_refusal: Option<&'static str>,
+}
+
+#[cfg(feature = "od7-read-trace")]
+impl RaftPutDiagnostic {
+    /// Why the last request to construct a confirmation candidate was refused.
+    pub fn candidate_refusal(&self) -> Option<&'static str> {
+        self.candidate_check_refusal
+    }
+}
+
+#[cfg(feature = "od7-read-trace")]
+#[derive(Clone, Debug, Serialize)]
+struct Registration {
+    watch: u64,
+    partition: u32,
+    cut: PutWatchCut,
+    prior: Option<PartitionValuePrefix>,
+    owner: DiagnosticRole,
+    backups: Vec<DiagnosticRole>,
+    result: &'static str,
+}
+
+#[cfg(feature = "od7-read-trace")]
+#[derive(Clone, Debug, Serialize)]
+struct DiagnosticRole {
+    node_sha256: String,
+    generation: u64,
+}
+
+#[cfg(feature = "od7-read-trace")]
+impl From<&PartitionReplicaIdentity> for DiagnosticRole {
+    fn from(identity: &PartitionReplicaIdentity) -> Self {
+        Self {
+            node_sha256: trace::fingerprint(identity.node.as_str().as_bytes()),
+            generation: identity.generation.value(),
+        }
+    }
+}
+
+#[cfg(feature = "od7-read-trace")]
+#[derive(Clone, Debug, Serialize)]
+struct Revocation {
+    reason: &'static str,
+    cut: PutWatchCut,
+    phase: &'static str,
+}
+
+#[cfg(feature = "od7-read-trace")]
+#[derive(Clone, Debug, Serialize)]
+struct Proposal {
+    prefix: PartitionValuePrefix,
+    prior: Option<PartitionValuePrefix>,
+    proof_context: ReadContext,
+    cut: PutWatchCut,
+    entered: bool,
+    result: &'static str,
+}
+
+#[cfg(feature = "od7-read-trace")]
+#[derive(Clone, Debug, Serialize)]
+struct EpochTransition {
+    cut: PutWatchCut,
+    previous_epoch: u64,
+    entry_term: u64,
+    command: &'static str,
+    affects_partition: bool,
+    previous_phase: &'static str,
+    phase: &'static str,
+}
+
+#[cfg(feature = "od7-read-trace")]
+impl RaftPutObservation {
+    fn update(&self, update: impl FnOnce(&mut RaftPutDiagnostic)) {
+        update(&mut self.0.lock().expect("PUT observation poisoned"));
+    }
+
+    /// Read a copy without reacquiring the Raft lock or looking up the slot.
+    pub fn snapshot(&self) -> RaftPutDiagnostic {
+        self.0.lock().expect("PUT observation poisoned").clone()
+    }
+}
+
+#[cfg(feature = "od7-read-trace")]
+impl Phase {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Watching => "watching",
+            Self::Proposed(_) => "proposed",
+            Self::Applied(_, _) => "applied",
+            Self::Revoked => "revoked",
+        }
+    }
 }
 
 /// One attempt to confirm a PUT at an applied cut after its installation epoch.
@@ -91,20 +217,73 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
         sync_backups: usize,
     ) -> Option<(Arc<RaftPartitionSnapshot>, Option<RaftPutWatch<'_, S>>)> {
         let mut state = self.raft.lock().expect("raft metadata state poisoned");
+        #[cfg(feature = "od7-read-trace")]
+        static NEXT_WATCH: AtomicU64 = AtomicU64::new(1);
+        #[cfg(feature = "od7-read-trace")]
+        let watch_id = NEXT_WATCH.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "od7-read-trace")]
+        let registration =
+            |state: &RaftRuntimeState<S>, placement: Option<&Placement>, result| Registration {
+                watch: watch_id,
+                partition: p.value(),
+                cut: PutWatchCut::capture(state, None),
+                prior: state.value_prefixes.get(&p).copied(),
+                owner: placement.map_or(local, |roles| &roles.0).into(),
+                backups: placement
+                    .map(|roles| roles.1.iter().map(Into::into).collect())
+                    .unwrap_or_default(),
+                result,
+            };
+        macro_rules! refused {
+            ($reason:literal $(, $placement:expr)?) => {{
+                #[cfg(feature = "od7-read-trace")]
+                trace::put_record("registration", &registration(&state, refused!(@placement $($placement)?), $reason));
+                None
+            }};
+            (@placement $placement:expr) => { Some($placement) };
+            (@placement) => { None };
+        }
+        #[cfg(feature = "od7-read-trace")]
+        if state.partition_view_fenced {
+            let _: Option<()> = refused!("view_fenced");
+        }
         let snapshot = state.cached_partition_snapshot()?;
         state.check_put_authority();
-        let watch = state.read_authority().and_then(|authority| {
-            if snapshot.applied_index != snapshot.commit_index
-                || state.put_watches.slots.contains_key(&p)
-                || active_task(snapshot.primary_rebalance.as_ref(), p)
-                || !valid_roster(&snapshot.members, snapshot.epoch)
-            {
-                return None;
+        let watch = (|| {
+            let Some(authority) = state.read_authority() else {
+                return refused!("no_authority");
+            };
+            if snapshot.applied_index != snapshot.commit_index {
+                return refused!("applied_behind");
             }
-            let placement = snapshot_placement(&snapshot, p, sync_backups)?;
+            if state.put_watches.slots.contains_key(&p) {
+                return refused!("slot_occupied");
+            }
+            if active_task(snapshot.primary_rebalance.as_ref(), p) {
+                return refused!("active_task");
+            }
+            if !valid_roster(&snapshot.members, snapshot.epoch) {
+                return refused!("incompatible_roster");
+            }
+            let Some(placement) = snapshot_placement(&snapshot, p, sync_backups) else {
+                return refused!("inadmissible_placement");
+            };
             if &placement.0 != local {
-                return None;
+                return refused!("not_owner", &placement);
             }
+            #[cfg(feature = "od7-read-trace")]
+            let diagnostic = {
+                let registration = registration(&state, Some(&placement), "registered");
+                trace::put_record("registration", &registration);
+                RaftPutObservation(Arc::new(Mutex::new(RaftPutDiagnostic {
+                    registration,
+                    phase: Phase::Watching.label(),
+                    revocation: None,
+                    proposal: None,
+                    last_epoch_transition: None,
+                    candidate_check_refusal: None,
+                })))
+            };
             let token = Arc::new(());
             state.put_watches.authority = Some(authority);
             state.put_watches.slots.insert(
@@ -118,14 +297,18 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
                     attempt: 0,
                     transitions: 0,
                     last_transition_index: 0,
+                    #[cfg(feature = "od7-read-trace")]
+                    diagnostic: diagnostic.clone(),
                 },
             );
             Some(RaftPutWatch {
                 runtime: self,
                 partition: p,
                 token,
+                #[cfg(feature = "od7-read-trace")]
+                diagnostic,
             })
-        });
+        })();
         Some((snapshot, watch))
     }
 }
@@ -149,23 +332,57 @@ impl<'a, S: RaftLogStore> RaftValueWriteFence<'a, S> {
             .lock()
             .expect("raft metadata state poisoned");
         state.check_put_authority();
+        #[cfg(feature = "od7-read-trace")]
+        let proposal_cut = PutWatchCut::capture(&state, None);
+        #[cfg(feature = "od7-read-trace")]
+        let mut entered = false;
         let result = self.propose_with(&mut state, prefix, prior, ready, |state, snapshot| {
+            #[cfg(feature = "od7-read-trace")]
+            {
+                entered = true;
+            }
             if let Some(slot) = watch.slot_mut(&mut state.put_watches) {
                 let eligible = watch.partition == prefix.partition
                     && matches!(slot.phase, Phase::Watching)
                     && slot.prior == prior
                     && snapshot.applied_index == snapshot.commit_index
                     && slot.matches_snapshot(snapshot, prefix.partition);
-                slot.phase = if eligible {
-                    Phase::Proposed(prefix)
+                if eligible {
+                    slot.set_phase(Phase::Proposed(prefix));
                 } else {
-                    Phase::Revoked
-                };
+                    slot.revoke(
+                        "proposal_watch_mismatch",
+                        #[cfg(feature = "od7-read-trace")]
+                        proposal_cut,
+                    );
+                }
             }
+        });
+        #[cfg(feature = "od7-read-trace")]
+        watch.diagnostic.update(|diagnostic| {
+            let proposal = Proposal {
+                prefix,
+                prior,
+                proof_context: self.0.context,
+                cut: proposal_cut,
+                entered,
+                result: match (&result, entered) {
+                    (Ok(()), _) => "submitted",
+                    // After before_commit, propose_with only returns runtime errors.
+                    (Err(_), true) => "possibly_submitted",
+                    (Err(_), false) => "before_proposal",
+                },
+            };
+            trace::put_record("proposal", &(diagnostic.registration.watch, &proposal));
+            diagnostic.proposal = Some(proposal);
         });
         if result.is_err() {
             if let Some(slot) = watch.slot_mut(&mut state.put_watches) {
-                slot.phase = Phase::Revoked;
+                slot.revoke(
+                    "proposal_failed",
+                    #[cfg(feature = "od7-read-trace")]
+                    proposal_cut,
+                );
             }
         }
         result
@@ -173,6 +390,19 @@ impl<'a, S: RaftLogStore> RaftValueWriteFence<'a, S> {
 }
 
 impl<'a, S: RaftLogStore> RaftPutWatch<'a, S> {
+    /// Keep diagnostic evidence for this invocation after its slot is cleared.
+    #[cfg(feature = "od7-read-trace")]
+    pub fn observation(&self) -> RaftPutObservation {
+        self.diagnostic.clone()
+    }
+
+    /// Record a caller-side refusal before it requests a confirmation candidate.
+    #[cfg(feature = "od7-read-trace")]
+    pub fn note_candidate_refusal(&self, reason: &'static str) {
+        self.diagnostic
+            .update(|diagnostic| diagnostic.candidate_check_refusal = Some(reason));
+    }
+
     fn slot_mut<'w>(&self, watches: &'w mut PutWatches) -> Option<&'w mut Slot> {
         watches.slots.get_mut(&self.partition).filter(|slot| {
             Arc::ptr_eq(&slot.token, &self.token) && !matches!(slot.phase, Phase::Revoked)
@@ -185,8 +415,14 @@ impl<'a, S: RaftLogStore> RaftPutWatch<'a, S> {
             .raft
             .lock()
             .expect("raft metadata state poisoned");
+        #[cfg(feature = "od7-read-trace")]
+        let cut = PutWatchCut::capture(&state, None);
         if let Some(slot) = self.slot_mut(&mut state.put_watches) {
-            slot.phase = Phase::Revoked;
+            slot.revoke(
+                "different_runtime",
+                #[cfg(feature = "od7-read-trace")]
+                cut,
+            );
         }
     }
 
@@ -209,26 +445,53 @@ impl<'a, S: RaftLogStore> RaftPutWatch<'a, S> {
             .lock()
             .expect("raft metadata state poisoned");
         state.check_put_authority();
-        let authority = state.read_authority()?;
-        let snapshot = state.cached_partition_snapshot()?;
-        let slot = self.slot_mut(&mut state.put_watches)?;
-        let Phase::Applied(prefix, effect_index) = slot.phase else {
-            return None;
+        macro_rules! refused {
+            ($reason:literal) => {{
+                #[cfg(feature = "od7-read-trace")]
+                self.note_candidate_refusal($reason);
+                return None;
+            }};
+        }
+        let Some(authority) = state.read_authority() else {
+            refused!("no_authority")
         };
-        if snapshot.applied_index != snapshot.commit_index
-            || snapshot.applied_index < effect_index
-            || snapshot.epoch <= prefix.epoch
+        let Some(snapshot) = state.cached_partition_snapshot() else {
+            refused!("view_fenced")
+        };
+        #[cfg(feature = "od7-read-trace")]
+        let cut = PutWatchCut::capture(&state, None);
+        let Some(slot) = self.slot_mut(&mut state.put_watches) else {
+            refused!("revoked")
+        };
+        let Phase::Applied(prefix, effect_index) = slot.phase else {
+            refused!("phase_not_applied");
+        };
+        if snapshot.applied_index != snapshot.commit_index || snapshot.applied_index < effect_index
         {
-            return None;
+            refused!("applied_behind");
+        }
+        if snapshot.epoch <= prefix.epoch {
+            refused!("epoch_not_advanced");
         }
         if !slot.matches_effect(&snapshot, prefix) {
-            slot.phase = Phase::Revoked;
-            return None;
+            slot.revoke(
+                "candidate_effect_mismatch",
+                #[cfg(feature = "od7-read-trace")]
+                cut,
+            );
+            refused!("effect_mismatch");
         }
         let Some(attempt) = slot.attempt.checked_add(1) else {
-            slot.phase = Phase::Revoked;
-            return None;
+            slot.revoke(
+                "attempt_counter_exhausted",
+                #[cfg(feature = "od7-read-trace")]
+                cut,
+            );
+            refused!("attempt_counter_exhausted");
         };
+        #[cfg(feature = "od7-read-trace")]
+        self.diagnostic
+            .update(|diagnostic| diagnostic.candidate_check_refusal = None);
         slot.attempt = attempt;
         Some(RaftPutCandidate {
             partition: self.partition,
@@ -322,6 +585,9 @@ impl<'a, S: RaftLogStore> RaftPutWatch<'a, S> {
             return Retry;
         }
         slot.phase = Phase::Revoked;
+        #[cfg(feature = "od7-read-trace")]
+        slot.diagnostic
+            .update(|diagnostic| diagnostic.phase = "consumed");
         if validate(&snapshot, proof.index) {
             Confirmed
         } else {
@@ -405,6 +671,36 @@ impl RaftPutCandidate {
 }
 
 impl Slot {
+    fn set_phase(&mut self, phase: Phase) {
+        #[cfg(feature = "od7-read-trace")]
+        self.diagnostic
+            .update(|diagnostic| diagnostic.phase = phase.label());
+        self.phase = phase;
+    }
+
+    fn revoke(
+        &mut self,
+        reason: &'static str,
+        #[cfg(feature = "od7-read-trace")] cut: PutWatchCut,
+    ) {
+        #[cfg(not(feature = "od7-read-trace"))]
+        let _ = reason;
+        #[cfg(feature = "od7-read-trace")]
+        self.diagnostic.update(|diagnostic| {
+            if diagnostic.revocation.is_none() && !matches!(self.phase, Phase::Revoked) {
+                let revocation = Revocation {
+                    reason,
+                    cut,
+                    phase: self.phase.label(),
+                };
+                trace::put_record("revocation", &(diagnostic.registration.watch, &revocation));
+                diagnostic.revocation = Some(revocation);
+            }
+            diagnostic.phase = Phase::Revoked.label();
+        });
+        self.phase = Phase::Revoked;
+    }
+
     fn matches_snapshot(&self, snapshot: &RaftPartitionSnapshot, p: PartitionId) -> bool {
         self.initial_epoch.value().checked_add(self.transitions) == Some(snapshot.epoch.value())
             && !active_task(snapshot.primary_rebalance.as_ref(), p)
@@ -484,14 +780,37 @@ pub(crate) struct PutBefore {
 }
 
 impl<S: RaftLogStore> RaftRuntimeState<S> {
-    pub(crate) fn clear_put_watches(&mut self) {
+    pub(crate) fn clear_put_watches(&mut self, reason: &'static str, index: Option<u64>) {
+        #[cfg(not(feature = "od7-read-trace"))]
+        let _ = (reason, index);
+        #[cfg(feature = "od7-read-trace")]
+        if !self.put_watches.slots.is_empty() {
+            let cut = PutWatchCut::capture(self, index);
+            for slot in self.put_watches.slots.values_mut() {
+                if !matches!(slot.phase, Phase::Revoked) {
+                    slot.revoke(reason, cut);
+                }
+            }
+        }
         self.put_watches = PutWatches::default();
     }
 
     pub(crate) fn check_put_authority(&mut self) {
         if !self.put_watches.slots.is_empty() && self.read_authority() != self.put_watches.authority
         {
-            self.clear_put_watches();
+            #[cfg(feature = "od7-read-trace")]
+            let reason = match self.put_watches.authority {
+                Some(old) if old.term != self.raw_node.raft.term => "term_changed",
+                Some(_) if self.raw_node.raft.leader_id == 0 => "leader_lost",
+                Some(old) if old.leader != self.raw_node.raft.leader_id => "leader_changed",
+                Some(old) if old.configuration_index != self.reads.configuration_index => {
+                    "configuration_changed"
+                }
+                _ => "authority_changed",
+            };
+            #[cfg(not(feature = "od7-read-trace"))]
+            let reason = "authority_changed";
+            self.clear_put_watches(reason, None);
         }
     }
 
@@ -515,6 +834,7 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
         command: &RaftMetadataCommand,
         membership_changed: bool,
         index: u64,
+        #[cfg(feature = "od7-read-trace")] entry_term: u64,
     ) {
         use RaftMetadataCommand::*;
         let Some(before) = before else {
@@ -522,19 +842,25 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
         };
         let epoch = self.cluster.epoch();
         let transitioned = before.epoch != epoch;
+        #[cfg(feature = "od7-read-trace")]
+        let cut = PutWatchCut::capture(self, Some(index));
         match command {
             CommitValuePrefix(prefix) => {
                 if let Some(slot) = self.put_watches.slots.get_mut(&prefix.partition) {
                     let after = self.value_prefixes.get(&prefix.partition).copied();
                     if after != before.prefix {
-                        slot.phase = match slot.phase {
+                        match slot.phase {
                             Phase::Proposed(expected)
                                 if before.prefix == slot.prior && after == Some(expected) =>
                             {
-                                Phase::Applied(expected, index)
+                                slot.set_phase(Phase::Applied(expected, index));
                             }
-                            _ => Phase::Revoked,
-                        };
+                            _ => slot.revoke(
+                                "different_effect",
+                                #[cfg(feature = "od7-read-trace")]
+                                cut,
+                            ),
+                        }
                     }
                 }
                 self.check_put_authority();
@@ -545,7 +871,7 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
                 return;
             }
             MemberUpsert { .. } | NodeLeft { .. } if transitioned != membership_changed => {
-                self.clear_put_watches();
+                self.clear_put_watches("membership_epoch_mismatch", Some(index));
                 return;
             }
             MemberUpsert { .. }
@@ -558,11 +884,11 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
             return;
         }
         let (Some(old), Some(new)) = (self.put_watches.authority, self.read_authority()) else {
-            self.clear_put_watches();
+            self.clear_put_watches("authority_lost_on_epoch", Some(index));
             return;
         };
         if old.epoch != before.epoch || !one_epoch_later(old, new) {
-            self.clear_put_watches();
+            self.clear_put_watches("epoch_authority_discontinuity", Some(index));
             return;
         }
         self.put_watches.authority = Some(new);
@@ -572,7 +898,7 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
             .as_ref()
             .is_some_and(|members| !valid_roster(members, epoch))
         {
-            self.clear_put_watches();
+            self.clear_put_watches("incompatible_roster", Some(index));
             return;
         }
         for (&p, slot) in &mut self.put_watches.slots {
@@ -602,12 +928,71 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
                 | CommitTopology { .. } => false,
             };
             // An unapplied proposal cannot install at its old epoch after this entry.
-            if affected || matches!(slot.phase, Phase::Proposed(_)) {
-                slot.phase = Phase::Revoked;
+            #[cfg(feature = "od7-read-trace")]
+            let previous_phase = slot.phase.label();
+            if affected {
+                #[cfg(feature = "od7-read-trace")]
+                let reason = match command {
+                    PrimaryRebalance(PrimaryRebalanceCommand::Start { .. }) => "own_task_started",
+                    MemberUpsert {
+                        node_id,
+                        generation,
+                        ..
+                    } if slot.placement.1.iter().any(|backup| {
+                        &backup.node == node_id && backup.generation != *generation
+                    }) =>
+                    {
+                        "backup_generation_changed"
+                    }
+                    MemberUpsert {
+                        node_id,
+                        generation,
+                        ..
+                    } if &slot.placement.0.node == node_id
+                        && slot.placement.0.generation != *generation =>
+                    {
+                        "owner_generation_changed"
+                    }
+                    MemberUpsert { .. } => "member_placement_changed",
+                    NodeLeft { .. } => "member_left_placement_changed",
+                    PromoteValuePartition(_) => "primary_promoted",
+                    ReplaceValueReplica(_) => "backup_replaced",
+                    _ => "placement_changed",
+                };
+                #[cfg(not(feature = "od7-read-trace"))]
+                let reason = "placement_changed";
+                slot.revoke(
+                    reason,
+                    #[cfg(feature = "od7-read-trace")]
+                    cut,
+                );
+            } else if matches!(slot.phase, Phase::Proposed(_)) {
+                slot.revoke(
+                    "epoch_before_effect",
+                    #[cfg(feature = "od7-read-trace")]
+                    cut,
+                );
             } else {
                 slot.transitions += 1;
                 slot.last_transition_index = index;
             }
+            #[cfg(feature = "od7-read-trace")]
+            slot.diagnostic.update(|diagnostic| {
+                let transition = EpochTransition {
+                    cut,
+                    previous_epoch: before.epoch.value(),
+                    entry_term,
+                    command: trace::kind(command),
+                    affects_partition: affected,
+                    previous_phase,
+                    phase: slot.phase.label(),
+                };
+                trace::put_record(
+                    "epoch_transition",
+                    &(diagnostic.registration.watch, &transition),
+                );
+                diagnostic.last_epoch_transition = Some(transition);
+            });
         }
     }
 }
@@ -805,6 +1190,89 @@ mod tests {
             .propose_primary_rebalance(PrimaryRebalanceCommand::Cancel { id, at_epoch })
             .unwrap();
         assert_eq!(snapshot(runtime).epoch, next_epoch(at_epoch));
+    }
+
+    #[cfg(feature = "od7-read-trace")]
+    #[tokio::test]
+    async fn plan027_first_revocation_survives_aba_clear_and_drop() {
+        let runtime = single(&["a", "b", "c"]).await;
+        let roles = placement(&runtime, P, 1);
+        let mut watched = watch(&runtime, P, 1);
+        let observation = watched.observation();
+        let (_, effect_index) = propose(&mut watched).await;
+        let wave = start(&runtime, vec![task(&runtime, P)]);
+        cancel(&runtime, wave);
+        assert_eq!(placement(&runtime, P, 1), roles);
+        assert!(watched.candidate().is_none());
+        assert!(!watched.intact());
+        runtime
+            .raft
+            .lock()
+            .unwrap()
+            .clear_put_watches("test_cleanup", None);
+        drop(watched);
+        let record = observation.snapshot();
+        let revocation = record.revocation.unwrap();
+        assert_eq!(revocation.reason, "own_task_started");
+        assert_eq!(revocation.phase, "applied");
+        assert_eq!(
+            serde_json::to_value(revocation.cut).unwrap()["index"],
+            effect_index + 1
+        );
+        assert_eq!(record.phase, "revoked");
+        let transition = record.last_epoch_transition.unwrap();
+        assert_eq!(transition.command, "start");
+        assert!(transition.affects_partition);
+    }
+
+    #[cfg(feature = "od7-read-trace")]
+    #[tokio::test]
+    async fn plan027_backup_generation_revokes_watch() {
+        let runtime = single(&["a", "b", "c"]).await;
+        let roles = placement(&runtime, P, 1);
+        let watched = watch(&runtime, P, 1);
+        let observation = watched.observation();
+        let backup = &roles.1[0];
+        join(
+            &runtime,
+            backup.node.as_str(),
+            backup.generation.value() + 1,
+        )
+        .await;
+        assert!(!watched.intact());
+        let revocation = observation.snapshot().revocation.unwrap();
+        assert_eq!(revocation.reason, "backup_generation_changed");
+        assert_eq!(revocation.phase, "watching");
+    }
+
+    #[cfg(feature = "od7-read-trace")]
+    #[tokio::test]
+    async fn plan027_proposal_boundary_distinguishes_refusal_and_runtime_failure() {
+        for entered in [false, true] {
+            let runtime = single(&["a", "b", "c"]).await;
+            let mut watched = watch(&runtime, P, 1);
+            let observation = watched.observation();
+            let prefix = prefix(&runtime, P);
+            let (_, fence) = ordinary(&runtime)
+                .await
+                .with_value_write_fence(|_, _| ())
+                .unwrap();
+            runtime.raft.lock().unwrap().fail_next_proposal = entered;
+            let reply = fence.propose_watched(&mut watched, prefix, None, |_| entered);
+            assert!(reply.is_err());
+            assert!(!snapshot(&runtime).value_prefixes.contains_key(&P));
+            let proposal = observation.snapshot().proposal.unwrap();
+            assert_eq!(proposal.prefix, prefix);
+            assert_eq!(proposal.entered, entered);
+            assert_eq!(
+                proposal.result,
+                if entered {
+                    "possibly_submitted"
+                } else {
+                    "before_proposal"
+                }
+            );
+        }
     }
 
     fn repair(
@@ -1319,7 +1787,14 @@ mod tests {
             };
             assert!(state.read_authority() == Some(Authority { epoch, ..old }));
             let index = state.applied_index + 1;
-            state.observe_put_entry(before, &command, false, index);
+            state.observe_put_entry(
+                before,
+                &command,
+                false,
+                index,
+                #[cfg(feature = "od7-read-trace")]
+                old.term,
+            );
             assert!(state.put_watches.slots.is_empty(), "rollback={rollback}");
             state.cached_partition_snapshot = None;
             drop(state);

@@ -1637,6 +1637,10 @@ impl<S: RaftLogStore> ValueBackend<S> {
     ) -> Result<AppliedOutcome, ClientErrorEnvelope> {
         put_path!(trace, "owner", "entered");
         #[cfg(feature = "od7-read-trace")]
+        if let (Some(trace), PutRoute::Observed(Some(watch))) = (trace.as_deref_mut(), &route) {
+            trace.track_watch(watch.guard.observation());
+        }
+        #[cfg(feature = "od7-read-trace")]
         crate::imap_od7_lane_probe::deadline("h2_write_effective_deadline", deadline);
         let _write = self.replica.writes.try_acquire().map_err(|_| {
             put_path!(trace, "owner", "write_busy");
@@ -1659,9 +1663,16 @@ impl<S: RaftLogStore> ValueBackend<S> {
         let observe_reply = tests::epoch_reply::probe::armed() && anonymous_put;
         let mut watch = match route {
             PutRoute::Observed(watch) if strict_reply => watch,
-            PutRoute::Unobserved if strict_reply => self
-                .watch_put_route(input.partition)
-                .and_then(|(_, watch)| watch),
+            PutRoute::Unobserved if strict_reply => {
+                let watch = self
+                    .watch_put_route(input.partition)
+                    .and_then(|(_, watch)| watch);
+                #[cfg(feature = "od7-read-trace")]
+                if let (Some(trace), Some(watch)) = (trace.as_deref_mut(), &watch) {
+                    trace.track_watch(watch.guard.observation());
+                }
+                watch
+            }
             _ => None,
         };
         #[cfg(all(test, feature = "od7-read-trace"))]
@@ -1893,6 +1904,12 @@ impl<S: RaftLogStore> ValueBackend<S> {
         drop(completed);
         let prefix = mutation.certificate();
         watch = watch.filter(|watch| {
+            #[cfg(feature = "od7-read-trace")]
+            if reused_pending {
+                if let Some(trace) = trace.as_deref_mut() {
+                    trace.refuse_candidate("reused_pending");
+                }
+            }
             !reused_pending
                 && watch.partition == prefix.partition
                 && mutation.owner == self.replica.local
@@ -2120,6 +2137,16 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     #[cfg(all(test, feature = "od7-read-trace"))]
                     if let Some(probe) = probe {
                         tests::epoch_reply::probe::observe(self, probe, &mutation, deadline).await;
+                    }
+                    #[cfg(feature = "od7-read-trace")]
+                    if let Some(trace) = trace.as_deref_mut() {
+                        if snapshot.epoch < prefix.epoch
+                            || snapshot.value_prefixes.get(&prefix.partition) != Some(&prefix)
+                        {
+                            trace.refuse_candidate("effect_mismatch");
+                        } else if watch.is_none() {
+                            trace.refuse_candidate("missing_watch");
+                        }
                     }
                     let watch = watch.as_mut().ok_or_else(ambiguous)?;
                     if snapshot.epoch < prefix.epoch

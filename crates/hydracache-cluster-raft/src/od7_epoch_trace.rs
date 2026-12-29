@@ -31,7 +31,7 @@ pub async fn in_path<T>(name: &'static str, work: impl std::future::Future<Outpu
     PATH.scope(name, work).await
 }
 
-fn fingerprint(data: &[u8]) -> String {
+pub(super) fn fingerprint(data: &[u8]) -> String {
     let mut result = String::with_capacity(64);
     for byte in Sha256::digest(data).iter() {
         let _ = write!(result, "{byte:02x}");
@@ -59,7 +59,7 @@ fn valid(label: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
 }
 
-fn kind(command: &RaftMetadataCommand) -> &'static str {
+pub(super) fn kind(command: &RaftMetadataCommand) -> &'static str {
     use hydracache::PrimaryRebalanceCommand;
     match command {
         RaftMetadataCommand::MemberUpsert { .. } => "member",
@@ -71,6 +71,31 @@ fn kind(command: &RaftMetadataCommand) -> &'static str {
         RaftMetadataCommand::PromoteValuePartition(_) => "promote",
         RaftMetadataCommand::PrimaryRebalance(PrimaryRebalanceCommand::Start { .. }) => "start",
         RaftMetadataCommand::PrimaryRebalance(PrimaryRebalanceCommand::Cancel { .. }) => "cancel",
+    }
+}
+
+pub(super) fn put_record(event: &'static str, data: &impl Serialize) {
+    let Some(run) = run() else { return };
+    #[derive(Serialize)]
+    struct Row<'a, T> {
+        run: &'static str,
+        event: &'static str,
+        data: &'a T,
+    }
+    let row = Row { run, event, data };
+    #[cfg(test)]
+    if CAPTURE_PUT.with(|capture| {
+        if let Some(rows) = capture.borrow_mut().as_mut() {
+            rows.push(serde_json::to_value(&row).unwrap());
+            true
+        } else {
+            false
+        }
+    }) {
+        return;
+    }
+    if let Ok(line) = serde_json::to_string(&row) {
+        let _ = writeln!(std::io::stderr().lock(), "HYDRACACHE_M3_PUT_RAFT {line}");
     }
 }
 
@@ -284,18 +309,73 @@ pub(super) fn snapshot<S: RaftLogStore>(s: &RaftRuntimeState<S>, snap: &Snapshot
 pub(super) struct Apply {
     row: Record,
     duplicate: bool,
+    prefix: Option<(
+        hydracache::PartitionValuePrefix,
+        Option<hydracache::PartitionValuePrefix>,
+    )>,
+    configuration: Option<raft::eraftpb::ConfState>,
 }
 impl Apply {
     pub(super) fn start<S: RaftLogStore>(s: &RaftRuntimeState<S>, e: &Entry) -> Option<Self> {
         let row = Record::entry(s, run()?, "apply", e);
-        let duplicate = e.get_entry_type() == EntryType::EntryNormal
-            && !e.data.is_empty()
-            && decode_envelope(&e.data)
-                .is_ok_and(|env| s.applied_command_ids.contains(&env.command_id));
-        Some(Self { row, duplicate })
+        let envelope = (e.get_entry_type() == EntryType::EntryNormal && !e.data.is_empty())
+            .then(|| decode_envelope(&e.data).ok())
+            .flatten();
+        let duplicate = envelope
+            .as_ref()
+            .is_some_and(|env| s.applied_command_ids.contains(&env.command_id));
+        let prefix = envelope.and_then(|env| match env.command {
+            RaftMetadataCommand::CommitValuePrefix(prefix) => {
+                Some((prefix, s.value_prefixes.get(&prefix.partition).copied()))
+            }
+            _ => None,
+        });
+        let configuration = matches!(
+            e.get_entry_type(),
+            EntryType::EntryConfChange | EntryType::EntryConfChangeV2
+        )
+        .then(|| s.raw_node.raft.prs().conf().to_conf_state());
+        Some(Self {
+            row,
+            duplicate,
+            prefix,
+            configuration,
+        })
     }
     pub(super) fn finish<S: RaftLogStore>(self, s: &RaftRuntimeState<S>) {
         let mut row = self.row;
+        if let Some((prefix, before)) = self.prefix {
+            let after = s.value_prefixes.get(&prefix.partition).copied();
+            put_record(
+                "effect",
+                &serde_json::json!({
+                    "node": row.node, "term": row.term, "leader": row.leader,
+                    "entry_term": row.entry_term, "index": row.index, "entry_sha256": row.hash,
+                    "epoch_before": row.before, "epoch_after": s.cluster.epoch().value(),
+                    "configuration_index": s.reads.configuration_index,
+                    "proposal": prefix, "before": before, "after": after,
+                    "result": effect_result(prefix, before, after, self.duplicate),
+                }),
+            );
+        }
+        if let Some(before) = self.configuration {
+            let after = s.raw_node.raft.prs().conf().to_conf_state();
+            let voter =
+                |node| after.voters.contains(&node) || after.voters_outgoing.contains(&node);
+            put_record(
+                "configuration",
+                &serde_json::json!({
+                    "node": row.node, "term": row.term, "leader": row.leader,
+                    "entry_term": row.entry_term, "epoch": row.epoch,
+                    "previous_configuration_index": row.config, "configuration_index": s.reads.configuration_index,
+                "index": row.index, "kind": row.kind,
+                    "before": {"voters": before.voters, "outgoing": before.voters_outgoing, "learners": before.learners, "learners_next": before.learners_next, "auto_leave": before.auto_leave},
+                    "after": {"voters": after.voters, "outgoing": after.voters_outgoing, "learners": after.learners, "learners_next": after.learners_next, "auto_leave": after.auto_leave},
+                    "joint": !after.voters_outgoing.is_empty(),
+                    "leader_is_voter": voter(row.leader), "local_is_voter": voter(row.node),
+                }),
+            );
+        }
         row.config = s.reads.configuration_index;
         row.epoch = s.cluster.epoch().value();
         let result = match row.kind {
@@ -308,14 +388,87 @@ impl Apply {
         row.emit(result);
     }
 }
+
+fn effect_result(
+    proposal: hydracache::PartitionValuePrefix,
+    before: Option<hydracache::PartitionValuePrefix>,
+    after: Option<hydracache::PartitionValuePrefix>,
+    duplicate_command: bool,
+) -> &'static str {
+    if before != after && after == Some(proposal) {
+        "effective"
+    } else if duplicate_command || before == Some(proposal) {
+        "duplicate"
+    } else {
+        "ineffective"
+    }
+}
 #[cfg(test)]
 thread_local! {
     static CAPTURE: std::cell::RefCell<Option<Vec<serde_json::Value>>> = const {std::cell::RefCell::new(None)};
+    static CAPTURE_PUT: std::cell::RefCell<Option<Vec<serde_json::Value>>> = const {std::cell::RefCell::new(None)};
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn plan027_effect_rows_distinguish_effective_duplicate_and_ineffective() {
+        let runtime = RaftMetadataRuntime::single_node("plan027", 1).unwrap();
+        runtime
+            .join_member(ClusterCandidate::member("member"))
+            .await
+            .unwrap();
+        let epoch = runtime.metadata_snapshot().epoch;
+        let prefix = hydracache::PartitionValuePrefix {
+            partition: hydracache::PartitionId::new(1),
+            epoch,
+            version: 1,
+            previous: [0; 32],
+            digest: [1; 32],
+        };
+        let ineffective = hydracache::PartitionValuePrefix {
+            version: 2,
+            previous: [2; 32],
+            digest: [3; 32],
+            ..prefix
+        };
+        CAPTURE.set(Some(vec![]));
+        CAPTURE_PUT.set(Some(vec![]));
+        runtime.propose_value_prefix(prefix).unwrap();
+        {
+            // Replay the same envelope at a distinct committed index.
+            let mut state = runtime.raft.lock().unwrap();
+            let envelope = state.commands.last().unwrap().clone();
+            state
+                .raw_node
+                .propose(vec![], encode_envelope(&envelope))
+                .unwrap();
+            state.drain_ready().unwrap();
+        }
+        runtime.propose_value_prefix(ineffective).unwrap();
+        let rows = CAPTURE_PUT.take().unwrap();
+        let _ = CAPTURE.take();
+        assert_eq!(rows.len(), 3);
+        let expected = serde_json::to_value(prefix).unwrap();
+        for (row, result) in rows.iter().zip(["effective", "duplicate", "ineffective"]) {
+            assert_eq!(row["event"], "effect");
+            assert_eq!(row["data"]["result"], result);
+            assert_eq!(row["data"]["epoch_before"], row["data"]["epoch_after"]);
+            assert_eq!(row["data"]["after"], expected);
+            assert!(row["data"]["entry_term"].as_u64().unwrap() > 0);
+        }
+        assert!(rows[0]["data"]["before"].is_null());
+        assert_eq!(rows[1]["data"]["before"], expected);
+        assert_eq!(rows[2]["data"]["before"], expected);
+        for pair in rows.windows(2) {
+            assert_eq!(
+                pair[0]["data"]["index"].as_u64().unwrap() + 1,
+                pair[1]["data"]["index"].as_u64().unwrap()
+            );
+        }
+    }
     #[tokio::test]
     async fn plan014_local_rejection_and_duplicates_are_not_epoch_publications() {
         let runtime = RaftMetadataRuntime::single_node("plan014", 1).unwrap();
