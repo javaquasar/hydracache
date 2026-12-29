@@ -32,6 +32,8 @@ pub(super) struct Path {
     pub(super) start_epoch: Option<u64>,
     pub(super) events: Vec<Event>,
     pub(super) refreshed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) direct_route_epoch: Option<u64>,
     pub(super) proof_context: Option<String>,
     pub(super) fence_refusal: Option<RaftFenceRefusal>,
     pub(super) confirmations: Vec<ConfirmationAttempt>,
@@ -99,6 +101,13 @@ impl Trace {
 
     pub(super) fn read_index_refreshed(&mut self) {
         self.path.as_mut().expect("active PUT path").refreshed = true;
+    }
+
+    pub(super) fn direct_route(&mut self, epoch: u64) {
+        self.path
+            .as_mut()
+            .expect("active PUT path")
+            .direct_route_epoch = Some(epoch);
     }
 
     pub(super) fn read_index_completed(&mut self, authority: (u64, u64), context: [u8; 16]) {

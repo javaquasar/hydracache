@@ -1,0 +1,222 @@
+diff --git a/crates/hydracache-server/src/imap_put_route_tests.rs b/crates/hydracache-server/src/imap_put_route_tests.rs
+index fce780766..c08c85e3d 100644
+--- a/crates/hydracache-server/src/imap_put_route_tests.rs
++++ b/crates/hydracache-server/src/imap_put_route_tests.rs
+@@ -555,6 +555,157 @@ async fn hold_round(
+     (context, replies)
+ }
+ 
++#[tokio::test(start_paused = true)]
++async fn plan027_route_advanced_before_initial_issue() {
++    route_advanced_before_issue(false, false).await;
++}
++
++#[tokio::test(start_paused = true)]
++async fn plan027_route_advanced_before_initial_issue_leader() {
++    route_advanced_before_issue(true, false).await;
++}
++
++#[tokio::test(start_paused = true)]
++async fn plan027_updated_route_is_rechecked_after_predecessor() {
++    route_advanced_before_issue(false, true).await;
++}
++
++async fn route_advanced_before_issue(leader: bool, predecessor: bool) {
++    let Group {
++        mut cluster,
++        fixture,
++        backend,
++        mut messages,
++        unrelated,
++    } = Group::new().await;
++    if leader {
++        cluster.request_leadership_transfer(1, 2).unwrap();
++        cluster.tick_node(2);
++    }
++    let entry = Entry::new(backend);
++    let original = entry.placement(fixture.partition);
++    let before = entry.owner.raft.partition_snapshot().unwrap();
++    let images = journal_images(&fixture);
++    let deadline = Instant::now() + BUDGET;
++    let chosen = Arc::new(tokio::sync::Notify::new());
++    let resume = Arc::new(tokio::sync::Notify::new());
++    let envelope = ClientRequestEnvelope::new("route-update", put(b"second"));
++    let attempt = entry.dispatch(Origin::Unarmed, &original, envelope, deadline);
++    #[cfg(feature = "od7-read-trace")]
++    let (capture, mut paths) = tokio::sync::mpsc::unbounded_channel();
++    #[cfg(feature = "od7-read-trace")]
++    let attempt = put_path::CAPTURE.scope(capture, attempt);
++    let mut attempt =
++        std::pin::pin!(BEFORE_PUT_READ_INDEX.scope((chosen.clone(), resume.clone()), attempt,));
++    tokio::select! {
++        reply = attempt.as_mut() => panic!("finished before ReadIndex gate: {reply:?}"),
++        () = chosen.notified() => {}
++    }
++    assert!(matches!(messages.try_recv(), Err(TryRecvError::Empty)));
++    assert_untouched(&fixture, &images);
++    start_wave(&mut cluster, &fixture.owner, unrelated);
++    let advanced = entry.owner.raft.partition_snapshot().unwrap();
++    let current = entry.placement(fixture.partition);
++    assert_eq!(current.epoch.value(), original.epoch.value() + 1);
++    assert_eq!(current.primary, original.primary);
++    assert_eq!(current.backups, original.backups);
++    assert_eq!(advanced.term, before.term);
++    assert_eq!(cluster.leader_id(), Some(if leader { 2 } else { 1 }));
++
++    if predecessor {
++        let earlier = ClientRequestEnvelope::new("abandoned", put(b"first"));
++        let mut earlier = Box::pin(entry.dispatch(Origin::Explicit, &current, earlier, deadline));
++        let request = next_read_index(earlier.as_mut(), &mut messages).await;
++        cluster.drain_until_idle([request]);
++        let proposal = tokio::select! {
++            reply = earlier.as_mut() => panic!("finished before abandoned proposal: {reply:?}"),
++            packet = messages.recv() => packet.unwrap(),
++        };
++        assert_eq!(
++            proposal.decode().unwrap().get_msg_type(),
++            MessageType::MsgPropose
++        );
++        drop(earlier);
++        assert_eq!(fixture.owner.owner_applies(), 1);
++        assert_eq!(fixture.version(), 0);
++    }
++    resume.notify_one();
++    let (context, proof) = hold_round(&mut cluster, attempt.as_mut(), &mut messages, leader).await;
++    cluster.drain_until_idle(proof);
++    let mut extra_reads = 0;
++    let reply = loop {
++        tokio::select! {
++            biased;
++            result = attempt.as_mut() => break result,
++            Some(message) = messages.recv() => {
++                if predecessor && message.decode().unwrap().get_msg_type() == MessageType::MsgReadIndex {
++                    extra_reads += 1;
++                    cluster.drain_until_idle([message]);
++                } else {
++                    deliver_after_read_index(&mut cluster, message);
++                }
++            }
++        }
++    };
++    while let Ok(message) = messages.try_recv() {
++        deliver_after_read_index(&mut cluster, message);
++    }
++    #[cfg(feature = "od7-read-trace")]
++    let path = paths.try_recv().unwrap();
++    #[cfg(feature = "od7-read-trace")]
++    eprintln!("PLAN027 path={path:?}");
++    eprintln!(
++        "PLAN027 owner_is_leader={leader} term={} route={} proof={} context={context:02x?} extra_reads={extra_reads} owner_applies={} reply={reply:?}",
++        before.term, original.epoch.value(), advanced.epoch.value(), fixture.owner.owner_applies(),
++    );
++    assert_eq!(reply, Ok(ClientResponse::Stored));
++    assert_eq!(extra_reads, usize::from(predecessor));
++    assert!(Instant::now() < deadline);
++    assert_eq!(
++        fixture.owner.owner_applies(),
++        if predecessor { 3 } else { 1 }
++    );
++    let after = entry.owner.raft.partition_snapshot().unwrap();
++    assert_eq!(after.applied_index, after.commit_index);
++    assert_eq!(
++        after.commit_index,
++        advanced.commit_index + 1 + u64::from(predecessor)
++    );
++    let prefix = after.value_prefixes[&fixture.partition];
++    assert_eq!(
++        (prefix.epoch, prefix.version),
++        (advanced.epoch, 1 + u64::from(predecessor))
++    );
++    let history: &[&[u8]] = if predecessor {
++        &[b"first", b"second"]
++    } else {
++        &[b"second"]
++    };
++    assert_eq!(
++        fixture.owner.assert_put_history(prefix, history),
++        fixture.transport.replicas[0].assert_put_history(prefix, history)
++    );
++    #[cfg(feature = "od7-read-trace")]
++    {
++        assert!(!path.refreshed);
++        assert_eq!(path.start_epoch, Some(advanced.epoch.value()));
++        assert_eq!(
++            path.events
++                .iter()
++                .filter(|event| event.stage == "route" && event.outcome == "updated_under_proof")
++                .count(),
++            1
++        );
++        assert_eq!(
++            path.events
++                .iter()
++                .filter(|event| event.outcome == "predecessor_finished")
++                .count(),
++            usize::from(predecessor)
++        );
++    }
++}
++
+ #[tokio::test(start_paused = true)]
+ async fn plan020_refresh_then_confirmation() {
+     for own_cancel in [false, true] {
+diff --git a/crates/hydracache-server/src/imap_value_plane.rs b/crates/hydracache-server/src/imap_value_plane.rs
+index e0742ab90..fff329c16 100644
+--- a/crates/hydracache-server/src/imap_value_plane.rs
++++ b/crates/hydracache-server/src/imap_value_plane.rs
+@@ -122,6 +122,11 @@ enum PutRoute<'a, S: RaftLogStore> {
+     Observed(Option<PutRouteWatch<'a, S>>),
+ }
+ 
++#[cfg(test)]
++tokio::task_local! {
++    static BEFORE_PUT_READ_INDEX: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
++}
++
+ macro_rules! put_path {
+     ($trace:ident, $stage:literal, $outcome:expr) => {
+         put_path!($trace, $stage, $outcome, None)
+@@ -1642,6 +1647,14 @@ impl<S: RaftLogStore> ValueBackend<S> {
+         }
+         #[cfg(feature = "od7-read-trace")]
+         crate::imap_od7_lane_probe::deadline("h2_write_effective_deadline", deadline);
++        #[cfg(test)]
++        if BEFORE_PUT_READ_INDEX
++            .try_with(|(chosen, _)| chosen.notify_one())
++            .is_ok()
++        {
++            let resume = BEFORE_PUT_READ_INDEX.with(|(_, resume)| resume.clone());
++            resume.notified().await;
++        }
+         let _write = self.replica.writes.try_acquire().map_err(|_| {
+             put_path!(trace, "owner", "write_busy");
+             before_apply()
+diff --git a/crates/hydracache-server/tests/support/imap_m3_read_index_trace.rs b/crates/hydracache-server/tests/support/imap_m3_read_index_trace.rs
+index 3f8a61ab5..d8ad57fc5 100644
+--- a/crates/hydracache-server/tests/support/imap_m3_read_index_trace.rs
++++ b/crates/hydracache-server/tests/support/imap_m3_read_index_trace.rs
+@@ -2603,6 +2603,24 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn plan027_trace_accepts_route_update_without_refresh() {
++        let mut records = two_writers();
++        let row = records.get_mut(&(writer_generation(1), 7)).unwrap();
++        let path = &mut row.put_path[0].record;
++        let prepare = path
++            .events
++            .iter()
++            .position(|event| event.step() == ("prepare", "started"))
++            .unwrap();
++        path.events.insert(
++            prepare,
++            serde_json::from_value(event("route", "updated_under_proof", Some((3, 5)))).unwrap(),
++        );
++        let report = reconcile(capture(0), CALLS, records, Vec::new());
++        assert_eq!(report["complete"], true, "{report}");
++    }
++
+     const CONFIRM_1: &str = "000000000000000000000000000000a1";
+     const CONFIRM_2: &str = "000000000000000000000000000000a2";
+ 

@@ -579,7 +579,7 @@ async fn plan022_refreshed_route_is_rechecked_after_predecessor() {
             epoch: before.epoch,
             watch,
         },
-        |view| {
+        |view, _| {
             (allowed.load(Ordering::Acquire) && view.epoch == expected_epoch).then_some(view.epoch)
         },
     ));
@@ -1096,7 +1096,7 @@ async fn plan022_completion_cannot_rearm_put_watch() {
                                 epoch: p.epoch,
                                 watch,
                             },
-                            |_| panic!("unexpected refresh"),
+                            |_, _| panic!("unexpected refresh"),
                         )
                         .await
                 }

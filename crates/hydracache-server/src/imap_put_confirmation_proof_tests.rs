@@ -385,7 +385,7 @@ pub(in crate::imap_value_plane::tests) async fn capture_confirmation_trace(
         paths,
         m3_read_trace::CAPTURE.scope(
             reads,
-            backend.write_at_direct_route("tenant", &input, 1024, deadline, route, |view| {
+            backend.write_at_direct_route("tenant", &input, 1024, deadline, route, |view, _| {
                 (view.epoch.value() == before.epoch.value() + 1
                     && fixture
                         .owner

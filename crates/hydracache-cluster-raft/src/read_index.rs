@@ -530,6 +530,11 @@ impl<S: RaftLogStore> Drop for RaftReadIndexRequest<'_, S> {
 }
 
 impl<'a, S: RaftLogStore> RaftReadIndexProof<'a, S> {
+    /// Leader in the proof's authority, revalidated by the write fence.
+    pub fn leader_id(&self) -> u64 {
+        self.authority.leader
+    }
+
     #[cfg(feature = "od7-read-trace")]
     #[doc(hidden)]
     pub fn trace_context(&self) -> ReadContext {

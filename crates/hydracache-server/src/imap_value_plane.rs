@@ -122,6 +122,22 @@ enum PutRoute<'a, S: RaftLogStore> {
     Observed(Option<PutRouteWatch<'a, S>>),
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static PUT_ROUTE_TEST_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>, bool);
+}
+
+#[cfg(test)]
+async fn pause_put_route(before_fence: bool) {
+    let gate = PUT_ROUTE_TEST_GATE.try_with(|(reached, resume, pause_at_fence)| {
+        (!before_fence || *pause_at_fence).then(|| (reached.clone(), resume.clone()))
+    });
+    if let Ok(Some((reached, resume))) = gate {
+        reached.notify_one();
+        resume.notified().await;
+    }
+}
+
 macro_rules! put_path {
     ($trace:ident, $stage:literal, $outcome:expr) => {
         put_path!($trace, $stage, $outcome, None)
@@ -1120,7 +1136,8 @@ impl From<PartitionValuePrefix> for AppliedVersion {
 
 pub(crate) type AppliedOutcome = (ClientResponse, Option<AppliedVersion>);
 
-type RefreshRoute<'a> = &'a (dyn Fn(&RaftPartitionSnapshot) -> Option<ClusterEpoch> + Send + Sync);
+type RefreshRoute<'a> =
+    &'a (dyn Fn(&RaftPartitionSnapshot, Option<u64>) -> Option<ClusterEpoch> + Send + Sync);
 
 struct WriteInput<'a> {
     partition: PartitionId,
@@ -1476,7 +1493,19 @@ impl<S: RaftLogStore> ValueBackend<S> {
         &self,
         partition: PartitionId,
     ) -> Option<(Arc<RaftPartitionSnapshot>, Option<PutRouteWatch<'_, S>>)> {
-        let (snapshot, guard) = self.raft.watch_put(
+        let (snapshot, watch, _) = self.watch_put_route_with_leader(partition)?;
+        Some((snapshot, watch))
+    }
+
+    pub(crate) fn watch_put_route_with_leader(
+        &self,
+        partition: PartitionId,
+    ) -> Option<(
+        Arc<RaftPartitionSnapshot>,
+        Option<PutRouteWatch<'_, S>>,
+        u64,
+    )> {
+        let (snapshot, guard, leader) = self.raft.watch_put_with_leader(
             partition,
             &self.replica.local,
             self.replica.replication.sync_backups,
@@ -1488,7 +1517,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
             #[cfg(feature = "od7-read-trace")]
             epoch: snapshot.epoch,
         });
-        Some((snapshot, watch))
+        Some((snapshot, watch, leader))
     }
 
     pub(crate) async fn write_at_forwarded_put<'a>(
@@ -1519,7 +1548,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
         max_value_bytes: usize,
         deadline: Instant,
         route: CheckedPutRoute<'a, S>,
-        refresh: impl Fn(&RaftPartitionSnapshot) -> Option<ClusterEpoch> + Send + Sync,
+        refresh: impl Fn(&RaftPartitionSnapshot, Option<u64>) -> Option<ClusterEpoch> + Send + Sync,
     ) -> Result<AppliedOutcome, ClientErrorEnvelope> {
         let (input, deadline) = self.write_input(
             tenant,
@@ -1642,6 +1671,8 @@ impl<S: RaftLogStore> ValueBackend<S> {
         }
         #[cfg(feature = "od7-read-trace")]
         crate::imap_od7_lane_probe::deadline("h2_write_effective_deadline", deadline);
+        #[cfg(test)]
+        pause_put_route(false).await;
         let _write = self.replica.writes.try_acquire().map_err(|_| {
             put_path!(trace, "owner", "write_busy");
             before_apply()
@@ -1683,6 +1714,10 @@ impl<S: RaftLogStore> ValueBackend<S> {
         let mut renewed = false;
         let result = if let Some(check) = refresh {
             let epoch = input.routed_epoch.ok_or_else(before_apply)?;
+            #[cfg(feature = "od7-read-trace")]
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.direct_route(epoch.value());
+            }
             crate::imap_owner_read::request_initial_put_read_index(
                 &self.raft,
                 &self.raft_transport,
@@ -1692,7 +1727,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     let Some(view) = self.raft.partition_snapshot() else {
                         return false;
                     };
-                    if view.epoch != expected || check(&view) != Some(expected) {
+                    if view.epoch != expected || check(&view, None) != Some(expected) {
                         return false;
                     }
                     input.routed_epoch = Some(expected);
@@ -1740,6 +1775,8 @@ impl<S: RaftLogStore> ValueBackend<S> {
         put_path!(trace, "readiness", "started");
         let mut ready = self.ready_to_write(lane, &input, deadline).await;
         put_path!(trace, "readiness", "checked");
+        #[cfg(test)]
+        pause_put_route(true).await;
         #[cfg(feature = "od7-read-trace")]
         crate::imap_od7_lane_probe::barrier("h2_before_install")
             .await
@@ -1759,6 +1796,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 put_path!(trace, "prepare", "storage_busy");
                 before_apply()
             })?;
+            let leader = proof.leader_id();
             let (prepared, fence) = proof
                 .with_value_write_fence(|snapshot, _| {
                     put_path!(
@@ -1767,13 +1805,34 @@ impl<S: RaftLogStore> ValueBackend<S> {
                         "accepted",
                         Some(put_path::stamp(&snapshot))
                     );
-                    if renewed && refresh.and_then(|check| check(&snapshot)) != input.routed_epoch {
+                    if renewed
+                        && refresh.and_then(|check| check(&snapshot, Some(leader)))
+                            != input.routed_epoch
+                    {
                         put_path!(trace, "prepare", "refreshed_route_refused");
                         return Err(before_apply());
                     }
+                    // PLAN-019 and a route update under the first proof share one allowance.
+                    let update_route = !renewed
+                        && completed.is_none()
+                        && input
+                            .routed_epoch
+                            .is_some_and(|epoch| epoch < snapshot.epoch)
+                        && refresh.and_then(|check| check(&snapshot, Some(leader)))
+                            == Some(snapshot.epoch);
                     if Instant::now() >= deadline {
                         put_path!(trace, "prepare", "deadline_expired");
                         return Err(before_apply());
+                    }
+                    if update_route {
+                        input.routed_epoch = Some(snapshot.epoch);
+                        renewed = true;
+                        put_path!(
+                            trace,
+                            "route",
+                            "updated_under_proof",
+                            Some(put_path::stamp(&snapshot))
+                        );
                     }
                     if completed.as_ref().is_some_and(|predecessor| {
                         !predecessor.certified(self, &snapshot, deadline)

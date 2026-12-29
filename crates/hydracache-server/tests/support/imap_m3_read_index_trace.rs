@@ -51,6 +51,8 @@ struct PutPath {
     fence_refusal: Option<RaftFenceRefusal>,
     events: Vec<PutEvent>,
     refreshed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    direct_route_epoch: Option<u64>,
     #[serde(deserialize_with = "required_nullable")]
     proof_context: Option<String>,
     #[serde(default)]
@@ -606,14 +608,16 @@ fn valid_put_transition(previous: PutStep<'_>, next: PutStep<'_>) -> bool {
             )
             | (
                 ("authority", "accepted"),
-                (
-                    "prepare",
-                    "started"
-                        | "refreshed_route_refused"
-                        | "deadline_expired"
-                        | "predecessor_uncertified"
-                )
+                ("route", "updated_under_proof")
+                    | (
+                        "prepare",
+                        "started"
+                            | "refreshed_route_refused"
+                            | "deadline_expired"
+                            | "predecessor_uncertified"
+                    )
             )
+            | (("route", "updated_under_proof"), ("prepare", "started"))
             | (
                 ("prepare", "started"),
                 // PLAN-022 finishes an earlier write first, then prepares again.
@@ -828,6 +832,7 @@ fn valid_put_observation(event: &PutEvent, start: Option<(u64, u64)>) -> bool {
     match event.step() {
         ("read_index", "completed")
         | ("authority" | "local_authority", "accepted")
+        | ("route", "updated_under_proof")
         | ("proposal", "admitted") => observed.is_some() && observed == start,
         ("authority", "refused") => observed.is_some(),
         ("proposal", "runtime_unknown") => observed.is_some() && observed == start,
@@ -907,7 +912,39 @@ fn validate_put_path(
         return Err("invalid_put_path_order");
     }
     let last = steps.last().unwrap().step();
-    if last == ("prepare", "refreshed_route_refused") && !path.refreshed {
+    let update = ("route", "updated_under_proof");
+    let checked_route = steps.iter().position(|event| event.step() == update);
+    if let Some(position) = checked_route {
+        if path.refreshed
+            || path
+                .direct_route_epoch
+                .and_then(|epoch| epoch.checked_add(1))
+                .is_none_or(|epoch| path.start_epoch != Some(epoch))
+            || steps[..position]
+                .iter()
+                .any(|event| event.stage == "prepare")
+            || steps[position + 1..]
+                .iter()
+                .any(|event| event.step() == update)
+        {
+            return Err("invalid_route_update_under_proof");
+        }
+    } else if !path.refreshed
+        && path
+            .direct_route_epoch
+            .is_some_and(|epoch| path.start_epoch != Some(epoch))
+        && steps.iter().any(|event| {
+            event.stage == "local_install"
+                || matches!(
+                    event.step(),
+                    ("prepare", "predecessor_finished" | "predecessor_failed")
+                )
+        })
+    {
+        return Err("missing_route_update_under_proof");
+    }
+    if last == ("prepare", "refreshed_route_refused") && !path.refreshed && checked_route.is_none()
+    {
         return Err("read_index_refresh_path_mismatch");
     }
     if !valid_put_decision(last, &decision.outcome) {
@@ -1357,7 +1394,13 @@ fn validate_confirmation<'a>(
                 .unwrap_or(used.configuration_index);
         if Some(attempt.install_epoch) != path.start_epoch
             || attempt.route_epoch != first.route_epoch
+            || path
+                .direct_route_epoch
+                .is_some_and(|epoch| attempt.route_epoch != epoch)
             || attempt.route_epoch > attempt.install_epoch
+            || (attempt.route_epoch < attempt.install_epoch
+                && !path.refreshed
+                && path.direct_route_epoch.is_none())
             || (path.refreshed
                 && Some(attempt.route_epoch) != initial_reads[0].issued.map(|a| a.epoch))
             || if configuration_observed {
@@ -1590,6 +1633,15 @@ fn validate_server<'a>(
         validate_owner(attempt.writer_slot, attempt.outcome == "applied", initial)?
     };
     if path.record.refreshed != (reads.len() == 2) {
+        return Err("read_index_refresh_path_mismatch");
+    }
+    if path.record.refreshed
+        && path.record.direct_route_epoch.is_some_and(|epoch| {
+            reads[0]
+                .issued
+                .is_none_or(|authority| authority.epoch != epoch)
+        })
+    {
         return Err("read_index_refresh_path_mismatch");
     }
     let read = reads.last();
@@ -2601,6 +2653,105 @@ mod tests {
             report["calls"][0]["put_path"][0]["proof_context"],
             CONTEXT_ONE
         );
+    }
+
+    fn add_route_update(records: &mut OwnerRecords) {
+        let row = records.get_mut(&(writer_generation(1), 7)).unwrap();
+        let path = &mut row.put_path[0].record;
+        path.direct_route_epoch = Some(4);
+        let prepare = path
+            .events
+            .iter()
+            .position(|event| event.step() == ("prepare", "started"))
+            .unwrap();
+        let mut update: PutEvent =
+            serde_json::from_value(event("route", "updated_under_proof", Some((3, 5)))).unwrap();
+        update.remaining_us = path.events[prepare].remaining_us;
+        path.events.insert(prepare, update);
+    }
+
+    #[test]
+    fn plan027_trace_accepts_route_update_without_refresh() {
+        let mut records = two_writers();
+        add_route_update(&mut records);
+        let report = reconcile(capture(0), CALLS, records, Vec::new());
+        assert_eq!(report["complete"], true, "{report}");
+    }
+
+    #[test]
+    fn plan027_trace_rejects_corrupted_route_updates() {
+        for (case, expected) in [
+            ("no_event", "missing_route_update_under_proof"),
+            ("no_origin", "invalid_route_update_under_proof"),
+            ("skipped_epoch", "invalid_route_update_under_proof"),
+            ("wrong_proof_stamp", "invalid_put_path_observation"),
+            ("wrong_proof_context", "read_index_proof_mismatch"),
+            ("two_reads", "invalid_route_update_under_proof"),
+            ("repeated_event", "invalid_put_path_order"),
+        ] {
+            let mut records = if case == "two_reads" {
+                refreshed_rows()
+            } else {
+                two_writers()
+            };
+            add_route_update(&mut records);
+            let row = records.get_mut(&(writer_generation(1), 7)).unwrap();
+            let path = &mut row.put_path[0].record;
+            let update = path
+                .events
+                .iter()
+                .position(|event| event.step() == ("route", "updated_under_proof"))
+                .unwrap();
+            match case {
+                "no_event" => {
+                    path.events.remove(update);
+                }
+                "no_origin" => path.direct_route_epoch = None,
+                "skipped_epoch" => path.direct_route_epoch = Some(3),
+                "wrong_proof_stamp" => path.events[update].term = Some(4),
+                "wrong_proof_context" => path.proof_context = Some(PREVIOUS.to_owned()),
+                "two_reads" => {}
+                "repeated_event" => path.events.insert(
+                    update,
+                    serde_json::from_value(event("route", "updated_under_proof", Some((3, 5))))
+                        .unwrap(),
+                ),
+                _ => unreachable!(),
+            }
+            let report = reconcile(capture(0), CALLS, records, Vec::new());
+            eprintln!("{case} errors={}", report["errors"]);
+            assert_eq!(report["complete"], false, "{report}");
+            assert_eq!(
+                report["errors"],
+                json!([{"error":expected, "writer_slot":1, "seq":1}]),
+                "{report}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan027_trace_requires_evidence_for_a_confirmed_route_update() {
+        for proven in [true, false] {
+            let mut records = confirmation_rows(&[2]);
+            let row = records.get_mut(&(writer_generation(1), 7)).unwrap();
+            // One ordinary read replaces the two reads of a PLAN-019 refresh.
+            row.owner.splice(..6, owner_rows(1, CONTEXT_ONE));
+            for (line, entry) in row.owner.iter_mut().enumerate() {
+                entry.line = line + 1;
+            }
+            row.put_path[0].record.refreshed = false;
+            if proven {
+                add_route_update(&mut records);
+            }
+            let report = reconcile(capture(0), CALLS, records, Vec::new());
+            assert_eq!(report["complete"], proven, "{report}");
+            if !proven {
+                assert_eq!(
+                    report["errors"],
+                    json!([{"error":"invalid_confirmation_epoch", "writer_slot":1, "seq":1}])
+                );
+            }
+        }
     }
 
     const CONFIRM_1: &str = "000000000000000000000000000000a1";

@@ -317,12 +317,18 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
         call: &'a OwnerCall,
         backups: &[PartitionMember],
         term: u64,
+        route_leader: u64,
         deadline: Instant,
         watch: Option<PutRouteWatch<'a, S>>,
     ) -> ClientBackendOutcome {
         let _admission = self.admit_owner()?;
         let scope = self.event_scope();
-        let refresh_epoch = |view: &hydracache_cluster_raft::RaftPartitionSnapshot| {
+        let refresh_epoch = |view: &hydracache_cluster_raft::RaftPartitionSnapshot,
+                             proof_leader: Option<u64>| {
+            // Before the PLAN-019 second read, Raft's refresh permit checks its leader.
+            if proof_leader.is_some_and(|leader| leader != route_leader) {
+                return None;
+            }
             self.direct_put_refresh_epoch(call, backups, term, scope, view)
         };
         self.owner
@@ -519,17 +525,18 @@ impl<S: RaftLogStore + 'static> ClientDataBackend for RoutedValueBackend<S> {
             let tenant = request.identity().tenant().to_owned();
             self.authorize(&principal, &tenant)?;
             let confirmable = confirmable_put(request.envelope());
-            let ((placement, _term), watch) = if confirmable {
+            let ((placement, _term), watch, route_leader) = if confirmable {
                 let partition = self.route_partition(&tenant, &request.envelope().request)?;
-                let (view, watch) = self
+                let (view, watch, leader) = self
                     .owner
-                    .watch_put_route(partition)
+                    .watch_put_route_with_leader(partition)
                     .ok_or_else(unavailable)?;
-                (self.placement_at(&view, partition)?, watch)
+                (self.placement_at(&view, partition)?, watch, leader)
             } else {
                 (
                     self.placement_with_term(&tenant, &request.envelope().request)?,
                     None,
+                    0,
                 )
             };
             #[cfg(any(test, feature = "od7-p3"))]
@@ -557,7 +564,14 @@ impl<S: RaftLogStore + 'static> ClientDataBackend for RoutedValueBackend<S> {
             if call.target == call.source {
                 if confirmable {
                     return self
-                        .execute_direct_put(&call, &placement.backups, _term, deadline, watch)
+                        .execute_direct_put(
+                            &call,
+                            &placement.backups,
+                            _term,
+                            route_leader,
+                            deadline,
+                            watch,
+                        )
                         .await;
                 }
                 return self.execute_at_owner(&call, deadline).await;

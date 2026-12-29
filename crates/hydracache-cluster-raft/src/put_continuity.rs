@@ -258,6 +258,18 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
         local: &PartitionReplicaIdentity,
         sync_backups: usize,
     ) -> Option<(Arc<RaftPartitionSnapshot>, Option<RaftPutWatch<'_, S>>)> {
+        let (snapshot, watch, _) = self.watch_put_with_leader(p, local, sync_backups)?;
+        Some((snapshot, watch))
+    }
+
+    /// Capture the route, optional PUT watch, and Raft leader (0 if unknown)
+    /// together, so a later proof can be compared with the routing authority.
+    pub fn watch_put_with_leader(
+        &self,
+        p: PartitionId,
+        local: &PartitionReplicaIdentity,
+        sync_backups: usize,
+    ) -> Option<(Arc<RaftPartitionSnapshot>, Option<RaftPutWatch<'_, S>>, u64)> {
         let mut state = self.raft.lock().expect("raft metadata state poisoned");
         #[cfg(feature = "od7-read-trace")]
         static NEXT_WATCH: AtomicU64 = AtomicU64::new(1);
@@ -367,7 +379,7 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
                 diagnostic,
             })
         })();
-        Some((snapshot, watch))
+        Some((snapshot, watch, state.raw_node.raft.leader_id))
     }
 }
 
