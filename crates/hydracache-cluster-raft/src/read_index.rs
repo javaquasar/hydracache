@@ -20,7 +20,7 @@ const FORWARDED_READ_RETENTION: Duration = Duration::from_secs(1);
 type ReadContext = [u8; 16];
 #[path = "put_continuity.rs"]
 pub(super) mod put_continuity;
-use put_continuity::{PutAttempt, RaftPutCandidate};
+use put_continuity::{PutAttempt, RaftPutCandidate, RaftPutContinuation};
 
 #[cfg(feature = "od7-read-trace")]
 use super::od7_read_trace as trace;
@@ -58,6 +58,7 @@ enum ReadIndexMode<'a> {
     Ordinary,
     InitialPut(ClusterEpoch),
     ConfirmPut(&'a mut RaftPutCandidate),
+    ContinuePut(&'a mut RaftPutContinuation),
     Refresh {
         expected: Authority,
         old: ReadContext,
@@ -137,10 +138,13 @@ struct FenceFailure {
     reason: RaftFenceRefusal,
 }
 
-/// Diagnostic facts from the same critical section as a refused write check.
-#[cfg(feature = "od7-read-trace")]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Facts from the same critical section as a refused write check.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "od7-read-trace",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct RaftFenceRefusal {
     /// The term differs from the original proof.
     pub term_changed: bool,
@@ -271,10 +275,14 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
             .read_authority()
             .ok_or(RaftReadIndexError::Unavailable)?;
         mode.check(authority, context)?;
-        if let ReadIndexMode::ConfirmPut(candidate) = &mode {
-            if !candidate.can_begin(&state, authority) {
+        match &mode {
+            ReadIndexMode::ConfirmPut(candidate) if !candidate.can_begin(&state, authority) => {
                 return Err(RaftReadIndexError::Unavailable);
             }
+            ReadIndexMode::ContinuePut(permit) if !permit.can_begin(&state, authority) => {
+                return Err(RaftReadIndexError::Unavailable);
+            }
+            _ => {}
         }
         if state.reads.pending.len() >= MAX_PENDING_READS
             || state.raw_node.raft.read_only.pending_read_count() >= MAX_PENDING_READS
@@ -293,6 +301,7 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
             .then(|| Arc::new(OnceLock::new()));
         let put_attempt = match mode {
             ReadIndexMode::ConfirmPut(candidate) => Some(candidate.bind_context(context)),
+            ReadIndexMode::ContinuePut(permit) => Some(permit.bind_context(context)),
             _ => None,
         };
         let (sender, completed) = oneshot::channel();
@@ -552,26 +561,27 @@ impl<'a, S: RaftLogStore> RaftReadIndexProof<'a, S> {
             .clone()
     }
 
-    #[cfg(feature = "od7-read-trace")]
-    fn record_refusal(&self, state: &RaftRuntimeState<S>, precondition: bool) {
+    fn refusal(&self, state: &RaftRuntimeState<S>, precondition: bool) -> RaftFenceRefusal {
+        let raft = &state.raw_node.raft;
+        let epoch = state.cluster.epoch();
+        let reason = RaftFenceRefusal {
+            term_changed: raft.term != self.authority.term,
+            epoch_changed: epoch != self.authority.epoch,
+            leader_changed: raft.leader_id != self.authority.leader,
+            configuration_changed: state.reads.configuration_index
+                != self.authority.configuration_index,
+            ineligible: state.read_authority().is_none(),
+            behind: state.applied_index < self.index.get(),
+            precondition,
+        };
+        #[cfg(feature = "od7-read-trace")]
         if let Some(trace) = self.fence_trace.get() {
-            let raft = &state.raw_node.raft;
-            let epoch = state.cluster.epoch();
-            let reason = RaftFenceRefusal {
-                term_changed: raft.term != self.authority.term,
-                epoch_changed: epoch != self.authority.epoch,
-                leader_changed: raft.leader_id != self.authority.leader,
-                configuration_changed: state.reads.configuration_index
-                    != self.authority.configuration_index,
-                ineligible: state.read_authority().is_none(),
-                behind: state.applied_index < self.index.get(),
-                precondition,
-            };
             let _ = trace.0.set(FenceFailure {
                 stamp: (raft.term, epoch.value()),
                 reason,
             });
         }
+        reason
     }
 
     /// Check the authority again and consume the proof under the Raft apply lock.
@@ -649,18 +659,24 @@ impl<'a, S: RaftLogStore> RaftReadIndexProof<'a, S> {
         self,
         install: impl FnOnce(Arc<RaftPartitionSnapshot>, NonZeroU64) -> T,
     ) -> Result<(T, RaftValueWriteFence<'a, S>), RaftReadIndexError> {
+        // A proof issued for a watched PUT must go through that watch.
+        if self.put_attempt.is_some() {
+            return Err(RaftReadIndexError::Unavailable);
+        }
         let result = self.inspect_snapshot(install)?;
         Ok((result, RaftValueWriteFence(self)))
     }
 
     fn check_authority(&self, state: &RaftRuntimeState<S>) -> Result<(), RaftReadIndexError> {
-        if state.read_authority() != Some(self.authority) || state.applied_index < self.index.get()
-        {
-            #[cfg(feature = "od7-read-trace")]
-            self.record_refusal(state, false);
+        if self.authority_refusal(state).is_some() {
             return Err(RaftReadIndexError::Unavailable);
         }
         Ok(())
+    }
+
+    fn authority_refusal(&self, state: &RaftRuntimeState<S>) -> Option<RaftFenceRefusal> {
+        (state.read_authority() != Some(self.authority) || state.applied_index < self.index.get())
+            .then(|| self.refusal(state, false))
     }
 
     fn inspect_snapshot<T>(
@@ -741,40 +757,50 @@ impl<S: RaftLogStore> RaftValueWriteFence<'_, S> {
         prior: Option<PartitionValuePrefix>,
         ready: impl FnOnce(&RaftPartitionSnapshot) -> bool,
     ) -> Result<(), RaftReadIndexError> {
-        self.propose_with(state, prefix, prior, ready, |_, _| {})
+        // A continuation is bound to its watch and has its own entry point.
+        if self.0.put_attempt.is_some() {
+            return Err(RaftReadIndexError::Unavailable);
+        }
+        self.0.check_authority(state)?;
+        self.proposal_snapshot(state, prefix, prior, ready)
+            .map_err(|_| RaftReadIndexError::Unavailable)?;
+        state
+            .commit_command(prefix_envelope(prefix))
+            .map(|_| ())
+            .map_err(RaftReadIndexError::Runtime)
     }
 
-    fn propose_with(
+    fn proposal_snapshot(
         &self,
         state: &mut RaftRuntimeState<S>,
         prefix: PartitionValuePrefix,
         prior: Option<PartitionValuePrefix>,
         ready: impl FnOnce(&RaftPartitionSnapshot) -> bool,
-        before_commit: impl FnOnce(&mut RaftRuntimeState<S>, &RaftPartitionSnapshot),
-    ) -> Result<(), RaftReadIndexError> {
-        self.0.check_authority(state)?;
+    ) -> Result<Arc<RaftPartitionSnapshot>, RaftFenceRefusal> {
         let snapshot = state
             .cached_partition_snapshot()
-            .ok_or(RaftReadIndexError::Unavailable)?;
+            .ok_or_else(|| self.0.refusal(state, false))?;
         if prefix.epoch != snapshot.epoch
             || snapshot.value_prefixes.get(&prefix.partition).copied() != prior
-            || prior.map_or(0, |p| p.version).checked_add(1) != Some(prefix.version)
-            || prior.map_or([0; 32], |p| p.digest) != prefix.previous
+            || !follows_prefix(prefix, prior)
             || !ready(&snapshot)
         {
-            #[cfg(feature = "od7-read-trace")]
-            self.0.record_refusal(state, true);
-            return Err(RaftReadIndexError::Unavailable);
+            return Err(self.0.refusal(state, true));
         }
-        before_commit(state, &snapshot);
-        let command = RaftMetadataCommand::CommitValuePrefix(prefix);
-        state
-            .commit_command(RaftMetadataCommandEnvelope {
-                command_id: command_id_for(&command),
-                command,
-            })
-            .map(|_| ())
-            .map_err(RaftReadIndexError::Runtime)
+        Ok(snapshot)
+    }
+}
+
+fn follows_prefix(prefix: PartitionValuePrefix, prior: Option<PartitionValuePrefix>) -> bool {
+    prior.map_or(0, |p| p.version).checked_add(1) == Some(prefix.version)
+        && prior.map_or([0; 32], |p| p.digest) == prefix.previous
+}
+
+fn prefix_envelope(prefix: PartitionValuePrefix) -> RaftMetadataCommandEnvelope {
+    let command = RaftMetadataCommand::CommitValuePrefix(prefix);
+    RaftMetadataCommandEnvelope {
+        command_id: command_id_for(&command),
+        command,
     }
 }
 

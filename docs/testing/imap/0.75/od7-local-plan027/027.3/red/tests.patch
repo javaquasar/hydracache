@@ -1,0 +1,189 @@
+diff --git a/crates/hydracache-cluster-raft/src/put_continuity.rs b/crates/hydracache-cluster-raft/src/put_continuity.rs
+index a380b272a..5dda639fd 100644
+--- a/crates/hydracache-cluster-raft/src/put_continuity.rs
++++ b/crates/hydracache-cluster-raft/src/put_continuity.rs
+@@ -2504,6 +2504,46 @@ mod tests {
+         assert_eq!(candidate.last_transition_index(), p_index + 1);
+     }
+ 
++    #[tokio::test]
++    async fn plan027_epoch_refusal_before_submit_preserves_watch() {
++        let runtime = single(&["a", "b", "c"]).await;
++        runtime.propose_value_prefix(prefix(&runtime, Q)).unwrap();
++        let mut watched = watch(&runtime, P, 1);
++        let value = prefix(&runtime, P);
++        let (_, fence) = ordinary(&runtime)
++            .await
++            .with_value_write_fence(|_, _| ())
++            .unwrap();
++        start(&runtime, vec![task(&runtime, Q)]);
++        assert!(watched.intact());
++        assert!(matches!(
++            fence.propose_watched(&mut watched, value, None, |_| panic!("stale fence")),
++            Err(RaftReadIndexError::Unavailable)
++        ));
++        assert!(watched.intact(), "epoch refusal happened before submission");
++    }
++
++    #[tokio::test]
++    async fn plan027_configuration_refusal_before_submit_preserves_watch() {
++        let runtime = single(&["a", "b"]).await;
++        let mut watched = watch(&runtime, P, 1);
++        let value = prefix(&runtime, P);
++        let (_, fence) = ordinary(&runtime)
++            .await
++            .with_value_write_fence(|_, _| ())
++            .unwrap();
++        plan027_set_learner(&runtime, ConfChangeType::AddLearnerNode);
++        assert!(watched.intact());
++        assert!(matches!(
++            fence.propose_watched(&mut watched, value, None, |_| panic!("stale fence")),
++            Err(RaftReadIndexError::Unavailable)
++        ));
++        assert!(
++            watched.intact(),
++            "configuration refusal happened before submission"
++        );
++    }
++
+     #[tokio::test]
+     async fn plan020_release_on_early_exit() {
+         let runtime = single(&["a", "b"]).await;
+diff --git a/crates/hydracache-cluster-raft/tests/plan020_put.rs b/crates/hydracache-cluster-raft/tests/plan020_put.rs
+index 3f64ffa81..17903b675 100644
+--- a/crates/hydracache-cluster-raft/tests/plan020_put.rs
++++ b/crates/hydracache-cluster-raft/tests/plan020_put.rs
+@@ -341,9 +341,12 @@ async fn plan020_first_effect_and_joint_commit() {
+         );
+         assert_eq!(joint.term, before.term);
+         if !put_first {
+-            assert!(!watch.intact());
+             assert!(watch.candidate().is_none());
+             assert!(!joint.value_prefixes.contains_key(&P));
++            assert!(
++                watch.intact(),
++                "unrelated epoch must retain the expired proposal"
++            );
+             continue;
+         }
+         assert_eq!(joint.value_prefixes[&P], p);
+diff --git a/crates/hydracache-cluster-raft/tests/plan027_put_continuation.rs b/crates/hydracache-cluster-raft/tests/plan027_put_continuation.rs
+new file mode 100644
+index 000000000..5c779e831
+--- /dev/null
++++ b/crates/hydracache-cluster-raft/tests/plan027_put_continuation.rs
+@@ -0,0 +1,114 @@
++use std::time::Duration;
++
++use hydracache::{
++    ClusterEpoch, ClusterReplicationStrategy, PartitionId, PartitionReplicaIdentity,
++    PartitionValuePrefix, PrimaryRebalanceCommand, PrimaryTransferTask, RendezvousClusterOwnership,
++};
++use hydracache_cluster_raft::RaftPartitionSnapshot;
++use hydracache_cluster_testkit::RuntimeRaftCluster;
++use raft::eraftpb::MessageType;
++use tokio::time::timeout;
++
++const P: PartitionId = PartitionId::new(0);
++const Q: PartitionId = PartitionId::new(1);
++const WAIT: Duration = Duration::from_secs(2);
++
++fn roles(view: &RaftPartitionSnapshot, p: PartitionId) -> [PartitionReplicaIdentity; 2] {
++    let ranked = RendezvousClusterOwnership
++        .replicas_for_key(&format!("partition-{}", p.value()), &view.members, 2)
++        .unwrap();
++    [ranked.primary, ranked.backups[0].clone()].map(|node| {
++        let member = view
++            .members
++            .iter()
++            .find(|member| member.node_id == node)
++            .unwrap();
++        PartitionReplicaIdentity {
++            node,
++            generation: member.generation,
++        }
++    })
++}
++
++#[tokio::test]
++async fn plan027_expired_prefix_survives_late_real_msg_propose() {
++    let mut cluster = RuntimeRaftCluster::three_node();
++    cluster.campaign(1);
++    for member in ["a", "b", "c"] {
++        cluster.join_member(1, member).await.unwrap();
++    }
++    cluster.tick_node(1);
++    let leader = cluster.node(1);
++    let follower = cluster.node(2);
++    leader
++        .propose_value_prefix(PartitionValuePrefix {
++            partition: Q,
++            epoch: leader.partition_snapshot().unwrap().epoch,
++            version: 1,
++            previous: [0; 32],
++            digest: [1; 32],
++        })
++        .unwrap();
++    cluster.drain_until_idle(leader.take_outbound_messages());
++    cluster.tick_node(1);
++    let before = follower.partition_snapshot().unwrap();
++    let [owner, _] = roles(&before, P);
++    let mut watch = follower.watch_put(P, &owner, 1).unwrap().1.unwrap();
++    let (read, messages) = follower.begin_read_index().unwrap();
++    cluster.drain_until_idle(messages);
++    let (_, fence) = timeout(WAIT, read.complete())
++        .await
++        .unwrap()
++        .unwrap()
++        .with_value_write_fence(|_, _| ())
++        .unwrap();
++    let old = PartitionValuePrefix {
++        partition: P,
++        epoch: before.epoch,
++        version: 1,
++        previous: [0; 32],
++        digest: [1; 32],
++    };
++    fence
++        .propose_watched(&mut watch, old, None, |_| true)
++        .unwrap();
++    let held = follower.take_outbound_messages();
++    assert_eq!(held.len(), 1);
++    let envelope = held[0].decode().unwrap();
++    assert_eq!((envelope.from, envelope.to), (2, 1));
++    assert_eq!(envelope.get_msg_type(), MessageType::MsgPropose);
++
++    let f = ClusterEpoch::new(before.epoch.value() + 1);
++    let [source, target] = roles(&before, Q);
++    leader
++        .propose_primary_rebalance(PrimaryRebalanceCommand::Start {
++            id: f,
++            scope: [1; 32],
++            sync_backups: 1,
++            tasks: vec![PrimaryTransferTask {
++                partition: Q,
++                source,
++                target,
++                recovery: false,
++            }],
++        })
++        .unwrap();
++    cluster.drain_until_idle(leader.take_outbound_messages());
++    cluster.tick_node(1);
++    let at_f = follower.partition_snapshot().unwrap();
++    assert_eq!(at_f.epoch, f);
++    assert_eq!(at_f.applied_index, before.applied_index + 1);
++
++    cluster.drain_until_idle(held);
++    cluster.tick_node(1);
++    let late = follower.partition_snapshot().unwrap();
++    assert_eq!(late.applied_index, at_f.applied_index + 1);
++    assert_eq!(late.applied_index, late.commit_index);
++    assert_eq!(late.epoch, f);
++    assert!(!late.value_prefixes.contains_key(&P));
++    assert!(watch.candidate().is_none());
++    assert!(
++        watch.intact(),
++        "late no-op must retain the expired proposal"
++    );
++}

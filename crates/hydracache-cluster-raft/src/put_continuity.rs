@@ -7,10 +7,10 @@ use hydracache::{
 use raft::eraftpb::ConfState;
 
 use super::{
-    one_epoch_later, Arc, Authority, ClusterEpoch, NonZeroU64, PartitionValuePrefix, RaftLogStore,
-    RaftMetadataCommand, RaftMetadataRuntime, RaftPartitionSnapshot, RaftReadIndexError,
-    RaftReadIndexProof, RaftReadIndexRequest, RaftRuntimeState, RaftValueWriteFence,
-    RaftWireMessage, ReadContext, ReadIndexMode,
+    follows_prefix, one_epoch_later, prefix_envelope, Arc, Authority, ClusterEpoch, NonZeroU64,
+    PartitionValuePrefix, RaftFenceRefusal, RaftLogStore, RaftMetadataCommand, RaftMetadataRuntime,
+    RaftPartitionSnapshot, RaftReadIndexError, RaftReadIndexProof, RaftReadIndexRequest,
+    RaftRuntimeState, RaftValueWriteFence, RaftWireMessage, ReadContext, ReadIndexMode,
 };
 use crate::primary_rebalance;
 
@@ -47,17 +47,26 @@ struct Slot {
     last_transition_index: u64,
     configuration_transitions: u64,
     proposal_configuration: u64,
+    continued: Option<PartitionValuePrefix>,
     #[cfg(feature = "od7-read-trace")]
     diagnostic: RaftPutObservation,
+    #[cfg(feature = "od7-read-trace")]
+    legacy_proposal: bool,
 }
 
 enum Phase {
     Watching,
     Proposed(PartitionValuePrefix),
+    ProposalExpired {
+        prefix: PartitionValuePrefix,
+        invalidated_at: u64,
+        invalidated_epoch: ClusterEpoch,
+    },
     Applied(PartitionValuePrefix, u64),
     Revoked,
 }
 
+#[derive(Clone)]
 pub(super) struct PutAttempt {
     token: Arc<()>,
     number: u64,
@@ -74,6 +83,7 @@ pub struct RaftPutWatch<'a, S: RaftLogStore> {
     runtime: &'a RaftMetadataRuntime<S>,
     partition: PartitionId,
     token: Arc<()>,
+    submission_attempted: bool,
     #[cfg(feature = "od7-read-trace")]
     diagnostic: RaftPutObservation,
 }
@@ -182,6 +192,7 @@ impl Phase {
         match self {
             Self::Watching => "watching",
             Self::Proposed(_) => "proposed",
+            Self::ProposalExpired { .. } => "proposal_expired",
             Self::Applied(_, _) => "applied",
             Self::Revoked => "revoked",
         }
@@ -199,6 +210,33 @@ pub struct RaftPutCandidate {
     last_transition_index: u64,
     begin_attempted: bool,
     context: Option<ReadContext>,
+}
+
+/// A single attempt to continue the same installed PUT after authority changed.
+/// Only its own fresh ReadIndex can authorize the caller's storage callback.
+pub struct RaftPutContinuation {
+    installed: PartitionValuePrefix,
+    prior: Option<PartitionValuePrefix>,
+    installed_configuration: u64,
+    attempt: PutAttempt,
+    authority: Authority,
+    index: u64,
+    begin_attempted: bool,
+    context: Option<ReadContext>,
+}
+
+/// Outcome at the proposal boundary for a watched PUT.
+#[derive(Debug)]
+#[must_use]
+pub enum RaftPutProposal {
+    /// The proposal was refused before entering the submission path.
+    BeforeProposal(RaftFenceRefusal),
+    /// Submission was accepted. An applied certificate is checked separately.
+    Submitted,
+    /// Raft was invoked before this error. The proposal could still apply.
+    PossiblySubmitted(hydracache::CacheError),
+    /// The runtime or registration cannot authorize continuation.
+    Fatal(RaftReadIndexError),
 }
 
 /// Result of consuming one candidate and its ReadIndex proof.
@@ -313,14 +351,18 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
                     last_transition_index: 0,
                     configuration_transitions: 0,
                     proposal_configuration: authority.configuration_index,
+                    continued: None,
                     #[cfg(feature = "od7-read-trace")]
                     diagnostic: diagnostic.clone(),
+                    #[cfg(feature = "od7-read-trace")]
+                    legacy_proposal: false,
                 },
             );
             Some(RaftPutWatch {
                 runtime: self,
                 partition: p,
                 token,
+                submission_attempted: false,
                 #[cfg(feature = "od7-read-trace")]
                 diagnostic,
             })
@@ -338,9 +380,49 @@ impl<'a, S: RaftLogStore> RaftValueWriteFence<'a, S> {
         prior: Option<PartitionValuePrefix>,
         ready: impl FnOnce(&RaftPartitionSnapshot) -> bool,
     ) -> Result<(), RaftReadIndexError> {
+        if watch.submission_attempted {
+            return Err(RaftReadIndexError::Unavailable);
+        }
         if !std::ptr::eq(self.0.runtime, watch.runtime) {
             watch.revoke();
+            // This compatibility path cannot establish continuity on either runtime.
+            watch.submission_attempted = true;
             return self.propose(prefix, prior, ready);
+        }
+        match self.submit_watched(watch, prefix, prior, ready, false) {
+            RaftPutProposal::Submitted => Ok(()),
+            RaftPutProposal::BeforeProposal(_) => Err(RaftReadIndexError::Unavailable),
+            RaftPutProposal::PossiblySubmitted(error) => Err(RaftReadIndexError::Runtime(error)),
+            RaftPutProposal::Fatal(error) => Err(error),
+        }
+    }
+
+    /// Submit only for this registration and report which side of the Raft
+    /// submission boundary refused the proposal. The callback must not reenter Raft.
+    pub fn propose_observed_put(
+        self,
+        watch: &mut RaftPutWatch<'a, S>,
+        prefix: PartitionValuePrefix,
+        prior: Option<PartitionValuePrefix>,
+        ready: impl FnOnce(&RaftPartitionSnapshot) -> bool,
+    ) -> RaftPutProposal {
+        if !std::ptr::eq(self.0.runtime, watch.runtime) || watch.partition != prefix.partition {
+            return RaftPutProposal::Fatal(RaftReadIndexError::Unavailable);
+        }
+        self.submit_watched(watch, prefix, prior, ready, true)
+    }
+
+    fn submit_watched(
+        &self,
+        watch: &mut RaftPutWatch<'a, S>,
+        prefix: PartitionValuePrefix,
+        prior: Option<PartitionValuePrefix>,
+        ready: impl FnOnce(&RaftPartitionSnapshot) -> bool,
+        require_watch: bool,
+    ) -> RaftPutProposal {
+        use RaftPutProposal::{BeforeProposal, Fatal, PossiblySubmitted, Submitted};
+        if watch.submission_attempted {
+            return Fatal(RaftReadIndexError::Unavailable);
         }
         let mut state = watch
             .runtime
@@ -348,26 +430,59 @@ impl<'a, S: RaftLogStore> RaftValueWriteFence<'a, S> {
             .lock()
             .expect("raft metadata state poisoned");
         state.check_put_authority();
+        if state.partition_view_fenced {
+            self.0.refusal(&state, false);
+            return Fatal(RaftReadIndexError::Unavailable);
+        }
         #[cfg(feature = "od7-read-trace")]
         let proposal_cut = PutWatchCut::capture(&state, None);
         #[cfg(feature = "od7-read-trace")]
         let mut entered = false;
-        let result = self.propose_with(&mut state, prefix, prior, ready, |state, snapshot| {
-            #[cfg(feature = "od7-read-trace")]
-            {
-                entered = true;
+        let result = (|| {
+            if let Some(reason) = self.0.authority_refusal(&state) {
+                return BeforeProposal(reason);
             }
+            let continued = self.0.put_attempt.as_ref();
+            match watch.slot_mut(&mut state.put_watches) {
+                Some(slot) if !matches!(slot.phase, Phase::Watching) => {
+                    return Fatal(RaftReadIndexError::Unavailable);
+                }
+                // A continuation submits only for its own registration and certificate.
+                Some(slot)
+                    if (continued.is_some() || slot.continued.is_some())
+                        && !(slot.continued == Some(prefix)
+                            && continued.is_some_and(|tag| {
+                                Arc::ptr_eq(&tag.token, &slot.token) && tag.number == slot.attempt
+                            })) =>
+                {
+                    return BeforeProposal(self.0.refusal(&state, true));
+                }
+                None if require_watch || continued.is_some() => {
+                    return Fatal(RaftReadIndexError::Unavailable);
+                }
+                _ => {}
+            }
+            let snapshot = match self.proposal_snapshot(&mut state, prefix, prior, ready) {
+                Ok(snapshot) => snapshot,
+                Err(reason) => return BeforeProposal(reason),
+            };
             let configuration_index = state.reads.configuration_index;
             if let Some(slot) = watch.slot_mut(&mut state.put_watches) {
                 let eligible = watch.partition == prefix.partition
-                    && matches!(slot.phase, Phase::Watching)
                     && slot.prior == prior
                     && snapshot.applied_index == snapshot.commit_index
-                    && slot.matches_snapshot(snapshot, prefix.partition);
+                    && slot.matches_snapshot(&snapshot, prefix.partition);
                 if eligible {
                     slot.proposal_configuration = configuration_index;
+                    #[cfg(feature = "od7-read-trace")]
+                    {
+                        slot.legacy_proposal = !require_watch;
+                    }
                     slot.set_phase(Phase::Proposed(prefix));
                 } else {
+                    if require_watch || slot.continued.is_some() {
+                        return BeforeProposal(self.0.refusal(&state, true));
+                    }
                     slot.revoke(
                         "proposal_watch_mismatch",
                         #[cfg(feature = "od7-read-trace")]
@@ -375,7 +490,23 @@ impl<'a, S: RaftLogStore> RaftValueWriteFence<'a, S> {
                     );
                 }
             }
-        });
+            #[cfg(feature = "od7-read-trace")]
+            {
+                entered = true;
+            }
+            let mut called_raft = false;
+            // The admission callback runs immediately before raw_node.propose.
+            let result = state.commit_command_if(prefix_envelope(prefix), || {
+                called_raft = true;
+                true
+            });
+            watch.submission_attempted = called_raft || result.is_ok();
+            match result {
+                Ok(_) => Submitted,
+                Err(error) if called_raft => PossiblySubmitted(error),
+                Err(error) => Fatal(RaftReadIndexError::Runtime(error)),
+            }
+        })();
         #[cfg(feature = "od7-read-trace")]
         watch.diagnostic.update(|diagnostic| {
             let proposal = Proposal {
@@ -385,16 +516,27 @@ impl<'a, S: RaftLogStore> RaftValueWriteFence<'a, S> {
                 cut: proposal_cut,
                 entered,
                 result: match (&result, entered) {
-                    (Ok(()), _) => "submitted",
-                    // After before_commit, propose_with only returns runtime errors.
-                    (Err(_), true) => "possibly_submitted",
-                    (Err(_), false) => "before_proposal",
+                    (Submitted, _) => "submitted",
+                    (Fatal(_), _) if require_watch => "fatal",
+                    (_, true) => "possibly_submitted",
+                    (_, false) => "before_proposal",
                 },
             };
             trace::put_record("proposal", &(diagnostic.registration.watch, &proposal));
             diagnostic.proposal = Some(proposal);
         });
-        if result.is_err() {
+        let preserve = match &result {
+            Submitted => true,
+            BeforeProposal(reason) => {
+                (reason.epoch_changed || reason.configuration_changed)
+                    && !reason.term_changed
+                    && !reason.leader_changed
+                    && !reason.ineligible
+                    && !reason.precondition
+            }
+            _ => false,
+        };
+        if !preserve {
             if let Some(slot) = watch.slot_mut(&mut state.put_watches) {
                 slot.revoke(
                     "proposal_failed",
@@ -453,6 +595,151 @@ impl<'a, S: RaftLogStore> RaftPutWatch<'a, S> {
             .expect("raft metadata state poisoned");
         state.check_put_authority();
         self.slot_mut(&mut state.put_watches).is_some()
+    }
+
+    /// The old certificate, invalidating epoch and first index that excluded it.
+    pub fn expired_proposal(&self) -> Option<(PartitionValuePrefix, ClusterEpoch, u64)> {
+        let mut state = self
+            .runtime
+            .raft
+            .lock()
+            .expect("raft metadata state poisoned");
+        state.check_put_authority();
+        match self.slot_mut(&mut state.put_watches)?.phase {
+            Phase::ProposalExpired {
+                prefix,
+                invalidated_at,
+                invalidated_epoch,
+            } => Some((prefix, invalidated_epoch, invalidated_at)),
+            _ => None,
+        }
+    }
+
+    /// Select a continuation cut for the installed certificate and its exact predecessor.
+    /// A later selection supersedes any earlier unconsumed permit for this watch.
+    pub fn continuation(
+        &mut self,
+        installed: PartitionValuePrefix,
+        prior: Option<PartitionValuePrefix>,
+        installed_configuration: u64,
+    ) -> Option<RaftPutContinuation> {
+        let mut state = self
+            .runtime
+            .raft
+            .lock()
+            .expect("raft metadata state poisoned");
+        state.check_put_authority();
+        let authority = state.read_authority()?;
+        let snapshot = state.cached_partition_snapshot()?;
+        if self.partition != installed.partition
+            || state.put_watches.joint
+            || snapshot.applied_index != snapshot.commit_index
+            || snapshot.applied_index < authority.configuration_index
+        {
+            return None;
+        }
+        let slot = self.slot_mut(&mut state.put_watches)?;
+        let attempt = slot.attempt.checked_add(1)?;
+        let permit = RaftPutContinuation {
+            installed,
+            prior,
+            installed_configuration,
+            attempt: PutAttempt {
+                token: self.token.clone(),
+                number: attempt,
+            },
+            authority,
+            index: snapshot.applied_index,
+            begin_attempted: false,
+            context: None,
+        };
+        if !slot.allows_continuation(&snapshot, &permit) {
+            return None;
+        }
+        slot.attempt = attempt;
+        Some(permit)
+    }
+
+    /// Issue the only Safe ReadIndex that can satisfy this continuation permit.
+    pub fn begin_continuation(
+        &self,
+        permit: &mut RaftPutContinuation,
+        observe: bool,
+    ) -> Result<(RaftReadIndexRequest<'a, S>, Vec<RaftWireMessage>), RaftReadIndexError> {
+        if std::mem::replace(&mut permit.begin_attempted, true)
+            || self.partition != permit.installed.partition
+            || !Arc::ptr_eq(&self.token, &permit.attempt.token)
+        {
+            return Err(RaftReadIndexError::Unavailable);
+        }
+        #[cfg(not(feature = "od7-read-trace"))]
+        let _ = observe;
+        self.runtime.issue_read_index_inner(
+            ReadIndexMode::ContinuePut(permit),
+            #[cfg(feature = "od7-read-trace")]
+            observe,
+        )
+    }
+
+    /// Consume the permit and its fresh proof under the Raft apply lock.
+    /// The caller holds its storage lane and checks the pending image, copy
+    /// readiness, scope, and original deadline inside `install`. At the same
+    /// epoch it must keep the original image, otherwise it may install `next`.
+    /// The callback must not reenter Raft. Return false to decline continuation.
+    pub fn continue_write(
+        &mut self,
+        permit: RaftPutContinuation,
+        proof: RaftReadIndexProof<'a, S>,
+        next: PartitionValuePrefix,
+        install: impl FnOnce(&RaftPartitionSnapshot, NonZeroU64) -> bool,
+    ) -> Result<RaftValueWriteFence<'a, S>, RaftReadIndexError> {
+        let refused = RaftReadIndexError::Unavailable;
+        if !std::ptr::eq(self.runtime, proof.runtime)
+            || self.partition != permit.installed.partition
+            || self.partition != next.partition
+            || !Arc::ptr_eq(&self.token, &permit.attempt.token)
+            || permit.context != Some(proof.context)
+            || !proof
+                .put_attempt
+                .as_ref()
+                .is_some_and(|tag| tag.matches(&permit.attempt))
+            || proof.authority != permit.authority
+            || permit.authority.configuration_index > permit.index
+            || permit.index > proof.index.get()
+            || next.epoch != permit.authority.epoch
+            || !follows_prefix(next, permit.prior)
+            || (next.epoch == permit.installed.epoch && next != permit.installed)
+        {
+            return Err(refused);
+        }
+        let mut state = self
+            .runtime
+            .raft
+            .lock()
+            .expect("raft metadata state poisoned");
+        state.check_put_authority();
+        if !permit.can_begin(&state, proof.authority) {
+            return Err(refused);
+        }
+        let snapshot = state
+            .cached_partition_snapshot()
+            .ok_or(RaftReadIndexError::Unavailable)?;
+        if snapshot.applied_index != snapshot.commit_index
+            || proof.index.get() > snapshot.applied_index
+        {
+            return Err(refused);
+        }
+        let slot = self
+            .slot_mut(&mut state.put_watches)
+            .ok_or(RaftReadIndexError::Unavailable)?;
+        if !slot.allows_continuation(&snapshot, &permit) || !install(&snapshot, proof.index) {
+            return Err(refused);
+        }
+        slot.continued = Some(next);
+        slot.proposal_configuration = proof.authority.configuration_index;
+        slot.set_phase(Phase::Watching);
+        self.submission_attempted = false;
+        Ok(RaftValueWriteFence(proof))
     }
 
     /// Check the exact attempt again after a step that released the Raft lock.
@@ -721,6 +1008,48 @@ impl RaftPutCandidate {
     }
 }
 
+impl RaftPutContinuation {
+    /// Epoch at the selected cut, which the candidate certificate must use.
+    pub fn epoch(&self) -> ClusterEpoch {
+        self.authority.epoch
+    }
+
+    /// Applied configuration at the selected cut.
+    pub fn configuration_index(&self) -> u64 {
+        self.authority.configuration_index
+    }
+
+    /// Applied index selected before issuing the continuation's ReadIndex.
+    pub fn index(&self) -> u64 {
+        self.index
+    }
+
+    pub(super) fn can_begin<S: RaftLogStore>(
+        &self,
+        state: &RaftRuntimeState<S>,
+        authority: Authority,
+    ) -> bool {
+        self.authority == authority
+            && state.read_authority() == Some(authority)
+            && !state.put_watches.joint
+            && state.put_watches.authority == Some(authority)
+            && state
+                .put_watches
+                .slots
+                .get(&self.installed.partition)
+                .is_some_and(|slot| {
+                    Arc::ptr_eq(&self.attempt.token, &slot.token)
+                        && self.attempt.number == slot.attempt
+                        && matches!(slot.phase, Phase::Watching | Phase::ProposalExpired { .. })
+                })
+    }
+
+    pub(super) fn bind_context(&mut self, context: ReadContext) -> PutAttempt {
+        self.context = Some(context);
+        self.attempt.clone()
+    }
+}
+
 impl Slot {
     fn set_phase(&mut self, phase: Phase) {
         #[cfg(feature = "od7-read-trace")]
@@ -737,6 +1066,12 @@ impl Slot {
         #[cfg(not(feature = "od7-read-trace"))]
         let _ = reason;
         #[cfg(feature = "od7-read-trace")]
+        self.record_loss(reason, cut, Phase::Revoked.label());
+        self.phase = Phase::Revoked;
+    }
+
+    #[cfg(feature = "od7-read-trace")]
+    fn record_loss(&self, reason: &'static str, cut: PutWatchCut, phase: &'static str) {
         self.diagnostic.update(|diagnostic| {
             if diagnostic.revocation.is_none() && !matches!(self.phase, Phase::Revoked) {
                 let revocation = Revocation {
@@ -747,9 +1082,8 @@ impl Slot {
                 trace::put_record("revocation", &(diagnostic.registration.watch, &revocation));
                 diagnostic.revocation = Some(revocation);
             }
-            diagnostic.phase = Phase::Revoked.label();
+            diagnostic.phase = phase;
         });
-        self.phase = Phase::Revoked;
     }
 
     fn matches_snapshot(&self, snapshot: &RaftPartitionSnapshot, p: PartitionId) -> bool {
@@ -767,6 +1101,44 @@ impl Slot {
     ) -> bool {
         snapshot.value_prefixes.get(&prefix.partition) == Some(&prefix)
             && self.matches_snapshot(snapshot, prefix.partition)
+    }
+
+    fn allows_continuation(
+        &self,
+        snapshot: &RaftPartitionSnapshot,
+        permit: &RaftPutContinuation,
+    ) -> bool {
+        let installed = permit.installed;
+        let configuration = permit.authority.configuration_index;
+        if self.prior != permit.prior
+            || snapshot.value_prefixes.get(&installed.partition).copied() != self.prior
+            || !follows_prefix(installed, self.prior)
+            || !self.matches_snapshot(snapshot, installed.partition)
+            || installed.epoch < self.initial_epoch
+            || installed.epoch > snapshot.epoch
+            || permit.installed_configuration < self.proposal_configuration
+            || permit.installed_configuration > configuration
+        {
+            return false;
+        }
+        match self.phase {
+            Phase::Watching => {
+                self.continued.is_none_or(|allowed| installed == allowed)
+                    && (installed.epoch < snapshot.epoch
+                        || permit.installed_configuration < configuration)
+            }
+            Phase::ProposalExpired {
+                prefix,
+                invalidated_at,
+                invalidated_epoch,
+            } => {
+                installed == prefix
+                    && prefix.epoch < invalidated_epoch
+                    && invalidated_epoch <= snapshot.epoch
+                    && invalidated_at <= permit.index
+            }
+            Phase::Proposed(_) | Phase::Applied(_, _) | Phase::Revoked => false,
+        }
     }
 }
 
@@ -1084,15 +1456,22 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
                     #[cfg(feature = "od7-read-trace")]
                     cut,
                 );
-            } else if matches!(slot.phase, Phase::Proposed(_)) {
-                slot.revoke(
-                    "epoch_before_effect",
-                    #[cfg(feature = "od7-read-trace")]
-                    cut,
-                );
             } else {
                 slot.transitions += 1;
                 slot.last_transition_index = index;
+                if let Phase::Proposed(prefix) = slot.phase {
+                    let expired = Phase::ProposalExpired {
+                        prefix,
+                        invalidated_at: index,
+                        invalidated_epoch: epoch,
+                    };
+                    #[cfg(feature = "od7-read-trace")]
+                    if slot.legacy_proposal {
+                        // The legacy caller still ends when its proposed effect is lost.
+                        slot.record_loss("epoch_before_effect", cut, expired.label());
+                    }
+                    slot.set_phase(expired);
+                }
             }
             #[cfg(feature = "od7-read-trace")]
             slot.diagnostic.update(|diagnostic| {
@@ -2502,6 +2881,619 @@ mod tests {
         assert_eq!(candidate.epoch(), f);
         assert_eq!(candidate.effect_index(), p_index);
         assert_eq!(candidate.last_transition_index(), p_index + 1);
+    }
+
+    #[tokio::test]
+    async fn plan027_epoch_refusal_before_submit_preserves_watch() {
+        let runtime = single(&["a", "b", "c"]).await;
+        runtime.propose_value_prefix(prefix(&runtime, Q)).unwrap();
+        let mut watched = watch(&runtime, P, 1);
+        let value = prefix(&runtime, P);
+        let (_, fence) = ordinary(&runtime)
+            .await
+            .with_value_write_fence(|_, _| ())
+            .unwrap();
+        start(&runtime, vec![task(&runtime, Q)]);
+        assert!(watched.intact());
+        assert!(matches!(
+            fence.propose_watched(&mut watched, value, None, |_| panic!("stale fence")),
+            Err(RaftReadIndexError::Unavailable)
+        ));
+        assert!(watched.intact(), "epoch refusal happened before submission");
+    }
+
+    #[tokio::test]
+    async fn plan027_configuration_refusal_before_submit_preserves_watch() {
+        let runtime = single(&["a", "b"]).await;
+        let mut watched = watch(&runtime, P, 1);
+        let value = prefix(&runtime, P);
+        let (_, fence) = ordinary(&runtime)
+            .await
+            .with_value_write_fence(|_, _| ())
+            .unwrap();
+        plan027_set_learner(&runtime, ConfChangeType::AddLearnerNode);
+        assert!(watched.intact());
+        assert!(matches!(
+            fence.propose_watched(&mut watched, value, None, |_| panic!("stale fence")),
+            Err(RaftReadIndexError::Unavailable)
+        ));
+        assert!(
+            watched.intact(),
+            "configuration refusal happened before submission"
+        );
+    }
+
+    #[tokio::test]
+    async fn plan027_configuration_only_continues_before_submission() {
+        let runtime = single(&["a", "b"]).await;
+        let value = prefix(&runtime, P);
+        let mut watched = watch(&runtime, P, 1);
+        let (_, fence) = ordinary(&runtime)
+            .await
+            .with_value_write_fence(|_, _| ())
+            .unwrap();
+        let old_configuration = fence.configuration_index();
+        assert!(watched
+            .continuation(value, None, old_configuration)
+            .is_none());
+        let configuration = plan027_set_learner(&runtime, ConfChangeType::AddLearnerNode);
+        let RaftPutProposal::BeforeProposal(reason) =
+            fence.propose_observed_put(&mut watched, value, None, |_| panic!("stale fence"))
+        else {
+            panic!("configuration change must fail before submission")
+        };
+        assert_eq!(
+            reason,
+            RaftFenceRefusal {
+                configuration_changed: true,
+                ..Default::default()
+            }
+        );
+        let mut permit = watched
+            .continuation(value, None, old_configuration)
+            .unwrap();
+        assert_eq!(permit.configuration_index(), configuration);
+        assert_eq!(permit.epoch(), value.epoch);
+        let proof = continuation_proof(&watched, &mut permit).await;
+        let fence = watched
+            .continue_write(permit, proof, value, |cut, index| {
+                assert_eq!(cut.epoch, value.epoch);
+                assert_eq!(cut.applied_index, index.get());
+                true
+            })
+            .unwrap();
+        assert!(watched.continuation(value, None, configuration).is_none());
+        assert!(matches!(
+            fence.propose_observed_put(&mut watched, value, None, |_| true),
+            RaftPutProposal::Submitted
+        ));
+        assert_eq!(snapshot(&runtime).value_prefixes[&P], value);
+    }
+
+    async fn continuation_proof<'a>(
+        watched: &Watch<'a>,
+        permit: &mut RaftPutContinuation,
+    ) -> RaftReadIndexProof<'a, InMemoryRaftLogStore> {
+        let (read, outbound) = watched.begin_continuation(permit, false).unwrap();
+        assert!(outbound.is_empty());
+        read.complete().await.unwrap()
+    }
+
+    async fn continuation_fixture() -> Box<RaftMetadataRuntime> {
+        let runtime = single(&["a", "b", "c", "d"]).await;
+        runtime.propose_value_prefix(prefix(&runtime, Q)).unwrap();
+        runtime
+    }
+
+    fn assert_continuation_blocked<'a>(
+        watched: &mut Watch<'a>,
+        permit: RaftPutContinuation,
+        proof: RaftReadIndexProof<'a, InMemoryRaftLogStore>,
+        next: PartitionValuePrefix,
+        reason: &str,
+    ) {
+        let mut called = false;
+        let outcome = watched.continue_write(permit, proof, next, |_, _| {
+            called = true;
+            true
+        });
+        assert!(!called && outcome.is_err(), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn plan027_continuation_rejects_applied_commit_gap() {
+        let runtime = continuation_fixture().await;
+        let value = prefix(&runtime, P);
+        let mut watched = watch(&runtime, P, 1);
+        start(&runtime, vec![task(&runtime, Q)]);
+        let mut permit = watched.continuation(value, None, 0).unwrap();
+        let proof = continuation_proof(&watched, &mut permit).await;
+        let next = prefix(&runtime, P);
+        {
+            let mut state = runtime.raft.lock().unwrap();
+            assert_eq!(state.applied_index, proof.index.get());
+            state.raw_node.raft.raft_log.committed += 1;
+        }
+        assert!(watched.continuation(value, None, 0).is_none());
+        assert_continuation_blocked(&mut watched, permit, proof, next, "apply is behind commit");
+    }
+
+    #[tokio::test]
+    async fn plan027_continuation_rejects_full_prior_substitution() {
+        let runtime = continuation_fixture().await;
+        let prior = prefix(&runtime, P);
+        runtime.propose_value_prefix(prior).unwrap();
+        let value = prefix(&runtime, P);
+        let mut watched = watch(&runtime, P, 1);
+        start(&runtime, vec![task(&runtime, Q)]);
+        let mut permit = watched.continuation(value, Some(prior), 0).unwrap();
+        let proof = continuation_proof(&watched, &mut permit).await;
+        let next = prefix(&runtime, P);
+        {
+            let mut state = runtime.raft.lock().unwrap();
+            let substitute = PartitionValuePrefix {
+                previous: [9; 32],
+                ..prior
+            };
+            assert_eq!(
+                (prior.version, prior.digest),
+                (substitute.version, substitute.digest)
+            );
+            state.value_prefixes.insert(P, substitute);
+            state.cached_partition_snapshot = None;
+        }
+        assert_continuation_blocked(
+            &mut watched,
+            permit,
+            proof,
+            next,
+            "predecessor was replaced",
+        );
+    }
+
+    #[tokio::test]
+    async fn plan027_continuation_rejects_replaced_absent_prior() {
+        let runtime = continuation_fixture().await;
+        let value = prefix(&runtime, P);
+        let mut watched = watch(&runtime, P, 1);
+        start(&runtime, vec![task(&runtime, Q)]);
+        let mut permit = watched.continuation(value, None, 0).unwrap();
+        let proof = continuation_proof(&watched, &mut permit).await;
+        let next = prefix(&runtime, P);
+        {
+            let mut state = runtime.raft.lock().unwrap();
+            state.value_prefixes.insert(P, next);
+            state.cached_partition_snapshot = None;
+        }
+        assert_continuation_blocked(&mut watched, permit, proof, next, "expected no predecessor");
+    }
+
+    #[tokio::test]
+    async fn plan027_continuation_is_consumed_once() {
+        let runtime = single(&["a", "b"]).await;
+        let value = prefix(&runtime, P);
+        let mut watched = watch(&runtime, P, 1);
+        plan027_set_learner(&runtime, ConfChangeType::AddLearnerNode);
+        let mut permit = watched.continuation(value, None, 0).unwrap();
+        let proof = continuation_proof(&watched, &mut permit).await;
+        // Model a replay inside Raft even though both public inputs are move-only.
+        let duplicate_permit = RaftPutContinuation {
+            attempt: permit.attempt.clone(),
+            ..permit
+        };
+        let duplicate_proof = RaftReadIndexProof {
+            runtime: proof.runtime,
+            authority: proof.authority,
+            index: proof.index,
+            context: proof.context,
+            put_attempt: proof.put_attempt.clone(),
+            #[cfg(feature = "od7-read-trace")]
+            fence_trace: Default::default(),
+        };
+        watched
+            .continue_write(permit, proof, value, |_, _| true)
+            .unwrap();
+        assert_continuation_blocked(
+            &mut watched,
+            duplicate_permit,
+            duplicate_proof,
+            value,
+            "permission already consumed",
+        );
+    }
+
+    #[tokio::test]
+    async fn plan027_continuation_rejects_previous_attempt_proof() {
+        let runtime = continuation_fixture().await;
+        let value = prefix(&runtime, P);
+        let mut watched = watch(&runtime, P, 1);
+        start(&runtime, vec![task(&runtime, Q)]);
+        let next = prefix(&runtime, P);
+        for substitution in ["previous", "context", "attempt", "token", "untagged"] {
+            let mut first = watched.continuation(value, None, 0).unwrap();
+            let first_proof = continuation_proof(&watched, &mut first).await;
+            let mut second = watched.continuation(value, None, 0).unwrap();
+            let mut proof = continuation_proof(&watched, &mut second).await;
+            match substitution {
+                "previous" => proof = first_proof,
+                "context" => proof.context[0] ^= 1,
+                "attempt" => proof.put_attempt.as_mut().unwrap().number -= 1,
+                "token" => proof.put_attempt.as_mut().unwrap().token = Arc::new(()),
+                "untagged" => proof = ordinary(&runtime).await,
+                _ => unreachable!(),
+            }
+            assert!(watched
+                .continue_write(second, proof, next, |_, _| panic!("{substitution}"))
+                .is_err());
+        }
+        let mut earlier = watched.continuation(value, None, 0).unwrap();
+        let earlier_proof = continuation_proof(&watched, &mut earlier).await;
+        let mut permit = watched.continuation(value, None, 0).unwrap();
+        assert!(watched
+            .continue_write(earlier, earlier_proof, next, |_, _| panic!(
+                "superseded permit"
+            ))
+            .is_err());
+        let proof = continuation_proof(&watched, &mut permit).await;
+        assert!(watched.begin_continuation(&mut permit, false).is_err());
+        watched
+            .continue_write(permit, proof, next, |_, _| true)
+            .unwrap();
+        assert!(watched.continuation(value, None, 0).is_none());
+    }
+
+    #[tokio::test]
+    async fn plan027_rearm_rejects_another_runtime_token_or_partition() {
+        let runtime = continuation_fixture().await;
+        let another = continuation_fixture().await;
+        let old = prefix(&runtime, P);
+        let mut watched = watch(&runtime, P, 1);
+        let mut other_partition = watch(&runtime, R, 1);
+        let mut other_runtime = watch(&another, P, 1);
+        start(&runtime, vec![task(&runtime, Q)]);
+        let next = prefix(&runtime, P);
+        let mut permit = watched.continuation(old, None, 0).unwrap();
+        let real_proof = continuation_proof(&watched, &mut permit).await;
+        assert!(other_partition
+            .continue_write(permit, real_proof, next, |_, _| panic!("wrong partition"))
+            .is_err());
+        let mut permit = watched.continuation(old, None, 0).unwrap();
+        let mut foreign = continuation_proof(&watched, &mut permit).await;
+        foreign.runtime = &another;
+        assert!(watched
+            .continue_write(permit, foreign, next, |_, _| panic!("wrong runtime"))
+            .is_err());
+        let mut permit = watched.continuation(old, None, 0).unwrap();
+        let proof = continuation_proof(&watched, &mut permit).await;
+        assert!(other_runtime
+            .continue_write(permit, proof, next, |_, _| panic!("wrong token"))
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn plan027_rearm_rejects_own_transfer_and_assignment_aba() {
+        let runtime = continuation_fixture().await;
+        let (owner, backups) = placement(&runtime, P, 2);
+        let value = prefix(&runtime, P);
+        let mut watched = watch(&runtime, P, 2);
+        let q = start(&runtime, vec![task(&runtime, Q)]);
+        let mut permit = watched.continuation(value, None, 0).unwrap();
+        let proof = continuation_proof(&watched, &mut permit).await;
+        cancel(&runtime, q);
+        promote(&runtime, P, 2, backups[0].clone(), true, None);
+        promote(&runtime, P, 2, owner.clone(), true, None);
+        assert_eq!(placement(&runtime, P, 2), (owner, backups));
+        assert!(!watched.intact());
+        assert!(watched
+            .continue_write(permit, proof, prefix(&runtime, P), |_, _| panic!("ABA"))
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn plan027_own_transfer_revokes_before_rearm() {
+        let runtime = continuation_fixture().await;
+        let prior = prefix(&runtime, P);
+        runtime.propose_value_prefix(prior).unwrap();
+        let value = prefix(&runtime, P);
+        let mut watched = watch(&runtime, P, 1);
+        let q = start(&runtime, vec![task(&runtime, Q)]);
+        cancel(&runtime, q);
+        let p = start(&runtime, vec![task(&runtime, P)]);
+        assert!(!watched.intact());
+        cancel(&runtime, p);
+        assert!(watched.continuation(value, Some(prior), 0).is_none());
+    }
+
+    #[tokio::test]
+    async fn plan027_foreign_and_applied_prefixes_cannot_rearm() {
+        for submitted in [false, true] {
+            let runtime = continuation_fixture().await;
+            let value = prefix(&runtime, P);
+            let mut watched = watch(&runtime, P, 1);
+            if submitted {
+                propose(&mut watched).await;
+            } else {
+                runtime.propose_value_prefix(value).unwrap();
+            }
+            start(&runtime, vec![task(&runtime, Q)]);
+            assert_eq!(watched.intact(), submitted);
+            assert!(watched.continuation(value, None, 0).is_none());
+            assert_eq!(watched.candidate().is_some(), submitted);
+        }
+    }
+
+    #[cfg(feature = "od7-read-trace")]
+    #[tokio::test]
+    async fn plan027_failed_ready_after_submit_cannot_become_before_proposal() {
+        let runtime = continuation_fixture().await;
+        let mut watched = watch(&runtime, P, 1);
+        let value = prefix(&runtime, P);
+        let (_, fence) = ordinary(&runtime)
+            .await
+            .with_value_write_fence(|_, _| ())
+            .unwrap();
+        let store = runtime
+            .raft
+            .lock()
+            .unwrap()
+            .raw_node
+            .raft
+            .raft_log
+            .store
+            .clone();
+        store.fail_next_mark_applied();
+        assert!(matches!(
+            fence.propose_observed_put(&mut watched, value, None, |_| true),
+            RaftPutProposal::PossiblySubmitted(_)
+        ));
+        assert!(runtime.partition_snapshot().is_none());
+        assert!(!watched.intact());
+        assert!(watched.continuation(value, None, 0).is_none());
+        drop(watched);
+        assert!(runtime.raft.lock().unwrap().put_watches.slots.is_empty());
+    }
+
+    #[tokio::test]
+    async fn plan027_cancelled_continuation_releases_registration() {
+        let runtime = continuation_fixture().await;
+        let old = prefix(&runtime, P);
+        let mut watched = watch(&runtime, P, 1);
+        start(&runtime, vec![task(&runtime, Q)]);
+        let mut permit = watched.continuation(old, None, 0).unwrap();
+        let (request, _) = watched.begin_continuation(&mut permit, false).unwrap();
+        drop(request);
+        drop(watched);
+        let mut replacement = watch(&runtime, P, 1);
+        assert!(replacement.begin_continuation(&mut permit, false).is_err());
+        assert!(replacement.continuation(old, None, 0).is_none());
+        let state = runtime.raft.lock().unwrap();
+        assert!(state.reads.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn plan027_tester_binds_install_and_submission_to_exact_proof() {
+        let runtime = continuation_fixture().await;
+        let other_runtime = continuation_fixture().await;
+        let prior = prefix(&runtime, P);
+        runtime.propose_value_prefix(prior).unwrap();
+        let old = prefix(&runtime, P);
+        let mut watched = watch(&runtime, P, 1);
+        start(&runtime, vec![task(&runtime, Q)]);
+        let next = prefix(&runtime, P);
+
+        for field in [
+            "prior", "runtime", "token", "context", "attempt", "index", "gap",
+        ] {
+            let mut permit = watched.continuation(old, Some(prior), 0).unwrap();
+            let mut proof = continuation_proof(&watched, &mut permit).await;
+            match field {
+                "prior" => permit.prior.as_mut().unwrap().previous[0] ^= 1,
+                "runtime" => proof.runtime = &other_runtime,
+                "token" => proof.put_attempt.as_mut().unwrap().token = Arc::new(()),
+                "context" => proof.context[0] ^= 1,
+                "attempt" => proof.put_attempt.as_mut().unwrap().number += 1,
+                "index" => proof.index = NonZeroU64::new(permit.index - 1).unwrap(),
+                "gap" => {
+                    runtime
+                        .raft
+                        .lock()
+                        .unwrap()
+                        .raw_node
+                        .raft
+                        .raft_log
+                        .committed += 1
+                }
+                _ => unreachable!(),
+            }
+            assert_continuation_blocked(&mut watched, permit, proof, next, field);
+            if field == "gap" {
+                runtime
+                    .raft
+                    .lock()
+                    .unwrap()
+                    .raw_node
+                    .raft
+                    .raft_log
+                    .committed -= 1;
+            }
+        }
+
+        let mut permit = watched.continuation(old, Some(prior), 0).unwrap();
+        let proof = continuation_proof(&watched, &mut permit).await;
+        let replay_permit = RaftPutContinuation {
+            attempt: permit.attempt.clone(),
+            ..permit
+        };
+        let replay_proof = RaftReadIndexProof {
+            put_attempt: proof.put_attempt.clone(),
+            #[cfg(feature = "od7-read-trace")]
+            fence_trace: Default::default(),
+            ..proof
+        };
+        let fence = watched
+            .continue_write(permit, proof, next, |cut, _| {
+                assert_eq!(cut.value_prefixes[&P], prior);
+                assert!(runtime.raft.try_lock().is_err());
+                true
+            })
+            .unwrap();
+        assert_continuation_blocked(&mut watched, replay_permit, replay_proof, next, "replay");
+        assert_eq!(snapshot(&runtime).value_prefixes[&P], prior);
+        assert!(matches!(
+            fence.propose_observed_put(&mut watched, next, Some(prior), |_| true),
+            RaftPutProposal::Submitted
+        ));
+        assert_eq!(snapshot(&runtime).value_prefixes[&P], next);
+    }
+
+    #[tokio::test]
+    async fn plan027_continuation_submits_only_the_permitted_certificate() {
+        let runtime = continuation_fixture().await;
+        let old = prefix(&runtime, P);
+        let mut watched = watch(&runtime, P, 1);
+        start(&runtime, vec![task(&runtime, Q)]);
+        let next = prefix(&runtime, P);
+        let mut permit = watched.continuation(old, None, 0).unwrap();
+        let proof = continuation_proof(&watched, &mut permit).await;
+        let fence = watched
+            .continue_write(permit, proof, next, |_, _| true)
+            .unwrap();
+        let mut other = next;
+        other.digest[0] ^= 1;
+        let before = snapshot(&runtime).applied_index;
+        assert!(matches!(
+            fence.propose_observed_put(&mut watched, other, None, |_| true),
+            RaftPutProposal::BeforeProposal(reason) if reason.precondition
+        ));
+        assert_eq!(snapshot(&runtime).applied_index, before);
+        assert!(!watched.intact());
+    }
+
+    #[tokio::test]
+    async fn plan027_continuation_proof_cannot_skip_its_install() {
+        let runtime = continuation_fixture().await;
+        let value = prefix(&runtime, P);
+        let mut watched = watch(&runtime, P, 1);
+        let first = plan027_set_learner(&runtime, ConfChangeType::AddLearnerNode);
+        let mut permit = watched.continuation(value, None, 0).unwrap();
+        let proof = continuation_proof(&watched, &mut permit).await;
+        let unsent = watched
+            .continue_write(permit, proof, value, |_, _| true)
+            .unwrap();
+        let before = plan027_set_learner(&runtime, ConfChangeType::RemoveNode);
+        assert!(matches!(
+            unsent.propose_observed_put(&mut watched, value, None, |_| panic!("stale fence")),
+            RaftPutProposal::BeforeProposal(_)
+        ));
+
+        // The slot still permits this certificate from the previous attempt.
+        let mut permit = watched.continuation(value, None, first).unwrap();
+        let proof = continuation_proof(&watched, &mut permit).await;
+        let refused = proof.with_value_write_fence(|_, _| ()).is_err();
+        assert!(refused, "a continuation skipped its own install");
+        assert_eq!(snapshot(&runtime).applied_index, before);
+
+        let mut permit = watched.continuation(value, None, first).unwrap();
+        let proof = continuation_proof(&watched, &mut permit).await;
+        let fence = watched
+            .continue_write(permit, proof, value, |_, _| true)
+            .unwrap();
+        assert!(matches!(
+            fence.propose_observed_put(&mut watched, value, None, |_| true),
+            RaftPutProposal::Submitted
+        ));
+        assert_eq!(snapshot(&runtime).value_prefixes[&P], value);
+    }
+
+    #[tokio::test]
+    async fn plan027_continuation_fence_belongs_to_its_registration() {
+        for entry in ["observed", "watched", "plain", "revoked"] {
+            let runtime = continuation_fixture().await;
+            let old = prefix(&runtime, P);
+            let mut first = watch(&runtime, P, 1);
+            start(&runtime, vec![task(&runtime, Q)]);
+            let next = prefix(&runtime, P);
+            let mut permit = first.continuation(old, None, 0).unwrap();
+            let proof = continuation_proof(&first, &mut permit).await;
+            let fence = first
+                .continue_write(permit, proof, next, |_, _| true)
+                .unwrap();
+            drop(first);
+            let mut second = watch(&runtime, P, 1);
+            if entry == "revoked" {
+                second.revoke();
+            }
+            let before = snapshot(&runtime).applied_index;
+            let refused = match entry {
+                "observed" => matches!(
+                    fence.propose_observed_put(&mut second, next, None, |_| true),
+                    RaftPutProposal::BeforeProposal(_)
+                ),
+                "plain" => fence.propose(next, None, |_| true).is_err(),
+                _ => fence
+                    .propose_watched(&mut second, next, None, |_| true)
+                    .is_err(),
+            };
+            assert!(refused, "{entry}: a foreign continuation was submitted");
+            assert_eq!(snapshot(&runtime).applied_index, before, "{entry}");
+        }
+    }
+
+    #[tokio::test]
+    async fn plan027_tester_cancelled_permit_cannot_install_in_replacement_watch() {
+        let runtime = continuation_fixture().await;
+        let old = prefix(&runtime, P);
+        let mut watched = watch(&runtime, P, 1);
+        start(&runtime, vec![task(&runtime, Q)]);
+        let mut permit = watched.continuation(old, None, 0).unwrap();
+        let proof = continuation_proof(&watched, &mut permit).await;
+        let next = prefix(&runtime, P);
+        drop(watched);
+        let mut replacement = watch(&runtime, P, 1);
+        assert_continuation_blocked(
+            &mut replacement,
+            permit,
+            proof,
+            next,
+            "cancelled registration",
+        );
+        assert!(replacement.intact());
+        assert!(replacement.continuation(old, None, 0).is_none());
+    }
+
+    #[cfg(feature = "od7-read-trace")]
+    #[tokio::test]
+    async fn plan027_tester_ready_error_fences_after_log_append() {
+        let runtime = continuation_fixture().await;
+        let value = prefix(&runtime, P);
+        let mut watched = watch(&runtime, P, 1);
+        let before = snapshot(&runtime);
+        let (_, fence) = ordinary(&runtime)
+            .await
+            .with_value_write_fence(|_, _| ())
+            .unwrap();
+        let store = runtime
+            .raft
+            .lock()
+            .unwrap()
+            .raw_node
+            .raft
+            .raft_log
+            .store
+            .clone();
+        store.fail_next_mark_applied();
+        assert!(matches!(
+            fence.propose_observed_put(&mut watched, value, None, |_| true),
+            RaftPutProposal::PossiblySubmitted(_)
+        ));
+        let command = command_data(RaftMetadataCommand::CommitValuePrefix(value));
+        assert!(store
+            .all_entries()
+            .iter()
+            .any(|entry| { entry.index == before.applied_index + 1 && entry.data == command }));
+        assert!(runtime.partition_snapshot().is_none());
+        assert!(watched.candidate().is_none());
+        assert!(watched.continuation(value, None, 0).is_none());
     }
 
     #[tokio::test]

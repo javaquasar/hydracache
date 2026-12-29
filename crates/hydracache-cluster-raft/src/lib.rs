@@ -127,12 +127,14 @@ pub use read_index::put_epoch_probe::{
 pub use read_index::put_progress::RaftPutProgress;
 #[cfg(feature = "od7-read-trace")]
 #[doc(hidden)]
-pub use read_index::{RaftFenceRefusal, RaftFenceTrace};
+pub use read_index::RaftFenceTrace;
 
-pub use read_index::put_continuity::{RaftPutCandidate, RaftPutCheck, RaftPutWatch};
+pub use read_index::put_continuity::{
+    RaftPutCandidate, RaftPutCheck, RaftPutContinuation, RaftPutProposal, RaftPutWatch,
+};
 pub use read_index::{
-    RaftPrimaryCancelProposal, RaftReadIndexError, RaftReadIndexProof, RaftReadIndexRefresh,
-    RaftReadIndexRequest, RaftValueWriteFence,
+    RaftFenceRefusal, RaftPrimaryCancelProposal, RaftReadIndexError, RaftReadIndexProof,
+    RaftReadIndexRefresh, RaftReadIndexRequest, RaftValueWriteFence,
 };
 
 #[cfg(feature = "sled-log-store")]

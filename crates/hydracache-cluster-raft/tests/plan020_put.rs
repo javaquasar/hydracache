@@ -341,9 +341,9 @@ async fn plan020_first_effect_and_joint_commit() {
         );
         assert_eq!(joint.term, before.term);
         if !put_first {
-            assert!(!watch.intact());
             assert!(watch.candidate().is_none());
             assert!(!joint.value_prefixes.contains_key(&P));
+            assert_eq!(watch.expired_proposal(), Some((p, f, last - 1)));
             continue;
         }
         assert_eq!(joint.value_prefixes[&P], p);
