@@ -11,10 +11,52 @@ use serde::Serialize;
 use tokio::time::Instant;
 
 use super::confirmation_trace::{
-    Ack, ConfirmationAttempt, ContinuationAttempt, Outcome, PredecessorRead, ProbeSlot,
-    ReplicaApplyAttempt, Role, Roles,
+    Ack, ApplyError, ApplyRecovery, ConfirmationAttempt, ContinuationAttempt, Outcome,
+    PredecessorRead, ProbeRequest, ProbeResponse, ProbeSlot, ReplicaApplyAttempt, ReplicationCut,
+    Role, Roles,
 };
-use super::{Mutation, PartitionMember, PartitionValuePrefix, AMBIGUOUS_DETAIL};
+use super::{
+    CacheError, CacheResult, ClusterEpoch, ExactAck, Mutation, PartitionMember,
+    PartitionValuePrefix, ReplicaPrefix, AMBIGUOUS_DETAIL,
+};
+
+fn remaining_ns(deadline: Instant, at: Instant) -> u64 {
+    deadline
+        .saturating_duration_since(at)
+        .as_nanos()
+        .min(u64::MAX as u128) as u64
+}
+
+pub(super) fn finish_probe(
+    probe: &mut ProbeSlot,
+    expected: &ReplicaPrefix,
+    echo: &CacheResult<ReplicaPrefix>,
+    deadline: Instant,
+) {
+    probe
+        .request
+        .as_mut()
+        .expect("sent probe")
+        .finished_remaining_ns = Some(remaining_ns(deadline, Instant::now()));
+    probe.response = Some(match echo {
+        Ok(echo) if echo == expected => ProbeResponse::Echo {
+            target: (&echo.target).into(),
+            epoch: echo.epoch.value(),
+            partition: echo.partition.value(),
+            required: echo.required.map(Into::into),
+            wave: echo.wave.map(ClusterEpoch::value),
+        },
+        Ok(echo) => ProbeResponse::Mismatch {
+            target: (&echo.target).into(),
+            epoch: echo.epoch.value(),
+            partition: echo.partition.value(),
+            required: echo.required.map(Into::into),
+            wave: echo.wave.map(ClusterEpoch::value),
+        },
+        Err(CacheError::Decode(_)) => ProbeResponse::Decode,
+        Err(_) => ProbeResponse::Call,
+    });
+}
 
 pub(super) fn stamp(snapshot: &RaftPartitionSnapshot) -> (u64, u64) {
     (snapshot.term, snapshot.epoch.value())
@@ -47,7 +89,13 @@ pub(super) struct Path {
     pub(super) replica_acks: Vec<Ack>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) replica_applies: Vec<ReplicaApplyAttempt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) replication: Option<ReplicationCut>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) readiness_probes: Vec<ProbeSlot>,
     pub(super) continuity: Continuity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    watch_revoked_remaining_ns: Option<u64>,
     pub(super) decision_remaining_ns: u64,
 }
 
@@ -150,6 +198,8 @@ impl Trace {
                 prefix: prefix.into(),
             },
             response: None,
+            error: None,
+            recovery: None,
         });
         (
             &mut self.acks,
@@ -159,6 +209,126 @@ impl Trace {
                 .expect("apply attempt")
                 .response,
         )
+    }
+
+    pub(super) fn replication(
+        &mut self,
+        mutation: &Mutation,
+        prefix: PartitionValuePrefix,
+        prior: Option<PartitionValuePrefix>,
+        configuration_index: u64,
+    ) {
+        self.path.as_mut().expect("active PUT path").replication = Some(ReplicationCut {
+            prefix: prefix.into(),
+            prior: prior.map(Into::into),
+            roles: roles(&mutation.owner, &mutation.backups),
+            configuration_index,
+        });
+    }
+
+    pub(super) fn replica_apply_result(&mut self, ack: &ExactAck) {
+        let path = self.path.as_mut().expect("active PUT path");
+        path.replica_applies
+            .last_mut()
+            .expect("apply attempt")
+            .error = match ack {
+            ExactAck::Confirmed => None,
+            ExactAck::Failed => Some(ApplyError::Call),
+            ExactAck::Decode => Some(ApplyError::Decode),
+            ExactAck::Mismatch => Some(ApplyError::Mismatch),
+        };
+    }
+
+    pub(super) fn start_recovery(&mut self, configuration_index: u64, context: [u8; 16]) {
+        let path = self.path.as_mut().expect("active PUT path");
+        path.replica_applies
+            .last_mut()
+            .expect("failed apply")
+            .recovery = Some(ApplyRecovery {
+            configuration_index,
+            context: crate::imap_owner_read::m3_read_trace::context_hex(context),
+            basis: None,
+            basis_remaining_ns: None,
+            probes: Vec::new(),
+            image_checked_remaining_ns: None,
+        });
+    }
+
+    fn recovery(&mut self) -> &mut ApplyRecovery {
+        self.path
+            .as_mut()
+            .expect("active PUT path")
+            .replica_applies
+            .last_mut()
+            .expect("failed apply")
+            .recovery
+            .as_mut()
+            .expect("replica recovery")
+    }
+
+    pub(super) fn recovery_image_exact(&mut self) {
+        self.recovery().image_checked_remaining_ns = Some(self.remaining_ns(Instant::now()));
+    }
+
+    pub(super) fn recovery_probe(&mut self, expected: &ReplicaPrefix) -> &mut ProbeSlot {
+        let slot = self
+            .path
+            .as_ref()
+            .expect("active PUT path")
+            .replica_applies
+            .last()
+            .expect("failed apply")
+            .slot;
+        let probe = self.prefix_probe(slot, expected);
+        let probes = &mut self.recovery().probes;
+        probes.push(probe);
+        probes.last_mut().expect("new recovery probe")
+    }
+
+    pub(super) fn readiness_probe(
+        &mut self,
+        slot: usize,
+        expected: &ReplicaPrefix,
+    ) -> &mut ProbeSlot {
+        let probe = self.prefix_probe(slot, expected);
+        let probes = &mut self
+            .path
+            .as_mut()
+            .expect("active PUT path")
+            .readiness_probes;
+        probes.push(probe);
+        probes.last_mut().expect("new readiness probe")
+    }
+
+    pub(super) fn coverage_probe(
+        &mut self,
+        slot: usize,
+        expected: &ReplicaPrefix,
+    ) -> &mut ProbeSlot {
+        let probe = self.prefix_probe(slot, expected);
+        let probes = &mut self.continuation().1.probes;
+        probes.push(probe);
+        probes.last_mut().expect("new continuation probe")
+    }
+
+    fn remaining_ns(&self, at: Instant) -> u64 {
+        remaining_ns(self.deadline, at)
+    }
+
+    fn prefix_probe(&self, slot: usize, expected: &ReplicaPrefix) -> ProbeSlot {
+        ProbeSlot {
+            slot,
+            request: Some(ProbeRequest {
+                target: (&expected.target).into(),
+                epoch: expected.epoch.value(),
+                partition: expected.partition.value(),
+                required: expected.required.map(Into::into),
+                wave: expected.wave.map(ClusterEpoch::value),
+                started_remaining_ns: self.remaining_ns(Instant::now()),
+                finished_remaining_ns: None,
+            }),
+            response: None,
+        }
     }
 
     pub(super) fn track_watch(&mut self, watch: RaftPutObservation) {
@@ -282,6 +452,7 @@ impl Trace {
                 .map(|slot| ProbeSlot {
                     slot,
                     response: None,
+                    request: None,
                 })
                 .collect(),
             read_index_entered: false,
@@ -384,6 +555,14 @@ impl Trace {
             .min(u64::MAX as u128) as u64;
         if let Some(watch) = &self.watch {
             let watch = watch.snapshot();
+            if path
+                .replica_applies
+                .iter()
+                .any(|apply| apply.recovery.is_some())
+            {
+                path.watch_revoked_remaining_ns =
+                    watch.revoked_at().map(|at| self.remaining_ns(at));
+            }
             path.continuity.candidate_refusal = path
                 .continuity
                 .candidate_refusal

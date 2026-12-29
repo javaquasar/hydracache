@@ -7,8 +7,9 @@ Accepted on 27 December 2026. [Owner decision](../testing/imap/0.75/od7-owner-de
 PLAN-020 stages A, B1, B2 and B3 passed their stage reviews.
 [PLAN-020 and evidence](../plans/0.75/PLAN-020.md)
 
-Amended on 29 December 2026 by PLAN-027.2 for verified changes of the applied Raft configuration
-and by PLAN-027.5a for continued authority and epoch changes before a certificate takes effect.
+Amended on 29 December 2026 by PLAN-027.2 for verified changes of the applied Raft configuration,
+PLAN-027.5a for continued authority and epoch changes before a certificate takes effect, and
+PLAN-027.5b1 for waiting for a synchronous backup within the original write deadline.
 The 28 December M3 runs recorded seven confirmations after an epoch advance, with an error
 in every run under writes and all acknowledged writes preserved. M3, OD-7, W10i and I5 remain open.
 [Diagnostic runs](../testing/imap/0.75/od7-local-m3-20261228/README.md)
@@ -74,6 +75,20 @@ image by changing its epoch alone. A configuration-only change retains the image
 proof that submission was never possible. In either case the owner collects a complete new set of
 durable acknowledgements before proposing. At the same epoch a possibly submitted proposal can
 only be observed. The response names the epoch and version of the certificate that took effect.
+For a direct PUT with a fresh installed image, an Apply call failure on the current cut can
+start a wait for that backup. After each failed call the owner must obtain a fresh exact
+`ReplicaPrefix(F,R₀)` from that backup for the current placement epoch F and predecessor R₀.
+The owner may send the same Apply only while the installed image is exact, the live watch and
+fence authorize the retry, the phase is before proposal, and the original deadline permits it.
+An unreadable or mismatched response ends the attempt. A failed coverage call during continuation
+or pinned assignment readiness can wait for the same backup under the same proof and cut. The
+owner pauses 5 ms before each Apply recovery probe and between coverage attempts, within the
+original deadline. A verified cut change requires a new set of acknowledgements. Earlier exact
+acknowledgements remain valid only within their own cut.
+Catch-up on an unchanged cut keeps the ordinary reply: `Stored` once the exact certificate
+is applied in the same epoch. The M3 trace validator is stricter and accepts a later watch
+revocation only when the recorded effect precedes it.
+
 Forwarded PUTs currently retain only the applied-certificate confirmation path. PLAN-027.5b
 extends continuation to them. Missing evidence after
 installation means `outcome_unknown`.
@@ -94,8 +109,8 @@ The normal path retains its existing RPCs. The live watch adds local registratio
 and placement transition checks, and cleanup. Each confirmation attempt can add one probe per
 synchronous backup and one Safe ReadIndex. Each continuation attempt can add the same quorum
 round and predecessor probes, a full durable replica round, and one owner install and flush when
-the epoch advances. An original backup that cannot prove exact coverage leaves the outcome
-unknown at this stage. The owner can wait for a stable voting configuration
+the epoch advances. A lagging backup may add predecessor probes and Apply attempts for its slot.
+The owner can wait for a stable voting configuration
 within the original deadline. Waiting and retries hold the partition writer and can delay moves
 or other operations. Lost continuity or incomplete evidence at the deadline leaves the outcome
 unknown. Two durable copies alone do not prove an accepted certificate.

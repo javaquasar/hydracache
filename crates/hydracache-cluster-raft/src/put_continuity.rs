@@ -113,6 +113,11 @@ impl RaftPutDiagnostic {
     pub fn candidate_refusal(&self) -> Option<&'static str> {
         self.candidate_check_refusal
     }
+
+    /// Time of the first revocation, on the same clock as the PUT deadline.
+    pub fn revoked_at(&self) -> Option<tokio::time::Instant> {
+        self.revocation.as_ref().map(|revocation| revocation.at)
+    }
 }
 
 #[cfg(feature = "od7-read-trace")]
@@ -150,6 +155,8 @@ struct Revocation {
     reason: &'static str,
     cut: PutWatchCut,
     phase: &'static str,
+    #[serde(skip)]
+    at: tokio::time::Instant,
 }
 
 #[cfg(feature = "od7-read-trace")]
@@ -481,13 +488,7 @@ impl<'a, S: RaftLogStore> RaftValueWriteFence<'a, S> {
                     return Fatal(RaftReadIndexError::Unavailable);
                 }
                 // A continuation submits only for its own registration and certificate.
-                Some(slot)
-                    if (continued.is_some() || slot.continued.is_some())
-                        && !(slot.continued == Some(prefix)
-                            && continued.is_some_and(|tag| {
-                                Arc::ptr_eq(&tag.token, &slot.token) && tag.number == slot.attempt
-                            })) =>
-                {
+                Some(slot) if !slot.allows_put_attempt(continued, prefix) => {
                     return BeforeProposal(self.0.refusal(&state, true));
                 }
                 None if require_watch || continued.is_some() => {
@@ -576,6 +577,86 @@ impl<'a, S: RaftLogStore> RaftValueWriteFence<'a, S> {
     }
 }
 
+impl<S: RaftLogStore> RaftReadIndexProof<'_, S> {
+    /// Recheck the live watch and proof while waiting for pinned backup coverage.
+    /// The callback runs under the apply lock and must not reenter Raft.
+    pub fn put_readiness_current(
+        &self,
+        watch: &RaftPutWatch<'_, S>,
+        ready: impl FnOnce(&RaftPartitionSnapshot) -> bool,
+    ) -> bool {
+        if !std::ptr::eq(self.runtime, watch.runtime) || watch.submission_attempted {
+            return false;
+        }
+        let mut state = self
+            .runtime
+            .raft
+            .lock()
+            .expect("raft metadata state poisoned");
+        state.check_put_authority();
+        if self.authority_refusal(&state).is_some() || state.put_watches.joint {
+            return false;
+        }
+        let Some(snapshot) = state.cached_partition_snapshot() else {
+            return false;
+        };
+        snapshot.applied_index == snapshot.commit_index
+            && watch.slot_mut(&mut state.put_watches).is_some_and(|slot| {
+                matches!(slot.phase, Phase::Watching)
+                    && slot.matches_snapshot(&snapshot, watch.partition)
+                    && snapshot.value_prefixes.get(&watch.partition).copied() == slot.prior
+            })
+            && ready(&snapshot)
+    }
+}
+
+impl<S: RaftLogStore> RaftValueWriteFence<'_, S> {
+    /// Recheck authority and the watched image at the failed replica RPC boundary.
+    pub fn check_replica_retry(
+        &self,
+        watch: &RaftPutWatch<'_, S>,
+        prefix: PartitionValuePrefix,
+        prior: Option<PartitionValuePrefix>,
+        ready: impl FnOnce(&RaftPartitionSnapshot) -> bool,
+    ) -> Result<(), RaftFenceRefusal> {
+        let refused = RaftFenceRefusal {
+            precondition: true,
+            ..RaftFenceRefusal::default()
+        };
+        if !std::ptr::eq(self.0.runtime, watch.runtime)
+            || watch.submission_attempted
+            || prefix.partition != watch.partition
+        {
+            return Err(refused);
+        }
+        let mut state = self
+            .0
+            .runtime
+            .raft
+            .lock()
+            .expect("raft metadata state poisoned");
+        if let Some(reason) = self.0.authority_refusal(&state) {
+            return Err(reason);
+        }
+        state.check_put_authority();
+        let snapshot = state.cached_partition_snapshot().ok_or(refused)?;
+        if state.put_watches.joint
+            || snapshot.applied_index != snapshot.commit_index
+            || snapshot.value_prefixes.get(&watch.partition).copied() != prior
+            || !watch.slot_mut(&mut state.put_watches).is_some_and(|slot| {
+                matches!(slot.phase, Phase::Watching)
+                    && slot.prior == prior
+                    && slot.allows_put_attempt(self.0.put_attempt.as_ref(), prefix)
+                    && slot.matches_snapshot(&snapshot, watch.partition)
+            })
+            || !ready(&snapshot)
+        {
+            return Err(refused);
+        }
+        Ok(())
+    }
+}
+
 impl<'a, S: RaftLogStore> RaftPutWatch<'a, S> {
     /// Keep diagnostic evidence for this invocation after its slot is cleared.
     #[cfg(feature = "od7-read-trace")]
@@ -622,6 +703,26 @@ impl<'a, S: RaftLogStore> RaftPutWatch<'a, S> {
             .expect("raft metadata state poisoned");
         state.check_put_authority();
         self.slot_mut(&mut state.put_watches).is_some()
+    }
+
+    /// Check that the coverage RPCs still belong to this unconsumed permit.
+    pub fn continuation_current(
+        &self,
+        permit: &RaftPutContinuation,
+        ready: impl FnOnce(&RaftPartitionSnapshot) -> bool,
+    ) -> bool {
+        let mut state = self
+            .runtime
+            .raft
+            .lock()
+            .expect("raft metadata state poisoned");
+        state.check_put_authority();
+        self.partition == permit.installed.partition
+            && Arc::ptr_eq(&self.token, &permit.attempt.token)
+            && permit.can_begin(&state, permit.authority)
+            && state.cached_partition_snapshot().is_some_and(|snapshot| {
+                snapshot.applied_index == snapshot.commit_index && ready(&snapshot)
+            })
     }
 
     /// The old certificate, invalidating epoch and first index that excluded it.
@@ -1095,6 +1196,22 @@ impl RaftPutContinuation {
 }
 
 impl Slot {
+    fn allows_put_attempt(
+        &self,
+        attempt: Option<&PutAttempt>,
+        prefix: PartitionValuePrefix,
+    ) -> bool {
+        match (attempt, self.continued) {
+            (None, None) => true,
+            (Some(tag), Some(installed)) => {
+                installed == prefix
+                    && Arc::ptr_eq(&tag.token, &self.token)
+                    && tag.number == self.attempt
+            }
+            _ => false,
+        }
+    }
+
     fn set_phase(&mut self, phase: Phase) {
         #[cfg(feature = "od7-read-trace")]
         self.diagnostic.update(|diagnostic| {
@@ -1126,6 +1243,7 @@ impl Slot {
                     reason,
                     cut,
                     phase: self.phase.label(),
+                    at: tokio::time::Instant::now(),
                 };
                 trace::put_record("revocation", &(diagnostic.registration.watch, &revocation));
                 diagnostic.revocation = Some(revocation);
@@ -3466,8 +3584,30 @@ mod tests {
             let fence = first
                 .continue_write(permit, proof, next, |_, _| true)
                 .unwrap();
+            assert!(fence
+                .check_replica_retry(&first, next, None, |_| true)
+                .is_ok());
+            {
+                let mut state = runtime.raft.lock().unwrap();
+                first.slot_mut(&mut state.put_watches).unwrap().attempt += 1;
+            }
+            assert!(fence
+                .check_replica_retry(&first, next, None, |_| true)
+                .is_err());
             drop(first);
             let mut second = watch(&runtime, P, 1);
+            assert!(fence
+                .check_replica_retry(&second, next, None, |_| true)
+                .is_err());
+            {
+                let mut state = runtime.raft.lock().unwrap();
+                let slot = second.slot_mut(&mut state.put_watches).unwrap();
+                slot.continued = Some(next);
+                slot.attempt = fence.0.put_attempt.as_ref().unwrap().number;
+            }
+            assert!(fence
+                .check_replica_retry(&second, next, None, |_| true)
+                .is_err());
             if entry == "revoked" {
                 second.revoke();
             }
@@ -3485,6 +3625,36 @@ mod tests {
             assert!(refused, "{entry}: a foreign continuation was submitted");
             assert_eq!(snapshot(&runtime).applied_index, before, "{entry}");
         }
+    }
+
+    #[tokio::test]
+    async fn plan027_replica_retry_rejects_a_replaced_predecessor() {
+        let runtime = continuation_fixture().await;
+        let prior = prefix(&runtime, P);
+        runtime.propose_value_prefix(prior).unwrap();
+        let next = prefix(&runtime, P);
+        let watched = watch(&runtime, P, 1);
+        let (_, fence) = ordinary(&runtime)
+            .await
+            .with_value_write_fence(|_, _| ())
+            .unwrap();
+        assert!(fence
+            .check_replica_retry(&watched, next, Some(prior), |_| true)
+            .is_ok());
+        {
+            let mut state = runtime.raft.lock().unwrap();
+            state.value_prefixes.insert(
+                P,
+                PartitionValuePrefix {
+                    previous: [9; 32],
+                    ..prior
+                },
+            );
+            state.cached_partition_snapshot = None;
+        }
+        assert!(fence
+            .check_replica_retry(&watched, next, Some(prior), |_| true)
+            .is_err());
     }
 
     #[tokio::test]

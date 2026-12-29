@@ -2,7 +2,11 @@
 
 use super::*;
 use crate::imap_owner_read::request_put_continuation;
-use hydracache_cluster_raft::RaftValueWriteFence;
+use hydracache_cluster_raft::{RaftFenceRefusal, RaftValueWriteFence};
+
+pub(super) async fn pause_backup_probe(deadline: Instant) {
+    tokio::time::sleep_until((Instant::now() + Duration::from_millis(5)).min(deadline)).await;
+}
 
 pub(super) struct ContinuationImage<'a> {
     pub(super) mutation: &'a Mutation,
@@ -12,6 +16,60 @@ pub(super) struct ContinuationImage<'a> {
 }
 
 impl<S: RaftLogStore> ValueBackend<S> {
+    pub(super) async fn wait_failed_backup(
+        &self,
+        lane: &Lane,
+        mutation: &Mutation,
+        expected: ReplicaPrefix,
+        authority: impl Fn() -> Result<(), RaftFenceRefusal>,
+        deadline: Instant,
+        #[cfg(feature = "od7-read-trace")] mut trace: Option<&mut put_path::Trace>,
+    ) -> Result<(), RaftFenceRefusal> {
+        let refused = RaftFenceRefusal {
+            precondition: true,
+            ..RaftFenceRefusal::default()
+        };
+        let current = || {
+            if Instant::now() >= deadline {
+                Err(refused)
+            } else {
+                authority()
+            }
+        };
+        let check_image = || async {
+            current()?;
+            let _storage = lane.storage.acquire(deadline).await.map_err(|_| refused)?;
+            self.check_installed(mutation).map_err(|_| refused)?;
+            current()
+        };
+        check_image().await?;
+        loop {
+            // Also yield when exact probes succeed but Apply keeps failing.
+            pause_backup_probe(deadline).await;
+            current()?;
+            #[cfg(feature = "od7-read-trace")]
+            let probe = trace
+                .as_deref_mut()
+                .map(|trace| trace.recovery_probe(&expected));
+            let echo = self.probe_backup_prefix(&expected, deadline).await;
+            #[cfg(feature = "od7-read-trace")]
+            if let Some(probe) = probe {
+                put_path::finish_probe(probe, &expected, &echo, deadline);
+            }
+            match echo {
+                Ok(echo) if echo == expected => break,
+                Ok(_) | Err(CacheError::Decode(_)) => return Err(refused),
+                Err(_) => current()?,
+            }
+        }
+        check_image().await?;
+        #[cfg(feature = "od7-read-trace")]
+        if let Some(trace) = trace {
+            trace.recovery_image_exact();
+        }
+        Ok(())
+    }
+
     pub(super) async fn continue_installed_put<'a>(
         &'a self,
         lane: &Lane,
@@ -35,15 +93,14 @@ impl<S: RaftLogStore> ValueBackend<S> {
             configuration,
         } = installed;
         let mut last_cut = None;
-        while Instant::now() < deadline {
+        'cut: while Instant::now() < deadline {
             let Some(mut permit) = watch.guard.continuation(prefix, prior, configuration) else {
                 put_path!(trace, "continuation", "permit_refused");
                 break;
             };
             let epoch = permit.epoch();
             let authority = (epoch, permit.configuration_index());
-            // Only a newer cut justifies trying again. A copy refused in this
-            // cut (including an epoch behind) keeps the unknown result.
+            // Coverage may retry under this permit. A new permit needs a newer cut.
             if last_cut.is_some_and(|last| authority <= last) {
                 put_path!(trace, "continuation", "cut_unchanged");
                 break;
@@ -115,8 +172,9 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 put_path!(trace, "continuation", "route_refused");
                 break;
             }
-            let mut covered = true;
-            for target in &mutation.backups {
+            for (slot, target) in mutation.backups.iter().enumerate() {
+                #[cfg(not(feature = "od7-read-trace"))]
+                let _ = slot;
                 let expected = ReplicaPrefix {
                     target: target.clone(),
                     epoch,
@@ -124,33 +182,34 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     required: prior,
                     wave: None,
                 };
-                let echo = self.probe_backup_prefix(&expected, deadline).await;
-                #[cfg(feature = "od7-read-trace")]
-                if let Some(trace) = trace.as_deref_mut() {
-                    use confirmation_trace::{ProbeResponse, ProbeSlot};
-                    let attempt = trace.continuation().1;
-                    attempt.probes.push(ProbeSlot {
-                        slot: attempt.probes.len(),
-                        response: Some(echo.as_ref().map_or(ProbeResponse::Error, |echo| {
-                            ProbeResponse::Echo {
-                                target: (&echo.target).into(),
-                                epoch: echo.epoch.value(),
-                                partition: echo.partition.value(),
-                                required: echo.required.map(Into::into),
-                                wave: echo.wave.map(|wave| wave.value()),
-                            }
-                        })),
-                    });
-                }
-                if echo.as_ref() != Some(&expected) {
+                loop {
+                    #[cfg(feature = "od7-read-trace")]
+                    let probe = trace
+                        .as_deref_mut()
+                        .map(|trace| trace.coverage_probe(slot, &expected));
+                    let echo = self.probe_backup_prefix(&expected, deadline).await;
+                    #[cfg(feature = "od7-read-trace")]
+                    if let Some(probe) = probe {
+                        put_path::finish_probe(probe, &expected, &echo, deadline);
+                    }
+                    if echo.as_ref().ok() == Some(&expected) {
+                        put_path!(trace, "continuation", "coverage_exact");
+                        break;
+                    }
                     put_path!(trace, "continuation", "coverage_refused");
-                    covered = false;
-                    break;
+                    if matches!(echo, Ok(_) | Err(CacheError::Decode(_))) {
+                        return Err(ambiguous());
+                    }
+                    if !watch.guard.continuation_current(&permit, ready) {
+                        put_path!(trace, "continuation", "cut_changed");
+                        continue 'cut;
+                    }
+                    pause_backup_probe(deadline).await;
+                    if !watch.guard.continuation_current(&permit, ready) {
+                        put_path!(trace, "continuation", "cut_changed");
+                        continue 'cut;
+                    }
                 }
-                put_path!(trace, "continuation", "coverage_exact");
-            }
-            if !covered {
-                continue;
             }
             let _storage = lane.storage.acquire(deadline).await.map_err(|_| {
                 put_path!(trace, "continuation", "storage_unavailable");
@@ -229,6 +288,9 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 })?;
             }
             return Ok((fence, cut, replacement));
+        }
+        if Instant::now() >= deadline {
+            put_path!(trace, "deadline", "expired");
         }
         Err(ambiguous())
     }

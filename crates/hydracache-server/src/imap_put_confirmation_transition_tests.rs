@@ -10,7 +10,7 @@ use crate::imap_value_repair::{bytes_digest, RepairManifest, RepairStep, CHUNK_B
 mod costs;
 
 #[derive(Clone, Copy, Debug)]
-enum Transition {
+pub(super) enum Transition {
     Start,
     Cancel,
     Seed,
@@ -141,7 +141,7 @@ impl Transition {
         }
     }
 
-    async fn apply(
+    pub(super) async fn apply(
         self,
         cluster: &mut RuntimeRaftCluster,
         owner: &ValueReplica,

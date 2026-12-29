@@ -15,8 +15,8 @@ use super::{writer_generation, Evidence, WriterResult, WriterSeed, MAX_ATTEMPTS,
 mod confirmation;
 
 use confirmation::{
-    ConfirmationAttempt, ContinuationAttempt, LocalImage, Outcome as ConfirmationOutcome,
-    ProbeResponse, Role,
+    ApplyError, ConfirmationAttempt, ContinuationAttempt, LocalImage,
+    Outcome as ConfirmationOutcome, ProbeResponse, ProbeSlot, Role, WaitBasis,
 };
 
 const PREFIX: &str = "HYDRACACHE_M3_READ_INDEX ";
@@ -65,11 +65,17 @@ struct PutPath {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     continuity: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    watch_revoked_remaining_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     decision_remaining_ns: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     replica_acks: Vec<confirmation::Ack>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     replica_applies: Vec<confirmation::ReplicaApplyAttempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replication: Option<confirmation::ReplicationCut>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    readiness_probes: Vec<ProbeSlot>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -994,9 +1000,22 @@ fn validate_put_path(
         return Err("missing_put_decision");
     }
     if steps.first().map(PutEvent::step) != Some(("owner", "entered"))
-        || !steps
-            .windows(2)
-            .all(|pair| valid_put_transition(pair[0].step(), pair[1].step()))
+        || !steps.windows(2).all(|pair| {
+            let (previous, next) = (pair[0].step(), pair[1].step());
+            valid_put_transition(previous, next)
+                || (path.replication.is_some()
+                    && matches!(
+                        (previous, next),
+                        (("backup", "failed"), ("backup", "started"))
+                            | (
+                                ("continuation", "coverage_refused"),
+                                (
+                                    "continuation",
+                                    "coverage_refused" | "coverage_exact" | "cut_changed"
+                                )
+                            )
+                    ))
+        })
         || steps
             .iter()
             .filter(|event| event.step() == ("prepare", "started"))
@@ -1041,7 +1060,13 @@ fn validate_put_path(
     {
         return Err("read_index_refresh_path_mismatch");
     }
-    if !valid_put_decision(last, &decision.outcome) {
+    let cancelled_wait = decision.outcome == "cancelled"
+        && path.replication.is_some()
+        && matches!(
+            last,
+            ("backup", "failed") | ("continuation", "coverage_refused")
+        );
+    if !cancelled_wait && !valid_put_decision(last, &decision.outcome) {
         return Err("unexplained_put_decision");
     }
     let start = path.start_term.zip(path.start_epoch);
@@ -1231,7 +1256,8 @@ fn validate_backup_count(path: &PutPath, expected: usize) -> Result<(), &'static
                 .filter(|event| event.step() == (stage, outcome))
                 .count()
         };
-        if count("backup", "started") > expected
+        if (path.replication.is_none() && count("backup", "started") > expected)
+            || count("backup", "confirmed") > expected
             || (count("proposal", "started") == 1 && count("backup", "confirmed") != expected)
         {
             return Err("invalid_backup_count");
@@ -1380,6 +1406,594 @@ fn validate_continuation_applies(path: &PutPath) -> Result<(), &'static str> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProbeResult {
+    Exact,
+    Call,
+    Damaged,
+    Pending,
+}
+
+fn backup_probe(
+    probe: &ProbeSlot,
+    slot: usize,
+    target: &Role,
+    epoch: u64,
+    partition: u32,
+    prior: Option<confirmation::Prefix>,
+) -> Result<ProbeResult, &'static str> {
+    let request = probe
+        .request
+        .as_ref()
+        .ok_or("missing_backup_probe_request")?;
+    if probe.slot != slot
+        || request.target != *target
+        || request.epoch != epoch
+        || request.partition != partition
+        || request.required != prior
+        || request.wave.is_some()
+    {
+        return Err("invalid_backup_probe_cut");
+    }
+    let Some(finished) = request.finished_remaining_ns else {
+        return if probe.response.is_none() && request.started_remaining_ns > 0 {
+            Ok(ProbeResult::Pending)
+        } else {
+            Err("invalid_backup_probe_deadline")
+        };
+    };
+    if request.started_remaining_ns == 0 || finished > request.started_remaining_ns {
+        return Err("invalid_backup_probe_deadline");
+    }
+    match &probe.response {
+        Some(ProbeResponse::Echo {
+            target,
+            epoch,
+            partition,
+            required,
+            wave: None,
+        }) if *target == request.target
+            && *epoch == request.epoch
+            && *partition == request.partition
+            && *required == prior =>
+        {
+            if finished == 0 {
+                return Err("invalid_backup_probe_deadline");
+            }
+            Ok(ProbeResult::Exact)
+        }
+        Some(ProbeResponse::Call) => Ok(ProbeResult::Call),
+        Some(ProbeResponse::Decode) => Ok(ProbeResult::Damaged),
+        Some(ProbeResponse::Mismatch {
+            target,
+            epoch,
+            partition,
+            required,
+            wave,
+        }) if *target != request.target
+            || *epoch != request.epoch
+            || *partition != request.partition
+            || *required != prior
+            || wave.is_some() =>
+        {
+            Ok(ProbeResult::Damaged)
+        }
+        Some(_) => Err("invalid_backup_probe_response"),
+        None => Err("missing_backup_probe_response"),
+    }
+}
+
+fn coverage_slots(
+    probes: &[ProbeSlot],
+    epoch: u64,
+    partition: u32,
+    prior: Option<confirmation::Prefix>,
+    roles: Option<&[Role]>,
+    backups: usize,
+    mut observe: impl FnMut(&confirmation::ProbeRequest, ProbeResult) -> Result<(), &'static str>,
+) -> Result<usize, &'static str> {
+    let mut slot = 0;
+    let mut last = None;
+    for probe in probes {
+        let request = probe
+            .request
+            .as_ref()
+            .ok_or("missing_backup_probe_request")?;
+        if slot >= backups {
+            return Err("invalid_backup_probe_cut");
+        }
+        let target = match roles {
+            Some(roles) => roles.get(slot).ok_or("invalid_replication_cut")?,
+            None => &request.target,
+        };
+        if let Some((previous, result)) = last {
+            let previous: &confirmation::ProbeRequest = previous;
+            if matches!(result, ProbeResult::Damaged | ProbeResult::Pending)
+                || (result == ProbeResult::Call
+                    && (previous.target != request.target
+                        || previous
+                            .finished_remaining_ns
+                            .unwrap_or(0)
+                            .saturating_sub(request.started_remaining_ns)
+                            < CONFIRMATION_PAUSE_NS))
+            {
+                return Err("invalid_backup_probe_retry");
+            }
+            if request.started_remaining_ns > previous.finished_remaining_ns.unwrap_or(0) {
+                return Err("invalid_backup_probe_deadline");
+            }
+        }
+        let result = backup_probe(probe, slot, target, epoch, partition, prior)?;
+        observe(request, result)?;
+        slot += usize::from(result == ProbeResult::Exact);
+        last = Some((request, result));
+    }
+    Ok(slot)
+}
+
+fn validate_apply_recovery(
+    apply: &confirmation::ReplicaApplyAttempt,
+    prior: Option<confirmation::Prefix>,
+    configuration_index: u64,
+    context: Option<&str>,
+    observed_epoch: bool,
+    previous_prefix: &mut bool,
+    failed_remaining_us: u64,
+) -> Result<Option<u64>, &'static str> {
+    let Some(recovery) = &apply.recovery else {
+        return Ok(None);
+    };
+    if apply.error != Some(ApplyError::Call)
+        || configuration_index != recovery.configuration_index
+        || Some(recovery.context.as_str()) != context
+    {
+        return Err("invalid_replica_recovery_authority");
+    }
+    let prefix = apply.expected.prefix;
+    let mut remaining = failed_remaining_us.saturating_mul(1000).saturating_add(999);
+    let mut exact_current = false;
+    let mut terminal = false;
+    for (number, probe) in recovery.probes.iter().enumerate() {
+        let request = probe
+            .request
+            .as_ref()
+            .ok_or("missing_backup_probe_request")?;
+        if request.started_remaining_ns > remaining {
+            return Err("invalid_backup_probe_deadline");
+        }
+        if terminal || exact_current {
+            return Err("invalid_backup_probe_retry");
+        }
+        if request.epoch != prefix.epoch && recovery.basis.is_some() {
+            if number != 0
+                || observed_epoch
+                || *previous_prefix
+                || request.epoch.checked_add(1) != Some(prefix.epoch)
+            {
+                return Err("invalid_replica_recovery_basis");
+            }
+            *previous_prefix = backup_probe(
+                probe,
+                apply.slot,
+                &apply.expected.replica,
+                request.epoch,
+                prefix.partition,
+                prior,
+            )? == ProbeResult::Exact;
+            terminal = !*previous_prefix;
+        } else {
+            if remaining.saturating_sub(request.started_remaining_ns) < CONFIRMATION_PAUSE_NS {
+                return Err("invalid_backup_probe_retry");
+            }
+            if recovery.basis == Some(None) {
+                return Err("invalid_replica_recovery_basis");
+            }
+            match backup_probe(
+                probe,
+                apply.slot,
+                &apply.expected.replica,
+                prefix.epoch,
+                prefix.partition,
+                prior,
+            )? {
+                ProbeResult::Exact => exact_current = true,
+                ProbeResult::Damaged | ProbeResult::Pending => terminal = true,
+                ProbeResult::Call => {}
+            }
+        }
+        remaining = request.finished_remaining_ns.unwrap_or(0);
+    }
+    match recovery.basis {
+        None => {}
+        Some(Some(WaitBasis::ObservedEpoch)) if observed_epoch => {}
+        Some(Some(WaitBasis::PreviousPrefix)) if !observed_epoch && *previous_prefix => {}
+        Some(None) if !exact_current && recovery.image_checked_remaining_ns.is_none() => {}
+        _ => return Err("invalid_replica_recovery_basis"),
+    }
+    if recovery
+        .image_checked_remaining_ns
+        .is_some_and(|checked| !exact_current || checked == 0 || checked > remaining)
+    {
+        return Err("invalid_replica_recovery_image");
+    }
+    Ok(recovery.image_checked_remaining_ns)
+}
+
+fn validate_readiness_probes(
+    path: &PutPath,
+    initial: Option<&OwnerAttempt<'_>>,
+    partition: u32,
+    backups: usize,
+) -> Result<(), &'static str> {
+    let Some(first) = path.readiness_probes.first() else {
+        return Ok(());
+    };
+    let request = first
+        .request
+        .as_ref()
+        .ok_or("missing_backup_probe_request")?;
+    let started = path
+        .events
+        .iter()
+        .find(|event| event.step() == ("readiness", "started"))
+        .ok_or("missing_readiness_event")?;
+    let ended = path
+        .events
+        .iter()
+        .find(|event| event.step() == ("readiness", "checked"));
+    if request.started_remaining_ns / 1000 > started.remaining_us
+        || path
+            .readiness_probes
+            .last()
+            .and_then(|probe| probe.request.as_ref())
+            .is_none_or(|last| {
+                ended.is_some_and(|event| {
+                    last.finished_remaining_ns
+                        .is_none_or(|ns| ns / 1000 < event.remaining_us)
+                })
+            })
+    {
+        return Err("invalid_backup_probe_deadline");
+    }
+    let cut = path
+        .replication
+        .as_ref()
+        .filter(|_| path.predecessor_read.is_none());
+    if cut.is_some_and(|cut| cut.roles.backups.len() != backups) {
+        return Err("invalid_replication_cut");
+    }
+    let exact = coverage_slots(
+        &path.readiness_probes,
+        request.epoch,
+        partition,
+        request.required,
+        cut.map(|cut| cut.roles.backups.as_slice()),
+        backups,
+        |_, _| Ok(()),
+    )?;
+    if cut.is_some_and(|cut| {
+        exact != backups
+            || cut.prior != request.required
+            || cut.prefix.epoch != request.epoch
+            || initial
+                .and_then(|read| read.issued)
+                .is_none_or(|issued| issued.epoch != request.epoch)
+    }) {
+        return Err("invalid_readiness_coverage");
+    }
+    Ok(())
+}
+
+fn validate_replication(
+    path: &PutPath,
+    initial: Option<&OwnerAttempt<'_>>,
+    partition: u32,
+    backups: usize,
+) -> Result<(), &'static str> {
+    let same_cut_catchup_success = path.continuations.is_empty()
+        && path
+            .events
+            .last()
+            .is_some_and(|event| event.outcome == "success")
+        && (path
+            .readiness_probes
+            .iter()
+            .any(|probe| matches!(probe.response, Some(ProbeResponse::Call)))
+            || path
+                .replica_applies
+                .iter()
+                .any(|apply| apply.recovery.is_some()));
+    let Some(first) = &path.replication else {
+        if same_cut_catchup_success
+            || path
+                .replica_applies
+                .iter()
+                .any(|apply| apply.error.is_some() || apply.recovery.is_some())
+        {
+            return Err("missing_replication_cut");
+        }
+        return validate_continuation_applies(path);
+    };
+    let read = initial.ok_or("missing_replication_authority")?;
+    let initial = read.issued.ok_or("missing_replication_authority")?;
+    if first.configuration_index != initial.configuration_index
+        || first.prefix.partition != partition
+        || first.prefix.epoch != initial.epoch
+        || !valid_replica_roles(&first.roles, initial.node, backups, None)
+        || first.prior.map_or(
+            first.prefix.version != 1 || first.prefix.previous != [0; 32],
+            |prior| {
+                prior.partition != partition
+                    || prior.epoch > first.prefix.epoch
+                    || prior.version.checked_add(1) != Some(first.prefix.version)
+                    || prior.digest != first.prefix.previous
+            },
+        )
+        || path.continuations.first().is_some_and(|attempt| {
+            attempt.installed != first.prefix
+                || attempt.prior != first.prior
+                || attempt.roles != first.roles
+        })
+    {
+        return Err("invalid_replication_cut");
+    }
+    let mut events = path
+        .events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| event.step() == ("backup", "started"));
+    let mut applies = path.replica_applies.iter().peekable();
+    let mut cut_events = path
+        .events
+        .split(|event| matches!(event.step(), ("continuation", "retain" | "reinstall")));
+    let recovered = path
+        .replica_applies
+        .iter()
+        .any(|apply| apply.recovery.is_some());
+    let revoked = path
+        .continuity
+        .as_ref()
+        .is_some_and(|watch| watch["revocation"]["cut"].is_object());
+    // The time checks below apply only while this time is present, so a row that
+    // waited for a backup must record it with every revocation.
+    if path.watch_revoked_remaining_ns.is_some() != revoked
+        && (recovered || path.watch_revoked_remaining_ns.is_some())
+    {
+        return Err("invalid_replica_recovery_authority");
+    }
+    let registration = path.continuity.as_ref().map(|value| &value["registration"]);
+    // Waiting and continuing need the watched placement. A generation it did not
+    // register is another copy, even when every reply agrees on it.
+    if same_cut_catchup_success || !path.continuations.is_empty() || recovered {
+        let watched = registration.ok_or("missing_replication_cut")?;
+        let generations = |roles: &Value| -> Option<Vec<u64>> {
+            roles
+                .as_array()?
+                .iter()
+                .map(|role| role["generation"].as_u64())
+                .collect()
+        };
+        if watched["result"] != "registered"
+            || watched["partition"] != partition
+            || watched["prior"] != json!(first.prior)
+            || watched["owner"]["generation"] != first.roles.owner.generation
+            || generations(&watched["backups"]).is_none_or(|watched| {
+                !watched
+                    .iter()
+                    .eq(first.roles.backups.iter().map(|role| &role.generation))
+            })
+        {
+            return Err("invalid_replication_cut");
+        }
+    }
+    // At the same clock tick, the effect check below establishes order.
+    let orders_same_tick_revocation = same_cut_catchup_success
+        && path.confirmations.is_empty()
+        && path
+            .continuity
+            .as_ref()
+            .is_some_and(|watch| watch["phase"] == "revoked");
+    for number in 0..=path.continuations.len() {
+        let cut = if number == 0 {
+            None
+        } else {
+            path.continuations.get(number - 1)
+        };
+        let prefix = cut.map_or(Some(first.prefix), |cut| {
+            cut.prepared.as_ref().map(|decision| decision.prefix)
+        });
+        let configuration = cut.map_or(first.configuration_index, |cut| cut.configuration_index);
+        let context = cut.map_or(read.context, |cut| cut.context.as_deref());
+        let authority_events = cut_events.next().ok_or("invalid_replica_apply_cut")?;
+        let expected_count = authority_events
+            .iter()
+            .filter(|event| event.step() == ("backup", "started"))
+            .count();
+        let matching = path
+            .continuations
+            .get(number)
+            .map_or(path.replica_acks.as_slice(), |attempt| {
+                attempt.previous_acks.as_slice()
+            });
+        let mut slot = 0;
+        let mut retry = None;
+        let mut previous_prefix = false;
+        let mut attempts = 0;
+        let mut last_expected = None;
+        let mut last_probe = None;
+        while applies
+            .peek()
+            .is_some_and(|apply| apply.attempt == number as u64)
+        {
+            let apply = applies.next().expect("peeked apply");
+            let (position, started) = events.next().ok_or("invalid_replica_apply_count")?;
+            if apply.slot != slot
+                || !matches!(apply.expected.version, 1 | 2)
+                || (apply.expected.version != 2
+                    && (!path.continuations.is_empty()
+                        || apply.recovery.is_some()
+                        || last_expected.is_some()))
+                || Some(apply.expected.prefix) != prefix
+                || first.roles.backups.get(slot) != Some(&apply.expected.replica)
+            {
+                return Err("invalid_replica_apply");
+            }
+            if let Some(expected) = last_expected {
+                if expected != &apply.expected
+                    || retry.is_none_or(|remaining| started.remaining_us > remaining / 1000)
+                    || path.watch_revoked_remaining_ns.is_some_and(|revoked| {
+                        started
+                            .remaining_us
+                            .saturating_mul(1000)
+                            .saturating_add(999)
+                            < revoked
+                    })
+                {
+                    return Err("invalid_replica_apply_retry");
+                }
+            }
+            let exact = apply.response.as_ref() == Some(&apply.expected);
+            let completed = path
+                .events
+                .get(position + 1)
+                .ok_or("missing_replica_apply_outcome")?;
+            match (completed.step(), apply.error) {
+                (("backup", "confirmed"), None) if exact => {}
+                (("backup", "failed"), Some(ApplyError::Call)) if apply.response.is_none() => {}
+                (("backup", "mismatch"), Some(ApplyError::Decode)) if apply.response.is_none() => {}
+                (("backup", "mismatch"), Some(ApplyError::Mismatch))
+                    if !exact && apply.response.is_some() => {}
+                ((stage, _), None) if stage != "backup" && apply.response.is_none() => {}
+                _ => return Err("invalid_replica_apply_outcome"),
+            }
+            let observed_epoch = apply
+                .recovery
+                .as_ref()
+                .is_some_and(|recovery| recovery.basis.is_some())
+                && registration.is_some_and(|record| {
+                    record["result"] == "registered"
+                        && record["cut"]["epoch"]
+                            .as_u64()
+                            .is_some_and(|epoch| epoch < apply.expected.prefix.epoch)
+                        && record["cut"]["term"].as_u64() == Some(initial.term)
+                })
+                && path.continuity.as_ref().is_some_and(|watch| {
+                    let transition = &watch["last_epoch_transition"];
+                    transition["cut"]["epoch"].as_u64().is_some_and(|epoch| {
+                        epoch > apply.expected.prefix.epoch
+                            || (epoch == apply.expected.prefix.epoch
+                                && transition["affects_partition"] == false)
+                    }) && watch["revocation"]["cut"]["epoch"]
+                        .as_u64()
+                        .is_none_or(|epoch| {
+                            // Remaining time decreases. A same-epoch revocation can
+                            // end the wait while leaving its initial basis intact.
+                            epoch > apply.expected.prefix.epoch
+                                || (epoch == apply.expected.prefix.epoch
+                                    && path
+                                        .watch_revoked_remaining_ns
+                                        .zip(
+                                            apply
+                                                .recovery
+                                                .as_ref()
+                                                .and_then(|recovery| recovery.basis_remaining_ns),
+                                        )
+                                        .is_some_and(|(revoked, basis)| basis >= revoked))
+                        })
+                });
+            if let Some(recovery) = &apply.recovery {
+                if recovery.basis_remaining_ns.is_some_and(|basis| {
+                    recovery.basis.flatten().is_none()
+                        || basis / 1000 > completed.remaining_us
+                        || recovery
+                            .probes
+                            .iter()
+                            .filter_map(|probe| probe.request.as_ref())
+                            .any(|request| {
+                                request.epoch == apply.expected.prefix.epoch
+                                    && request.started_remaining_ns > basis
+                            })
+                }) {
+                    return Err("invalid_replica_recovery_basis");
+                }
+                if path.watch_revoked_remaining_ns.is_some_and(|revoked| {
+                    recovery
+                        .probes
+                        .iter()
+                        .filter_map(|probe| probe.request.as_ref())
+                        .any(|request| request.started_remaining_ns < revoked)
+                        || recovery.image_checked_remaining_ns.is_some_and(|checked| {
+                            checked < revoked
+                                || (checked == revoked && !orders_same_tick_revocation)
+                        })
+                }) {
+                    return Err("invalid_replica_apply_retry");
+                }
+            }
+            retry = validate_apply_recovery(
+                apply,
+                first.prior,
+                configuration,
+                context,
+                observed_epoch,
+                &mut previous_prefix,
+                completed.remaining_us,
+            )?;
+            attempts += 1;
+            last_probe = apply
+                .recovery
+                .as_ref()
+                .and_then(|recovery| recovery.probes.last());
+            if exact {
+                if matching.get(slot) != apply.response.as_ref() {
+                    return Err("invalid_replica_apply_ack");
+                }
+                slot += 1;
+                last_expected = None;
+                previous_prefix = false;
+            } else {
+                last_expected = Some(&apply.expected);
+            }
+        }
+        if attempts != expected_count {
+            return Err("invalid_replica_apply_count");
+        }
+        // The owner stops at a damaged reply and never reaches another cut.
+        if number < path.continuations.len()
+            && last_probe.is_some_and(|probe| {
+                !matches!(
+                    probe.response,
+                    Some(ProbeResponse::Call | ProbeResponse::Echo { .. })
+                )
+            })
+        {
+            return Err("invalid_replica_apply_cut");
+        }
+        if slot != matching.len()
+            || (authority_events
+                .iter()
+                .any(|event| event.step() == ("proposal", "started"))
+                && slot != backups)
+        {
+            return Err("invalid_replica_apply_ack");
+        }
+    }
+    if applies.next().is_some() || events.next().is_some() || cut_events.next().is_some() {
+        return Err("invalid_replica_apply_cut");
+    }
+    if same_cut_catchup_success {
+        validate_successful_replication(path, &first.roles.backups, first.prefix)?;
+        validate_proposal_effect(
+            path,
+            first.prefix,
+            first.prior,
+            read,
+            read.index.ok_or("missing_replication_authority")?,
+        )?;
+    }
+    Ok(())
+}
+
 fn validate_continuations<'a>(
     path: &PutPath,
     initial: Option<&OwnerAttempt<'a>>,
@@ -1473,13 +2087,7 @@ fn validate_continuations<'a>(
         {
             return Err("invalid_continuation_refusal");
         }
-        let mut nodes = BTreeSet::new();
-        if attempt.roles.owner.node != used.node
-            || attempt.roles.backups.len() != backups
-            || !std::iter::once(&attempt.roles.owner)
-                .chain(&attempt.roles.backups)
-                .all(|role| role.node != 0 && role.generation != 0 && nodes.insert(role.node))
-        {
+        if !valid_replica_roles(&attempt.roles, used.node, backups, None) {
             return Err("invalid_continuation_roles");
         }
         let ack_count = if expired || trigger == ("proposal", "refused") {
@@ -1542,28 +2150,73 @@ fn validate_continuations<'a>(
             return Err("invalid_continuation_read");
         }
 
-        let mut exact = true;
-        if attempt.probes.len() > backups
-            || (!attempt.probes.is_empty() && attempt.proof_index.is_none())
-        {
-            return Err("invalid_continuation_coverage");
-        }
-        for (slot, (probe, role)) in attempt
-            .probes
-            .iter()
-            .zip(&attempt.roles.backups)
-            .enumerate()
-        {
-            if probe.slot != slot || !exact || probe.response.is_none() {
+        if path.replication.is_some() {
+            let mut coverage = events[position + 1..]
+                .iter()
+                .take_while(|event| {
+                    !matches!(event.step(), ("continuation", "retain" | "reinstall"))
+                })
+                .filter(|event| {
+                    matches!(
+                        event.step(),
+                        ("continuation", "coverage_exact" | "coverage_refused")
+                    )
+                });
+            let count = coverage_slots(
+                &attempt.probes,
+                attempt.epoch,
+                partition,
+                attempt.prior,
+                Some(&attempt.roles.backups),
+                backups,
+                |request, result| {
+                    if request.started_remaining_ns / 1000 > step.remaining_us {
+                        return Err("invalid_continuation_coverage");
+                    }
+                    if result == ProbeResult::Pending {
+                        return Ok(());
+                    }
+                    let event = coverage.next().ok_or("invalid_continuation_coverage")?;
+                    if (event.outcome == "coverage_exact") != (result == ProbeResult::Exact)
+                        || request
+                            .finished_remaining_ns
+                            .is_none_or(|ns| ns / 1000 < event.remaining_us)
+                    {
+                        return Err("invalid_continuation_coverage");
+                    }
+                    Ok(())
+                },
+            )?;
+            if coverage.next().is_some()
+                || (!attempt.probes.is_empty() && attempt.proof_index.is_none())
+                || (attempt.local_image_exact && count != backups)
+            {
                 return Err("invalid_continuation_coverage");
             }
-            exact = matches!(&probe.response, Some(ProbeResponse::Echo {
-                target, epoch, partition, required, wave: None,
-            }) if target == role && *epoch == attempt.epoch && *partition == installed.partition
-                && *required == attempt.prior);
-        }
-        if attempt.local_image_exact && (!exact || attempt.probes.len() != backups) {
-            return Err("invalid_continuation_coverage");
+        } else {
+            let mut exact = true;
+            if attempt.probes.len() > backups
+                || (!attempt.probes.is_empty() && attempt.proof_index.is_none())
+            {
+                return Err("invalid_continuation_coverage");
+            }
+            for (slot, (probe, role)) in attempt
+                .probes
+                .iter()
+                .zip(&attempt.roles.backups)
+                .enumerate()
+            {
+                if probe.slot != slot || !exact || probe.response.is_none() {
+                    return Err("invalid_continuation_coverage");
+                }
+                exact = matches!(&probe.response, Some(ProbeResponse::Echo {
+                    target, epoch, partition, required, wave: None,
+                }) if target == role && *epoch == attempt.epoch && *partition == installed.partition
+                    && *required == attempt.prior);
+            }
+            if attempt.local_image_exact && (!exact || attempt.probes.len() != backups) {
+                return Err("invalid_continuation_coverage");
+            }
         }
         if let Some(cut) = &attempt.prepared {
             if !attempt.local_image_exact
@@ -1606,7 +2259,7 @@ fn validate_continuations<'a>(
     if starts.next().is_some() {
         return Err("missing_continuation_evidence");
     }
-    validate_continuation_applies(path)?;
+    validate_replication(path, initial, partition, backups)?;
     if let Some(last) = previous.filter(|_| {
         events
             .last()
@@ -1616,47 +2269,87 @@ fn validate_continuations<'a>(
             .prepared
             .as_ref()
             .ok_or("missing_continuation_install")?;
-        if (cut.epoch > last.installed.epoch && !last.durable)
-            || path
-                .decision_remaining_ns
-                .is_none_or(|remaining| remaining == 0)
-            || !exact_continuation_acks(&path.replica_acks, &last.roles.backups, cut.prefix)
-        {
+        if cut.epoch > last.installed.epoch && !last.durable {
             return Err("invalid_continuation_ack_or_deadline");
         }
-        let watch = path
-            .continuity
-            .as_ref()
-            .ok_or("missing_continuation_effect")?;
-        let proposal = &watch["proposal"];
-        let proposed = serde_json::from_value::<confirmation::Prefix>(proposal["prefix"].clone())
-            .map_err(|_| "missing_continuation_effect")?;
-        let proof_context = serde_json::from_value::<[u8; 16]>(proposal["proof_context"].clone())
-            .ok()
-            .map(|bytes| format!("{:032x}", u128::from_be_bytes(bytes)));
-        if !matches!(watch["phase"].as_str(), Some("applied" | "consumed"))
-            || (watch["phase"] == "consumed" && path.confirmations.is_empty())
-            || watch["effect_index"]
-                .as_u64()
-                .is_none_or(|index| index <= cut.applied)
-            || proposal["entered"] != true
-            || proposal["result"] != "submitted"
-            || proposal["cut"]["configuration_index"] != cut.configuration_index
-            || proposal["cut"]["epoch"] != cut.epoch
-            || proposal["cut"]["term"] != cut.term
-            || proposal["cut"]["leader"] != cut.leader
-            || proposal["cut"]["applied"]
-                .as_u64()
-                .is_none_or(|index| index < cut.applied)
-            || proposal["cut"]["applied"] != proposal["cut"]["commit"]
-            || proposal.get("prior") != Some(&json!(last.prior))
-            || proof_context != last.context
-            || proposed != cut.prefix
-        {
-            return Err("invalid_continuation_effect");
-        }
+        validate_successful_replication(path, &last.roles.backups, cut.prefix)?;
+        validate_proposal_effect(
+            path,
+            cut.prefix,
+            last.prior,
+            reads.last().ok_or("invalid_continuation_effect")?,
+            cut.applied,
+        )?;
     }
     Ok((reads, rows))
+}
+
+fn validate_successful_replication(
+    path: &PutPath,
+    roles: &[Role],
+    prefix: confirmation::Prefix,
+) -> Result<(), &'static str> {
+    if path.decision_remaining_ns.is_none_or(|remaining| {
+        remaining == 0
+            || path
+                .events
+                .last()
+                .is_none_or(|event| remaining / 1000 > event.remaining_us)
+    }) || !exact_continuation_acks(&path.replica_acks, roles, prefix)
+    {
+        return Err("invalid_continuation_ack_or_deadline");
+    }
+    Ok(())
+}
+
+fn validate_proposal_effect(
+    path: &PutPath,
+    prefix: confirmation::Prefix,
+    prior: Option<confirmation::Prefix>,
+    read: &OwnerAttempt<'_>,
+    applied: u64,
+) -> Result<(), &'static str> {
+    let authority = read.issued.ok_or("invalid_continuation_effect")?;
+    let watch = path
+        .continuity
+        .as_ref()
+        .ok_or("missing_continuation_effect")?;
+    let proposal = &watch["proposal"];
+    let proposed = serde_json::from_value::<confirmation::Prefix>(proposal["prefix"].clone())
+        .map_err(|_| "missing_continuation_effect")?;
+    let proof_context = serde_json::from_value::<[u8; 16]>(proposal["proof_context"].clone())
+        .ok()
+        .map(|bytes| format!("{:032x}", u128::from_be_bytes(bytes)));
+    let cut = &proposal["cut"];
+    let effect = watch["effect_index"].as_u64();
+    let revocation = &watch["revocation"];
+    let revoked_after_effect = watch["phase"] == "revoked"
+        && path.continuations.is_empty()
+        && path.confirmations.is_empty()
+        && revocation["phase"] == "applied"
+        && revocation["cut"]["epoch"] == prefix.epoch
+        && effect
+            .zip(revocation["cut"]["applied"].as_u64())
+            .is_some_and(|(effect, applied)| effect <= applied);
+    if !(matches!(watch["phase"].as_str(), Some("applied" | "consumed")) || revoked_after_effect)
+        || (watch["phase"] == "consumed" && path.confirmations.is_empty())
+        || cut["applied"]
+            .as_u64()
+            .is_none_or(|current| current < applied || effect.is_none_or(|index| index <= current))
+        || proposal["entered"] != true
+        || proposal["result"] != "submitted"
+        || cut["configuration_index"] != authority.configuration_index
+        || cut["epoch"] != prefix.epoch
+        || cut["term"] != authority.term
+        || cut["leader"].as_u64() != authority.leader
+        || cut["applied"] != cut["commit"]
+        || proposal.get("prior") != Some(&json!(prior))
+        || proof_context.as_deref() != read.context
+        || proposed != prefix
+    {
+        return Err("invalid_continuation_effect");
+    }
+    Ok(())
 }
 
 fn exact_continuation_acks(
@@ -1671,17 +2364,16 @@ fn exact_continuation_acks(
             .all(|(ack, role)| ack.version == 2 && ack.replica == *role && ack.prefix == prefix)
 }
 
-fn validate_confirmation_replicas(
-    attempt: &ConfirmationAttempt,
-    backups: usize,
+fn valid_replica_roles(
+    roles: &confirmation::Roles,
     owner: u64,
+    backups: usize,
     fixture_nodes: Option<&[u64; 3]>,
-) -> Result<(), &'static str> {
-    let roles = &attempt.original_roles;
+) -> bool {
     let mut nodes = BTreeSet::new();
-    if roles.owner.node != owner
-        || roles.backups.len() != backups
-        || !std::iter::once(&roles.owner)
+    roles.owner.node == owner
+        && roles.backups.len() == backups
+        && std::iter::once(&roles.owner)
             .chain(&roles.backups)
             .all(|role| {
                 role.node != 0
@@ -1689,7 +2381,16 @@ fn validate_confirmation_replicas(
                     && nodes.insert(role.node)
                     && fixture_nodes.is_none_or(|members| members.contains(&role.node))
             })
-    {
+}
+
+fn validate_confirmation_replicas(
+    attempt: &ConfirmationAttempt,
+    backups: usize,
+    owner: u64,
+    fixture_nodes: Option<&[u64; 3]>,
+) -> Result<(), &'static str> {
+    let roles = &attempt.original_roles;
+    if !valid_replica_roles(roles, owner, backups, fixture_nodes) {
         return Err("invalid_confirmation_roles");
     }
     if attempt.acks.len() != backups
@@ -1705,7 +2406,14 @@ fn validate_confirmation_replicas(
     }
     let mut exact = true;
     for (slot, (probe, role)) in attempt.probes.iter().zip(&roles.backups).enumerate() {
-        if probe.slot != slot || (!exact && probe.response.is_some()) {
+        if probe.slot != slot
+            || probe.request.is_some()
+            || matches!(
+                probe.response,
+                Some(ProbeResponse::Call | ProbeResponse::Decode | ProbeResponse::Mismatch { .. })
+            )
+            || (!exact && probe.response.is_some())
+        {
             return Err("invalid_confirmation_echo");
         }
         exact = probe
@@ -2224,6 +2932,7 @@ fn validate_server<'a>(
         return Err("read_index_put_path_mismatch");
     }
     validate_reply(decision, last, read_outcome, &reply.record, sdk, attempt)?;
+    validate_readiness_probes(&path.record, read, attempt.partition, backups)?;
     let (predecessor, confirmation) =
         validate_predecessor_read(&path.record, read, confirmation, attempt.partition)?;
     let (continuations, confirmation) = validate_continuations(
@@ -2691,6 +3400,281 @@ mod tests {
         records
     }
 
+    fn catching_up_rows() -> OwnerRecords {
+        let mut rows = two_writers();
+        let path = &mut confirmation_call(&mut rows).put_path[0].record;
+        let target = json!({"node":2, "generation":2});
+        let prefix = json!({
+            "partition":149, "epoch":5, "version":1, "previous":vec![0; 32], "digest":vec![3; 32],
+        });
+        let ack = json!({"version":2, "replica":target, "prefix":prefix});
+        let roles = json!({"owner":{"node":1, "generation":1},"backups":[target]});
+        path.replication = Some(
+            serde_json::from_value(json!({
+                "prefix":prefix, "prior":null, "roles":roles, "configuration_index":2,
+            }))
+            .unwrap(),
+        );
+        let probe = |epoch, started, finished, exact| {
+            json!({
+                "slot":0,
+                "request":{
+                    "target":target, "partition":149, "epoch":epoch, "required":null, "wave":null,
+                    "started_remaining_ns":started, "finished_remaining_ns":finished,
+                },
+                "response":if exact {
+                    json!({"echo":{"target":target,"epoch":epoch,"partition":149,"required":null,"wave":null}})
+                } else {
+                    json!("call")
+                },
+            })
+        };
+        let failed = json!({
+            "attempt":0, "slot":0, "expected":ack, "response":null, "error":"call",
+            "recovery":{
+                "configuration_index":2, "context":CONTEXT_ONE, "basis":"previous_prefix",
+                "probes":[
+                    probe(4, 99_000_000, 98_000_000, true),
+                    probe(5, 93_000_000, 92_000_000, false),
+                    probe(5, 87_000_000, 86_000_000, true),
+                ],
+                "image_checked_remaining_ns":85_000_000,
+            },
+        });
+        path.replica_applies = serde_json::from_value(json!([
+            failed, {"attempt":0,"slot":0,"expected":ack,"response":ack},
+        ]))
+        .unwrap();
+        path.replica_acks = serde_json::from_value(json!([ack])).unwrap();
+        let position = path
+            .events
+            .iter()
+            .position(|event| event.step() == ("backup", "started"))
+            .unwrap();
+        let parse = |value| serde_json::from_value::<PutEvent>(value).unwrap();
+        path.events
+            .insert(position, parse(event("backup", "started", None)));
+        path.events
+            .insert(position + 1, parse(event("backup", "failed", None)));
+        for (index, item) in path.events.iter_mut().enumerate() {
+            item.remaining_us = if index <= position + 1 {
+                100_000
+            } else {
+                84_000
+            };
+        }
+        path.decision_remaining_ns = Some(84_000_000);
+        path.continuity = Some(json!({
+            "phase":"applied","effect_index":18,
+            "registration":{
+                "result":"registered","partition":149,"prior":null,
+                "owner":roles["owner"],"backups":roles["backups"],
+            },
+            "proposal":{
+                "prefix":prefix,"prior":null,"entered":true,"result":"submitted",
+                "proof_context":u128::from_str_radix(CONTEXT_ONE, 16).unwrap().to_be_bytes(),
+                "cut":{"configuration_index":2,"epoch":5,"term":3,"leader":1,"applied":17,"commit":17},
+            },
+        }));
+        rows
+    }
+
+    #[test]
+    fn plan027_m3_catchup_success_requires_a_timely_certified_effect() {
+        let report = reconcile(capture(0), CALLS, catching_up_rows(), Vec::new());
+        assert_eq!(report["complete"], true, "{report}");
+        assert_timely_certified_catchup("CatchupApply");
+        assert_timely_certified_catchup("CatchupSameEpoch");
+    }
+
+    #[test]
+    fn plan027_m3_readiness_catchup_requires_a_timely_certified_effect() {
+        assert_timely_certified_catchup("CatchupPinned");
+    }
+
+    fn assert_timely_certified_catchup(case: &str) {
+        let captured = catchup_server_row(case);
+        assert_eq!(replay_server_row(&captured), Ok(()));
+        let results = ["deadline", "digest", "context", "effect"].map(|field| {
+            let mut row = captured.clone();
+            let path = &mut row["path"];
+            let reason = match field {
+                "deadline" => {
+                    path["decision_remaining_ns"] = json!(0);
+                    "invalid_continuation_ack_or_deadline"
+                }
+                "digest" => {
+                    let byte = &mut path["continuity"]["proposal"]["prefix"]["digest"][0];
+                    *byte = json!(byte.as_u64().unwrap() ^ 1);
+                    "invalid_continuation_effect"
+                }
+                "context" => {
+                    let byte = &mut path["continuity"]["proposal"]["proof_context"][0];
+                    *byte = json!(byte.as_u64().unwrap() ^ 1);
+                    "invalid_continuation_effect"
+                }
+                "effect" => {
+                    path["continuity"]["effect_index"] =
+                        path["continuity"]["proposal"]["cut"]["applied"].clone();
+                    "invalid_continuation_effect"
+                }
+                _ => unreachable!(),
+            };
+            (field, replay_server_row(&row), Err(reason))
+        });
+        assert!(
+            results
+                .iter()
+                .all(|(_, actual, expected)| actual == expected),
+            "{results:?}"
+        );
+    }
+
+    #[test]
+    fn plan027_m3_short_replica_roster_is_a_diagnostic() {
+        for (backups, listed) in [(1, 0), (2, 0), (2, 1)] {
+            let mut records = catching_up_rows();
+            let rows = confirmation_call(&mut records);
+            let path = &mut rows.put_path[0].record;
+            let probe = &path.replica_applies[0].recovery.as_ref().unwrap().probes[0];
+            let mut probe = json!(probe);
+            probe["request"]["epoch"] = json!(5);
+            probe["request"]["started_remaining_ns"] = json!(100_000_000);
+            probe["request"]["finished_remaining_ns"] = json!(100_000_000);
+            probe["response"]["echo"]["epoch"] = json!(5);
+            path.readiness_probes
+                .push(serde_json::from_value(probe).unwrap());
+            path.replication
+                .as_mut()
+                .unwrap()
+                .roles
+                .backups
+                .truncate(listed);
+            assert_eq!(
+                validate_server(
+                    CALLS[0],
+                    &capture(0).rows[sdk_slot(1, 1)],
+                    rows,
+                    None,
+                    backups
+                ),
+                Err("invalid_replication_cut"),
+                "{listed} of {backups} backups"
+            );
+        }
+    }
+
+    #[test]
+    fn plan027_m3_replica_retry_validates_same_slot_and_fresh_coverage() {
+        let report = reconcile(capture(0), CALLS, catching_up_rows(), Vec::new());
+        assert_eq!(report["complete"], true, "{report}");
+        for (field, reason) in [
+            ("previous_epoch", "invalid_replica_recovery_basis"),
+            ("configuration", "invalid_replica_recovery_authority"),
+            ("context", "invalid_replica_recovery_authority"),
+            ("slot", "invalid_backup_probe_cut"),
+            ("wire_version", "invalid_replica_apply"),
+            ("deadline", "invalid_backup_probe_deadline"),
+            ("pause", "invalid_backup_probe_retry"),
+            ("current_epoch", "invalid_replica_recovery_image"),
+            ("image", "invalid_replica_apply_retry"),
+            ("apply", "invalid_replica_apply_count"),
+            ("ack", "invalid_replica_apply_ack"),
+            ("decode", "invalid_replica_apply_outcome"),
+        ] {
+            let mut rows = catching_up_rows();
+            let path = &mut confirmation_call(&mut rows).put_path[0].record;
+            let recovery = path.replica_applies[0].recovery.as_mut().unwrap();
+            match field {
+                "previous_epoch" => {
+                    recovery.probes.remove(0);
+                }
+                "configuration" => recovery.configuration_index += 1,
+                "context" => recovery.context = CONTEXT_TWO.to_owned(),
+                "slot" => recovery.probes[2].slot += 1,
+                "wire_version" => path.replica_applies[0].expected.version = 1,
+                "deadline" => {
+                    recovery.probes[2]
+                        .request
+                        .as_mut()
+                        .unwrap()
+                        .finished_remaining_ns = Some(0)
+                }
+                "pause" => {
+                    recovery.probes[2]
+                        .request
+                        .as_mut()
+                        .unwrap()
+                        .started_remaining_ns += 1
+                }
+                "current_epoch" => {
+                    recovery.probes.pop();
+                }
+                "image" => recovery.image_checked_remaining_ns = None,
+                "apply" => {
+                    path.replica_applies.pop();
+                }
+                "ack" => path.replica_acks.push(path.replica_acks[0].clone()),
+                "decode" => path.replica_applies[0].error = Some(ApplyError::Decode),
+                _ => unreachable!(),
+            }
+            confirmation_error(rows, reason);
+        }
+    }
+
+    #[test]
+    fn plan027_m3_replica_retry_without_basis_requires_a_fresh_exact_probe() {
+        let captured = catchup_server_row("CatchupRepeatedApply");
+        assert_eq!(replay_successful_server_row(&captured, 1), Ok(()));
+        for (field, reason) in [
+            ("no fresh probe", "invalid_replica_apply_retry"),
+            ("previous epoch", "invalid_backup_probe_cut"),
+            ("no pause", "invalid_backup_probe_retry"),
+            ("no time remaining", "invalid_backup_probe_deadline"),
+            ("no image", "invalid_replica_apply_retry"),
+            ("explicit null", "invalid_replica_recovery_basis"),
+            ("orphan basis time", "invalid_replica_recovery_basis"),
+        ] {
+            let mut row = captured.clone();
+            let path = &mut row["path"];
+            let failed_at = path["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|event| event["stage"] == "backup" && event["outcome"] == "failed")
+                .nth(1)
+                .unwrap()["remaining_us"]
+                .as_u64()
+                .unwrap();
+            let recovery = &mut path["replica_applies"][1]["recovery"];
+            assert!(recovery.get("basis").is_none());
+            assert!(recovery.get("basis_remaining_ns").is_none());
+            let probe = &mut recovery["probes"][0];
+            match field {
+                "no fresh probe" => {
+                    recovery["probes"] = json!([]);
+                    recovery["image_checked_remaining_ns"] = Value::Null;
+                }
+                "previous epoch" => {
+                    let old = json!(probe["request"]["epoch"].as_u64().unwrap() - 1);
+                    probe["request"]["epoch"] = old.clone();
+                    probe["response"]["echo"]["epoch"] = old;
+                }
+                "no pause" => probe["request"]["started_remaining_ns"] = json!(failed_at * 1000),
+                "no time remaining" => probe["request"]["finished_remaining_ns"] = json!(0),
+                "no image" => recovery["image_checked_remaining_ns"] = Value::Null,
+                "explicit null" => recovery["basis"] = Value::Null,
+                "orphan basis time" => recovery["basis_remaining_ns"] = json!(failed_at * 1000),
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                replay_successful_server_row(&row, 1),
+                Err(reason),
+                "{field}"
+            );
+        }
+    }
+
     #[test]
     fn plan027_owner_continuation_validates_both_paths_and_rejects_corruption() {
         for reinstall in [false, true] {
@@ -2768,81 +3752,238 @@ mod tests {
         }
     }
 
+    fn captured_owner_rows(row: &Value, path: &PutPath) -> Vec<OwnerRow> {
+        // The in-memory cluster uses sequential Raft node IDs. The value
+        // transport still reports the production node ID derived from the member.
+        let reported_node = path
+            .replication
+            .as_ref()
+            .map(|cut| cut.roles.owner.node)
+            .or_else(|| {
+                path.continuations
+                    .first()
+                    .map(|attempt| attempt.roles.owner.node)
+            })
+            .or_else(|| {
+                path.confirmations
+                    .first()
+                    .map(|attempt| attempt.original_roles.owner.node)
+            });
+        row["reads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(i, event)| {
+                let mut event = event.clone();
+                if let Some(node) = reported_node {
+                    for authority in ["authority", "retired_authority"] {
+                        if event[authority].is_object() {
+                            event[authority]["node"] = json!(node);
+                        }
+                    }
+                }
+                OwnerRow {
+                    member_slot: 1,
+                    line: i + 1,
+                    event: serde_json::from_value(event).unwrap(),
+                }
+            })
+            .collect()
+    }
+
+    fn replay_successful_server_row(row: &Value, backups: usize) -> Result<(), &'static str> {
+        let path: PutPath = serde_json::from_value(row["path"].clone()).unwrap();
+        let owner = captured_owner_rows(row, &path);
+        let mut writer = attempt(1, "applied");
+        writer.partition = path.replication.as_ref().unwrap().prefix.partition;
+        let rows = InvocationRows {
+            put_path: vec![ServerRow {
+                member_slot: 1,
+                line: owner.len() + 1,
+                record: path,
+            }],
+            reply: vec![ServerRow {
+                member_slot: 1,
+                line: owner.len() + 2,
+                record: reply(ReplyKind::Mutation, Some(0), Some(true)),
+            }],
+            owner,
+        };
+        validate_server(writer, &RequestStages::default(), &rows, None, backups).map(|_| ())
+    }
+
+    #[test]
+    fn plan027_m3_initial_replica_roles_are_distinct_and_current() {
+        assert_eq!(
+            replay_successful_server_row(&catchup_server_row("CatchupRepeatedApply"), 1),
+            Ok(())
+        );
+        let captured = catchup_server_row("CatchupSecondSlot");
+        assert_eq!(replay_successful_server_row(&captured, 2), Ok(()));
+        let roles = &captured["path"]["replication"]["roles"];
+        let mut zero_generation = roles["backups"][1].clone();
+        zero_generation["generation"] = json!(0);
+        let mut other_generation = zero_generation.clone();
+        other_generation["generation"] = json!(2);
+        let results = [
+            ("duplicate backup", &roles["backups"][0]),
+            ("owner as backup", &roles["owner"]),
+            ("zero generation", &zero_generation),
+            ("unregistered generation", &other_generation),
+        ]
+        .map(|(case, role)| {
+            let mut row = captured.clone();
+            let path = &mut row["path"];
+            path["replication"]["roles"]["backups"][1] = role.clone();
+            path["replica_acks"][1]["replica"] = role.clone();
+            for apply in path["replica_applies"].as_array_mut().unwrap() {
+                if apply["slot"] != 1 {
+                    continue;
+                }
+                apply["expected"]["replica"] = role.clone();
+                if apply["response"].is_object() {
+                    apply["response"]["replica"] = role.clone();
+                }
+                if let Some(probes) = apply
+                    .get_mut("recovery")
+                    .and_then(|recovery| recovery.get_mut("probes"))
+                    .and_then(Value::as_array_mut)
+                {
+                    for probe in probes {
+                        probe["request"]["target"] = role.clone();
+                        if let Some(echo) = probe["response"].get_mut("echo") {
+                            echo["target"] = role.clone();
+                        }
+                    }
+                }
+            }
+            (case, replay_successful_server_row(&row, 2))
+        });
+        assert!(
+            results
+                .iter()
+                .all(|(_, result)| *result == Err("invalid_replication_cut")),
+            "{results:?}"
+        );
+    }
+
+    #[test]
+    fn plan027_m3_catchup_accepts_revocation_after_exact_effect() {
+        let captured = catchup_server_row("CatchupApplyThenTransfer");
+        let mut later = captured.clone();
+        let path = &mut later["path"];
+        let remaining = json!(path["watch_revoked_remaining_ns"].as_u64().unwrap() - 1);
+        path["watch_revoked_remaining_ns"] = remaining.clone();
+        path["decision_remaining_ns"] = remaining;
+        assert_eq!(
+            [&captured, &later].map(|row| replay_successful_server_row(row, 1)),
+            [Ok(()), Ok(())]
+        );
+        for field in ["before effect", "missing effect", "effect at proposal"] {
+            let mut row = captured.clone();
+            let watch = &mut row["path"]["continuity"];
+            match field {
+                "before effect" => {
+                    watch["revocation"]["cut"]["applied"] =
+                        json!(watch["effect_index"].as_u64().unwrap() - 1);
+                }
+                "missing effect" => {
+                    watch.as_object_mut().unwrap().remove("effect_index");
+                }
+                "effect at proposal" => {
+                    watch["effect_index"] = watch["proposal"]["cut"]["applied"].clone();
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                replay_successful_server_row(&row, 1),
+                Err("invalid_continuation_effect"),
+                "{field}"
+            );
+        }
+        let mut row = captured;
+        let remaining = &mut row["path"]["watch_revoked_remaining_ns"];
+        *remaining = json!(remaining.as_u64().unwrap() + 1);
+        assert_eq!(
+            replay_successful_server_row(&row, 1),
+            Err("invalid_replica_apply_retry")
+        );
+    }
+
+    #[test]
+    fn plan027_m3_continuation_rejects_revocation_even_after_effect() {
+        for reinstall in [false, true] {
+            let mut rows = continued_rows(reinstall);
+            let watch = confirmation_call(&mut rows).put_path[0]
+                .record
+                .continuity
+                .as_mut()
+                .unwrap();
+            let mut cut = watch["proposal"]["cut"].clone();
+            cut["applied"] = watch["effect_index"].clone();
+            cut["commit"] = watch["effect_index"].clone();
+            watch["phase"] = json!("revoked");
+            watch["revocation"] = json!({"phase":"applied","reason":"term_changed","cut":cut});
+            confirmation_error(rows, "invalid_continuation_effect");
+        }
+    }
+
+    fn replay_server_row(row: &Value) -> Result<(), &'static str> {
+        let path: PutPath = serde_json::from_value(row["path"].clone()).unwrap();
+        let records = captured_owner_rows(row, &path);
+        let (initial, followups) = records.split_at(3);
+        let reads = validate_owner(1, false, initial).unwrap();
+        let read = reads.last().unwrap();
+        validate_put_path(&path, Some(read.outcome))?;
+        let partition = path.continuity.as_ref().unwrap()["registration"]["partition"]
+            .as_u64()
+            .unwrap() as u32;
+        let backups = path
+            .replication
+            .as_ref()
+            .map_or(1, |cut| cut.roles.backups.len());
+        validate_readiness_probes(&path, Some(read), partition, backups)?;
+        let (predecessor, followups) =
+            validate_predecessor_read(&path, Some(read), followups, partition)?;
+        let (continuations, tail) = validate_continuations(
+            &path,
+            predecessor.as_ref().or(Some(read)),
+            followups,
+            partition,
+            backups,
+        )?;
+        let mut writer = attempt(1, "applied");
+        writer.partition = partition;
+        validate_confirmation(
+            &path,
+            writer,
+            &reads,
+            continuations.last().or(predecessor.as_ref()),
+            tail,
+            None,
+            backups,
+        )?;
+        assert_eq!(continuations.len(), path.continuations.len());
+        Ok(())
+    }
+
     #[test]
     fn plan027_owner_continuation_replays_captured_server_rows() {
         let Some(file) = std::env::var_os("PLAN027_5A_M3_FIXTURES") else {
+            eprintln!("M3 PLAN027_5A_M3_FIXTURES=<unset> rows=0");
             return;
         };
-        let data = std::fs::read_to_string(file).unwrap();
+        let data = std::fs::read_to_string(&file).unwrap();
+        eprintln!(
+            "M3 PLAN027_5A_M3_FIXTURES={file:?} rows={}",
+            data.lines().count()
+        );
         let mut cases = BTreeSet::new();
         for row in data.lines() {
             let row: Value = serde_json::from_str(row).unwrap();
             let case = row["case"].as_str().unwrap();
-            let path: PutPath = serde_json::from_value(row["path"].clone()).unwrap();
-            // The in-memory cluster uses sequential Raft node IDs. The value
-            // transport still reports the production node ID derived from the member.
-            let reported_node = path
-                .continuations
-                .first()
-                .map(|attempt| attempt.roles.owner.node)
-                .or_else(|| {
-                    path.confirmations
-                        .first()
-                        .map(|attempt| attempt.original_roles.owner.node)
-                });
-            let records: Vec<_> = row["reads"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .enumerate()
-                .map(|(i, event)| {
-                    let mut event = event.clone();
-                    if let Some(node) = reported_node {
-                        for authority in ["authority", "retired_authority"] {
-                            if event[authority].is_object() {
-                                event[authority]["node"] = json!(node);
-                            }
-                        }
-                    }
-                    OwnerRow {
-                        member_slot: 1,
-                        line: i + 1,
-                        event: serde_json::from_value(event).unwrap(),
-                    }
-                })
-                .collect();
-            let (initial, followups) = records.split_at(3);
-            let reads = validate_owner(1, false, initial).unwrap();
-            let read = reads.last().unwrap();
-            let observed = validate_put_path(&path, Some(read.outcome));
-            assert!(observed.is_ok(), "{case}: {observed:?}");
-            let partition = path.continuity.as_ref().unwrap()["registration"]["partition"]
-                .as_u64()
-                .unwrap() as u32;
-            let (predecessor, followups) =
-                validate_predecessor_read(&path, Some(read), followups, partition)
-                    .unwrap_or_else(|error| panic!("{case}: {error}"));
-            let (continuations, tail) = validate_continuations(
-                &path,
-                predecessor.as_ref().or(Some(read)),
-                followups,
-                partition,
-                1,
-            )
-            .unwrap_or_else(|error| panic!("{case}: {error}"));
-            let mut writer = attempt(1, "applied");
-            writer.partition = partition;
-            validate_confirmation(
-                &path,
-                writer,
-                &reads,
-                continuations.last().or(predecessor.as_ref()),
-                tail,
-                None,
-                1,
-            )
-            .unwrap_or_else(|error| panic!("{case}: {error}"));
-            assert_eq!(continuations.len(), path.continuations.len(), "{case}");
+            replay_server_row(&row).unwrap_or_else(|error| panic!("{case}: {error}"));
             cases.insert(case.to_string());
         }
         for case in [
@@ -2856,6 +3997,168 @@ mod tests {
         ] {
             assert!(cases.contains(case), "missing {case}");
         }
+    }
+
+    #[test]
+    fn plan027_m3_recovery_needs_its_own_registration_and_revocation_time() {
+        let captured = catchup_server_row("CatchupRepeatedApply");
+        for field in ["result", "partition", "prior"] {
+            let mut row = captured.clone();
+            let registration = &mut row["path"]["continuity"]["registration"];
+            registration[field] = match field {
+                "result" => json!("refused"),
+                "partition" => json!(registration["partition"].as_u64().unwrap() + 1),
+                _ => captured["path"]["replication"]["prefix"].clone(),
+            };
+            assert_eq!(
+                replay_successful_server_row(&row, 1),
+                Err("invalid_replication_cut"),
+                "{field}"
+            );
+        }
+        let mut row = catchup_server_row("CatchupNewTerm");
+        assert!(row["path"]["watch_revoked_remaining_ns"].is_u64());
+        row["path"]["watch_revoked_remaining_ns"] = Value::Null;
+        assert_eq!(
+            replay_server_row(&row),
+            Err("invalid_replica_recovery_authority")
+        );
+    }
+
+    #[test]
+    fn plan027_m3_rejects_a_new_cut_after_a_damaged_probe() {
+        // The second backup refused the first cut. A new cut may follow a failed
+        // probe, but never one whose reply was damaged or never arrived.
+        let mut row = catchup_server_row("CatchupReinstallTwo");
+        assert_eq!(replay_server_row(&row), Ok(()));
+        let path = &mut row["path"];
+        let context = path["proof_context"].clone();
+        let configuration = path["replication"]["configuration_index"].clone();
+        let prior = path["replication"]["prior"].clone();
+        path["continuations"][0]["previous_acks"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        let events = path["events"].as_array_mut().unwrap();
+        let proposal = events
+            .iter()
+            .position(|event| event["stage"] == "proposal")
+            .unwrap();
+        events.drain(proposal..proposal + 2);
+        events[proposal - 1]["outcome"] = json!("failed");
+        let failed = events[proposal - 1]["remaining_us"].as_u64().unwrap() * 1000;
+        let refused = &mut path["replica_applies"][1];
+        assert_eq!(
+            (&refused["attempt"], &refused["slot"]),
+            (&json!(0), &json!(1))
+        );
+        refused["response"] = Value::Null;
+        refused["error"] = json!("call");
+        let prefix = refused["expected"]["prefix"].clone();
+        refused["recovery"] = json!({
+            "configuration_index": configuration, "context": context,
+            "image_checked_remaining_ns": null,
+            "probes": [{
+                "request": {
+                    "epoch": prefix["epoch"], "partition": prefix["partition"],
+                    "required": prior, "target": refused["expected"]["replica"], "wave": null,
+                    "started_remaining_ns": failed - 5_000_000,
+                    "finished_remaining_ns": failed - 5_000_000,
+                },
+                "response": "call", "slot": 1,
+            }],
+        });
+        assert_eq!(replay_server_row(&row), Ok(()));
+        let mut unanswered = row.clone();
+        let probe = &mut row["path"]["replica_applies"][1]["recovery"]["probes"][0];
+        probe["response"] = json!("decode");
+        assert_eq!(replay_server_row(&row), Err("invalid_replica_apply_cut"));
+        let probe = &mut unanswered["path"]["replica_applies"][1]["recovery"]["probes"][0];
+        probe["response"] = Value::Null;
+        probe["request"]["finished_remaining_ns"] = Value::Null;
+        assert_eq!(
+            replay_server_row(&unanswered),
+            Err("invalid_replica_apply_cut")
+        );
+    }
+
+    fn catchup_server_row(case: &str) -> Value {
+        let data = include_str!("../fixtures/imap_put_catchup_rows.jsonl");
+        eprintln!(
+            "M3 fixtures/imap_put_catchup_rows.jsonl rows={} case={case}",
+            data.lines().count()
+        );
+        data.lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|row| row["case"] == case)
+            .unwrap_or_else(|| panic!("missing {case}"))
+    }
+
+    #[test]
+    fn plan027_m3_allows_wait_started_before_term_revocation() {
+        let row = catchup_server_row("CatchupNewTerm");
+        assert_eq!(replay_server_row(&row), Ok(()));
+        // Even an asserted exact image cannot authorise another Apply after
+        // the term changed during the held probe.
+        let mut row = row;
+        let path = &mut row["path"];
+        let applies = path["replica_applies"].as_array_mut().unwrap();
+        let failed = applies.last_mut().unwrap();
+        let recovery = &mut failed["recovery"];
+        let remaining = recovery["probes"][0]["request"]["finished_remaining_ns"]
+            .as_u64()
+            .unwrap();
+        recovery["image_checked_remaining_ns"] = json!(remaining);
+        let mut repeated = failed.clone();
+        repeated["recovery"] = Value::Null;
+        applies.push(repeated);
+        let events = path["events"].as_array_mut().unwrap();
+        let decision = events.pop().unwrap();
+        for outcome in ["started", "failed"] {
+            let mut item = event("backup", outcome, None);
+            item["remaining_us"] = json!(remaining / 1000);
+            events.push(item);
+        }
+        events.push(decision);
+        assert_eq!(replay_server_row(&row), Err("invalid_replica_apply_retry"));
+    }
+
+    #[test]
+    fn plan027_m3_uses_the_successor_read_after_predecessor_completion() {
+        let mut row = catchup_server_row("PredecessorApplyRetried");
+        let path = &mut row["path"];
+        let old = path["proof_context"].clone();
+        let current = path["predecessor_read"]["context"].clone();
+        assert_ne!(old, current);
+        assert_eq!(path["replica_applies"][0]["recovery"]["context"], current);
+        assert_eq!(replay_server_row(&row), Ok(()));
+        row["path"]["replica_applies"][0]["recovery"]["context"] = old;
+        assert_eq!(
+            replay_server_row(&row),
+            Err("invalid_replica_recovery_authority")
+        );
+    }
+
+    #[test]
+    fn plan027_m3_checks_each_coverage_result_against_its_event() {
+        let mut row = catchup_server_row("CatchupReinstallTwo");
+        assert_eq!(replay_server_row(&row), Ok(()));
+        let events = row["path"]["events"].as_array_mut().unwrap();
+        let exact = events
+            .iter()
+            .position(|event| event["outcome"] == "coverage_exact")
+            .unwrap();
+        let refused = events
+            .iter()
+            .position(|event| event["outcome"] == "coverage_refused")
+            .unwrap();
+        assert_eq!(refused, exact + 1);
+        events[exact]["outcome"] = json!("coverage_refused");
+        events[refused]["outcome"] = json!("coverage_exact");
+        assert_eq!(
+            replay_server_row(&row),
+            Err("invalid_continuation_coverage")
+        );
     }
 
     #[test]

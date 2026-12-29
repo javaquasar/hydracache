@@ -484,10 +484,17 @@ async fn plan022_lost_or_mismatched_ack_unblocks_after_recovery() {
         assert_eq!(prefix(&group), None);
         assert_eq!(group.fixture.owner.owner_applies(), 1);
         let delivered = !matches!(failure, AckFailure::Undelivered);
-        assert_eq!(
-            transport.replicas[0].replica_applies(),
-            u64::from(delivered)
-        );
+        let physical_applies = transport.replicas[0].replica_applies();
+        match failure {
+            AckFailure::Undelivered => assert_eq!(physical_applies, 0),
+            AckFailure::Lost => {
+                assert!(physical_applies > 1);
+                let acks = transport.acks.lock().unwrap();
+                assert_eq!(acks.len() as u64, physical_applies);
+                assert!(acks.iter().all(|ack| ack == &acks[0]));
+            }
+            AckFailure::Mismatch => assert_eq!(physical_applies, 1),
+        }
         if delivered {
             assert_stranded(&group, &last_apply(&group), None);
         }

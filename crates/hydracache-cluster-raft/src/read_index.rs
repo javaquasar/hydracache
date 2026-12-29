@@ -754,6 +754,12 @@ impl<S: RaftLogStore> RaftValueWriteFence<'_, S> {
 
     #[cfg(feature = "od7-read-trace")]
     #[doc(hidden)]
+    pub fn trace_context(&self) -> ReadContext {
+        self.0.trace_context()
+    }
+
+    #[cfg(feature = "od7-read-trace")]
+    #[doc(hidden)]
     pub fn trace_fence_checks(&self) -> RaftFenceTrace {
         self.0.trace_fence_checks()
     }

@@ -154,6 +154,60 @@ pub(crate) struct ReplicaApplyAttempt {
     pub(crate) slot: usize,
     pub(crate) expected: Ack,
     pub(crate) response: Option<Ack>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) error: Option<ApplyError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) recovery: Option<ApplyRecovery>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ApplyError {
+    Call,
+    Decode,
+    Mismatch,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WaitBasis {
+    ObservedEpoch,
+    PreviousPrefix,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ApplyRecovery {
+    pub(crate) configuration_index: u64,
+    pub(crate) context: String,
+    // Archive only. An explicit null still uses the archived validation rules.
+    #[serde(
+        default,
+        deserialize_with = "present_basis",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) basis: Option<Option<WaitBasis>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) basis_remaining_ns: Option<u64>,
+    pub(crate) probes: Vec<ProbeSlot>,
+    #[serde(deserialize_with = "nullable")]
+    pub(crate) image_checked_remaining_ns: Option<u64>,
+}
+
+fn present_basis<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<WaitBasis>>, D::Error> {
+    nullable(deserializer).map(Some)
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReplicationCut {
+    pub(crate) prefix: Prefix,
+    #[serde(deserialize_with = "nullable")]
+    pub(crate) prior: Option<Prefix>,
+    pub(crate) roles: Roles,
+    pub(crate) configuration_index: u64,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -162,12 +216,40 @@ pub(crate) struct ProbeSlot {
     pub(crate) slot: usize,
     #[serde(deserialize_with = "nullable")]
     pub(crate) response: Option<ProbeResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) request: Option<ProbeRequest>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProbeRequest {
+    pub(crate) target: Role,
+    pub(crate) epoch: u64,
+    pub(crate) partition: u32,
+    #[serde(deserialize_with = "nullable")]
+    pub(crate) required: Option<Prefix>,
+    #[serde(deserialize_with = "nullable")]
+    pub(crate) wave: Option<u64>,
+    pub(crate) started_remaining_ns: u64,
+    #[serde(deserialize_with = "nullable")]
+    pub(crate) finished_remaining_ns: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum ProbeResponse {
     Error,
+    Call,
+    Decode,
+    Mismatch {
+        target: Role,
+        epoch: u64,
+        partition: u32,
+        #[serde(deserialize_with = "nullable")]
+        required: Option<Prefix>,
+        #[serde(deserialize_with = "nullable")]
+        wave: Option<u64>,
+    },
     Echo {
         target: Role,
         epoch: u64,

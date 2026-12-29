@@ -1,0 +1,496 @@
+diff --git a/crates/hydracache-server/src/imap_put_confirmation_transition_tests.rs b/crates/hydracache-server/src/imap_put_confirmation_transition_tests.rs
+index 04da23032..06760083a 100644
+--- a/crates/hydracache-server/src/imap_put_confirmation_transition_tests.rs
++++ b/crates/hydracache-server/src/imap_put_confirmation_transition_tests.rs
+@@ -10,7 +10,7 @@ use crate::imap_value_repair::{bytes_digest, RepairManifest, RepairStep, CHUNK_B
+ mod costs;
+ 
+ #[derive(Clone, Copy, Debug)]
+-enum Transition {
++pub(super) enum Transition {
+     Start,
+     Cancel,
+     Seed,
+@@ -141,7 +141,7 @@ impl Transition {
+         }
+     }
+ 
+-    async fn apply(
++    pub(super) async fn apply(
+         self,
+         cluster: &mut RuntimeRaftCluster,
+         owner: &ValueReplica,
+diff --git a/crates/hydracache-server/src/imap_put_continuation_tests.rs b/crates/hydracache-server/src/imap_put_continuation_tests.rs
+index d298adf67..16c1e42a5 100644
+--- a/crates/hydracache-server/src/imap_put_continuation_tests.rs
++++ b/crates/hydracache-server/src/imap_put_continuation_tests.rs
+@@ -3,6 +3,9 @@ use super::*;
+ use hydracache::{ClusterControlPlane, ClusterNodeId};
+ use hydracache_cluster_testkit::{RaftFilterAction, RaftPacketFilter};
+ 
++#[path = "imap_put_catchup_tests.rs"]
++mod catchup;
++
+ #[derive(Clone, Copy, Debug)]
+ enum Cut {
+     Flush,
+@@ -368,11 +371,12 @@ async fn plan027_current_route_advanced_before_initial_issue() {
+ async fn joint_commit(
+     put_first: bool,
+     transitions: usize,
++    fault: catchup::Fault,
+ ) -> Result<AppliedOutcome, ClientErrorEnvelope> {
+     let Group {
+         mut cluster,
+         fixture,
+-        backend,
++        mut backend,
+         mut messages,
+         unrelated,
+     } = Group::new().await;
+@@ -385,6 +389,14 @@ async fn joint_commit(
+     let before = backend.raft.partition_snapshot().unwrap();
+     assert_eq!(before.applied_index, before.commit_index);
+     let prior = before.value_prefixes[&fixture.partition];
++    if fault != catchup::Fault::None {
++        backend.value_transport = Some(Arc::new(catchup::Calls::new(
++            fixture.transport.clone(),
++            0,
++            ClusterEpoch::new(before.epoch.value() + transitions as u64),
++            fault,
++        )));
++    }
+     let (checkpoint, release) = fixture.owner.pause_put_reply();
+     let input = ClientRequestEnvelope::new("joint", put(b"new"));
+     let deadline = Instant::now() + WRITE_WAIT;
+@@ -529,6 +541,8 @@ async fn joint_commit(
+             acks.iter().map(|ack| ack.prefix).collect::<Vec<_>>(),
+             if put_first {
+                 vec![prior, prefix]
++            } else if fault == catchup::Fault::Reply {
++                vec![prior, prefix, final_prefix, final_prefix]
+             } else {
+                 vec![prior, prefix, final_prefix]
+             }
+@@ -567,22 +581,43 @@ async fn joint_commit(
+ 
+ #[tokio::test(start_paused = true)]
+ async fn plan027_start_before_prefix_reinstalls_once() {
+-    assert!(joint_commit(true, 1).await.is_ok());
++    assert!(joint_commit(true, 1, catchup::Fault::None).await.is_ok());
+     assert_eq!(
+-        joint_commit(false, 1).await.unwrap().0,
++        joint_commit(false, 1, catchup::Fault::None)
++            .await
++            .unwrap()
++            .0,
+         ClientResponse::Stored
+     );
+ }
+ 
+ #[tokio::test(start_paused = true)]
+ async fn plan027_five_disjoint_transitions() {
+-    assert!(joint_commit(true, 5).await.is_ok());
++    assert!(joint_commit(true, 5, catchup::Fault::None).await.is_ok());
+     assert_eq!(
+-        joint_commit(false, 5).await.unwrap().0,
++        joint_commit(false, 5, catchup::Fault::None)
++            .await
++            .unwrap()
++            .0,
+         ClientResponse::Stored
+     );
+ }
+ 
++#[tokio::test(start_paused = true)]
++async fn plan027_apply_fails_after_exact_coverage() {
++    for fault in [
++        catchup::Fault::Request,
++        catchup::Fault::Reply,
++        catchup::Fault::Storage,
++    ] {
++        let reply = joint_commit(false, 1, fault).await;
++        assert!(
++            matches!(reply, Ok((ClientResponse::Stored, Some(_)))),
++            "{fault:?}: {reply:?}"
++        );
++    }
++}
++
+ #[cfg(feature = "od7-read-trace")]
+ async fn exact_leave(
+     order: Option<bool>,
+diff --git a/crates/hydracache-server/src/imap_put_catchup_tests.rs b/crates/hydracache-server/src/imap_put_catchup_tests.rs
+new file mode 100644
+index 000000000..6873f7b79
+--- /dev/null
++++ b/crates/hydracache-server/src/imap_put_catchup_tests.rs
+@@ -0,0 +1,368 @@
++use super::super::transitions::Transition;
++use super::*;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) enum Fault {
++    None,
++    Request,
++    Reply,
++    Storage,
++    Decode,
++    Ack,
++    ProbeDecode,
++    ProbeEcho,
++}
++
++#[derive(Clone, Debug)]
++enum Call {
++    Apply(PartitionMember, PartitionValuePrefix),
++    Probe(ReplicaPrefix, bool, Instant),
++}
++
++pub(super) struct Calls {
++    peer: Arc<PeerTransport>,
++    fault: Fault,
++    target: PartitionMember,
++    epoch: ClusterEpoch,
++    injected: std::sync::atomic::AtomicBool,
++    calls: Mutex<Vec<Call>>,
++    probed: tokio::sync::Notify,
++}
++
++impl Calls {
++    pub(super) fn new(
++        peer: Arc<PeerTransport>,
++        slot: usize,
++        epoch: ClusterEpoch,
++        fault: Fault,
++    ) -> Self {
++        Self {
++            target: peer.replicas[slot].local.clone(),
++            peer,
++            fault,
++            epoch,
++            injected: Default::default(),
++            calls: Default::default(),
++            probed: Default::default(),
++        }
++    }
++}
++
++#[async_trait::async_trait]
++impl ReplicaTransport for Calls {
++    async fn apply(&self, request: ReplicaApply) -> CacheResult<ReplicaApplyAck> {
++        self.calls.lock().unwrap().push(Call::Apply(
++            request.target.clone(),
++            request.mutation.certificate(),
++        ));
++        let fault = if request.target == self.target
++            && request.mutation.record.epoch == self.epoch
++            && !self.injected.swap(true, Ordering::AcqRel)
++        {
++            self.fault
++        } else {
++            Fault::None
++        };
++        match fault {
++            Fault::Request | Fault::ProbeDecode | Fault::ProbeEcho => Err(replica_rejected()),
++            Fault::Reply => {
++                self.peer.apply(request).await?;
++                Err(replica_rejected())
++            }
++            Fault::Storage => {
++                let (peer, _) = self.peer.receiver(&request.target)?;
++                let lane = peer.lane(request.mutation.record.partition).unwrap();
++                let _storage = lane.storage.try_lock().expect("occupy replica storage");
++                let result = self.peer.apply(request).await;
++                assert!(result.is_err());
++                result
++            }
++            Fault::Decode => {
++                self.peer.apply(request).await?;
++                Err(CacheError::Decode("test Apply response".into()))
++            }
++            Fault::Ack => {
++                let mut ack = self.peer.apply(request).await?;
++                ack.prefix.digest[0] ^= 1;
++                Ok(ack)
++            }
++            Fault::None => self.peer.apply(request).await,
++        }
++    }
++
++    async fn probe(&self, request: ReplicaPrefix) -> CacheResult<ReplicaPrefix> {
++        let reply = self.peer.probe(request.clone()).await;
++        self.calls
++            .lock()
++            .unwrap()
++            .push(Call::Probe(request, reply.is_ok(), Instant::now()));
++        self.probed.notify_one();
++        if self.injected.load(Ordering::Acquire) {
++            match self.fault {
++                Fault::ProbeDecode => {
++                    return Err(CacheError::Decode("test Prefix response".into()))
++                }
++                Fault::ProbeEcho => {
++                    let mut echo = reply?;
++                    echo.partition = PartitionId::new(echo.partition.value() + 1);
++                    return Ok(echo);
++                }
++                _ => {}
++            }
++        }
++        reply
++    }
++}
++
++#[derive(Clone, Copy, Debug)]
++enum At {
++    Apply,
++    Reinstall,
++    Pinned,
++}
++
++async fn delayed_backup(at: At) {
++    let Group {
++        mut cluster,
++        fixture,
++        mut backend,
++        mut messages,
++        unrelated,
++    } = Group::new().await;
++    if matches!(at, At::Pinned) {
++        let seed = ClientRequestEnvelope::new("seed", put(b"seed"));
++        let op = backend.write_at_proven("tenant", &seed, 1024, Instant::now() + WRITE_WAIT, None);
++        drive(&mut cluster, &mut messages, std::pin::pin!(op))
++            .await
++            .unwrap();
++        cluster.tick_node(1);
++        for _ in 0..2 {
++            Transition::Promote
++                .apply(
++                    &mut cluster,
++                    &fixture.owner,
++                    fixture.partition,
++                    fixture.partition,
++                )
++                .await;
++        }
++    }
++    let before = backend.raft.partition_snapshot().unwrap();
++    assert_eq!(
++        before.value_promotions.contains_key(&fixture.partition),
++        matches!(at, At::Pinned)
++    );
++    let prior = before.value_prefixes.get(&fixture.partition).copied();
++    let epoch = ClusterEpoch::new(before.epoch.value() + 1);
++    let calls = Arc::new(Calls::new(fixture.transport.clone(), 0, epoch, Fault::None));
++    backend.value_transport = Some(calls.clone());
++    let filters = cluster.filters();
++    filters.add_filter(
++        RaftPacketFilter::new()
++            .recv(3)
++            .action(RaftFilterAction::Hold),
++    );
++    let initial_installs = fixture.owner.owner_applies();
++    if !matches!(at, At::Reinstall) {
++        start_wave_on_quorum(&mut cluster, &fixture.owner, unrelated);
++    } else {
++        fixture.transport.hold_ack.store(true, Ordering::Release);
++    }
++    let req = ClientRequestEnvelope::new("catchup", put(b"new"));
++    let deadline = Instant::now() + WRITE_WAIT;
++    let mut op = std::pin::pin!(backend.write_at_proven("tenant", &req, 1024, deadline, None));
++    if matches!(at, At::Reinstall) {
++        drive(
++            &mut cluster,
++            &mut messages,
++            std::pin::pin!(async {
++                tokio::select! {
++                    reply = &mut op => panic!("before first ACK: {reply:?}"),
++                    permit = fixture.transport.entered.acquire() => permit.unwrap().forget(),
++                }
++            }),
++        )
++        .await;
++        start_wave_on_quorum(&mut cluster, &fixture.owner, unrelated);
++        fixture.transport.hold_ack.store(false, Ordering::Release);
++        fixture.transport.release.add_permits(1);
++    }
++    let probes = drive(
++        &mut cluster,
++        &mut messages,
++        std::pin::pin!(async {
++            loop {
++                tokio::select! {
++                    biased;
++                    reply = &mut op => panic!("{at:?} returned before backup caught up: {reply:?}"),
++                    _ = calls.probed.notified() => {}
++                }
++                let probes: Vec<_> = calls
++                    .calls
++                    .lock()
++                    .unwrap()
++                    .iter()
++                    .filter_map(|call| match call {
++                        Call::Probe(request, false, at) if request.epoch == epoch => Some(*at),
++                        _ => None,
++                    })
++                    .collect();
++                if probes.len() >= 2 {
++                    break probes;
++                }
++            }
++        }),
++    )
++    .await;
++    assert!(probes[1] - probes[0] >= Duration::from_millis(5));
++    assert_eq!(
++        fixture.owner.owner_applies() - initial_installs,
++        u64::from(!matches!(at, At::Pinned))
++    );
++    let lane = fixture.owner.lane(fixture.partition).unwrap();
++    assert!(lane.storage.try_lock().is_ok());
++    assert!(lane.writer.try_acquire().is_err());
++    let held = filters.release_held();
++    filters.recover();
++    cluster.drain_until_idle(held);
++    cluster.tick_node(1);
++    let (ClientResponse::Stored, Some(_)) = drive(&mut cluster, &mut messages, op.as_mut())
++        .await
++        .unwrap()
++    else {
++        panic!("catch-up did not store");
++    };
++    assert!(Instant::now() < deadline);
++    assert!(lane.writer.try_acquire().is_ok());
++    let final_prefix =
++        backend.raft.partition_snapshot().unwrap().value_prefixes[&fixture.partition];
++    assert_eq!(final_prefix.epoch, epoch);
++    assert_eq!(
++        fixture.owner.owner_applies() - initial_installs,
++        if matches!(at, At::Reinstall) { 2 } else { 1 }
++    );
++    assert_single_prefix_proposal(&cluster, final_prefix);
++    let seen = calls.calls.lock().unwrap();
++    assert!(seen
++        .iter()
++        .any(|call| matches!(call, Call::Probe(request, true, _) if
++        request.target == calls.target && request.epoch == epoch && request.required == prior)));
++    assert_eq!(
++        seen.iter()
++            .filter(|call| matches!(call, Call::Apply(_, p) if *p == final_prefix))
++            .count(),
++        if matches!(at, At::Apply) { 2 } else { 1 }
++    );
++    if matches!(at, At::Apply) {
++        assert!(seen.iter().any(|call| matches!(call, Call::Probe(request, true, _) if
++            request.target == calls.target && request.epoch == before.epoch && request.required == prior)));
++    }
++    eprintln!("{at:?} calls={seen:?}");
++}
++
++#[tokio::test(start_paused = true)]
++async fn plan027_backup_one_epoch_behind_before_apply() {
++    delayed_backup(At::Apply).await;
++}
++
++#[tokio::test(start_paused = true)]
++async fn plan027_backup_one_epoch_behind_before_reinstall() {
++    delayed_backup(At::Reinstall).await;
++}
++
++#[tokio::test(start_paused = true)]
++async fn plan027_pinned_backup_one_epoch_behind() {
++    delayed_backup(At::Pinned).await;
++}
++
++async fn failed_slot(backups: usize, transition: bool, fault: Fault) {
++    let Group {
++        mut cluster,
++        fixture,
++        mut backend,
++        mut messages,
++        unrelated,
++    } = Group::with_backup_count(backups, |member, config| replica(member, config, scope)).await;
++    let initial = backend.raft.partition_snapshot().unwrap().epoch;
++    let epoch = ClusterEpoch::new(initial.value() + u64::from(transition));
++    let calls = Arc::new(Calls::new(
++        fixture.transport.clone(),
++        backups - 1,
++        epoch,
++        fault,
++    ));
++    backend.value_transport = Some(calls.clone());
++    let req = ClientRequestEnvelope::new("failed-slot", put(b"new"));
++    let deadline = Instant::now() + WRITE_WAIT;
++    let (route, watch) = backend.watch_put_route(fixture.partition).unwrap();
++    if transition {
++        start_wave(&mut cluster, &fixture.owner, unrelated);
++    }
++    let op = backend.write_at_direct_route(
++        "tenant",
++        &req,
++        1024,
++        deadline,
++        CheckedPutRoute {
++            epoch: route.epoch,
++            watch,
++        },
++        |view, leader| {
++            (leader.is_none_or(|leader| leader == 1) && view.term == route.term)
++                .then_some(view.epoch)
++        },
++    );
++    let result = drive(&mut cluster, &mut messages, std::pin::pin!(op)).await;
++    let seen = calls.calls.lock().unwrap();
++    let apply: Vec<_> = seen
++        .iter()
++        .filter_map(|call| match call {
++            Call::Apply(target, prefix) => Some((target, prefix)),
++            _ => None,
++        })
++        .collect();
++    let success = transition && matches!(fault, Fault::Request | Fault::Reply);
++    if success {
++        assert!(
++            matches!(result, Ok((ClientResponse::Stored, Some(_)))),
++            "{result:?} calls={seen:?}"
++        );
++        assert_eq!(apply[backups - 1], apply[backups]);
++        let prefix = *apply[backups].1;
++        assert_single_prefix_proposal(&cluster, prefix);
++        assert!(seen.iter().any(|call| matches!(call, Call::Probe(p, true, _) if p.epoch == epoch && p.target == calls.target)));
++    } else {
++        assert_eq!(result, Err(ambiguous()), "{fault:?} calls={seen:?}");
++        assert!(!backend
++            .raft
++            .partition_snapshot()
++            .unwrap()
++            .value_prefixes
++            .contains_key(&fixture.partition));
++    }
++    assert_eq!(apply.len(), backups + usize::from(success), "{seen:?}");
++    assert_eq!(fixture.owner.owner_applies(), 1);
++    assert!(Instant::now() < deadline);
++}
++
++#[tokio::test(start_paused = true)]
++async fn plan027_retry_only_failed_backup_slot() {
++    failed_slot(2, true, Fault::Request).await;
++}
++
++#[tokio::test(start_paused = true)]
++async fn plan027_catchup_rejects_call_without_basis() {
++    failed_slot(1, false, Fault::Request).await;
++}
++
++#[tokio::test(start_paused = true)]
++async fn plan027_catchup_rejects_damaged_responses() {
++    for fault in [
++        Fault::Decode,
++        Fault::Ack,
++        Fault::ProbeDecode,
++        Fault::ProbeEcho,
++    ] {
++        failed_slot(1, true, fault).await;
++    }
++}

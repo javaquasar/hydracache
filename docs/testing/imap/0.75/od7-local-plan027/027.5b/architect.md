@@ -45,6 +45,8 @@
 
 ## 3. Догон резерва
 
+[Решения от 29.12.2026 о допуске к повтору Apply](b1/architect-wait-basis.md#решения-claude-29122026) заменяют условия об основании ожидания в этом разделе.
+
 Использовать существующие `apply_exact_replica`, `probe_backup_prefix`, `check_installed`, `allows_installed`, `check_for_put`, `continue_installed_put`, `PromotionWriteCut::from_snapshot`.
 
 Затронутые места — `S/imap_value_plane.rs:2141–2205,2539–2637`, `S/imap_put_continuation.rs:37–53,118–154`, `S/imap_value_pending.rs:99–146`.

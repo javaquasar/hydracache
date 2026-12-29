@@ -1145,7 +1145,16 @@ placement, scope, admission and continuity. The owner and forwarding ingress eac
 strictly before their original deadlines.
 
 Proof collection may repeat within that deadline. Use one attempt's evidence for the accepted
-image and return its original version and installation epoch. Missing evidence after installation
+image and return its version and installation epoch. In PLAN-027.5b1 a direct PUT with a fresh
+pending image can wait after a failed Apply call. Each retry sends the identical mutation to
+that backup only after a fresh exact `ReplicaPrefix(F,R₀)` for the current epoch F and predecessor
+R₀ following that failure, with the local image, authority, pre-proposal phase and original
+deadline checked. Exact acknowledgements from other backups carry within the same cut. An
+unreadable or mismatched response ends the attempt. A failed coverage call during continuation or
+pinned assignment readiness can wait under its current proof and cut. The owner pauses 5 ms
+before each Apply recovery probe and between coverage attempts, within the original deadline.
+
+Missing evidence after installation
 means `outcome_unknown`. Internal confirmation gives the client no permission to retry the
 anonymous operation. This exception excludes reused pending mutations, restarted invocations,
 identified, conditional, expiring and bulk writes.

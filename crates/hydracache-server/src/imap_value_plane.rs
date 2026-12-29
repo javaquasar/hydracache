@@ -19,7 +19,7 @@ use hydracache_client_transport_axum::{
 };
 use hydracache_cluster_raft::{
     RaftLogStore, RaftMessageSink, RaftMetadataRuntime, RaftPartitionSnapshot, RaftPutProposal,
-    RaftPutWatch,
+    RaftPutWatch, RaftReadIndexProof,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Semaphore};
@@ -93,6 +93,7 @@ const WRITE_WAIT: Duration = Duration::from_secs(2);
 #[cfg(all(test, feature = "od7-read-trace"))]
 tokio::task_local! {
     pub(crate) static CAPTURE_PUT_DEADLINE: Arc<std::sync::OnceLock<Instant>>;
+    static REFUSE_INSTALLED_PUT_FOR_TEST: ();
 }
 const EXPIRY_TICK: Duration = Duration::from_millis(75);
 pub(crate) const IDEMPOTENCY_CAPACITY_DETAIL: &str = "idempotency_capacity_exhausted";
@@ -1795,7 +1796,19 @@ impl<S: RaftLogStore> ValueBackend<S> {
             checks
         });
         put_path!(trace, "readiness", "started");
-        let mut ready = self.ready_to_write(lane, &input, deadline).await;
+        let mut ready = self
+            .ready_to_write(
+                lane,
+                &input,
+                watch
+                    .as_ref()
+                    .filter(|_| direct && strict_reply)
+                    .map(|watch| (&proof, watch, refresh)),
+                deadline,
+                #[cfg(feature = "od7-read-trace")]
+                trace.as_deref_mut(),
+            )
+            .await;
         put_path!(trace, "readiness", "checked");
         #[cfg(test)]
         pause_put_route(true).await;
@@ -2022,6 +2035,10 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 if trace.is_some() {
                     observed = Some(put_path::stamp(snapshot));
                 }
+                #[cfg(all(test, feature = "od7-read-trace"))]
+                if REFUSE_INSTALLED_PUT_FOR_TEST.try_with(|_| ()).is_ok() {
+                    return false;
+                }
                 self.allows_installed(snapshot, &mutation, prior, cut.as_ref(), deadline)
             });
             put_path!(
@@ -2086,6 +2103,10 @@ impl<S: RaftLogStore> ValueBackend<S> {
         stage("value_local_flushed");
         let result = timeout_at(deadline, async {
             let mut configuration = fence.configuration_index();
+            #[cfg(feature = "od7-read-trace")]
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.replication(&mutation, prefix, prior, configuration);
+            }
             let mut initial_fence = Some(fence);
             'attempt: loop {
                 let continued = initial_fence.is_none();
@@ -2141,67 +2162,108 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 for (slot, target) in mutation.backups.iter().enumerate() {
                     #[cfg(not(feature = "od7-read-trace"))]
                     let _ = slot;
-                    if (resumed || continuation_allowed) && Instant::now() >= deadline {
-                        put_path!(trace, "deadline", "expired");
-                        return Err(ambiguous());
-                    }
-                    let transport = self.value_transport.as_ref().ok_or_else(|| {
-                        put_path!(trace, "backup", "transport_missing");
-                        ambiguous()
-                    })?;
-                    let observation = self
-                        .replica
-                        .operations
-                        .as_ref()
-                        .map(|ops| ops.replica_ack());
-                    #[cfg(feature = "od7-read-trace")]
-                    stage("value_backup_apply");
-                    put_path!(trace, "backup", "started");
-                    let ack = apply_exact_replica(
-                        transport.as_ref(),
-                        target,
-                        &mutation,
-                        prefix,
-                        wire_version,
+                    loop {
+                        if (resumed || continuation_allowed) && Instant::now() >= deadline {
+                            put_path!(trace, "deadline", "expired");
+                            return Err(ambiguous());
+                        }
+                        let transport = self.value_transport.as_ref().ok_or_else(|| {
+                            put_path!(trace, "backup", "transport_missing");
+                            ambiguous()
+                        })?;
+                        let observation = self
+                            .replica
+                            .operations
+                            .as_ref()
+                            .map(|ops| ops.replica_ack());
                         #[cfg(feature = "od7-read-trace")]
-                        trace
-                            .as_deref_mut()
-                            .map(|trace| trace.replica_apply(slot, target, prefix, wire_version)),
-                    )
-                    .await;
-                    let confirmed = matches!(ack, ExactAck::Confirmed);
-                    put_path!(
-                        trace,
-                        "backup",
-                        if confirmed {
-                            "confirmed"
-                        } else if matches!(ack, ExactAck::Failed) {
-                            "failed"
+                        stage("value_backup_apply");
+                        put_path!(trace, "backup", "started");
+                        let ack = apply_exact_replica(
+                            transport.as_ref(),
+                            target,
+                            &mutation,
+                            prefix,
+                            wire_version,
+                            #[cfg(feature = "od7-read-trace")]
+                            trace.as_deref_mut().map(|trace| {
+                                trace.replica_apply(slot, target, prefix, wire_version)
+                            }),
+                        )
+                        .await;
+                        let confirmed = matches!(ack, ExactAck::Confirmed);
+                        put_path!(
+                            trace,
+                            "backup",
+                            match ack {
+                                ExactAck::Confirmed => "confirmed",
+                                ExactAck::Failed => "failed",
+                                ExactAck::Mismatch | ExactAck::Decode => "mismatch",
+                            }
+                        );
+                        #[cfg(feature = "od7-read-trace")]
+                        if let Some(trace) = trace.as_deref_mut() {
+                            trace.replica_apply_result(&ack);
+                        }
+                        if let Some(observation) = observation {
+                            observation.confirmed(confirmed);
+                        }
+                        #[cfg(feature = "od7-read-trace")]
+                        stage(if confirmed {
+                            "value_backup_confirmed"
                         } else {
-                            "mismatch"
+                            "value_backup_ambiguous"
+                        });
+                        if confirmed {
+                            break;
                         }
-                    );
-                    if let Some(observation) = observation {
-                        observation.confirmed(confirmed);
-                    }
-                    #[cfg(feature = "od7-read-trace")]
-                    stage(if confirmed {
-                        "value_backup_confirmed"
-                    } else {
-                        "value_backup_ambiguous"
-                    });
-                    if !confirmed {
-                        // A backup already in the next epoch refuses this image. The
-                        // owner may continue once its own authority has moved too.
-                        if continuation_allowed
-                            && matches!(ack, ExactAck::Failed)
-                            && fence
-                                .check_for_put(|_| true)
-                                .is_err_and(|reason| reason.permits_put_continuation())
-                        {
-                            continue 'attempt;
+                        let Some(watch) = watch.as_ref().filter(|_| continuation_allowed) else {
+                            return Err(ambiguous());
+                        };
+                        if !matches!(ack, ExactAck::Failed) {
+                            return Err(ambiguous());
                         }
-                        return Err(ambiguous());
+                        let expected = ReplicaPrefix {
+                            target: target.clone(),
+                            epoch: prefix.epoch,
+                            partition: prefix.partition,
+                            required: prior,
+                            wave: None,
+                        };
+                        let ready = |snapshot: &RaftPartitionSnapshot| {
+                            watch.scope == self.event_scope()
+                                && refresh.is_none_or(|check| {
+                                    check(snapshot, Some(fence.leader_id())) == Some(prefix.epoch)
+                                })
+                                && self.allows_installed(
+                                    snapshot,
+                                    &mutation,
+                                    prior,
+                                    cut.as_ref(),
+                                    deadline,
+                                )
+                        };
+                        #[cfg(feature = "od7-read-trace")]
+                        if let Some(trace) = trace.as_deref_mut() {
+                            trace.start_recovery(proposal_configuration, fence.trace_context());
+                        }
+                        let recovery = self
+                            .wait_failed_backup(
+                                lane,
+                                &mutation,
+                                expected,
+                                || fence.check_replica_retry(&watch.guard, prefix, prior, ready),
+                                deadline,
+                                #[cfg(feature = "od7-read-trace")]
+                                trace.as_deref_mut(),
+                            )
+                            .await;
+                        if let Err(reason) = recovery {
+                            if reason.permits_put_continuation() {
+                                continue 'attempt;
+                            }
+                            return Err(ambiguous());
+                        }
                     }
                     #[cfg(feature = "od7-read-trace")]
                     {
@@ -2582,7 +2644,13 @@ impl<S: RaftLogStore> ValueBackend<S> {
         &self,
         lane: &Lane,
         input: &WriteInput<'_>,
+        retry: Option<(
+            &RaftReadIndexProof<'_, S>,
+            &PutRouteWatch<'_, S>,
+            Option<RefreshRoute<'_>>,
+        )>,
         deadline: Instant,
+        #[cfg(feature = "od7-read-trace")] mut trace: Option<&mut put_path::Trace>,
     ) -> Option<PromotionWriteCut> {
         let snapshot = self.raft.partition_snapshot()?;
         let (primary, _) = snapshot.value_assignment(input.partition)?;
@@ -2605,7 +2673,29 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 return None;
             }
         }
-        for target in &cut.backups {
+        let current = || {
+            let Some((proof, watch, refresh)) = retry else {
+                return false;
+            };
+            Instant::now() < deadline
+                && watch.partition == input.partition
+                && watch.scope == self.event_scope()
+                && proof.put_readiness_current(&watch.guard, |snapshot| {
+                    self.replica.roster_compatible(snapshot)
+                        && refresh.is_none_or(|check| {
+                            check(snapshot, Some(proof.leader_id())) == Some(cut.epoch)
+                        })
+                        && snapshot
+                            .value_assignment(input.partition)
+                            .is_some_and(|(owner, _)| owner == self.replica.local)
+                        && PromotionWriteCut::from_snapshot(snapshot, input.partition).as_ref()
+                            == Some(&cut)
+                })
+        };
+        let mut waited = false;
+        for (slot, target) in cut.backups.iter().enumerate() {
+            #[cfg(not(feature = "od7-read-trace"))]
+            let _ = slot;
             let expected = ReplicaPrefix {
                 target: target.clone(),
                 epoch: cut.epoch,
@@ -2613,27 +2703,58 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 required: cut.prefix,
                 wave: None,
             };
-            if self.probe_backup_prefix(&expected, deadline).await.as_ref() != Some(&expected) {
-                return None;
+            loop {
+                #[cfg(feature = "od7-read-trace")]
+                let probe = trace
+                    .as_deref_mut()
+                    .map(|trace| trace.readiness_probe(slot, &expected));
+                let echo = self.probe_backup_prefix(&expected, deadline).await;
+                #[cfg(feature = "od7-read-trace")]
+                if let Some(probe) = probe {
+                    put_path::finish_probe(probe, &expected, &echo, deadline);
+                }
+                match echo {
+                    Ok(echo) if echo == expected => break,
+                    Ok(_) | Err(CacheError::Decode(_)) => return None,
+                    Err(_) if !current() => return None,
+                    Err(_) => {}
+                }
+                if !waited {
+                    // Pending recovery keeps the existing one-shot coverage check.
+                    let _storage = lane.storage.try_lock().ok()?;
+                    #[cfg(test)]
+                    pending::journal_cost::read();
+                    let meta = self.replica.journal.peek(input.partition).ok()?;
+                    if meta.pending_retry(cut.prefix, cut.epoch).is_some() {
+                        return None;
+                    }
+                }
+                waited = true;
+                put_continuation::pause_backup_probe(deadline).await;
+                if !current() {
+                    return None;
+                }
             }
         }
-        Some(cut)
+        (!waited || current()).then_some(cut)
     }
 
     async fn probe_backup_prefix(
         &self,
         expected: &ReplicaPrefix,
         deadline: Instant,
-    ) -> Option<ReplicaPrefix> {
+    ) -> CacheResult<ReplicaPrefix> {
         if Instant::now() >= deadline {
-            return None;
+            return Err(replica_rejected());
         }
-        let transport = self.value_transport.as_ref()?;
+        let transport = self.value_transport.as_ref().ok_or_else(replica_rejected)?;
         let echo = timeout_at(deadline, transport.probe(expected.clone()))
             .await
-            .ok()?
-            .ok()?;
-        (Instant::now() < deadline).then_some(echo)
+            .map_err(|_| replica_rejected())??;
+        if Instant::now() >= deadline {
+            return Err(replica_rejected());
+        }
+        Ok(echo)
     }
 
     fn prepare<'a>(

@@ -99,6 +99,7 @@ pub(super) struct CompletionRefused;
 pub(super) enum ExactAck {
     Confirmed,
     Mismatch,
+    Decode,
     Failed,
 }
 
@@ -140,7 +141,8 @@ pub(super) async fn apply_exact_replica(
     match ack {
         Ok(ack) if ack == expected => ExactAck::Confirmed,
         // A reply that arrived but cannot be read is as untrusted as a wrong one.
-        Ok(_) | Err(CacheError::Decode(_)) => ExactAck::Mismatch,
+        Ok(_) => ExactAck::Mismatch,
+        Err(CacheError::Decode(_)) => ExactAck::Decode,
         Err(_) => ExactAck::Failed,
     }
 }
@@ -320,9 +322,16 @@ impl<S: RaftLogStore> ValueBackend<S> {
             .map_err(|_| before_apply())?;
         let ready = if predecessor.cut.is_some() {
             Some(
-                self.ready_to_write(lane, next, deadline)
-                    .await
-                    .ok_or_else(before_apply)?,
+                self.ready_to_write(
+                    lane,
+                    next,
+                    None,
+                    deadline,
+                    #[cfg(feature = "od7-read-trace")]
+                    None,
+                )
+                .await
+                .ok_or_else(before_apply)?,
             )
         } else {
             self.check_pending_backup_coverage(predecessor, deadline)
@@ -442,7 +451,13 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 required: Some(prefix),
                 wave: None,
             };
-            if self.probe_backup_prefix(&expected, deadline).await.as_ref() != Some(&expected) {
+            if self
+                .probe_backup_prefix(&expected, deadline)
+                .await
+                .as_ref()
+                .ok()
+                != Some(&expected)
+            {
                 return Err(CompletionRefused);
             }
         }
