@@ -1112,6 +1112,45 @@ struct GridDriveHandles {
 #[path = "od7_ax42_grid_thread.rs"]
 mod ax42_grid_thread;
 
+#[cfg(feature = "od7-read-trace")]
+use hydracache_cluster_raft::od7_raft_timing;
+
+#[cfg(feature = "od7-read-trace")]
+struct GridDriveTiming {
+    deadline: Instant,
+    send_wait: std::cell::Cell<Duration>,
+}
+
+#[cfg(feature = "od7-read-trace")]
+tokio::task_local! {
+    static GRID_DRIVE_TIMING: GridDriveTiming;
+}
+
+#[cfg(feature = "od7-read-trace")]
+struct GridTickTimingShutdown<'a>(&'a NetworkedRaftRuntime);
+
+#[cfg(feature = "od7-read-trace")]
+impl Drop for GridTickTimingShutdown<'_> {
+    fn drop(&mut self) {
+        self.0.finish_tick_timing();
+    }
+}
+
+fn grid_drive_interval() -> tokio::time::Interval {
+    use tokio::time::MissedTickBehavior;
+
+    let mut interval = tokio::time::interval(GRID_DRIVE_INTERVAL);
+    let behavior = MissedTickBehavior::Delay;
+    #[cfg(feature = "od7-read-trace")]
+    let behavior = if env::var("HYDRACACHE_M3_RAFT_TICK_BURST").as_deref() == Ok("1") {
+        MissedTickBehavior::Burst
+    } else {
+        behavior
+    };
+    interval.set_missed_tick_behavior(behavior);
+    interval
+}
+
 fn spawn_grid_drive(
     #[cfg(all(feature = "od7-r9", target_os = "linux"))] wait_tick: Option<
         tokio::sync::oneshot::Receiver<()>,
@@ -1141,7 +1180,10 @@ fn spawn_grid_drive(
         }
         #[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
         let mut ax42_thread_witness = ax42_grid_thread::pending();
-        let mut interval = tokio::time::interval(GRID_DRIVE_INTERVAL);
+        #[cfg(feature = "od7-read-trace")]
+        let _timing_shutdown =
+            od7_raft_timing::enabled().then(|| GridTickTimingShutdown(&handles.raft));
+        let mut interval = grid_drive_interval();
         loop {
             tokio::select! {
                 changed = shutdown.changed() => {
@@ -1149,12 +1191,32 @@ fn spawn_grid_drive(
                         break;
                     }
                 }
-                _ = interval.tick() => {
+                _deadline = interval.tick() => {
                     let candidates = discovery.candidates();
-                    if let Err(_error) = drive_grid_once(
-                        &handles,
-                        &candidates,
-                    ).await {
+                    let drive = drive_grid_once(&handles, &candidates);
+                    #[cfg(feature = "od7-read-trace")]
+                    let result = if od7_raft_timing::enabled() {
+                        let started = Instant::now();
+                        GRID_DRIVE_TIMING.scope(
+                            GridDriveTiming {
+                                deadline: _deadline.into_std(),
+                                send_wait: std::cell::Cell::new(Duration::ZERO),
+                            },
+                            async {
+                                let result = drive.await;
+                                let send_wait = GRID_DRIVE_TIMING.with(|timing| timing.send_wait.get());
+                                od7_raft_timing::record_drive(
+                                    handles.local_raft_node_id, started, send_wait, result.is_ok(),
+                                );
+                                result
+                            },
+                        ).await
+                    } else {
+                        drive.await
+                    };
+                    #[cfg(not(feature = "od7-read-trace"))]
+                    let result = drive.await;
+                    if let Err(_error) = result {
                         handles.diagnostics.record_drive_error(_error.to_string());
                         continue;
                     }
@@ -1191,9 +1253,18 @@ async fn drive_grid_once(
     candidates: &[ClusterCandidate],
 ) -> CacheResult<()> {
     handles.diagnostics.record_tick();
+    #[cfg(feature = "od7-read-trace")]
+    let messages = match GRID_DRIVE_TIMING.try_with(|timing| timing.deadline) {
+        Ok(deadline) => handles
+            .raft
+            .tick_with_timing(deadline, GRID_DRIVE_INTERVAL)?,
+        Err(_) => handles.raft.tick()?,
+    };
+    #[cfg(not(feature = "od7-read-trace"))]
+    let messages = handles.raft.tick()?;
     let _ = send_raft_messages_with_diagnostics(
         &handles.message_sink,
-        handles.raft.tick()?,
+        messages,
         Some(handles.diagnostics.as_ref()),
     )
     .await;
@@ -1502,6 +1573,8 @@ pub(crate) async fn send_raft_messages_with_diagnostics(
         });
     }
 
+    #[cfg(feature = "od7-read-trace")]
+    let send_wait_started = GRID_DRIVE_TIMING.try_with(|_| Instant::now()).ok();
     let mut last_error = None;
     while let Some(result) = sends.join_next().await {
         match result {
@@ -1521,6 +1594,14 @@ pub(crate) async fn send_raft_messages_with_diagnostics(
                 last_error = Some(error);
             }
         }
+    }
+    #[cfg(feature = "od7-read-trace")]
+    if let Some(started) = send_wait_started {
+        GRID_DRIVE_TIMING.with(|timing| {
+            timing
+                .send_wait
+                .set(timing.send_wait.get() + started.elapsed());
+        });
     }
 
     if let Some(error) = last_error {
@@ -4843,6 +4924,10 @@ impl<S: RaftLogStore> RaftClusterMessageHandler<S> {
         )))
     }
 }
+
+#[cfg(test)]
+#[path = "grid_raft_clock_tests.rs"]
+mod raft_clock_tests;
 
 #[cfg(test)]
 mod tests {

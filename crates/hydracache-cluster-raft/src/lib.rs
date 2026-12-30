@@ -104,6 +104,9 @@ mod log_store;
 pub mod od7_epoch_trace;
 #[cfg(feature = "od7-read-trace")]
 #[doc(hidden)]
+pub mod od7_raft_timing;
+#[cfg(feature = "od7-read-trace")]
+#[doc(hidden)]
 pub mod od7_read_trace;
 mod primary_rebalance;
 mod read_index;
@@ -918,6 +921,8 @@ where
     put_effects: read_index::put_epoch_probe::PutEffects,
     #[cfg(feature = "od7-read-trace")]
     put_progress: Option<tokio::sync::watch::Sender<read_index::put_progress::PutProgress>>,
+    #[cfg(feature = "od7-read-trace")]
+    tick_timing: Option<od7_raft_timing::TickSeries>,
     value_repairs: BTreeMap<hydracache::PartitionId, hydracache::PartitionReplicaRepair>,
     primary_rebalance: Option<hydracache::PrimaryRebalanceWave>,
     snapshot_installs: u64,
@@ -1210,6 +1215,8 @@ where
             put_effects: read_index::put_epoch_probe::PutEffects::default(),
             #[cfg(feature = "od7-read-trace")]
             put_progress: None,
+            #[cfg(feature = "od7-read-trace")]
+            tick_timing: od7_raft_timing::enabled().then(od7_raft_timing::TickSeries::new),
             snapshot_installs: 0,
             max_wire_bytes,
             #[cfg(test)]
@@ -1232,10 +1239,9 @@ where
             // Apply a committed-but-not-applied recovery tail before a new
             // election can observe stale persisted configuration state.
             let _ = state.drain_ready()?;
-            if auto_campaign {
-                state.campaign()?;
-                let _ = state.drain_ready()?;
-            }
+        }
+        if auto_campaign {
+            let _ = runtime.campaign()?;
         }
         Ok(runtime)
     }
@@ -1357,8 +1363,20 @@ where
     /// Ask raft-rs to campaign and return outbound peer messages.
     pub fn campaign(&self) -> CacheResult<Vec<RaftWireMessage>> {
         let mut state = self.raft.lock().expect("raft metadata state poisoned");
-        state.campaign()?;
-        state.drain_ready()
+        #[cfg(feature = "od7-read-trace")]
+        let before = state.timing_authority();
+        let result = state.campaign();
+        #[cfg(feature = "od7-read-trace")]
+        let transition = state.timing_transition(before, od7_raft_timing::Source::Campaign);
+        let result = result.and_then(|()| state.drain_ready());
+        #[cfg(feature = "od7-read-trace")]
+        {
+            drop(state);
+            if let Some(transition) = transition {
+                transition.record(self.raft_node_id);
+            }
+        }
+        result
     }
 
     /// Transfer leadership to another configured voter and return the
@@ -1389,18 +1407,113 @@ where
                 "only the current raft leader can transfer leadership".to_owned(),
             ));
         }
+        #[cfg(feature = "od7-read-trace")]
+        let before = state.timing_authority();
         state.raw_node.transfer_leader(transferee);
+        #[cfg(feature = "od7-read-trace")]
+        let transition =
+            state.timing_transition(before, od7_raft_timing::Source::Transfer(transferee));
         state.check_put_authority();
-        state.drain_ready()
+        let result = state.drain_ready();
+        #[cfg(feature = "od7-read-trace")]
+        {
+            drop(state);
+            if let Some(transition) = transition {
+                transition.record(self.raft_node_id);
+            }
+        }
+        result
     }
 
     /// Advance the raft logical clock and return outbound peer messages.
     pub fn tick(&self) -> CacheResult<Vec<RaftWireMessage>> {
+        self.tick_inner(
+            #[cfg(feature = "od7-read-trace")]
+            None,
+        )
+    }
+
+    /// Advance the clock and associate the tick with its grid drive deadline.
+    #[cfg(feature = "od7-read-trace")]
+    #[doc(hidden)]
+    pub fn tick_with_timing(
+        &self,
+        deadline: std::time::Instant,
+        period: std::time::Duration,
+    ) -> CacheResult<Vec<RaftWireMessage>> {
+        self.tick_inner(Some((deadline, period)))
+    }
+
+    fn tick_inner(
+        &self,
+        #[cfg(feature = "od7-read-trace")] schedule: Option<(
+            std::time::Instant,
+            std::time::Duration,
+        )>,
+    ) -> CacheResult<Vec<RaftWireMessage>> {
+        #[cfg(feature = "od7-read-trace")]
+        let waiting = od7_raft_timing::enabled().then(std::time::Instant::now);
         let mut state = self.raft.lock().expect("raft metadata state poisoned");
+        #[cfg(feature = "od7-read-trace")]
+        let lock_wait = waiting.map(|waiting| waiting.elapsed());
         state.expire_forwarded_read_indexes();
+        #[cfg(feature = "od7-read-trace")]
+        let before = state.timing_authority();
+        #[cfg(feature = "od7-read-trace")]
+        let started = lock_wait.map(|_| std::time::Instant::now());
         state.raw_node.tick();
+        #[cfg(feature = "od7-read-trace")]
+        let records = before
+            .zip(started.zip(lock_wait))
+            .map(|(before, (started, wait))| {
+                let elapsed_after = state.raw_node.raft.election_elapsed;
+                let timing = state.tick_timing.as_mut().expect("timing enabled");
+                let tick = timing.observe_tick(
+                    started,
+                    wait,
+                    (before.elapsed, elapsed_after),
+                    before.timeout,
+                    schedule,
+                );
+                let summary = timing.summary(started, false);
+                let transition =
+                    state.timing_transition(Some(before), od7_raft_timing::Source::Tick);
+                (tick, summary, transition)
+            });
         state.check_put_authority();
-        state.drain_ready()
+        let result = state.drain_ready();
+        #[cfg(feature = "od7-read-trace")]
+        {
+            drop(state);
+            if let Some((tick, summary, transition)) = records {
+                if let Some(tick) = tick {
+                    tick.record(self.raft_node_id);
+                }
+                if let Some(summary) = summary {
+                    summary.record(self.raft_node_id);
+                }
+                if let Some(transition) = transition {
+                    transition.record(self.raft_node_id);
+                }
+            }
+        }
+        result
+    }
+
+    /// Emit the final grid drive counters after releasing the Raft lock.
+    #[cfg(feature = "od7-read-trace")]
+    #[doc(hidden)]
+    pub fn finish_tick_timing(&self) {
+        // The stopping task can be dropped during unwinding.
+        let summary = self.raft.lock().ok().and_then(|mut state| {
+            state
+                .tick_timing
+                .as_mut()?
+                .summary(std::time::Instant::now(), true)
+        });
+        if let Some(summary) = summary {
+            summary.record(self.raft_node_id);
+        }
     }
 
     /// Step one inbound raft message and return outbound peer messages.
@@ -1492,35 +1605,60 @@ where
         let reservation = reserve(&state, &message)?;
         #[cfg(feature = "od7-read-trace")]
         let incoming = od7_epoch_trace::Proposal::incoming(&state, &message);
+        #[cfg(feature = "od7-read-trace")]
+        let timing = state.timing_authority().map(|before| {
+            (
+                before,
+                od7_raft_timing::Source::Inbound(
+                    message.get_msg_type(),
+                    message.from,
+                    message.term,
+                ),
+            )
+        });
         let accepted = state.step_with_read_index_validation(message);
+        #[cfg(feature = "od7-read-trace")]
+        let transition =
+            timing.and_then(|(before, source)| state.timing_transition(Some(before), source));
         state.check_put_authority();
         #[cfg(feature = "od7-read-trace")]
         if let Some(proposal) = incoming {
             proposal.finish(&state, matches!(accepted, Ok(true)));
         }
-        let accepted = accepted?;
         #[cfg(feature = "od7-read-trace")]
         let step_ns = od7_read_trace::elapsed_ns(step_started);
         #[cfg(feature = "od7-read-trace")]
         let ready_started = read_message.and_then(|_| od7_read_trace::start());
-        let result = if accepted {
-            drain(&mut state, reservation)
-        } else {
-            Ok(Vec::new())
+        #[cfg(feature = "od7-read-trace")]
+        let read_message = read_message.zip(accepted.as_ref().ok().copied());
+        let result = match accepted {
+            Ok(true) => drain(&mut state, reservation),
+            Ok(false) => Ok(Vec::new()),
+            Err(error) => Err(error),
         };
         #[cfg(feature = "od7-read-trace")]
-        if let Some(message) = read_message {
-            let ready_ns = od7_read_trace::elapsed_ns(ready_started);
-            let (flushes, flush_ns) = od7_read_trace::flush_totals();
+        {
+            let read_stats = read_message.map(|message| {
+                (
+                    message,
+                    od7_read_trace::elapsed_ns(ready_started),
+                    od7_read_trace::flush_totals(),
+                )
+            });
             drop(state);
-            message.record(
-                "step",
-                format_args!(
-                    "{accepted}\t{lock_ns}\t{step_ns}\t{ready_ns}\t{}\t{}",
-                    flushes - flush_before.0,
-                    flush_ns - flush_before.1
-                ),
-            );
+            if let Some(((message, accepted), ready_ns, (flushes, flush_ns))) = read_stats {
+                message.record(
+                    "step",
+                    format_args!(
+                        "{accepted}\t{lock_ns}\t{step_ns}\t{ready_ns}\t{}\t{}",
+                        flushes - flush_before.0,
+                        flush_ns - flush_before.1
+                    ),
+                );
+            }
+            if let Some(transition) = transition {
+                transition.record(self.raft_node_id);
+            }
         }
         result
     }
@@ -2447,6 +2585,22 @@ impl<S> RaftRuntimeState<S>
 where
     S: RaftLogStore,
 {
+    #[cfg(feature = "od7-read-trace")]
+    fn timing_authority(&self) -> Option<od7_raft_timing::ElectionState> {
+        self.tick_timing
+            .as_ref()
+            .map(|_| od7_raft_timing::ElectionState::read(&self.raw_node))
+    }
+
+    #[cfg(feature = "od7-read-trace")]
+    fn timing_transition(
+        &self,
+        before: Option<od7_raft_timing::ElectionState>,
+        source: od7_raft_timing::Source,
+    ) -> Option<od7_raft_timing::Transition> {
+        od7_raft_timing::Transition::capture(before, &self.raw_node, source)
+    }
+
     fn campaign(&mut self) -> CacheResult<()> {
         let result = self.raw_node.campaign();
         self.check_put_authority();

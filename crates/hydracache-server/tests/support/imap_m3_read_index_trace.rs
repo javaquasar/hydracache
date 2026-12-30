@@ -4130,6 +4130,46 @@ pub(super) fn save(
 mod tests {
     use super::*;
 
+    #[test]
+    fn plan027_m3_ignores_raft_timing_lines_in_member_logs() {
+        let mut records = OwnerRecords::new();
+        let id = (75101, 7);
+        add_log_row(
+            &mut records,
+            1,
+            1,
+            "HYDRACACHE_M3_RAFT_TIMING event=tick node=2 seq=17 mono_ns=500000000 kind=delayed",
+        )
+        .unwrap();
+        add_log_row(
+            &mut records,
+            1,
+            2,
+            &format!(
+                "{REPLY_PREFIX}{} {} {}",
+                id.0,
+                id.1,
+                json!(reply(ReplyKind::Mutation, Some(0), Some(true))),
+            ),
+        )
+        .unwrap();
+        for (line, event) in ["transition", "drive", "summary"].into_iter().enumerate() {
+            add_log_row(
+                &mut records,
+                1,
+                line + 3,
+                &format!("HYDRACACHE_M3_RAFT_TIMING event={event} node=2 seq=18 mono_ns=501000000"),
+            )
+            .unwrap();
+        }
+        assert_eq!(records.len(), 1);
+        let record = &records[&id];
+        assert_eq!(record.reply.len(), 1);
+        assert_eq!(record.reply[0].line, 2);
+        assert!(record.put_path.is_empty());
+        assert!(record.owner.is_empty());
+    }
+
     fn reconcile<'a>(
         sdk: Capture,
         attempts: impl IntoIterator<Item = WriterAttempt<'a>>,
