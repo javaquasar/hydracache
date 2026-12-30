@@ -7,6 +7,57 @@ use crate::RaftRuntimeRole;
 use super::{Arc, ClusterEpoch, NonZeroU64, RaftLogStore, RaftRuntimeState, ReadContext};
 use raft::ReadOnlyOption;
 
+#[derive(serde::Serialize)]
+pub(super) struct InitialRefresh {
+    watch: u64,
+    source: &'static str,
+    reason: &'static str,
+    before: InitialAuthority,
+    after: InitialAuthority,
+    applied: u64,
+    commit: u64,
+}
+
+#[derive(serde::Serialize)]
+struct InitialAuthority {
+    node: u64,
+    term: u64,
+    leader: u64,
+    epoch: u64,
+    configuration_index: u64,
+    eligible: bool,
+}
+
+impl InitialRefresh {
+    pub(super) fn new(watch: u64, old: super::Authority, cut: super::RefreshCut) -> Self {
+        let authority = |a: super::Authority| InitialAuthority {
+            node: cut.node,
+            term: a.term,
+            leader: a.leader,
+            epoch: a.epoch.value(),
+            configuration_index: a.configuration_index,
+            eligible: true,
+        };
+        Self {
+            watch,
+            source: if cut.fence_refusal.is_some() {
+                "fence"
+            } else {
+                "pending"
+            },
+            reason: if old.epoch == cut.authority.epoch {
+                "configuration"
+            } else {
+                "epoch"
+            },
+            before: authority(old),
+            after: authority(cut.authority),
+            applied: cut.applied,
+            commit: cut.commit,
+        }
+    }
+}
+
 /// Coordinates sampled while the Raft apply lock is held. During application
 /// `index` identifies the entry being processed and `applied` is the watermark
 /// already published by the runtime.

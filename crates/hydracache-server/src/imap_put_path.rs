@@ -80,6 +80,12 @@ pub(super) struct Path {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) direct_route_epoch: Option<u64>,
     pub(super) proof_context: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_read_context: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    initial_registration: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    initial_fences: Vec<InitialFence>,
     pub(super) fence_refusal: Option<RaftFenceRefusal>,
     pub(super) confirmations: Vec<ConfirmationAttempt>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -96,7 +102,14 @@ pub(super) struct Path {
     pub(super) continuity: Continuity,
     #[serde(skip_serializing_if = "Option::is_none")]
     watch_revoked_remaining_ns: Option<u64>,
-    pub(super) decision_remaining_ns: u64,
+    pub(super) decision_remaining_ns: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct InitialFence {
+    context: String,
+    refusal: RaftFenceRefusal,
+    readiness_probes: Vec<ProbeSlot>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -158,8 +171,29 @@ impl Trace {
         })
     }
 
-    pub(super) fn read_index_refreshed(&mut self) {
-        self.path.as_mut().expect("active PUT path").refreshed = true;
+    pub(super) fn read_index_refreshed<S: hydracache_cluster_raft::RaftLogStore>(
+        &mut self,
+        permit: &hydracache_cluster_raft::RaftReadIndexRefresh<'_, S>,
+    ) {
+        let path = self.path.as_mut().expect("active PUT path");
+        path.refreshed |= permit.changes_epoch();
+        if permit.trace_initial_refresh().is_some() {
+            path.first_read_context.get_or_insert_with(|| {
+                crate::imap_owner_read::m3_read_trace::context_hex(permit.trace_previous_context())
+            });
+        }
+    }
+
+    pub(super) fn discard_initial_proof(&mut self, refusal: RaftFenceRefusal) {
+        let path = self.path.as_mut().expect("active PUT path");
+        path.initial_fences.push(InitialFence {
+            context: path.proof_context.take().expect("refused PUT proof"),
+            refusal,
+            readiness_probes: std::mem::take(&mut path.readiness_probes),
+        });
+        self.fence_checks = None;
+        path.start_term = None;
+        path.start_epoch = None;
     }
 
     pub(super) fn direct_route(&mut self, epoch: u64) {
@@ -332,6 +366,12 @@ impl Trace {
     }
 
     pub(super) fn track_watch(&mut self, watch: RaftPutObservation) {
+        let path = self.path.as_mut().expect("active PUT path");
+        if path.first_read_context.is_some() && path.initial_registration.is_none() {
+            if let Some(original) = &self.watch {
+                path.initial_registration = Some(serde_json::json!(original.trace_registration()));
+            }
+        }
         self.watch = Some(watch);
     }
 
@@ -371,6 +411,7 @@ impl Trace {
             prefix: prefix.into(),
             context: None,
             proof_index: None,
+            deadline_expired: false,
         });
         (
             path.proof_context.as_deref().expect("initial PUT barrier"),
@@ -481,21 +522,38 @@ impl Trace {
     }
 
     pub(super) fn confirmation_succeeded(&mut self) {
-        let attempt = self
-            .path
-            .as_ref()
-            .and_then(|path| path.confirmations.last())
+        let path = self.path.as_mut().expect("active PUT path");
+        let attempt = path
+            .confirmations
+            .last()
             .expect("recorded confirmation attempt");
         let decision = attempt.decision.as_ref().expect("recorded strict decision");
-        self.record(
-            "certificate",
-            if attempt.epoch == attempt.install_epoch {
+        path.decision_remaining_ns = Some(decision.remaining_ns);
+        path.events.push(Event {
+            stage: "certificate",
+            outcome: if attempt.epoch == attempt.install_epoch {
                 "confirmed_after_configuration_change"
             } else {
                 "confirmed_after_epoch_change"
             },
-            Some((decision.term, decision.epoch)),
-        );
+            remaining_us: decision.remaining_ns / 1000,
+            term: Some(decision.term),
+            epoch: Some(decision.epoch),
+        });
+    }
+
+    pub(super) fn strict_decision(&mut self, now: Instant) {
+        let path = self.path.as_mut().expect("active PUT path");
+        path.decision_remaining_ns = Some(remaining_ns(self.deadline, now));
+        path.continuity.watch = self.watch.as_ref().map(RaftPutObservation::snapshot);
+        // A Raft update can win the observation lock after the decision clock was read.
+        path.watch_revoked_remaining_ns = path
+            .continuity
+            .watch
+            .as_ref()
+            .and_then(RaftPutDiagnostic::revoked_at)
+            .filter(|&revoked| revoked > now)
+            .map(|revoked| remaining_ns(self.deadline, revoked));
     }
 
     pub(super) fn observe_reply_term(&mut self, authority: (u64, u64)) {
@@ -544,17 +602,25 @@ impl Trace {
     }
 
     fn complete(&mut self, outcome: &'static str) {
-        self.record("decision", outcome, None);
         let mut path = self.path.take().expect("active PUT path");
+        let decision_remaining_ns = *path
+            .decision_remaining_ns
+            .get_or_insert_with(|| self.remaining_ns(Instant::now()));
+        path.events.push(Event {
+            stage: "decision",
+            outcome,
+            remaining_us: decision_remaining_ns / 1000,
+            term: None,
+            epoch: None,
+        });
         path.fence_refusal = self.fence_checks.as_ref().and_then(RaftFenceTrace::refusal);
         path.replica_acks = std::mem::take(&mut self.acks);
-        path.decision_remaining_ns = self
-            .deadline
-            .saturating_duration_since(Instant::now())
-            .as_nanos()
-            .min(u64::MAX as u128) as u64;
-        if let Some(watch) = &self.watch {
-            let watch = watch.snapshot();
+        if let Some(watch) = path
+            .continuity
+            .watch
+            .take()
+            .or_else(|| self.watch.as_ref().map(RaftPutObservation::snapshot))
+        {
             if path
                 .replica_applies
                 .iter()
@@ -607,4 +673,13 @@ pub(super) fn roles(owner: &PartitionMember, backups: &[PartitionMember]) -> Rol
         owner: owner.into(),
         backups: backups.iter().map(Into::into).collect(),
     }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static DELAY_COMPLETION: bool;
+    pub(super) static AFTER_STRICT_DECISION: (
+        tokio::sync::mpsc::UnboundedSender<RaftPutObservation>,
+        std::sync::Arc<tokio::sync::Notify>,
+    );
 }

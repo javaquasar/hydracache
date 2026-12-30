@@ -85,6 +85,15 @@ or pinned assignment readiness can wait for the same backup under the same proof
 owner pauses 5 ms before each Apply recovery probe and between coverage attempts, within the
 original deadline. A verified cut change requires a new set of acknowledgements. Earlier exact
 acknowledgements remain valid only within their own cut.
+Until the first entry into the write-fence callback, a direct anonymous,
+unconditional point PUT without TTL can replace its initial Safe ReadIndex
+after Raft witnesses a configuration-only advance that preserves the registration
+and both voters, or an unrelated epoch advance. The registration, issued proof
+and new cut must fit within the single route update shared with PLAN-019 and
+PLAN-027.4. Each replacement reauthorizes the route and checks readiness under
+the fresh proof within the original deadline. A combined epoch and configuration
+advance refuses the write. The first callback entry ends initial proof
+replacement even if the callback starts PLAN-022 predecessor handling.
 Catch-up on an unchanged cut keeps the ordinary reply: `Stored` once the exact certificate
 is applied in the same epoch. The M3 trace validator is stricter and accepts a later watch
 revocation only when the recorded effect precedes it.

@@ -1,7 +1,7 @@
 //! In-process Raft fixture shared by direct PUT tests.
 use super::*;
 use crate::imap_owner_read::initial_put_read_index_tests::record_requests;
-use hydracache::{PrimaryRebalanceCommand, PrimaryTransferTask};
+use hydracache::{PartitionPromotion, PrimaryRebalanceCommand, PrimaryTransferTask};
 use hydracache_cluster_raft::InMemoryRaftLogStore;
 use hydracache_cluster_testkit::RuntimeRaftCluster;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -56,6 +56,38 @@ impl Group {
             assert_eq!(view.value_prefixes[&unrelated].version, 1);
         }
         Self::attach_with_backup_count(cluster, partition, unrelated, backups, open)
+    }
+
+    pub(super) fn pin_original_placement(&mut self) {
+        let partition = self.fixture.partition;
+        let owner = self.fixture.owner.local.clone();
+        let backup = self.fixture.transport.replicas[0].local.clone();
+        for (from, to) in [(&owner, &backup), (&backup, &owner)] {
+            let leader = self.cluster.node(1);
+            let before = leader.partition_snapshot().unwrap();
+            let placement = self.fixture.owner.placement(&before, partition).unwrap();
+            assert_eq!(&placement.primary, from);
+            let mut backups = placement.backups;
+            let slot = backups.iter_mut().find(|peer| **peer == *to).unwrap();
+            *slot = from.clone();
+            leader
+                .propose_value_promotion(PartitionPromotion {
+                    partition,
+                    old_epoch: before.epoch,
+                    new_epoch: ClusterEpoch::new(before.epoch.value() + 1),
+                    old_owner: from.clone(),
+                    new_owner: to.clone(),
+                    backups,
+                    required: before.value_prefixes.get(&partition).copied(),
+                    wave: None,
+                })
+                .unwrap();
+            self.cluster
+                .drain_until_idle(leader.take_outbound_messages());
+            self.cluster.tick_node(1);
+        }
+        let view = self.backend.raft.partition_snapshot().unwrap();
+        assert_eq!(view.value_assignment(partition).unwrap().0, owner);
     }
 
     pub(super) fn attach(

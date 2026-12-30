@@ -25,11 +25,29 @@ tokio::task_local! {
 }
 
 impl<'a> Attempt<'a> {
-    pub(super) fn start(previous: Option<[u8; 16]>) -> Option<Self> {
+    pub(super) fn start() -> Option<Self> {
+        Self::entered(|| json!({"stage":"entered"}), None)
+    }
+
+    pub(super) fn refresh<S: super::RaftLogStore>(
+        permit: &hydracache_cluster_raft::RaftReadIndexRefresh<'_, S>,
+        deadline: tokio::time::Instant,
+    ) -> Option<Self> {
         Self::entered(
-            || match previous {
-                Some(context) => json!({"stage":"entered", "refresh_of":context_hex(context)}),
-                None => json!({"stage":"entered"}),
+            || {
+                let mut row = json!({
+                    "stage": "entered",
+                    "refresh_of": context_hex(permit.trace_previous_context()),
+                });
+                if let Some(evidence) = permit.trace_initial_refresh() {
+                    row["initial_refresh"] = json!(evidence);
+                    row["initial_refresh"]["remaining_us"] = json!(deadline
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .as_micros()
+                        .min(u64::MAX as u128)
+                        as u64);
+                }
+                row
             },
             None,
         )

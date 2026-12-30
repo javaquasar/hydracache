@@ -425,13 +425,7 @@ pub(crate) async fn request_owner_put_read_index<'a, S: RaftLogStore>(
     transport: &Arc<dyn RaftMessageSink>,
     deadline: Instant,
 ) -> Result<RaftReadIndexProof<'a, S>, ClientErrorEnvelope> {
-    request_read_index_inner(
-        raft,
-        transport,
-        deadline,
-        m3_read_trace::Attempt::start(None),
-    )
-    .await
+    request_read_index_inner(raft, transport, deadline, m3_read_trace::Attempt::start()).await
 }
 
 #[cfg(not(feature = "od7-read-trace"))]
@@ -547,99 +541,116 @@ where
     result
 }
 
-/// Initial ReadIndex for a direct, unconditional PUT before local installation.
-/// The caller checks placement against the new epoch and fences installation.
+pub(crate) enum InitialPutRead<'a, 'w, S: RaftLogStore> {
+    First(
+        ClusterEpoch,
+        Option<&'w hydracache_cluster_raft::RaftPutWatch<'a, S>>,
+    ),
+    Refresh(hydracache_cluster_raft::RaftReadIndexRefresh<'a, S>),
+}
+
+/// Obtain the initial proof for a direct unconditional PUT, using only
+/// refresh permits recorded by Raft and reauthorizing each new request.
 pub(crate) async fn request_initial_put_read_index<'a, S: RaftLogStore>(
     raft: &'a RaftMetadataRuntime<S>,
     transport: &Arc<dyn RaftMessageSink>,
     deadline: Instant,
-    epoch: ClusterEpoch,
-    allow_refresh: impl FnOnce(ClusterEpoch) -> bool,
-    #[cfg(feature = "od7-read-trace")] on_refresh: impl FnOnce(),
+    mut read: InitialPutRead<'a, '_, S>,
+    mut allow_refresh: impl FnMut(ClusterEpoch, u64, bool) -> bool,
+    #[cfg(feature = "od7-read-trace")] mut on_refresh: impl FnMut(
+        &hydracache_cluster_raft::RaftReadIndexRefresh<'a, S>,
+    ),
 ) -> Result<RaftReadIndexProof<'a, S>, ClientErrorEnvelope> {
-    #[cfg(feature = "od7-read-trace")]
-    let attempt = m3_read_trace::Attempt::start(None);
-    if Instant::now() >= deadline {
+    loop {
         #[cfg(feature = "od7-read-trace")]
-        if let Some(attempt) = attempt {
-            attempt.finish::<(), ()>(&Err(ReadIndexAttemptError::Deadline));
-        }
-        return Err(deadline_exceeded());
-    }
-    #[cfg(feature = "od7-read-trace")]
-    let first = observed_read_index_attempt(
-        transport,
-        deadline,
-        |observe| {
-            if observe {
-                raft.begin_initial_put_read_index_observed(epoch)
+        let (attempt, first) = match &read {
+            InitialPutRead::First(..) => (m3_read_trace::Attempt::start(), true),
+            InitialPutRead::Refresh(refresh) => {
+                on_refresh(refresh);
+                (m3_read_trace::Attempt::refresh(refresh, deadline), false)
+            }
+        };
+        if let InitialPutRead::Refresh(refresh) = &read {
+            let refusal: Option<ReadIndexAttemptError<()>> = if Instant::now() >= deadline {
+                Some(ReadIndexAttemptError::Deadline)
+            } else if !allow_refresh(
+                refresh.epoch(),
+                refresh.leader_id(),
+                refresh.changes_epoch(),
+            ) {
+                Some(ReadIndexAttemptError::Begin)
             } else {
-                raft.begin_initial_put_read_index(epoch)
+                None
+            };
+            if let Some(refusal) = refusal {
+                let error = if matches!(refusal, ReadIndexAttemptError::Deadline) {
+                    deadline_exceeded()
+                } else {
+                    unavailable()
+                };
+                #[cfg(feature = "od7-read-trace")]
+                if let Some(mut attempt) = attempt {
+                    if matches!(refusal, ReadIndexAttemptError::Begin) {
+                        attempt.begin_failed(&RaftReadIndexError::Unavailable);
+                    }
+                    attempt.finish::<(), ()>(&Err(refusal));
+                }
+                return Err(error);
             }
-        },
-        RaftReadIndexRequest::complete_initial_put,
-        attempt,
-        Some(true),
-    )
-    .await;
-    #[cfg(not(feature = "od7-read-trace"))]
-    let first = read_index_attempt(
-        transport,
-        deadline,
-        true,
-        || raft.begin_initial_put_read_index(epoch),
-        RaftReadIndexRequest::complete_initial_put,
-    )
-    .await;
-    let proof = match first {
-        Err(ReadIndexAttemptError::Complete(Some(refresh))) => {
-            if Instant::now() >= deadline {
-                return Err(deadline_exceeded());
-            }
-            if !allow_refresh(refresh.epoch()) {
-                return Err(unavailable());
-            }
-            if Instant::now() >= deadline {
-                return Err(deadline_exceeded());
-            }
-            #[cfg(feature = "od7-read-trace")]
-            {
-                on_refresh();
-                let attempt = m3_read_trace::Attempt::start(Some(refresh.trace_previous_context()));
-                observed_read_index_attempt(
-                    transport,
-                    deadline,
-                    |observe| {
-                        if observe {
-                            refresh.begin_observed()
-                        } else {
-                            refresh.begin()
-                        }
-                    },
-                    RaftReadIndexRequest::complete,
-                    attempt,
-                    Some(false),
-                )
-                .await
-                .map_err(ClientErrorEnvelope::from)?
-            }
-            #[cfg(not(feature = "od7-read-trace"))]
-            read_index_attempt(
-                transport,
-                deadline,
-                true,
-                || refresh.begin(),
-                RaftReadIndexRequest::complete,
-            )
-            .await
-            .map_err(ClientErrorEnvelope::from)?
         }
-        result => result.map_err(ClientErrorEnvelope::from)?,
-    };
-    if Instant::now() >= deadline {
-        return Err(deadline_exceeded());
+        let begin = |#[cfg_attr(not(feature = "od7-read-trace"), allow(unused_variables))]
+                     observe| {
+            match read {
+                InitialPutRead::Refresh(refresh) => {
+                    #[cfg(feature = "od7-read-trace")]
+                    if observe {
+                        return refresh.begin_observed();
+                    }
+                    refresh.begin()
+                }
+                InitialPutRead::First(epoch, Some(watch)) => raft
+                    .begin_watched_initial_put_read_index(
+                        epoch,
+                        watch,
+                        #[cfg(feature = "od7-read-trace")]
+                        observe,
+                    ),
+                InitialPutRead::First(epoch, None) => {
+                    #[cfg(feature = "od7-read-trace")]
+                    if observe {
+                        return raft.begin_initial_put_read_index_observed(epoch);
+                    }
+                    raft.begin_initial_put_read_index(epoch)
+                }
+            }
+        };
+        #[cfg(feature = "od7-read-trace")]
+        let result = observed_read_index_attempt(
+            transport,
+            deadline,
+            begin,
+            RaftReadIndexRequest::complete_initial_put,
+            attempt,
+            Some(first),
+        )
+        .await;
+        #[cfg(not(feature = "od7-read-trace"))]
+        let result = read_index_attempt(
+            transport,
+            deadline,
+            true,
+            || begin(false),
+            RaftReadIndexRequest::complete_initial_put,
+        )
+        .await;
+        match result {
+            Err(ReadIndexAttemptError::Complete(Some(refresh))) => {
+                read = InitialPutRead::Refresh(refresh);
+            }
+            Ok(_) if Instant::now() >= deadline => return Err(deadline_exceeded()),
+            result => return result.map_err(ClientErrorEnvelope::from),
+        }
     }
-    Ok(proof)
 }
 
 pub(crate) async fn request_put_confirmation<'a, S: RaftLogStore>(
@@ -726,6 +737,10 @@ pub(crate) async fn request_predecessor_read_index<'a, S: RaftLogStore>(
     )
     .await;
     if Instant::now() >= deadline {
+        #[cfg(feature = "od7-read-trace")]
+        if let Some((_, record)) = trace {
+            record.deadline_expired = true;
+        }
         return Err(deadline_exceeded());
     }
     let proof = result.map_err(ClientErrorEnvelope::from)?;

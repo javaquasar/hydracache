@@ -42,6 +42,7 @@ struct Slot {
     placement: Placement,
     prior: Option<PartitionValuePrefix>,
     phase: Phase,
+    initial_prepare_started: bool,
     attempt: u64,
     transitions: u64,
     last_transition_index: u64,
@@ -70,6 +71,16 @@ enum Phase {
 pub(super) struct PutAttempt {
     token: Arc<()>,
     number: u64,
+}
+
+#[derive(Clone)]
+pub(super) struct InitialPut {
+    partition: PartitionId,
+    token: Arc<()>,
+    pub(super) epoch_available: bool,
+    pub(super) reissued: bool,
+    #[cfg(feature = "od7-read-trace")]
+    pub(super) watch_id: u64,
 }
 
 impl PutAttempt {
@@ -136,6 +147,7 @@ struct Registration {
 #[derive(Clone, Debug, Serialize)]
 struct DiagnosticRole {
     node_sha256: String,
+    node: u64,
     generation: u64,
 }
 
@@ -144,6 +156,7 @@ impl From<&PartitionReplicaIdentity> for DiagnosticRole {
     fn from(identity: &PartitionReplicaIdentity) -> Self {
         Self {
             node_sha256: trace::fingerprint(identity.node.as_str().as_bytes()),
+            node: hydracache::fnv1a64_bytes(identity.node.as_str().as_bytes()).max(1),
             generation: identity.generation.value(),
         }
     }
@@ -191,6 +204,24 @@ impl RaftPutObservation {
     /// Read a copy without reacquiring the Raft lock or looking up the slot.
     pub fn snapshot(&self) -> RaftPutDiagnostic {
         self.0.lock().expect("PUT observation poisoned").clone()
+    }
+
+    /// The immutable registration associated with this observer.
+    #[doc(hidden)]
+    pub fn trace_registration(&self) -> impl Serialize {
+        self.0
+            .lock()
+            .expect("PUT observation poisoned")
+            .registration
+            .clone()
+    }
+
+    fn watch_id(&self) -> u64 {
+        self.0
+            .lock()
+            .expect("PUT observation poisoned")
+            .registration
+            .watch
     }
 }
 
@@ -386,6 +417,7 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
                     placement,
                     prior: snapshot.value_prefixes.get(&p).copied(),
                     phase: Phase::Watching,
+                    initial_prepare_started: false,
                     attempt: 0,
                     transitions: 0,
                     last_transition_index: 0,
@@ -658,6 +690,17 @@ impl<S: RaftLogStore> RaftValueWriteFence<'_, S> {
 }
 
 impl<'a, S: RaftLogStore> RaftPutWatch<'a, S> {
+    pub(super) fn initial_put(&self, runtime: &RaftMetadataRuntime<S>) -> Option<InitialPut> {
+        (std::ptr::eq(self.runtime, runtime) && !self.submission_attempted).then(|| InitialPut {
+            partition: self.partition,
+            token: self.token.clone(),
+            epoch_available: false,
+            reissued: false,
+            #[cfg(feature = "od7-read-trace")]
+            watch_id: self.diagnostic.watch_id(),
+        })
+    }
+
     /// Keep diagnostic evidence for this invocation after its slot is cleared.
     #[cfg(feature = "od7-read-trace")]
     pub fn observation(&self) -> RaftPutObservation {
@@ -1369,6 +1412,86 @@ pub(crate) struct PutBefore {
 }
 
 impl<S: RaftLogStore> RaftRuntimeState<S> {
+    pub(super) fn initial_put_prepare_started(&self, initial: &InitialPut) -> bool {
+        self.put_watches
+            .slots
+            .get(&initial.partition)
+            .is_some_and(|slot| {
+                Arc::ptr_eq(&slot.token, &initial.token) && slot.initial_prepare_started
+            })
+    }
+
+    pub(super) fn start_initial_put_prepare(&mut self, initial: &InitialPut) {
+        if let Some(slot) = self.put_watches.slots.get_mut(&initial.partition) {
+            if Arc::ptr_eq(&slot.token, &initial.token) {
+                slot.initial_prepare_started = true;
+            }
+        }
+    }
+
+    pub(super) fn allows_initial_put_refresh(
+        &self,
+        initial: &InitialPut,
+        old: Authority,
+        new: Authority,
+    ) -> bool {
+        let Some(slot) = self.put_watches.slots.get(&initial.partition) else {
+            return false;
+        };
+        let registered = slot.initial_epoch;
+        // The previous authority must still be the registration epoch. A
+        // replacement proof already in the next epoch cannot spend it again.
+        let epoch = initial.epoch_available && old.epoch == registered && one_epoch_later(old, new);
+        let configuration = (old.epoch == registered
+            || registered.value().checked_add(1) == Some(old.epoch.value()))
+            && new.configuration_index > old.configuration_index
+            && Authority {
+                configuration_index: new.configuration_index,
+                ..old
+            } == new;
+        (epoch || configuration) && self.allows_initial_put(initial, new, None)
+    }
+
+    pub(super) fn allows_initial_put(
+        &self,
+        initial: &InitialPut,
+        authority: Authority,
+        proof_index: Option<u64>,
+    ) -> bool {
+        let raft = &self.raw_node.raft;
+        if self.put_watches.authority != Some(authority)
+            || self.put_watches.joint
+            || self.applied_index != raft.raft_log.committed
+            || proof_index.is_some_and(|index| {
+                index < authority.configuration_index || index > self.applied_index
+            })
+        {
+            return false;
+        }
+        // The configuration observer keeps this token only across saved applied
+        // configurations that continuously include both voting endpoints.
+        let Some(slot) = self.put_watches.slots.get(&initial.partition) else {
+            return false;
+        };
+        if !Arc::ptr_eq(&slot.token, &initial.token)
+            || !matches!(slot.phase, Phase::Watching)
+            || slot.initial_prepare_started
+            || slot.continued.is_some()
+            || slot.attempt != 0
+            || (authority.configuration_index > slot.proposal_configuration
+                && slot.configuration_transitions == 0)
+            || self.value_prefixes.get(&initial.partition).copied() != slot.prior
+        {
+            return false;
+        }
+        let conf = raft.prs().conf().to_conf_state();
+        conf.voters.contains(&raft.id)
+            && conf.voters.contains(&authority.leader)
+            && self
+                .partition_snapshot()
+                .is_some_and(|snapshot| slot.matches_snapshot(&snapshot, initial.partition))
+    }
+
     pub(crate) fn apply_configuration(
         &mut self,
         index: u64,
@@ -3089,6 +3212,204 @@ mod tests {
         );
     }
 
+    async fn watched_initial_proof<'a>(
+        runtime: &'a RaftMetadataRuntime,
+        watched: &Watch<'a>,
+    ) -> RaftReadIndexProof<'a, crate::InMemoryRaftLogStore> {
+        let epoch = snapshot(runtime).epoch;
+        runtime
+            .begin_watched_initial_put_read_index(
+                epoch,
+                watched,
+                #[cfg(feature = "od7-read-trace")]
+                false,
+            )
+            .unwrap()
+            .0
+            .complete()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn plan027_initial_refresh_requires_the_explicit_route_epoch() {
+        let runtime = single(&["a", "b", "c"]).await;
+        runtime.propose_value_prefix(prefix(&runtime, Q)).unwrap();
+        let registered = snapshot(&runtime).epoch;
+        let watched = watch(&runtime, P, 1);
+        // The public watched-read entry point accepts a routed epoch
+        // separately from the registration. The two need not agree.
+        let proof = runtime
+            .begin_watched_initial_put_read_index(
+                ClusterEpoch::new(registered.value() - 1),
+                &watched,
+                #[cfg(feature = "od7-read-trace")]
+                false,
+            )
+            .unwrap()
+            .0
+            .complete()
+            .await
+            .unwrap();
+        assert_eq!(proof.epoch(), registered);
+        start(&runtime, vec![task(&runtime, Q)]);
+        assert!(watched.intact());
+        assert!(matches!(
+            proof.with_initial_put_fence(|_, _| panic!("stale fence installed")),
+            Err((_, None))
+        ));
+    }
+
+    #[tokio::test]
+    async fn plan027_initial_refresh_rejects_a_watch_registered_on_a_learner() {
+        let runtime = single(&["a", "b", "c"]).await;
+        runtime.propose_value_prefix(prefix(&runtime, Q)).unwrap();
+        follow_peer(&runtime);
+        let append_committed = |entry_type, data: Vec<u8>| {
+            let before = snapshot(&runtime);
+            let mut entry = Entry {
+                term: before.term,
+                index: before.applied_index + 1,
+                data,
+                ..Entry::default()
+            };
+            entry.set_entry_type(entry_type);
+            let mut append = RaftMessage {
+                from: 2,
+                to: 1,
+                term: before.term,
+                log_term: before.term,
+                index: before.applied_index,
+                commit: entry.index,
+                entries: vec![entry],
+                ..RaftMessage::default()
+            };
+            append.set_msg_type(MessageType::MsgAppend);
+            runtime
+                .step(RaftWireMessage::encode(&append).unwrap())
+                .unwrap();
+            assert_eq!(snapshot(&runtime).applied_index, before.applied_index + 1);
+        };
+        let mut demote = ConfChange {
+            node_id: 1,
+            ..ConfChange::default()
+        };
+        demote.set_change_type(ConfChangeType::AddLearnerNode);
+        append_committed(EntryType::EntryConfChange, demote.write_to_bytes().unwrap());
+        assert_eq!(runtime.voter_ids().unwrap(), vec![2]);
+
+        let watched = watch(&runtime, P, 1);
+        let epoch = next_epoch(snapshot(&runtime).epoch);
+        let (request, messages) = runtime
+            .begin_watched_initial_put_read_index(
+                snapshot(&runtime).epoch,
+                &watched,
+                #[cfg(feature = "od7-read-trace")]
+                false,
+            )
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        append_committed(
+            EntryType::EntryNormal,
+            command_data(RaftMetadataCommand::PrimaryRebalance(
+                PrimaryRebalanceCommand::Start {
+                    id: epoch,
+                    scope: [1; 32],
+                    sync_backups: 1,
+                    tasks: vec![task(&runtime, Q)],
+                },
+            )),
+        );
+        assert_eq!(snapshot(&runtime).epoch, epoch);
+        assert!(watched.intact(), "registration was made after demotion");
+        assert!(matches!(request.complete_initial_put().await, Err(None)));
+    }
+
+    #[tokio::test]
+    async fn plan027_initial_refresh_refuses_stale_and_replaced_registration() {
+        for replace in [false, true] {
+            let runtime = single(&["a", "b"]).await;
+            let watched = watch(&runtime, P, 1);
+            let proof = watched_initial_proof(&runtime, &watched).await;
+            plan027_set_learner(&runtime, ConfChangeType::AddLearnerNode);
+            let permit = match proof.with_initial_put_fence(|_, _| panic!("stale fence installed"))
+            {
+                Err((_, Some(permit))) => permit,
+                _ => panic!("missing configuration permit"),
+            };
+            if replace {
+                drop(watched);
+                let replacement = watch(&runtime, P, 1);
+                assert!(matches!(
+                    permit.begin(),
+                    Err(RaftReadIndexError::Unavailable)
+                ));
+                assert!(replacement.intact());
+            } else {
+                plan027_set_learner(&runtime, ConfChangeType::RemoveNode);
+                assert!(matches!(
+                    permit.begin(),
+                    Err(RaftReadIndexError::Unavailable)
+                ));
+                assert!(watched.intact());
+            }
+            assert!(!snapshot(&runtime).value_prefixes.contains_key(&P));
+        }
+    }
+
+    #[tokio::test]
+    async fn plan027_initial_refresh_refuses_unobserved_configuration() {
+        let runtime = single(&["a", "b"]).await;
+        let watched = watch(&runtime, P, 1);
+        let proof = watched_initial_proof(&runtime, &watched).await;
+        {
+            let mut state = runtime.raft.lock().unwrap();
+            state.reads.configuration_index = state.applied_index;
+        }
+        assert!(matches!(
+            proof.with_initial_put_fence(|_, _| panic!("unobserved configuration installed")),
+            Err((_, None))
+        ));
+        assert!(!snapshot(&runtime).value_prefixes.contains_key(&P));
+    }
+
+    #[tokio::test]
+    async fn plan027_initial_refresh_spends_epoch_only_once() {
+        let runtime = single(&["a", "b", "c"]).await;
+        runtime.propose_value_prefix(prefix(&runtime, Q)).unwrap();
+        let watched = watch(&runtime, P, 1);
+        let proof = watched_initial_proof(&runtime, &watched).await;
+        let wave = start(&runtime, vec![task(&runtime, Q)]);
+        let permit = match proof.with_initial_put_fence(|_, _| panic!("stale fence installed")) {
+            Err((_, Some(permit))) => permit,
+            _ => panic!("missing epoch permit"),
+        };
+        assert!(permit.changes_epoch());
+        let renewed = permit.begin().unwrap().0.complete().await.unwrap();
+        cancel(&runtime, wave);
+        assert!(matches!(
+            renewed.with_initial_put_fence(|_, _| panic!("stale fence installed")),
+            Err((_, None))
+        ));
+        assert!(watched.intact());
+        assert!(!snapshot(&runtime).value_prefixes.contains_key(&P));
+    }
+
+    #[tokio::test]
+    async fn plan027_initial_refresh_stops_after_callback() {
+        let runtime = single(&["a", "b"]).await;
+        let watched = watch(&runtime, P, 1);
+        let first = watched_initial_proof(&runtime, &watched).await;
+        let same_registration = watched_initial_proof(&runtime, &watched).await;
+        assert!(first.with_initial_put_fence(|_, _| ()).is_ok());
+        plan027_set_learner(&runtime, ConfChangeType::AddLearnerNode);
+        assert!(matches!(
+            same_registration.with_initial_put_fence(|_, _| panic!("second callback")),
+            Err((_, None))
+        ));
+        assert!(watched.intact());
+    }
+
     #[tokio::test]
     async fn plan027_configuration_only_continues_before_submission() {
         let runtime = single(&["a", "b"]).await;
@@ -3253,6 +3574,7 @@ mod tests {
             index: proof.index,
             context: proof.context,
             put_attempt: proof.put_attempt.clone(),
+            initial: None,
             #[cfg(feature = "od7-read-trace")]
             fence_trace: Default::default(),
         };
@@ -3492,6 +3814,7 @@ mod tests {
         };
         let replay_proof = RaftReadIndexProof {
             put_attempt: proof.put_attempt.clone(),
+            initial: None,
             #[cfg(feature = "od7-read-trace")]
             fence_trace: Default::default(),
             ..proof

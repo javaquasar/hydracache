@@ -36,16 +36,16 @@ async fn request_initial_put_read_index<'a, S: RaftLogStore>(
     owner: &'a RaftMetadataRuntime<S>,
     transport: &Arc<dyn RaftMessageSink>,
     deadline: Instant,
-    allow_refresh: impl FnOnce() -> bool,
+    mut allow_refresh: impl FnMut() -> bool,
 ) -> Result<RaftReadIndexProof<'a, S>, ClientErrorEnvelope> {
     super::request_initial_put_read_index(
         owner,
         transport,
         deadline,
-        owner.partition_snapshot().unwrap().epoch,
-        |_| allow_refresh(),
+        super::InitialPutRead::First(owner.partition_snapshot().unwrap().epoch, None),
+        |_, _, _| allow_refresh(),
         #[cfg(feature = "od7-read-trace")]
-        || {},
+        |_| {},
     )
     .await
 }

@@ -136,9 +136,9 @@ async fn plan006_fresh_proof_cannot_rewrite_the_direct_call_epoch() {
         &backend.raft,
         &backend.raft_transport,
         deadline,
-        before.epoch,
-        |_| true,
-        || {},
+        crate::imap_owner_read::InitialPutRead::First(before.epoch, None),
+        |_, _, _| true,
+        |_| {},
     );
     tokio::pin!(wait);
     let journals = || {

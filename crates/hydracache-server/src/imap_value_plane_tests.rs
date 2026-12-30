@@ -66,6 +66,7 @@ struct PeerTransport {
     release: Semaphore,
     last: Mutex<Option<ReplicaApply>>,
     acks: Mutex<Vec<ReplicaApplyAck>>,
+    probe_calls: AtomicU64,
 }
 
 impl PeerTransport {
@@ -119,6 +120,7 @@ impl ReplicaTransport for PeerTransport {
     }
 
     async fn probe(&self, message: ReplicaPrefix) -> CacheResult<ReplicaPrefix> {
+        self.probe_calls.fetch_add(1, Ordering::Relaxed);
         self.prove_from(self.source.node.as_str(), message)
     }
 }
@@ -386,6 +388,7 @@ impl Fixture {
             release: Semaphore::new(0),
             last: Mutex::new(None),
             acks: Mutex::new(Vec::new()),
+            probe_calls: AtomicU64::new(0),
         });
         let raft_transport = Arc::new(InMemoryRaftMessageSink::default());
         let read = RaftOwnerReadBackend::new(

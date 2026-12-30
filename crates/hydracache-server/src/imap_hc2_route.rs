@@ -325,7 +325,7 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
         let scope = self.event_scope();
         let refresh_epoch = |view: &hydracache_cluster_raft::RaftPartitionSnapshot,
                              proof_leader: Option<u64>| {
-            // Before the PLAN-019 second read, Raft's refresh permit checks its leader.
+            // A replacement request and its prepare fence use the original route's leader.
             if proof_leader.is_some_and(|leader| leader != route_leader) {
                 return None;
             }

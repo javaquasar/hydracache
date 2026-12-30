@@ -1,0 +1,154 @@
+diff --git a/crates/hydracache-server/src/imap_put_route_tests.rs b/crates/hydracache-server/src/imap_put_route_tests.rs
+index ddecb1f54..b14f37601 100644
+--- a/crates/hydracache-server/src/imap_put_route_tests.rs
++++ b/crates/hydracache-server/src/imap_put_route_tests.rs
+@@ -555,6 +555,149 @@ async fn hold_round(
+     (context, replies)
+ }
+ 
++#[derive(Clone, Copy)]
++enum InitialCut {
++    TwoConfigurations,
++    FenceEpoch,
++    FenceConfiguration,
++    Combined,
++}
++
++#[tokio::test(start_paused = true)]
++async fn plan027_initial_read_survives_two_configurations() {
++    initial_cut(InitialCut::TwoConfigurations).await;
++}
++
++#[tokio::test(start_paused = true)]
++async fn plan027_initial_fence_reacquires_epoch() {
++    initial_cut(InitialCut::FenceEpoch).await;
++}
++
++#[tokio::test(start_paused = true)]
++async fn plan027_initial_fence_reacquires_configuration() {
++    initial_cut(InitialCut::FenceConfiguration).await;
++}
++
++#[tokio::test(start_paused = true)]
++async fn plan027_initial_refresh_refuses_combined_cut() {
++    initial_cut(InitialCut::Combined).await;
++    direct_refresh(false, DirectRefreshCase::ThenEpoch).await;
++}
++
++#[tokio::test(start_paused = true)]
++async fn plan027_initial_refresh_stops_at_prepare() {
++    route_advanced_before_issue(false, Origin::Unarmed, RouteAdvance::PredecessorThenEpoch).await;
++}
++
++async fn initial_cut(cut: InitialCut) {
++    let Group {
++        mut cluster,
++        fixture,
++        backend,
++        mut messages,
++        unrelated,
++    } = Group::new().await;
++    let entry = Entry::new(backend);
++    let original = entry.placement(fixture.partition);
++    let images = journal_images(&fixture);
++    let deadline = Instant::now() + BUDGET;
++    let reached = Arc::new(tokio::sync::Notify::new());
++    let resume = Arc::new(tokio::sync::Notify::new());
++    let attempt = entry.dispatch(
++        Origin::Unarmed,
++        &original,
++        ClientRequestEnvelope::new("initial-cut", put(b"first")),
++        deadline,
++    );
++    let fence_cut = !matches!(cut, InitialCut::TwoConfigurations);
++    let attempt = PUT_ROUTE_TEST_GATE.scope((reached.clone(), resume.clone(), fence_cut), attempt);
++    let mut attempt = std::pin::pin!(attempt);
++    resume.notify_one();
++    let (first, replies) = hold_round(&mut cluster, attempt.as_mut(), &mut messages, false).await;
++    let mut late = Vec::new();
++    if fence_cut {
++        cluster.drain_until_idle(replies);
++        tokio::select! {
++            outcome = attempt.as_mut() => panic!("completed before first fence: {outcome:?}"),
++            () = reached.notified() => {}
++        }
++    } else {
++        late.extend(replies);
++    }
++
++    if matches!(cut, InitialCut::FenceEpoch | InitialCut::Combined) {
++        start_wave(&mut cluster, &fixture.owner, unrelated);
++    }
++    if !matches!(cut, InitialCut::FenceEpoch) {
++        cluster.propose_remove_voter(1, 3).unwrap();
++        cluster.tick_node(1);
++        assert_eq!(entry.owner.raft.voter_ids().unwrap(), vec![1, 2]);
++    }
++    assert_untouched(&fixture, &images);
++    if fence_cut {
++        resume.notify_one();
++    }
++    let mut contexts = vec![first];
++    if !matches!(cut, InitialCut::Combined) {
++        let (second, mut replies) =
++            hold_round(&mut cluster, attempt.as_mut(), &mut messages, false).await;
++        contexts.push(second);
++        if matches!(cut, InitialCut::TwoConfigurations) {
++            late.extend(replies);
++            cluster.propose_add_voter(1, 3).unwrap();
++            cluster.tick_node(1);
++            assert_eq!(entry.owner.raft.voter_ids().unwrap(), vec![1, 2, 3]);
++            let (third, fresh) =
++                hold_round(&mut cluster, attempt.as_mut(), &mut messages, false).await;
++            contexts.push(third);
++            replies = fresh;
++        }
++        cluster.drain_until_idle(late);
++        assert_untouched(&fixture, &images);
++        cluster.drain_until_idle(replies);
++        resume.notify_one();
++    }
++    let before_proposal = entry.owner.raft.partition_snapshot().unwrap();
++    let mut proposals = 0;
++    let response = loop {
++        tokio::select! {
++            biased;
++            result = attempt.as_mut() => break result,
++            Some(message) = messages.recv() => {
++                proposals += u64::from(message.decode().unwrap().get_msg_type() == MessageType::MsgPropose);
++                deliver_after_read_index(&mut cluster, message);
++            }
++        }
++    };
++    assert!(Instant::now() < deadline);
++    assert_eq!(
++        contexts
++            .iter()
++            .collect::<std::collections::BTreeSet<_>>()
++            .len(),
++        contexts.len()
++    );
++    if matches!(cut, InitialCut::Combined) {
++        assert_eq!(response, Err(before_apply()));
++        assert_eq!(proposals, 0);
++        assert_untouched(&fixture, &images);
++    } else {
++        assert_eq!(response, Ok(ClientResponse::Stored));
++        assert_eq!(proposals, 1);
++        assert_eq!(fixture.owner.owner_applies(), 1);
++        let after = entry.owner.raft.partition_snapshot().unwrap();
++        assert_eq!(after.commit_index, before_proposal.commit_index + 1);
++        let prefix = after.value_prefixes[&fixture.partition];
++        assert_eq!(prefix.epoch, before_proposal.epoch);
++        fixture.owner.assert_put_history(prefix, &[b"first"]);
++        fixture.transport.replicas[0].assert_put_history(prefix, &[b"first"]);
++    }
++    eprintln!(
++        "initial cut contexts={contexts:02x?} proposals={proposals} remaining={:?}",
++        deadline - Instant::now()
++    );
++}
++
+ #[tokio::test(start_paused = true)]
+ async fn plan027_route_advanced_before_initial_issue() {
+     route_advanced_before_issue(false, Origin::Unarmed, RouteAdvance::Once).await;

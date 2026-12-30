@@ -1,12 +1,14 @@
-use hydracache::{
-    ClusterCandidate, ClusterControlPlane, ClusterGeneration, ClusterNodeId, RaftMetadataCommand,
-};
+use hydracache::{ClusterCandidate, ClusterControlPlane, ClusterGeneration};
+#[cfg(feature = "sled-log-store")]
+use hydracache::{ClusterNodeId, RaftMetadataCommand};
 use hydracache_cluster_raft::{InMemoryRaftLogStore, RaftLogStore, RaftMetadataRuntime};
 #[cfg(feature = "sled-log-store")]
 use hydracache_cluster_raft::{
     RaftMetadataCommandEnvelope, RaftMetadataRuntimeConfig, SledRaftLogStore,
 };
-use raft::eraftpb::{ConfState, Entry, HardState, Snapshot};
+#[cfg(feature = "sled-log-store")]
+use raft::eraftpb::HardState;
+use raft::eraftpb::{ConfState, Entry, Snapshot};
 use raft::storage::{GetEntriesContext, Storage};
 use raft::{Error as RaftError, StorageError};
 

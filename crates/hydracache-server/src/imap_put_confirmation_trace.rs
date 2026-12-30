@@ -40,6 +40,8 @@ pub(crate) struct PredecessorRead {
     pub(crate) prefix: Prefix,
     pub(crate) context: Option<String>,
     pub(crate) proof_index: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) deadline_expired: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

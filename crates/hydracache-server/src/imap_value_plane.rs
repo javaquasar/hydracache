@@ -129,6 +129,10 @@ enum PutRoute<'a, S: RaftLogStore> {
 #[cfg(test)]
 tokio::task_local! {
     static PUT_ROUTE_TEST_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>, bool);
+    static PUT_READINESS_TEST_GATE: std::cell::RefCell<Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>>;
 }
 
 #[cfg(test)]
@@ -1670,6 +1674,13 @@ impl<S: RaftLogStore> ValueBackend<S> {
             )
             .await;
         if let Some(trace) = &mut trace {
+            #[cfg(test)]
+            if put_path::DELAY_COMPLETION
+                .try_with(|delay| *delay)
+                .unwrap_or(false)
+            {
+                tokio::time::sleep_until(deadline).await;
+            }
             trace.finish(&result);
         }
         result
@@ -1733,178 +1744,246 @@ impl<S: RaftLogStore> ValueBackend<S> {
         if observe_reply {
             watch = None;
         }
-        let mut input = input;
-        let mut renewed = false;
-        let result = if let Some(check) = refresh {
-            let epoch = input.routed_epoch.ok_or_else(before_apply)?;
-            #[cfg(feature = "od7-read-trace")]
-            if let Some(trace) = trace.as_deref_mut() {
-                trace.direct_route(epoch.value());
-            }
-            crate::imap_owner_read::request_initial_put_read_index(
-                &self.raft,
-                &self.raft_transport,
-                deadline,
-                epoch,
-                |expected| {
-                    let Some(view) = self.raft.partition_snapshot() else {
-                        return false;
-                    };
-                    if view.epoch != expected || check(&view, None) != Some(expected) {
-                        return false;
-                    }
-                    input.routed_epoch = Some(expected);
-                    renewed = true;
-                    true
-                },
-                #[cfg(feature = "od7-read-trace")]
-                || {
-                    if let Some(trace) = trace.as_deref_mut() {
-                        trace.read_index_refreshed();
-                    }
-                },
-            )
-            .await
-        } else {
-            #[cfg(feature = "od7-read-trace")]
-            if anonymous_put {
-                request_owner_put_read_index(&self.raft, &self.raft_transport, deadline).await
-            } else {
-                request_read_index(&self.raft, &self.raft_transport, deadline).await
-            }
-            #[cfg(not(feature = "od7-read-trace"))]
-            request_read_index(&self.raft, &self.raft_transport, deadline).await
-        };
-        #[cfg(feature = "od7-read-trace")]
-        let result = result.inspect_err(|error| {
-            put_path!(
-                trace,
-                "read_index",
-                if refresh.is_some() && error.code == ClientErrorCode::DeadlineExceeded {
-                    "deadline_expired"
-                } else {
-                    "refused"
-                }
-            );
-        });
-        let mut proof = result?;
-        #[cfg(feature = "od7-read-trace")]
-        let mut fence_checks = trace.as_deref_mut().map(|trace| {
-            trace.read_index_completed(proof.trace_authority(), proof.trace_context());
-            let checks = proof.trace_fence_checks();
-            trace.track_fence(checks.clone());
-            checks
-        });
-        put_path!(trace, "readiness", "started");
-        let mut ready = self
-            .ready_to_write(
-                lane,
-                &input,
-                watch
-                    .as_ref()
-                    .filter(|_| direct && strict_reply)
-                    .map(|watch| (&proof, watch, refresh)),
-                deadline,
-                #[cfg(feature = "od7-read-trace")]
-                trace.as_deref_mut(),
-            )
-            .await;
-        put_path!(trace, "readiness", "checked");
-        #[cfg(test)]
-        pause_put_route(true).await;
-        #[cfg(feature = "od7-read-trace")]
-        crate::imap_od7_lane_probe::barrier("h2_before_install")
-            .await
-            .map_err(|_| {
-                put_path!(trace, "prepare", "gate_refused");
-                before_apply()
-            })?;
         let wait_for_proposal = matches!(input.operation, WriteOp::Put(..));
-        #[cfg(all(test, feature = "od7-read-trace"))]
-        let _ = CAPTURE_PUT_DEADLINE.try_with(|seen| {
-            assert!(strict_reply);
-            seen.set(deadline).unwrap();
-        });
+        #[cfg(feature = "od7-read-trace")]
+        if let (Some(trace), Some(_)) = (trace.as_deref_mut(), refresh) {
+            trace.direct_route(input.routed_epoch.ok_or_else(before_apply)?.value());
+        }
+        let mut input = Some(input);
+        let mut renewed = false;
+        let mut initial_refresh = None;
+        let mut after_predecessor: Option<(RaftReadIndexProof<'_, S>, _)> = None;
         let mut completed: Option<Box<pending::Predecessor>> = None;
         let mut recheck_route = false;
+        let mut initial_reauthorized = false;
+        #[cfg(feature = "od7-read-trace")]
+        let mut fence_checks;
         let (mut mutation, prior, mut cut, mut outcome, fence, reused_pending, mut authority) = loop {
+            let (proof, ready) = if let Some(next) = after_predecessor.take() {
+                #[cfg(feature = "od7-read-trace")]
+                {
+                    fence_checks = trace.as_deref_mut().map(|trace| {
+                        let checks = next.0.trace_fence_checks();
+                        trace.track_fence(checks.clone());
+                        checks
+                    });
+                }
+                next
+            } else {
+                let current_input = input.as_mut().expect("unprepared PUT input");
+                let result = if let Some(check) = refresh {
+                    let epoch = current_input.routed_epoch.ok_or_else(before_apply)?;
+                    crate::imap_owner_read::request_initial_put_read_index(
+                        &self.raft,
+                        &self.raft_transport,
+                        deadline,
+                        initial_refresh.take().map_or_else(
+                            || {
+                                crate::imap_owner_read::InitialPutRead::First(
+                                    epoch,
+                                    watch.as_ref().map(|watch| &watch.guard),
+                                )
+                            },
+                            crate::imap_owner_read::InitialPutRead::Refresh,
+                        ),
+                        |expected, leader, epoch_changed| {
+                            let Some(view) = self.raft.partition_snapshot() else {
+                                return false;
+                            };
+                            if view.epoch != expected
+                                || check(&view, Some(leader)) != Some(expected)
+                            {
+                                return false;
+                            }
+                            if epoch_changed {
+                                if renewed {
+                                    return false;
+                                }
+                                renewed = true;
+                                current_input.routed_epoch = Some(expected);
+                            }
+                            initial_reauthorized = true;
+                            true
+                        },
+                        #[cfg(feature = "od7-read-trace")]
+                        |permit| {
+                            if let Some(trace) = trace.as_deref_mut() {
+                                trace.read_index_refreshed(permit);
+                            }
+                        },
+                    )
+                    .await
+                } else {
+                    #[cfg(feature = "od7-read-trace")]
+                    if anonymous_put {
+                        request_owner_put_read_index(&self.raft, &self.raft_transport, deadline)
+                            .await
+                    } else {
+                        request_read_index(&self.raft, &self.raft_transport, deadline).await
+                    }
+                    #[cfg(not(feature = "od7-read-trace"))]
+                    request_read_index(&self.raft, &self.raft_transport, deadline).await
+                };
+                #[cfg(feature = "od7-read-trace")]
+                let result = result.inspect_err(|error| {
+                    put_path!(
+                        trace,
+                        "read_index",
+                        if refresh.is_some() && error.code == ClientErrorCode::DeadlineExceeded {
+                            "deadline_expired"
+                        } else {
+                            "refused"
+                        }
+                    );
+                });
+                let proof = result?;
+                #[cfg(feature = "od7-read-trace")]
+                {
+                    fence_checks = trace.as_deref_mut().map(|trace| {
+                        trace.read_index_completed(proof.trace_authority(), proof.trace_context());
+                        let checks = proof.trace_fence_checks();
+                        trace.track_fence(checks.clone());
+                        checks
+                    });
+                }
+                put_path!(trace, "readiness", "started");
+                let ready = self
+                    .ready_to_write(
+                        lane,
+                        current_input,
+                        watch
+                            .as_ref()
+                            .filter(|_| direct && strict_reply)
+                            .map(|watch| (&proof, watch, refresh)),
+                        deadline,
+                        #[cfg(feature = "od7-read-trace")]
+                        trace.as_deref_mut(),
+                    )
+                    .await;
+                put_path!(trace, "readiness", "checked");
+                #[cfg(test)]
+                pause_put_route(true).await;
+                #[cfg(feature = "od7-read-trace")]
+                crate::imap_od7_lane_probe::barrier("h2_before_install")
+                    .await
+                    .map_err(|_| {
+                        put_path!(trace, "prepare", "gate_refused");
+                        before_apply()
+                    })?;
+                #[cfg(all(test, feature = "od7-read-trace"))]
+                let _ = CAPTURE_PUT_DEADLINE.try_with(|seen| {
+                    assert!(strict_reply);
+                    assert_eq!(*seen.get_or_init(|| deadline), deadline);
+                });
+                (proof, ready)
+            };
             let _guard = lane.storage.try_lock().map_err(|_| {
                 put_path!(trace, "prepare", "storage_busy");
                 before_apply()
             })?;
             let leader = proof.leader_id();
-            let (prepared, fence) = proof
-                .with_value_write_fence(|snapshot, _| {
+            let install = |snapshot: Arc<RaftPartitionSnapshot>, _| {
+                let mut input = input.take().expect("fresh PUT input");
+                put_path!(
+                    trace,
+                    "authority",
+                    "accepted",
+                    Some(put_path::stamp(&snapshot))
+                );
+                // PLAN-019 and a route update under the first proof share one allowance.
+                let can_update_route = !renewed
+                    && completed.is_none()
+                    && input.routed_epoch.is_some_and(|epoch| {
+                        epoch.value().checked_add(1) == Some(snapshot.epoch.value())
+                    });
+                let checked_route =
+                    (renewed || recheck_route || initial_reauthorized || can_update_route)
+                        .then(|| refresh.and_then(|check| check(&snapshot, Some(leader))))
+                        .flatten();
+                if ((renewed || recheck_route) && checked_route != input.routed_epoch)
+                    || (initial_reauthorized && checked_route != Some(snapshot.epoch))
+                {
                     put_path!(
                         trace,
-                        "authority",
-                        "accepted",
+                        "prepare",
+                        if renewed || initial_reauthorized {
+                            "refreshed_route_refused"
+                        } else {
+                            "predecessor_route_refused"
+                        }
+                    );
+                    return Err(before_apply());
+                }
+                let update_route = can_update_route && checked_route == Some(snapshot.epoch);
+                if Instant::now() >= deadline {
+                    put_path!(trace, "prepare", "deadline_expired");
+                    return Err(before_apply());
+                }
+                if update_route {
+                    input.routed_epoch = Some(snapshot.epoch);
+                    renewed = true;
+                    put_path!(
+                        trace,
+                        "route",
+                        "updated_under_proof",
                         Some(put_path::stamp(&snapshot))
                     );
-                    if (renewed || recheck_route)
-                        && refresh.and_then(|check| check(&snapshot, Some(leader)))
-                            != input.routed_epoch
-                    {
-                        put_path!(
-                            trace,
-                            "prepare",
-                            if renewed {
-                                "refreshed_route_refused"
-                            } else {
-                                "predecessor_route_refused"
-                            }
-                        );
-                        return Err(before_apply());
-                    }
-                    // PLAN-019 and a route update under the first proof share one allowance.
-                    let update_route = !renewed
-                        && completed.is_none()
-                        && input.routed_epoch.is_some_and(|epoch| {
-                            epoch.value().checked_add(1) == Some(snapshot.epoch.value())
-                        })
-                        && refresh.and_then(|check| check(&snapshot, Some(leader)))
-                            == Some(snapshot.epoch);
-                    if Instant::now() >= deadline {
-                        put_path!(trace, "prepare", "deadline_expired");
-                        return Err(before_apply());
-                    }
-                    if update_route {
-                        input.routed_epoch = Some(snapshot.epoch);
-                        renewed = true;
-                        put_path!(
-                            trace,
-                            "route",
-                            "updated_under_proof",
-                            Some(put_path::stamp(&snapshot))
-                        );
-                    }
-                    if completed.as_ref().is_some_and(|predecessor| {
-                        !predecessor.certified(self, &snapshot, deadline)
-                    }) {
-                        put_path!(trace, "prepare", "predecessor_uncertified");
-                        return Err(before_apply());
-                    }
-                    self.prepare(
-                        input,
-                        &snapshot,
-                        ready,
-                        deadline,
-                        completed.is_some(),
-                        #[cfg(feature = "od7-read-trace")]
-                        trace.as_deref_mut(),
-                    )
-                })
-                .map_err(|_| {
+                }
+                if completed
+                    .as_ref()
+                    .is_some_and(|predecessor| !predecessor.certified(self, &snapshot, deadline))
+                {
+                    put_path!(trace, "prepare", "predecessor_uncertified");
+                    return Err(before_apply());
+                }
+                self.prepare(
+                    input,
+                    &snapshot,
+                    ready,
+                    deadline,
+                    completed.is_some(),
+                    #[cfg(feature = "od7-read-trace")]
+                    trace.as_deref_mut(),
+                )
+            };
+            let prepared = if completed.is_none() {
+                proof
+                    .with_initial_put_fence(install)
+                    .map_err(|(_, permit)| permit)
+            } else {
+                proof.with_value_write_fence(install).map_err(|_| None)
+            };
+            let (prepared, fence) = match prepared {
+                Ok(result) => result,
+                Err(permit) => {
+                    #[cfg(feature = "od7-read-trace")]
+                    let retry_cut = permit
+                        .as_ref()
+                        .and_then(|permit| permit.trace_fence_refusal());
                     put_path!(
                         trace,
                         "authority",
                         "refused",
-                        fence_checks
-                            .as_ref()
-                            .and_then(|checks| checks.last_refusal())
+                        retry_cut.map(|(_, stamp)| stamp).or_else(|| {
+                            fence_checks
+                                .as_ref()
+                                .and_then(|checks| checks.last_refusal())
+                        })
                     );
-                    before_apply()
-                })?;
+                    if let Some(permit) = permit {
+                        #[cfg(feature = "od7-read-trace")]
+                        if let Some(trace) = trace.as_deref_mut() {
+                            trace
+                                .discard_initial_proof(retry_cut.expect("refused initial fence").0);
+                        }
+                        initial_refresh = Some(*permit);
+                        drop(_guard);
+                        put_path!(trace, "read_index", "started");
+                        continue;
+                    }
+                    return Err(before_apply());
+                }
+            };
             let (installed, outcome) = match prepared? {
                 PreparedWrite::Answer(outcome) => {
                     put_path!(trace, "local_install", "no_install");
@@ -1930,7 +2009,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     drop(_guard);
                     // The successor must start a watch at its own certified prior.
                     watch = None;
-                    (proof, ready) = Box::pin(self.finish_before_next_write(
+                    let (proof, ready) = Box::pin(self.finish_before_next_write(
                         lane,
                         &predecessor,
                         fence,
@@ -1943,12 +2022,6 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     .inspect_err(|_| {
                         put_path!(trace, "prepare", "predecessor_failed");
                     })?;
-                    #[cfg(feature = "od7-read-trace")]
-                    if let Some(trace) = trace.as_deref_mut() {
-                        let checks = proof.trace_fence_checks();
-                        trace.track_fence(checks.clone());
-                        fence_checks = Some(checks);
-                    }
                     put_path!(trace, "prepare", "predecessor_finished");
                     if rewatch {
                         recheck_route = refresh.is_some();
@@ -1983,7 +2056,8 @@ impl<S: RaftLogStore> ValueBackend<S> {
                             trace.track_watch(watch.guard.observation());
                         }
                     }
-                    input = next;
+                    input = Some(next);
+                    after_predecessor = Some((proof, ready));
                     completed = Some(predecessor);
                     continue;
                 }
@@ -2565,9 +2639,27 @@ impl<S: RaftLogStore> ValueBackend<S> {
                                 continue;
                             }
                         }
-                        if strict_reply && Instant::now() >= deadline {
+                        if strict_reply && {
+                            let now = Instant::now();
+                            #[cfg(feature = "od7-read-trace")]
+                            if let Some(trace) = trace.as_deref_mut() {
+                                trace.strict_decision(now);
+                            }
+                            now >= deadline
+                        } {
                             put_path!(trace, "certificate", "deadline_expired");
                             return Err(ambiguous());
+                        }
+                        #[cfg(all(test, feature = "od7-read-trace"))]
+                        if let Some(watch) = watch.as_ref().filter(|_| strict_reply) {
+                            let resume =
+                                put_path::AFTER_STRICT_DECISION.try_with(|(reached, resume)| {
+                                    reached.send(watch.guard.observation()).unwrap();
+                                    resume.clone()
+                                });
+                            if let Ok(resume) = resume {
+                                resume.notified().await;
+                            }
                         }
                         return Ok(outcome);
                     }
@@ -2652,7 +2744,17 @@ impl<S: RaftLogStore> ValueBackend<S> {
         deadline: Instant,
         #[cfg(feature = "od7-read-trace")] mut trace: Option<&mut put_path::Trace>,
     ) -> Option<PromotionWriteCut> {
+        #[cfg(test)]
+        if let Ok(Some((reached, resume))) = PUT_READINESS_TEST_GATE.try_with(|gate| gate.take()) {
+            reached.send(()).unwrap();
+            resume.await.unwrap();
+        }
         let snapshot = self.raft.partition_snapshot()?;
+        if retry
+            .is_some_and(|(proof, _, refresh)| refresh.is_some() && proof.epoch() != snapshot.epoch)
+        {
+            return None;
+        }
         let (primary, _) = snapshot.value_assignment(input.partition)?;
         if primary != self.replica.local {
             return None;

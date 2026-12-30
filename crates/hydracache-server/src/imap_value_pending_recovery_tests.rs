@@ -72,7 +72,7 @@ async fn plan022_ordinary_write_has_zero_extra_rpcs() {
                 if backups == 0 {
                     continue;
                 }
-                pin_original_placement(&mut group);
+                group.pin_original_placement();
             }
             let link = track(&mut group, None);
             let installs = group.fixture.owner.owner_applies();
@@ -136,37 +136,85 @@ async fn plan022_ordinary_write_has_zero_extra_rpcs() {
     }
 }
 
-fn pin_original_placement(group: &mut Group) {
-    let partition = group.fixture.partition;
-    let owner = group.fixture.owner.local.clone();
-    let backup = group.fixture.transport.replicas[0].local.clone();
-    for (from, to) in [(&owner, &backup), (&backup, &owner)] {
-        let leader = group.cluster.node(1);
-        let before = leader.partition_snapshot().unwrap();
-        let placement = group.fixture.owner.placement(&before, partition).unwrap();
-        assert_eq!(&placement.primary, from);
-        let mut backups = placement.backups;
-        let slot = backups.iter_mut().find(|peer| **peer == *to).unwrap();
-        *slot = from.clone();
-        leader
-            .propose_value_promotion(PartitionPromotion {
-                partition,
-                old_epoch: before.epoch,
-                new_epoch: ClusterEpoch::new(before.epoch.value() + 1),
-                old_owner: from.clone(),
-                new_owner: to.clone(),
-                backups,
-                required: before.value_prefixes.get(&partition).copied(),
-                wave: None,
-            })
-            .unwrap();
-        group
-            .cluster
-            .drain_until_idle(leader.take_outbound_messages());
-        group.cluster.tick_node(1);
+#[tokio::test(start_paused = true)]
+async fn plan027_ordinary_direct_put_cost_is_unchanged() {
+    use crate::imap_value_plane::pending::journal_cost::{Cost, COST};
+    use crate::imap_value_plane::tests::epoch_reply::route_tests::{
+        deliver_after_read_index, hold_round, Entry, Origin,
+    };
+    use std::cell::Cell;
+
+    for (backups, pinned) in [(0, false), (1, false), (1, true), (2, false), (2, true)] {
+        for leader in [false, true] {
+            let mut group =
+                Group::with_backup_count(backups, |who, config| replica(who, config, scope)).await;
+            if pinned {
+                group.pin_original_placement();
+            }
+            if leader {
+                group.cluster.request_leadership_transfer(1, 2).unwrap();
+                group.cluster.tick_node(2);
+            }
+            assert_eq!(group.cluster.leader_id(), Some(if leader { 2 } else { 1 }));
+            let link = track(&mut group, None);
+            let Group {
+                mut cluster,
+                fixture,
+                backend,
+                mut messages,
+                ..
+            } = group;
+            let before = backend.raft.partition_snapshot().unwrap();
+            let placement = fixture.owner.placement(&before, fixture.partition).unwrap();
+            let raft = backend.raft.clone();
+            let certificates = ValueJournal::certificate_calls();
+            let entry = Entry::new(backend);
+            let (response, cost) = COST.scope(Cell::new(Cost::default()), async {
+                let request = ClientRequestEnvelope::new("ordinary-direct", put(b"ordinary"));
+                let mut attempt = std::pin::pin!(entry.dispatch(
+                    Origin::Unarmed, &placement, request, Instant::now() + WRITE_WAIT,
+                ));
+                let (_, quorum) = hold_round(&mut cluster, attempt.as_mut(), &mut messages, leader).await;
+                cluster.drain_until_idle(quorum);
+                let response = loop {
+                    tokio::select! {
+                        biased;
+                        response = attempt.as_mut() => break response,
+                        message = messages.recv() => deliver_after_read_index(&mut cluster, message.unwrap()),
+                    }
+                };
+                while let Ok(message) = messages.try_recv() {
+                    deliver_after_read_index(&mut cluster, message);
+                }
+                (response, COST.with(Cell::get))
+            }).await;
+            let after = raft.partition_snapshot().unwrap();
+            let calls = ValueJournal::certificate_calls() - certificates;
+            assert_eq!(response, Ok(ClientResponse::Stored));
+            assert_eq!(after.commit_index, before.commit_index + 1);
+            assert_eq!(fixture.owner.owner_applies(), 1);
+            assert_eq!(link.calls.lock().unwrap().len(), backups);
+            assert_eq!(
+                link.probes.load(Ordering::Relaxed),
+                usize::from(pinned) * backups
+            );
+            assert_eq!(
+                cost,
+                Cost {
+                    reads: 3 + usize::from(pinned),
+                    installs: 1,
+                    decisions: 1
+                }
+            );
+            // These writes start with an empty prior, including pinned routes.
+            let expected_certificates =
+                2 + backups + 3 * usize::from(cfg!(feature = "od7-read-trace"));
+            assert_eq!(
+                calls, expected_certificates,
+                "backups={backups} pinned={pinned} leader={leader}"
+            );
+        }
     }
-    let view = group.backend.raft.partition_snapshot().unwrap();
-    assert_eq!(view.value_assignment(partition).unwrap().0, owner);
 }
 
 #[tokio::test(start_paused = true)]
