@@ -23,7 +23,9 @@ type InitialPutFenceResult<'a, S, T> =
     Result<(T, RaftValueWriteFence<'a, S>), InitialPutFenceRefusal<'a, S>>;
 #[path = "put_continuity.rs"]
 pub(super) mod put_continuity;
-use put_continuity::{InitialPut, PutAttempt, RaftPutCandidate, RaftPutContinuation, RaftPutWatch};
+use put_continuity::{
+    InitialPut, InitialPutCut, PutAttempt, RaftPutCandidate, RaftPutContinuation, RaftPutWatch,
+};
 
 #[cfg(feature = "od7-read-trace")]
 use super::od7_read_trace as trace;
@@ -61,6 +63,13 @@ fn one_epoch_later(old: Authority, new: Authority) -> bool {
 enum ReadIndexMode<'a> {
     Ordinary,
     InitialPut(ClusterEpoch, Option<InitialPut>),
+    ObservedInitial {
+        initial: InitialPut,
+        previous: Option<ReadContext>,
+        deadline: Instant,
+        waited: bool,
+        route: &'a dyn Fn(&RaftPartitionSnapshot) -> bool,
+    },
     ConfirmPut(&'a mut RaftPutCandidate),
     ContinuePut(&'a mut RaftPutContinuation),
     Refresh {
@@ -96,6 +105,10 @@ struct RefreshCut {
     commit: u64,
     #[cfg(feature = "od7-read-trace")]
     fence_refusal: Option<RaftFenceRefusal>,
+    #[cfg(feature = "od7-read-trace")]
+    fence_leader: Option<u64>,
+    #[cfg(feature = "od7-read-trace")]
+    initial_generation: Option<u64>,
 }
 
 impl RefreshCut {
@@ -116,6 +129,25 @@ impl RefreshCut {
             commit: state.raw_node.raft.raft_log.committed,
             #[cfg(feature = "od7-read-trace")]
             fence_refusal,
+            #[cfg(feature = "od7-read-trace")]
+            fence_leader: fence_refusal.map(|_| state.raw_node.raft.leader_id),
+            #[cfg(feature = "od7-read-trace")]
+            initial_generation: None,
+        }
+    }
+
+    fn observed_initial<S: RaftLogStore>(
+        state: &RaftRuntimeState<S>,
+        (authority, generation): (Authority, u64),
+        refusal: Option<RaftFenceRefusal>,
+    ) -> Self {
+        let cut = Self::capture(state, authority, refusal);
+        #[cfg(not(feature = "od7-read-trace"))]
+        let _ = generation;
+        Self {
+            #[cfg(feature = "od7-read-trace")]
+            initial_generation: Some(generation),
+            ..cut
         }
     }
 }
@@ -132,6 +164,8 @@ pub(super) struct ReadIndexes {
 pub enum RaftReadIndexError {
     /// Leadership, membership, or the applied view cannot authorize the read.
     Unavailable,
+    /// The original direct PUT registration is intact but cannot issue yet.
+    WaitForPutLeader,
     /// The local runtime or leader has reached the pending-read bound.
     Busy,
     /// Failure to initialize or drive Raft.
@@ -322,6 +356,32 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
         )
     }
 
+    /// Issue the initial proof for an eligible direct route, or report a leader wait.
+    /// Reauthorization runs under the apply lock and must not reenter Raft.
+    pub fn begin_observed_initial_put(
+        &self,
+        watch: &RaftPutWatch<'_, S>,
+        deadline: Instant,
+        waited: bool,
+        route: &dyn Fn(&RaftPartitionSnapshot) -> bool,
+        #[cfg(feature = "od7-read-trace")] observe: bool,
+    ) -> Result<(RaftReadIndexRequest<'_, S>, Vec<RaftWireMessage>), RaftReadIndexError> {
+        let initial = watch
+            .initial_put(self)
+            .ok_or(RaftReadIndexError::Unavailable)?;
+        self.issue_read_index_inner(
+            ReadIndexMode::ObservedInitial {
+                initial,
+                previous: None,
+                deadline,
+                waited,
+                route,
+            },
+            #[cfg(feature = "od7-read-trace")]
+            observe,
+        )
+    }
+
     /// Issue a read and attach a request-local diagnostic before Raft can finish it.
     #[cfg(feature = "od7-read-trace")]
     #[doc(hidden)]
@@ -344,6 +404,28 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
         let mut state = self.raft.lock().expect("raft metadata state poisoned");
         #[cfg(feature = "od7-read-trace")]
         let lock_ns = trace::elapsed_ns(lock_started);
+        let mut observed_initial = if let ReadIndexMode::ObservedInitial {
+            initial,
+            previous,
+            deadline,
+            waited,
+            route,
+        } = &mode
+        {
+            if *previous == Some(context) {
+                return Err(RaftReadIndexError::Unavailable);
+            }
+            state
+                .initial_status(initial, *previous, *deadline, *waited, *route)?
+                .map(|cut| {
+                    let mut initial = initial.clone();
+                    initial.cut = Some(cut);
+                    initial.reissued = previous.is_some();
+                    initial
+                })
+        } else {
+            None
+        };
         let authority = state
             .read_authority()
             .ok_or(RaftReadIndexError::Unavailable)?;
@@ -380,6 +462,13 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
         {
             return Err(RaftReadIndexError::Busy);
         }
+        if observed_initial
+            .as_ref()
+            .and_then(|initial| initial.cut)
+            .is_some_and(|cut| Instant::now() >= cut.deadline)
+        {
+            return Err(RaftReadIndexError::Unavailable);
+        }
 
         let (initial, allow_refresh) = match &mode {
             ReadIndexMode::InitialPut(epoch, initial) => {
@@ -391,6 +480,13 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
                 (initial, allow)
             }
             ReadIndexMode::Refresh { initial, .. } => (initial.clone(), initial.is_some()),
+            ReadIndexMode::ObservedInitial { .. } => {
+                if let Some(initial) = &mut observed_initial {
+                    state.bind_initial_context(initial, context);
+                }
+                let allow = observed_initial.is_some();
+                (observed_initial, allow)
+            }
             _ => (None, false),
         };
         let refresh = allow_refresh.then(|| Arc::new(OnceLock::new()));
@@ -406,8 +502,9 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
         };
         let (sender, completed) = oneshot::channel();
         #[cfg(feature = "od7-read-trace")]
-        let observation =
-            observe.then(|| ReadIndexObservation::issued(context, &state, installed_put));
+        let observation = observe.then(|| {
+            ReadIndexObservation::issued(context, &state, installed_put, initial.as_ref())
+        });
         state.reads.pending.insert(
             context,
             PendingRead {
@@ -507,6 +604,39 @@ pub struct RaftReadIndexRefresh<'a, S: RaftLogStore> {
 }
 
 impl<'a, S: RaftLogStore> RaftReadIndexRefresh<'a, S> {
+    /// Whether this token records retirement for a continuously observed direct PUT.
+    pub fn observed_initial(&self) -> bool {
+        self.initial
+            .as_ref()
+            .is_some_and(|initial| initial.cut.is_some())
+    }
+
+    /// Use the retirement witness to request admission at the current observed cut.
+    pub fn begin_observed_initial(
+        &self,
+        deadline: Instant,
+        waited: bool,
+        route: &dyn Fn(&RaftPartitionSnapshot) -> bool,
+        #[cfg(feature = "od7-read-trace")] observe: bool,
+    ) -> Result<(RaftReadIndexRequest<'a, S>, Vec<RaftWireMessage>), RaftReadIndexError> {
+        let initial = self
+            .initial
+            .as_ref()
+            .filter(|initial| initial.cut.is_some())
+            .ok_or(RaftReadIndexError::Unavailable)?;
+        self.runtime.issue_read_index_inner(
+            ReadIndexMode::ObservedInitial {
+                initial: initial.clone(),
+                previous: Some(self.old),
+                deadline,
+                waited,
+                route,
+            },
+            #[cfg(feature = "od7-read-trace")]
+            observe,
+        )
+    }
+
     /// The epoch recorded when the previous request or initial fence was refused.
     pub fn epoch(&self) -> ClusterEpoch {
         self.cut.authority.epoch
@@ -538,6 +668,7 @@ impl<'a, S: RaftLogStore> RaftReadIndexRefresh<'a, S> {
             initial.watch_id,
             self.previous,
             self.cut,
+            initial.cut.map(|cut| cut.generation),
         ))
     }
 
@@ -574,6 +705,9 @@ impl<'a, S: RaftLogStore> RaftReadIndexRefresh<'a, S> {
         self,
         #[cfg(feature = "od7-read-trace")] observe: bool,
     ) -> Result<(RaftReadIndexRequest<'a, S>, Vec<RaftWireMessage>), RaftReadIndexError> {
+        if self.observed_initial() {
+            return Err(RaftReadIndexError::Unavailable);
+        }
         let mut initial = self.initial;
         if let Some(initial) = &mut initial {
             initial.reissued = true;
@@ -678,6 +812,55 @@ impl<S: RaftLogStore> Drop for RaftReadIndexRequest<'_, S> {
 }
 
 impl<'a, S: RaftLogStore> RaftReadIndexProof<'a, S> {
+    fn initial_cut(&self) -> Option<InitialPutCut> {
+        self.initial.as_ref()?.cut
+    }
+
+    /// A newly admitted initial proof needs the trusted route checked again at the fence.
+    pub fn reauthorizes_initial_route(&self) -> bool {
+        self.initial_cut().is_some_and(|cut| cut.reauthorize)
+    }
+
+    /// Whether the proof belongs to the initial direct-route registration.
+    pub fn is_observed_initial(&self) -> bool {
+        self.initial_cut().is_some()
+    }
+
+    /// Term of the quorum proof, revalidated while consuming it.
+    pub fn term(&self) -> u64 {
+        self.authority.term
+    }
+
+    /// Obtain the applied view for readiness only while this initial proof is current.
+    pub fn initial_readiness_snapshot(&self) -> Option<Arc<RaftPartitionSnapshot>> {
+        let mut state = self
+            .runtime
+            .raft
+            .lock()
+            .expect("raft metadata state poisoned");
+        if self.initial_cut().is_some()
+            && (self.authority_refusal(&state).is_some() || !self.initial_ready(&state))
+        {
+            return None;
+        }
+        state.cached_partition_snapshot()
+    }
+
+    pub(super) fn initial_ready(&self, state: &RaftRuntimeState<S>) -> bool {
+        self.initial.as_ref().is_none_or(|initial| {
+            state.initial_proof_current(initial, self.context, self.index.get())
+        })
+    }
+
+    /// Skip a readiness probe if an applied transition retired this initial proof.
+    /// The caller still consumes the proof under the Raft lock at installation.
+    pub fn initial_readiness_retired(&self) -> bool {
+        self.initial
+            .as_ref()
+            .and_then(|initial| initial.probe_retired.as_ref())
+            .is_some_and(|retired| retired.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     /// Applied placement epoch established by this proof.
     pub fn epoch(&self) -> ClusterEpoch {
         self.authority.epoch
@@ -843,7 +1026,12 @@ impl<'a, S: RaftLogStore> RaftReadIndexProof<'a, S> {
         install: impl FnOnce(Arc<RaftPartitionSnapshot>, NonZeroU64) -> T,
         fresh_certificate: impl FnOnce(&T) -> Option<PartitionValuePrefix>,
     ) -> InitialPutFenceResult<'a, S, (T, bool)> {
-        if self.put_attempt.is_some() {
+        if self.put_attempt.is_some()
+            || self.initial.as_ref().is_some_and(|initial| {
+                initial.cut.is_some()
+                    && watch.is_none_or(|watch| !watch.matches_initial(initial, self.runtime))
+            })
+        {
             return Err((
                 RaftFenceRefusal {
                     precondition: true,
@@ -860,6 +1048,11 @@ impl<'a, S: RaftLogStore> RaftReadIndexProof<'a, S> {
                         watch.record_fresh_install(state, &self, &snapshot, prefix)
                     })
                 });
+                if self.initial_cut().is_some_and(|cut| !cut.reauthorize) {
+                    if let Some(watch) = watch {
+                        watch.release_ordinary_owner_only_initial(state);
+                    }
+                }
                 (result, watching_install)
             },
             self.initial.as_ref(),
@@ -869,6 +1062,16 @@ impl<'a, S: RaftLogStore> RaftReadIndexProof<'a, S> {
                     .as_ref()
                     .filter(|_| !refusal.behind && !refusal.precondition)
                     .and_then(|initial| {
+                        if initial.cut.is_some() {
+                            let cut = state.initial_replacement(initial, self.context)?;
+                            return Some(Box::new(RaftReadIndexRefresh {
+                                runtime: self.runtime,
+                                previous: self.authority,
+                                cut: RefreshCut::observed_initial(state, cut, Some(refusal)),
+                                old: self.context,
+                                initial: Some(initial.clone()),
+                            }));
+                        }
                         let expected = state.read_authority()?;
                         state
                             .allows_initial_put_refresh(initial, self.authority, expected)
@@ -944,7 +1147,13 @@ impl<'a, S: RaftLogStore> RaftReadIndexProof<'a, S> {
             return Err(on_refusal(&mut state, refusal));
         };
         if let Some(initial) = initial {
-            let ready = if initial.reissued {
+            let ready = if initial.cut.is_some() {
+                if state.initial_replacement(initial, self.context).is_some() {
+                    let refusal = self.refusal(&state, false);
+                    return Err(on_refusal(&mut state, refusal));
+                }
+                self.initial_ready(&state)
+            } else if initial.reissued {
                 state.allows_initial_put(initial, self.authority, Some(self.index.get()))
             } else {
                 !state.initial_put_prepare_started(initial)
@@ -1334,11 +1543,26 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
             .filter_map(|(context, pending)| {
                 if authority != Some(pending.authority)
                     || pending
+                        .initial
+                        .as_ref()
+                        .is_some_and(|initial| !self.initial_context_current(initial, *context))
+                    || pending
                         .put_attempt
                         .as_ref()
                         .is_some_and(|attempt| !self.put_attempt_current(attempt))
                 {
-                    if let (Some(slot), Some(new)) = (&pending.refresh, authority) {
+                    if let Some((slot, initial)) = pending
+                        .refresh
+                        .as_ref()
+                        .zip(pending.initial.as_ref())
+                        .filter(|(_, initial)| initial.cut.is_some())
+                    {
+                        if pending.index.is_none_or(|index| index.get() <= applied) {
+                            if let Some(cut) = self.initial_replacement(initial, *context) {
+                                let _ = slot.set(RefreshCut::observed_initial(self, cut, None));
+                            }
+                        }
+                    } else if let (Some(slot), Some(new)) = (&pending.refresh, authority) {
                         let allowed = pending.initial.as_ref().map_or_else(
                             || one_epoch_later(pending.authority, new),
                             |initial| {
@@ -1383,6 +1607,7 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
                                 delivered: delivered.is_ok(),
                             },
                             pending.put_attempt.as_ref(),
+                            pending.initial.as_ref(),
                         );
                     }
                     #[cfg(feature = "od7-read-trace")]
@@ -1419,7 +1644,13 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
         #[cfg(feature = "od7-read-trace")]
         if let Some(pending) = &_removed {
             if let Some(observation) = &pending.observation {
-                observation.retire(self, pending.index, reason, pending.put_attempt.as_ref());
+                observation.retire(
+                    self,
+                    pending.index,
+                    reason,
+                    pending.put_attempt.as_ref(),
+                    pending.initial.as_ref(),
+                );
             }
             trace::record("cancel", Some(*context), format_args!(""));
         }

@@ -37,6 +37,8 @@ async fn successor_deadline_in_prepare(point: Point) {
                 condition: ConditionalPutCondition::IfPresentValue(b"missing".to_vec()),
             },
             Point::CertifiedSuccessor => put(b"second"),
+            #[cfg(feature = "od7-read-trace")]
+            Point::BeforeSuccessorDecision | Point::BeforePredecessorPrepare => unreachable!(),
             Point::ReplaySuccessor | Point::CheckProposedPrefix => unreachable!(),
         };
         let b = ClientRequestEnvelope::new("b", request);

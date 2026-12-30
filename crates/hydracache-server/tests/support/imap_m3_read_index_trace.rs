@@ -62,6 +62,12 @@ struct PutPath {
     initial_registration: Option<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     initial_fences: Vec<InitialFence>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    initial_authority_waits: Vec<InitialAuthorityPause>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    initial_wait_deadline_overrun_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    observed_initial: bool,
     #[serde(default)]
     confirmations: Vec<ConfirmationAttempt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -92,6 +98,8 @@ struct InitialFence {
     context: String,
     refusal: RaftFenceRefusal,
     readiness_probes: Vec<ProbeSlot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refresh: Option<InitialRefresh>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -156,6 +164,8 @@ enum Event {
         authority: Authority,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         installed_put: Option<[u64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_put: Option<[u64; 4]>,
     },
     Finished {
         context: Option<String>,
@@ -171,7 +181,7 @@ enum Event {
     },
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct InitialRefresh {
     watch: u64,
@@ -182,20 +192,35 @@ struct InitialRefresh {
     applied: u64,
     commit: u64,
     remaining_us: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generations: Option<[u64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fence_leader: Option<u64>,
 }
 
-#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct InitialAuthorityPause {
+    #[serde(deserialize_with = "required_nullable")]
+    after_context: Option<String>,
+    started_remaining_ns: i64,
+    scheduled_remaining_ns: i64,
+    woke_remaining_ns: i64,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum InitialRefreshSource {
     Pending,
     Fence,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum InitialRefreshReason {
     Epoch,
     Configuration,
+    Observed,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -416,6 +441,7 @@ struct OwnerAttempt<'a> {
     retired: Option<Authority>,
     index: Option<u64>,
     installed_put: Option<[u64; 3]>,
+    initial_put: Option<[u64; 4]>,
     put_generation: Option<u64>,
 }
 
@@ -555,6 +581,7 @@ fn validate_watched_initial_reads<'a>(
                 || permit.applied != permit.commit
                 || permit.watch != watch
                 || permit.watch == 0
+                || permit.generations.is_some()
             {
                 return Err("invalid_initial_refresh");
             }
@@ -693,12 +720,634 @@ fn validate_watched_initial_reads<'a>(
     Ok(attempts)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InitialTransition {
+    cut: ConfirmationWatchCut,
+    generation: u64,
+    joint: bool,
+    reason: String,
+}
+
+fn validate_initial_history(
+    path: &PutPath,
+    partition: u32,
+) -> Result<(u64, Vec<InitialTransition>), &'static str> {
+    let invalid = "invalid_initial_history";
+    let continuity = path.continuity.as_ref().unwrap_or(&Value::Null);
+    let registration = path
+        .initial_registration
+        .as_ref()
+        .unwrap_or(&continuity["registration"]);
+    let mut previous: ConfirmationWatchCut =
+        serde_json::from_value(registration["cut"].clone()).map_err(|_| invalid)?;
+    let watch = registration["watch"]
+        .as_u64()
+        .filter(|&watch| watch != 0)
+        .ok_or(invalid)?;
+    if registration["result"] != "registered"
+        || registration["partition"] != partition
+        || Some(previous.epoch) != path.direct_route_epoch
+        || previous.node == 0
+        || previous.commit != previous.applied
+        || previous.configuration_index > previous.applied
+    {
+        return Err(invalid);
+    }
+    let history = if path.initial_registration.is_some() {
+        registration
+    } else {
+        continuity
+    };
+    let transitions: Vec<InitialTransition> = history
+        .get("initial_transitions")
+        .map(|value| serde_json::from_value(value.clone()).map_err(|_| invalid))
+        .transpose()?
+        .unwrap_or_default();
+    let mut generation = 0u64;
+    let mut term_leader = previous.leader;
+    let mut joint = registration["initial_joint"].as_bool().ok_or(invalid)?;
+    let mut checked = vec![InitialTransition {
+        cut: previous,
+        generation,
+        joint,
+        reason: "registration".into(),
+    }];
+    for transition in transitions {
+        let cut = transition.cut;
+        let term_or_leader = (cut.term, cut.leader) != (previous.term, previous.leader);
+        let configuration = cut.configuration_index > previous.configuration_index;
+        let epoch = cut.epoch != previous.epoch;
+        let reason = if epoch {
+            if previous.epoch.checked_add(1) != Some(cut.epoch) || configuration || term_or_leader {
+                return Err(invalid);
+            }
+            "epoch"
+        } else if configuration && term_or_leader {
+            if cut.term != previous.term || cut.leader != 0 || previous.leader == 0 {
+                return Err(invalid);
+            }
+            "leader_removed"
+        } else if configuration {
+            "configuration"
+        } else if cut.term > previous.term {
+            "term_changed"
+        } else if previous.leader != 0 && cut.leader == 0 {
+            "leader_lost"
+        } else if previous.leader == 0
+            && cut.leader != 0
+            && (term_leader == 0 || term_leader == cut.leader)
+        {
+            "leader_restored"
+        } else {
+            return Err(invalid);
+        };
+        generation += u64::from(term_or_leader);
+        if transition.reason != reason
+            || transition.generation != generation
+            || cut.node != previous.node
+            || cut.term < previous.term
+            || cut.configuration_index < previous.configuration_index
+            || cut.applied < previous.applied
+            || cut.commit < previous.commit
+            || cut.index > cut.commit
+            || (!configuration && joint != transition.joint)
+            || (configuration && cut.configuration_index > cut.commit)
+        {
+            return Err(invalid);
+        }
+        if cut.term > previous.term || cut.leader != 0 {
+            term_leader = cut.leader;
+        }
+        joint = transition.joint;
+        previous = cut;
+        checked.push(transition);
+    }
+    let changes = watch_authority_changes(history).map_err(|_| invalid)?;
+    if changes.len() < generation as usize
+        || ((path.initial_registration.is_some() || !continuity["fresh_install"].is_object())
+            && changes.len() != generation as usize)
+    {
+        return Err(invalid);
+    }
+    let mut term_leader = checked[0].cut.leader;
+    for (pair, change) in checked
+        .windows(2)
+        .filter(|pair| pair[0].generation != pair[1].generation)
+        .zip(&changes)
+    {
+        let before = pair[0].cut;
+        let after = &pair[1];
+        let old = &change.previous;
+        if change.watch != watch
+            || change.partition != partition
+            || change.phase != "watching"
+            || change.generation != after.generation
+            || change.reason != after.reason
+            || change.cut != after.cut
+            || !valid_authority_role(change)
+            || !valid_initial_authority_source(change, term_leader)
+            || (old.term, old.leader, old.epoch, old.configuration_index)
+                != (
+                    before.term,
+                    before.leader,
+                    before.epoch,
+                    before.configuration_index,
+                )
+        {
+            return Err(invalid);
+        }
+        if after.cut.term > before.term || after.cut.leader != 0 {
+            term_leader = after.cut.leader;
+        }
+    }
+    Ok((watch, checked))
+}
+
+fn valid_authority_role(change: &ConfirmationAuthorityChange) -> bool {
+    match change.role.as_str() {
+        "leader" => change.cut.leader == change.cut.node,
+        "candidate" | "pre_candidate" => change.cut.leader == 0,
+        "follower" => true,
+        _ => false,
+    }
+}
+
+fn valid_initial_authority_source(change: &ConfirmationAuthorityChange, term_leader: u64) -> bool {
+    if change.reason == "leader_removed" {
+        return change.source.as_ref().is_some_and(|(source, from, term)| {
+            source == "configuration" && *from == 0 && *term == 0
+        });
+    }
+    let Some((source, from, term)) = &change.source else {
+        return true;
+    };
+    match source.as_str() {
+        "MsgTimeoutNow" => {
+            *from != 0
+                && *term >= change.previous.term
+                && *term < change.cut.term
+                && (*term != change.previous.term || term_leader == 0 || *from == term_leader)
+                && change.reason == "term_changed"
+                && change.role == "candidate"
+        }
+        "tick" | "campaign" => *from == 0 && *term == 0,
+        "transfer" => *from != 0 && *term == 0,
+        "MsgAppend" | "MsgHeartbeat" => {
+            *from != 0 && *from == change.cut.leader && *term == change.cut.term
+        }
+        "MsgRequestVote" | "MsgRequestVoteResponse" | "inbound" => *from != 0,
+        _ => false,
+    }
+}
+
+fn validate_initial_authority_waits(
+    path: &PutPath,
+    reads: &[OwnerAttempt<'_>],
+    refresh_times: &[u64],
+    retired_contexts: &BTreeSet<&str>,
+    started: &PutEvent,
+    result: &PutEvent,
+) -> Result<(), &'static str> {
+    let invalid = "invalid_initial_authority_waits";
+    let waits = &path.initial_authority_waits;
+    let expired = result.step() == ("read_index", "deadline_expired");
+    let overrun = path.initial_wait_deadline_overrun_ns;
+    if overrun.is_some() != (expired && !waits.is_empty()) || (expired && result.remaining_us != 0)
+    {
+        return Err(invalid);
+    }
+    let remaining_us = |ns: i64| (ns.max(0) as u64) / 1000;
+    let mut previous = None;
+    let mut delay_ns = 5_000_000;
+    for wait in waits {
+        let position = match wait.after_context.as_deref() {
+            Some(context) => {
+                if !retired_contexts.contains(context) {
+                    return Err(invalid);
+                }
+                reads
+                    .iter()
+                    .position(|read| read.context == Some(context))
+                    .ok_or(invalid)?
+                    + 1
+            }
+            None => 0,
+        };
+        if let Some((last_position, last_woke)) = previous {
+            if position < last_position || wait.started_remaining_ns > last_woke || last_woke <= 0 {
+                return Err(invalid);
+            }
+            delay_ns = if position == last_position {
+                (delay_ns * 2).min(20_000_000)
+            } else {
+                5_000_000
+            };
+        }
+        let next = if position == 0 {
+            refresh_times.first()
+        } else {
+            refresh_times.get(position - 1)
+        };
+        if remaining_us(wait.started_remaining_ns) > started.remaining_us
+            || wait.scheduled_remaining_ns
+                != wait.started_remaining_ns.saturating_sub(delay_ns).max(0)
+            || wait.woke_remaining_ns > wait.started_remaining_ns.min(wait.scheduled_remaining_ns)
+            || remaining_us(wait.woke_remaining_ns) < next.copied().unwrap_or(result.remaining_us)
+            || (wait.woke_remaining_ns <= 0
+                && (position != reads.len()
+                    || overrun.is_none_or(|ns| wait.woke_remaining_ns.unsigned_abs() > ns)))
+        {
+            return Err(invalid);
+        }
+        previous = Some((position, wait.woke_remaining_ns));
+    }
+    Ok(())
+}
+
+fn validate_initial_fence(
+    path: &PutPath,
+    previous: &OwnerAttempt<'_>,
+    permit: &InitialRefresh,
+    number: usize,
+    history: &[InitialTransition],
+    position: usize,
+    partition: u32,
+) -> Result<(), &'static str> {
+    let invalid = "invalid_observed_initial_read";
+    let new_g = history[position].generation;
+    let fence = path.initial_fences.get(number).ok_or(invalid)?;
+    let base = 1 + number * 5;
+    let cycle = path.events.get(base..base + 5).ok_or(invalid)?;
+    let [begin, completed, readiness, checked, refused] = cycle else {
+        return Err(invalid);
+    };
+    let old = Some((permit.before.term, permit.before.epoch));
+    let new = Some((permit.after.term, permit.after.epoch));
+    let refusal = &fence.refusal;
+    let recorded = fence.refresh.as_ref().ok_or(invalid)?;
+    if recorded.remaining_us != refused.remaining_us
+        || permit.remaining_us > recorded.remaining_us
+        || *recorded
+            != (InitialRefresh {
+                remaining_us: recorded.remaining_us,
+                ..permit.clone()
+            })
+    {
+        return Err(invalid);
+    }
+    let fence_leader = permit.fence_leader.ok_or(invalid)?;
+    // Removing a leader updates the observed cut before Raft clears its raw leader ID.
+    let removed_leader = history[..=position].windows(2).rev().find_map(|pair| {
+        (pair[1].generation == new_g && pair[1].reason == "leader_removed")
+            .then_some(pair[0].cut.leader)
+    });
+    if previous.outcome != Outcome::Completed
+        || Some(fence.context.as_str()) != previous.context
+        || [
+            begin.step(),
+            completed.step(),
+            readiness.step(),
+            checked.step(),
+            refused.step(),
+        ] != [
+            ("read_index", "started"),
+            ("read_index", "completed"),
+            ("readiness", "started"),
+            ("readiness", "checked"),
+            ("authority", "refused"),
+        ]
+        || !cycle[..4]
+            .iter()
+            .all(|event| valid_put_observation(event, old))
+        || refused.authority() != new
+        || refusal.behind
+        || refusal.precondition
+        || refusal.term_changed != (permit.before.term != permit.after.term)
+        || (fence_leader != permit.after.leader.unwrap_or(0)
+            && (permit.after.leader.is_some() || Some(fence_leader) != removed_leader))
+        || refusal.leader_changed != (permit.before.leader != Some(fence_leader))
+        || refusal.ineligible != (fence_leader == 0)
+        || refusal.epoch_changed != (permit.before.epoch != permit.after.epoch)
+        || refusal.configuration_changed
+            != (permit.before.configuration_index != permit.after.configuration_index)
+        || permit.remaining_us > refused.remaining_us
+    {
+        return Err(invalid);
+    }
+    validate_probe_window(&fence.readiness_probes, readiness, Some(checked))?;
+    if !fence.readiness_probes.is_empty() {
+        let registration = path
+            .initial_registration
+            .as_ref()
+            .or_else(|| {
+                path.continuity
+                    .as_ref()
+                    .and_then(|watch| watch.get("registration"))
+            })
+            .ok_or(invalid)?;
+        let prior = serde_json::from_value(registration["prior"].clone()).map_err(|_| invalid)?;
+        let roles: Vec<_> = registration["backups"]
+            .as_array()
+            .ok_or(invalid)?
+            .iter()
+            .map(|role| {
+                Ok(Role {
+                    node: role["node"].as_u64().ok_or(invalid)?,
+                    generation: role["generation"].as_u64().ok_or(invalid)?,
+                })
+            })
+            .collect::<Result<_, &'static str>>()?;
+        coverage_slots(
+            &fence.readiness_probes,
+            permit.before.epoch,
+            partition,
+            prior,
+            Some(&roles),
+            roles.len(),
+            |_, _| Ok(()),
+        )?;
+    }
+    Ok(())
+}
+
+fn initial_pending_retirement(
+    read: &OwnerAttempt<'_>,
+    history: &[InitialTransition],
+    issued_position: usize,
+) -> Option<usize> {
+    let retired = read.retired?;
+    history
+        .windows(2)
+        .enumerate()
+        .skip(issued_position)
+        .find_map(|(index, pair)| {
+            let next = &pair[1];
+            let cut = next.cut;
+            let raw_leader = retired.leader.unwrap_or(0);
+            (cut.node == retired.node
+                && cut.term == retired.term
+                && cut.epoch == retired.epoch
+                && cut.configuration_index == retired.configuration_index
+                && (cut.leader == raw_leader
+                    || (next.reason == "leader_removed" && raw_leader == pair[0].cut.leader)))
+                .then_some(index + 1)
+        })
+}
+
+fn validate_observed_initial_reads<'a>(
+    path: &PutPath,
+    rows: &'a [OwnerRow],
+    success: bool,
+    partition: u32,
+) -> Result<Vec<OwnerAttempt<'a>>, &'static str> {
+    let invalid = "invalid_observed_initial_read";
+    let (watch, history) = validate_initial_history(path, partition)?;
+    if path.refreshed || (path.initial_registration.is_some() && path.predecessor_read.is_none()) {
+        return Err(invalid);
+    }
+    let started = path.events.get(1).ok_or(invalid)?;
+    let locate = |authority: Authority, generation: u64| {
+        history.iter().position(|item| {
+            let cut = item.cut;
+            authority.eligible == (cut.leader != 0)
+                && (
+                    cut.node,
+                    cut.term,
+                    cut.leader,
+                    cut.epoch,
+                    cut.configuration_index,
+                    item.generation,
+                ) == (
+                    authority.node,
+                    authority.term,
+                    authority.leader.unwrap_or(0),
+                    authority.epoch,
+                    authority.configuration_index,
+                    generation,
+                )
+        })
+    };
+    let mut last_position = None;
+    let mut remaining = started.remaining_us;
+    let mut reads: Vec<OwnerAttempt<'a>> = Vec::new();
+    let mut refresh_times = Vec::new();
+    let mut fences = 0;
+    let mut retired_contexts = BTreeSet::new();
+    let mut pending_retirement = None;
+    let mut cursor = 0;
+    while cursor < rows.len() {
+        let start = cursor;
+        cursor += 1;
+        while cursor < rows.len() && !matches!(rows[cursor].event, Event::Entered { .. }) {
+            cursor += 1;
+        }
+        let current = validate_attempt(&rows[start..cursor], success && cursor == rows.len())?;
+        let Event::Entered {
+            refresh_of,
+            initial_refresh,
+            confirmation_of: None,
+            continuation_of: None,
+            attempt: None,
+        } = &rows[start].event
+        else {
+            return Err(invalid);
+        };
+        let retired_position = if let Some(previous) = reads.last() {
+            let permit = initial_refresh.as_ref().ok_or(invalid)?;
+            let [old_g, new_g] = permit.generations.ok_or(invalid)?;
+            let position = locate(permit.after, new_g).ok_or(invalid)?;
+            if previous.context.is_none()
+                || previous.context != refresh_of.as_deref()
+                || previous.issued != Some(permit.before)
+                || previous.initial_put.is_none_or(|[_, g, _, _]| g != old_g)
+                || permit.watch != watch
+                || permit.reason != InitialRefreshReason::Observed
+                || permit.applied > permit.commit
+                || permit.applied < history[position].cut.applied
+                || previous.index.is_some_and(|index| index > permit.applied)
+                || last_position.is_none_or(|last| position <= last)
+                || permit.remaining_us > remaining
+            {
+                return Err(invalid);
+            }
+            if permit.source == InitialRefreshSource::Fence {
+                validate_initial_fence(
+                    path, previous, permit, fences, &history, position, partition,
+                )?;
+                fences += 1;
+                retired_contexts.insert(previous.context.ok_or(invalid)?);
+            } else if pending_retirement != Some(position) {
+                return Err(invalid);
+            }
+            remaining = permit.remaining_us;
+            refresh_times.push(remaining);
+            Some(position)
+        } else {
+            if refresh_of.is_some()
+                || initial_refresh.is_some()
+                || path
+                    .first_read_context
+                    .as_deref()
+                    .is_some_and(|first| current.context != Some(first))
+            {
+                return Err(invalid);
+            }
+            None
+        };
+        if let Some(issued) = current.issued {
+            let [id, generation, index, term] = current.initial_put.ok_or(invalid)?;
+            let position = locate(issued, generation).ok_or(invalid)?;
+            if id != watch
+                || term != issued.term
+                || history[position].joint
+                || index < issued.configuration_index
+                || index < history[position].cut.index
+                || initial_refresh
+                    .as_ref()
+                    .is_some_and(|permit| index < permit.applied)
+                || current.index.is_some_and(|proof| proof < index)
+                || retired_position.is_some_and(|retired| position < retired)
+                || current
+                    .context
+                    .is_some_and(|context| reads.iter().any(|old| old.context == Some(context)))
+                || (current.outcome == Outcome::Completed
+                    && current.put_generation != Some(generation))
+            {
+                return Err(invalid);
+            }
+            last_position = Some(position);
+            pending_retirement = None;
+            if current.outcome == Outcome::Unavailable {
+                if let Some(generation) = current.put_generation {
+                    let retirement =
+                        initial_pending_retirement(&current, &history, position).ok_or(invalid)?;
+                    if history[retirement].generation != generation {
+                        return Err(invalid);
+                    }
+                    pending_retirement = Some(retirement);
+                    retired_contexts.insert(current.context.ok_or(invalid)?);
+                }
+            }
+        } else if cursor != rows.len() || success {
+            return Err(invalid);
+        }
+        reads.push(current);
+    }
+    let result = path
+        .events
+        .get(2 + 5 * path.initial_fences.len())
+        .ok_or(invalid)?;
+    if let Some(fence) = path.initial_fences.get(fences) {
+        let previous = reads.last().ok_or(invalid)?;
+        let permit = fence.refresh.as_ref().ok_or(invalid)?;
+        let [old_g, new_g] = permit.generations.ok_or(invalid)?;
+        let position = locate(permit.after, new_g).ok_or(invalid)?;
+        if success
+            || result.step() != ("read_index", "deadline_expired")
+            || path.events.len() != 4 + 5 * path.initial_fences.len()
+            || path.replication.is_some()
+            || !path.replica_applies.is_empty()
+            || !path.replica_acks.is_empty()
+            || path.continuity.as_ref().is_some_and(|watch| {
+                !watch["fresh_install"].is_null() || !watch["proposal"].is_null()
+            })
+            || path
+                .initial_authority_waits
+                .last()
+                .is_none_or(|wait| wait.after_context.as_deref() != previous.context)
+            || permit.source != InitialRefreshSource::Fence
+            || permit.reason != InitialRefreshReason::Observed
+            || permit.watch != watch
+            || previous.issued != Some(permit.before)
+            || previous.initial_put.is_none_or(|[_, g, _, _]| g != old_g)
+            || last_position.is_none_or(|last| position <= last)
+            || permit.applied > permit.commit
+            || permit.applied < history[position].cut.applied
+            || previous.index.is_some_and(|index| index > permit.applied)
+            || permit.remaining_us > remaining
+        {
+            return Err(invalid);
+        }
+        validate_initial_fence(
+            path, previous, permit, fences, &history, position, partition,
+        )?;
+        retired_contexts.insert(previous.context.ok_or(invalid)?);
+        fences += 1;
+    }
+    validate_initial_authority_waits(
+        path,
+        &reads,
+        &refresh_times,
+        &retired_contexts,
+        started,
+        result,
+    )?;
+    if fences != path.initial_fences.len()
+        || (success
+            && (last_position != Some(history.len() - 1) || path.first_read_context.is_none()))
+        || result.remaining_us > remaining
+        || (reads.is_empty() && path.initial_authority_waits.is_empty())
+    {
+        return Err(invalid);
+    }
+    if success
+        && path.readiness_probes.is_empty()
+        && path
+            .initial_fences
+            .iter()
+            .any(|fence| !fence.readiness_probes.is_empty())
+    {
+        return Err("missing_initial_readiness");
+    }
+    if path.predecessor_read.is_none() {
+        if let Some(image) = path
+            .continuity
+            .as_ref()
+            .and_then(|watch| watch.get("fresh_install"))
+        {
+            let proof = reads.last().ok_or(invalid)?;
+            let [_, generation, issued_index, _] = proof.initial_put.ok_or(invalid)?;
+            let cut: ConfirmationWatchCut =
+                serde_json::from_value(image["cut"].clone()).map_err(|_| invalid)?;
+            let authority = proof.issued.ok_or(invalid)?;
+            let context: [u8; 16] =
+                serde_json::from_value(image["proof_context"].clone()).map_err(|_| invalid)?;
+            if image["generation"] != generation
+                || image["prepare_started"] != true
+                || proof.outcome != Outcome::Completed
+                || proof.context != Some(format!("{:032x}", u128::from_be_bytes(context)).as_str())
+                || (
+                    cut.node,
+                    cut.term,
+                    Some(cut.leader),
+                    cut.epoch,
+                    cut.configuration_index,
+                ) != (
+                    authority.node,
+                    authority.term,
+                    authority.leader,
+                    authority.epoch,
+                    authority.configuration_index,
+                )
+                || cut.applied != cut.commit
+                || proof
+                    .index
+                    .is_none_or(|index| cut.applied < index || index < issued_index)
+            {
+                return Err(invalid);
+            }
+        }
+    }
+    Ok(reads)
+}
+
 fn validate_attempt(rows: &[OwnerRow], applied: bool) -> Result<OwnerAttempt<'_>, &'static str> {
-    let (issued, issued_authority, installed_put, finished) = match rows {
+    let (issued, issued_authority, installed_put, initial_put, finished) = match rows {
         [OwnerRow {
             event: Event::Entered { .. },
             ..
-        }, finished] => (None, None, None, &finished.event),
+        }, finished] => (None, None, None, None, &finished.event),
         [OwnerRow {
             event: Event::Entered { .. },
             ..
@@ -708,12 +1357,14 @@ fn validate_attempt(rows: &[OwnerRow], applied: bool) -> Result<OwnerAttempt<'_>
                     context,
                     authority,
                     installed_put,
+                    initial_put,
                 },
             ..
         }, finished] => (
             Some(context.as_str()),
             Some(*authority),
             *installed_put,
+            *initial_put,
             &finished.event,
         ),
         _ => return Err("missing_or_repeated_owner_stage"),
@@ -739,7 +1390,8 @@ fn validate_attempt(rows: &[OwnerRow], applied: bool) -> Result<OwnerAttempt<'_>
         }
     );
     if (!continuation && installed_put.is_some())
-        || (installed_put.is_none() && put_generation.is_some())
+        || (continuation && initial_put.is_some())
+        || (installed_put.is_none() && initial_put.is_none() && put_generation.is_some())
     {
         return Err("unbound_installed_read");
     }
@@ -793,6 +1445,9 @@ fn validate_attempt(rows: &[OwnerRow], applied: bool) -> Result<OwnerAttempt<'_>
                             || issued != retired
                             || installed_put.is_some_and(|[_, _, generation]| {
                                 *put_generation != Some(generation)
+                            })
+                            || initial_put.is_some_and(|[_, generation, _, _]| {
+                                *put_generation != Some(generation)
                             }))
                         && (!matches!(
                             retirement,
@@ -817,6 +1472,7 @@ fn validate_attempt(rows: &[OwnerRow], applied: bool) -> Result<OwnerAttempt<'_>
         retired: *retired_authority,
         index: *index,
         installed_put,
+        initial_put,
         put_generation: *put_generation,
     })
 }
@@ -1002,6 +1658,7 @@ fn valid_put_transition(previous: PutStep<'_>, next: PutStep<'_>) -> bool {
                             | "owner_refused"
                             | "journal_unavailable"
                             | "prior_unverified"
+                            | "pending_reuse_refused"
                             | "identity_epoch_refused"
                             | "promotion_unready"
                             | "prior_read_failed"
@@ -1124,9 +1781,47 @@ fn valid_put_transition(previous: PutStep<'_>, next: PutStep<'_>) -> bool {
     )
 }
 
-fn valid_put_decision(last: PutStep<'_>, decision: &str) -> bool {
+fn has_no_installed_put(path: &PutPath) -> bool {
+    let watch = path.continuity.as_ref().unwrap_or(&Value::Null);
+    path.replication.is_none()
+        && path.continuations.is_empty()
+        && path.confirmations.is_empty()
+        && path.certificate_cut.is_none()
+        && path.replica_applies.is_empty()
+        && path.replica_acks.is_empty()
+        && [
+            "fresh_install",
+            "proposal",
+            "proposals",
+            "effect_index",
+            "effect_cut",
+        ]
+        .iter()
+        .all(|field| watch[*field].is_null())
+        && !path
+            .events
+            .iter()
+            .any(|event| event.step() == ("local_install", "pending"))
+}
+
+fn valid_put_decision(last: PutStep<'_>, decision: &PutEvent, path: &PutPath) -> bool {
+    if matches!(last, ("prepare" | "local_install", "started"))
+        && decision.outcome == "before_apply"
+    {
+        return path.decision_remaining_ns == Some(0)
+            && decision.remaining_us == 0
+            && path
+                .predecessor_read
+                .as_ref()
+                .is_some_and(|read| read.proof_index.is_some())
+            && path
+                .events
+                .iter()
+                .any(|event| event.step() == ("prepare", "predecessor_finished"))
+            && has_no_installed_put(path);
+    }
     matches!(
-        (last, decision),
+        (last, decision.outcome.as_str()),
         (
             (
                 "owner",
@@ -1148,6 +1843,7 @@ fn valid_put_decision(last: PutStep<'_>, decision: &str) -> bool {
                         | "owner_refused"
                         | "journal_unavailable"
                         | "prior_unverified"
+                        | "pending_reuse_refused"
                         | "promotion_unready"
                         | "prior_read_failed"
                         | "version_exhausted"
@@ -1311,6 +2007,7 @@ fn valid_fence_refusal(
 fn validate_put_path(
     path: &PutPath,
     read_outcome: Option<Outcome>,
+    observed_initial: bool,
 ) -> Result<(&str, PutStep<'_>), &'static str> {
     let skipped = 5 * path.initial_fences.len();
     if skipped != 0
@@ -1338,6 +2035,14 @@ fn validate_put_path(
     if steps.first().map(|event| event.step()) != Some(("owner", "entered"))
         || !steps.windows(2).all(|pair| {
             let (previous, next) = (pair[0].step(), pair[1].step());
+            if (previous, next) == (("backup", "failed"), ("deadline", "expired")) {
+                return path.replication.is_some()
+                    && path
+                        .replica_applies
+                        .last()
+                        .is_some_and(|apply| apply.recovery.is_some())
+                    && path.decision_remaining_ns == Some(0);
+            }
             valid_put_transition(previous, next)
                 || (path.replication.is_some()
                     && matches!(
@@ -1365,10 +2070,13 @@ fn validate_put_path(
     let checked_route = steps.iter().position(|event| event.step() == update);
     if let Some(position) = checked_route {
         if path.refreshed
-            || path
-                .direct_route_epoch
-                .and_then(|epoch| epoch.checked_add(1))
-                .is_none_or(|epoch| path.start_epoch != Some(epoch))
+            || path.direct_route_epoch.is_none_or(|epoch| {
+                if observed_initial {
+                    path.start_epoch.is_none_or(|start| start <= epoch)
+                } else {
+                    epoch.checked_add(1) != path.start_epoch
+                }
+            })
             || steps[..position]
                 .iter()
                 .any(|event| event.stage == "prepare")
@@ -1405,7 +2113,7 @@ fn validate_put_path(
             last,
             ("backup", "failed") | ("continuation", "coverage_refused")
         );
-    if !cancelled_wait && !valid_put_decision(last, &decision.outcome) {
+    if !cancelled_wait && !valid_put_decision(last, decision, path) {
         return Err("unexplained_put_decision");
     }
     let start = path.start_term.zip(path.start_epoch);
@@ -1434,7 +2142,11 @@ fn validate_put_path(
         .iter()
         .position(|event| event.stage == "continuation")
         .unwrap_or(steps.len());
-    let terminal_fence = steps[initial_end - 1];
+    let terminal_fence = match &steps[..initial_end] {
+        [.., previous, deadline] if deadline.step() == ("deadline", "expired") => *previous,
+        [.., event] => *event,
+        [] => unreachable!("the path starts with owner/entered"),
+    };
     let refreshed_precondition = path.first_read_context.is_some()
         && terminal_fence.step() == ("authority", "refused")
         && terminal_fence.authority() == start
@@ -1715,6 +2427,19 @@ fn validate_predecessor_read<'a>(
             .is_some_and(|authority| authority.node != used.node)
     {
         return Err("invalid_predecessor_read");
+    }
+    // A replacement watch preserves its predecessor's prefix even when the
+    // successor exits before there is a replication cut to compare it with.
+    if completed
+        && path.replication.is_none()
+        && path.initial_registration.is_some()
+        && path
+            .continuity
+            .as_ref()
+            .and_then(|watch| watch["registration"].get("prior"))
+            != Some(&json!(record.prefix))
+    {
+        return Err("invalid_successor_watch");
     }
     Ok((Some(read), tail))
 }
@@ -2468,6 +3193,7 @@ fn validate_continuations<'a>(
     mut rows: &'a [OwnerRow],
     partition: u32,
     backups: usize,
+    observed_initial: bool,
 ) -> Result<(Vec<OwnerAttempt<'a>>, &'a [OwnerRow]), &'static str> {
     let events = &path.events;
     let mut starts = events
@@ -2480,11 +3206,14 @@ fn validate_continuations<'a>(
     let mut current = None;
     let mut previous: Option<&ContinuationAttempt> = None;
     let mut authorised: Option<&confirmation::Decision> = None;
-    let history = installed_authority_history(path, initial)?;
+    let history = installed_authority_history(path, initial, observed_initial)?;
     let mut previous_context = initial.and_then(|read| read.context);
     let mut previous_retirement: Option<Authority> = None;
-    let mut installed_generation = 0;
-    let mut previous_generation = 0;
+    let first_generation = initial
+        .and_then(|read| read.initial_put)
+        .map_or(0, |[_, g, _, _]| g);
+    let mut installed_generation = first_generation;
+    let mut previous_generation = first_generation;
     for (number, attempt) in path.continuations.iter().enumerate() {
         let (position, step) = starts.next().ok_or("missing_continuation_event")?;
         let initial = initial.ok_or("missing_continuation_initial_read")?;
@@ -2964,7 +3693,9 @@ fn validate_submitted_history(
                 replication.prefix,
                 replication.prior,
                 initial.ok_or(invalid)?,
-                0,
+                initial
+                    .and_then(|read| read.initial_put)
+                    .map_or(0, |[_, g, _, _]| g),
                 watch["fresh_install"]["cut"]["applied"]
                     .as_u64()
                     .ok_or(invalid)?,
@@ -3087,6 +3818,18 @@ fn validate_submitted_history(
                 .ok_or(invalid)?
                 .iter()
                 .find(|attempt| attempt.prepared.is_some());
+            if path.continuations[attempt..next_attempt]
+                .iter()
+                .find(|candidate| candidate.invalidated == Some((expired.epoch, expired.index)))
+                .is_some_and(|candidate| {
+                    candidate
+                        .authority
+                        .as_ref()
+                        .is_some_and(|authority| authority.term < expired.term)
+                })
+            {
+                return Err(invalid);
+            }
             if number + 1 < proposals.len() && replacement.is_none() {
                 return Err(invalid);
             }
@@ -3197,6 +3940,34 @@ fn validate_put_success(
     }
     let revoked_phase = watch.and_then(|watch| watch["revocation"]["phase"].as_str());
     let direct = path.direct_route_epoch.is_some();
+    let reused_pending = watch.is_some_and(|watch| watch["candidate_refusal"] == "reused_pending");
+    if reused_pending
+        && (!direct
+            || registered_effect
+            || watch.is_some_and(|watch| {
+                !watch["fresh_install"].is_null()
+                    || !watch["proposal"].is_null()
+                    || !watch["effect_cut"].is_null()
+                    || watch["initial_transitions"]
+                        .as_array()
+                        .is_some_and(|history| !history.is_empty())
+            })
+            || !path.continuations.is_empty()
+            || confirmation.is_some()
+            || path.predecessor_read.is_some()
+            || !path.initial_fences.is_empty()
+            || !path.initial_authority_waits.is_empty()
+            || initial.is_none_or(|read| {
+                read.initial_put
+                    .is_some_and(|[_, generation, _, _]| generation != 0)
+            })
+            || path
+                .certificate_cut
+                .as_ref()
+                .is_none_or(|cut| cut.generation.is_some()))
+    {
+        return Err("invalid_reused_pending_success");
+    }
     // Classify the registration before checking any evidence that belongs to it.
     // Other origins may submit without a registration that they have lost.
     let late_effect = !registered_effect
@@ -3271,7 +4042,10 @@ fn validate_put_success(
         .continuations
         .last()
         .and_then(|attempt| attempt.authority.as_ref())
-        .map_or(0, |authority| authority.generation);
+        .map_or_else(
+            || read.initial_put.map_or(0, |[_, g, _, _]| g),
+            |authority| authority.generation,
+        );
     if let Some(watch) = watch.filter(|watch| watch["fresh_install"].is_object()) {
         let watching = watch_authority_changes(watch)?
             .into_iter()
@@ -3283,7 +4057,10 @@ fn validate_put_success(
             return Err("invalid_installed_proposal_history");
         }
         if used_generation != 0 {
-            validate_installed_proposals(path, watch, used_generation)?;
+            let initial_generation = initial
+                .and_then(|read| read.initial_put)
+                .map_or(0, |[_, g, _, _]| g);
+            validate_installed_proposals(path, watch, used_generation, initial_generation)?;
         }
     }
     if confirmation.is_none() {
@@ -3342,7 +4119,7 @@ fn validate_put_success(
         return Err("invalid_continuation_effect");
     }
 
-    if (requires_effect && !discarded) || registered_effect || late_effect {
+    if (requires_effect && !discarded && !reused_pending) || registered_effect || late_effect {
         let watch = watch.ok_or("missing_continuation_effect")?;
         let lower_bound = if path.first_read_context.is_some() && path.predecessor_read.is_some() {
             let registered = watch["registration"]["cut"]["applied"]
@@ -3370,6 +4147,7 @@ fn validate_installed_proposals(
     path: &PutPath,
     watch: &Value,
     generation: u64,
+    initial_generation: u64,
 ) -> Result<(), &'static str> {
     let invalid = "invalid_installed_proposal_history";
     let proposal = &watch["proposal"];
@@ -3412,7 +4190,7 @@ fn validate_installed_proposals(
             .map_err(|_| invalid)?;
         let (position, generation, prefix, prior) = if Some(context.as_str()) == initial {
             let initial = path.replication.as_ref().ok_or(invalid)?;
-            (0, 0, initial.prefix, initial.prior)
+            (0, initial_generation, initial.prefix, initial.prior)
         } else {
             let (index, attempt) = path
                 .continuations
@@ -3659,7 +4437,7 @@ fn valid_replica_roles(
             })
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct ConfirmationWatchCut {
     node: u64,
@@ -3742,10 +4520,15 @@ fn watch_authority_changes(
 fn installed_authority_history(
     path: &PutPath,
     initial: Option<&OwnerAttempt<'_>>,
+    observed_initial: bool,
 ) -> Result<Vec<ConfirmationAuthorityChange>, &'static str> {
     let invalid = "invalid_installed_authority_history";
     let watch = path.continuity.as_ref().unwrap_or(&Value::Null);
     let mut changes = watch_authority_changes(watch)?;
+    // The observed initial validator checks these changes against the registration.
+    if observed_initial && has_no_installed_put(path) {
+        return Ok(Vec::new());
+    }
     if watch["proposals"].is_array() {
         changes.retain(|change| change.phase != "applied");
     } else {
@@ -3768,6 +4551,12 @@ fn installed_authority_history(
     let mut previous: ConfirmationWatchCut =
         serde_json::from_value(image["cut"].clone()).map_err(|_| invalid)?;
     let registration = &watch["registration"];
+    let generation = initial
+        .and_then(|read| read.initial_put)
+        .map_or(0, |[_, g, _, _]| g);
+    if generation != image["generation"].as_u64().unwrap_or(0) {
+        return Err(invalid);
+    }
     let initial_context = serde_json::from_value::<[u8; 16]>(image["proof_context"].clone())
         .map(|bytes| format!("{:032x}", u128::from_be_bytes(bytes)))
         .map_err(|_| invalid)?;
@@ -3808,7 +4597,7 @@ fn installed_authority_history(
         return Err(invalid);
     }
     let mut term_leader = previous.leader;
-    for (index, change) in changes.iter().enumerate() {
+    for (index, change) in changes.iter().enumerate().skip(generation as usize) {
         let old = &change.previous;
         let cut = change.cut;
         let expected = if cut.term > old.term {
@@ -4685,6 +5474,26 @@ fn validate_confirmation<'a>(
     Ok(contexts)
 }
 
+fn uses_observed_initial(path: &PutPath, rows: &[OwnerRow]) -> bool {
+    path.observed_initial
+        // The trusted registration records initial_joint even before issuing Q.
+        // Older registrations do not carry this field.
+        || (path.continuity.as_ref().is_some_and(|watch| {
+            watch["registration"]["initial_joint"].is_boolean()
+        }) && path.events.iter().rev().nth(1).is_some_and(|event| {
+            event.step() == ("read_index", "deadline_expired")
+        }))
+        || rows.iter().any(|row| {
+            matches!(
+                row.event,
+                Event::Issued {
+                    initial_put: Some(_),
+                    ..
+                }
+            )
+        })
+}
+
 fn validate_server<'a>(
     attempt: WriterAttempt<'_>,
     sdk: &RequestStages,
@@ -4739,8 +5548,22 @@ fn validate_server<'a>(
         })
         .unwrap_or(rows.owner.len());
     let (initial, confirmation) = rows.owner.split_at(confirmation);
-    let watched_initial = path.record.first_read_context.is_some();
-    let reads = if watched_initial {
+    let observed_initial = uses_observed_initial(&path.record, initial);
+    if !observed_initial
+        && (!path.record.initial_authority_waits.is_empty()
+            || path.record.initial_wait_deadline_overrun_ns.is_some())
+    {
+        return Err("missing_initial_refresh");
+    }
+    let watched_initial = observed_initial || path.record.first_read_context.is_some();
+    let reads = if observed_initial {
+        let success = path
+            .record
+            .events
+            .last()
+            .is_some_and(|event| event.step() == ("decision", "success"));
+        validate_observed_initial_reads(&path.record, initial, success, attempt.partition)?
+    } else if watched_initial {
         let success = path
             .record
             .events
@@ -4768,8 +5591,21 @@ fn validate_server<'a>(
         return Err("read_index_refresh_path_mismatch");
     }
     let read = reads.last();
-    let read_outcome = read.map(|read| read.outcome);
-    let (decision, last) = validate_put_path(&path.record, read_outcome)?;
+    let waits_until_deadline = observed_initial
+        && !path.record.initial_authority_waits.is_empty()
+        && path
+            .record
+            .events
+            .iter()
+            .rev()
+            .nth(1)
+            .is_some_and(|event| event.step() == ("read_index", "deadline_expired"));
+    let read_outcome = if waits_until_deadline {
+        Some(Outcome::Timeout)
+    } else {
+        read.map(|read| read.outcome)
+    };
+    let (decision, last) = validate_put_path(&path.record, read_outcome, observed_initial)?;
     let stamp = path.record.start_term.zip(path.record.start_epoch);
     let proof = read.filter(|read| read.outcome == Outcome::Completed && stamp.is_some());
     if path.record.proof_context.as_deref() != proof.and_then(|read| read.context)
@@ -4782,6 +5618,7 @@ fn validate_server<'a>(
         return Err("read_index_proof_mismatch");
     }
     if last == ("read_index", "deadline_expired")
+        && !observed_initial
         && read_outcome == Some(Outcome::Unavailable)
         && (reads.len() != 1
             || !reads[0]
@@ -4816,6 +5653,7 @@ fn validate_server<'a>(
         confirmation,
         attempt.partition,
         backups,
+        observed_initial,
     )?;
     let confirmations = validate_confirmation(
         &path.record,
@@ -5249,6 +6087,7 @@ mod tests {
         .unwrap();
         read[1].event = Event::Issued {
             installed_put: None,
+            initial_put: None,
             context: context.to_owned(),
             authority: configuration_cut,
         };
@@ -5824,6 +6663,19 @@ mod tests {
         let path = captured_path(row)?;
         let owner = captured_owner_rows(row, &path);
         let mut writer = attempt(1, sdk_outcome);
+        use sha2::{Digest, Sha256};
+        let value: &[u8] = match row["case"].as_str() {
+            Some(
+                "InitialThenPredecessor"
+                | "InitialThenPredecessorDeadline"
+                | "InitialThenPredecessorCoverageRefused",
+            ) => b"second",
+            _ => b"first",
+        };
+        let expected = crate::hex_digest(&Sha256::digest(value));
+        if uses_observed_initial(&path, &owner) {
+            writer.value_sha256 = Some(&expected);
+        }
         writer.partition = path.replication.as_ref().map_or_else(
             || {
                 row["path"]["continuity"]["registration"]["partition"]
@@ -5862,6 +6714,14 @@ mod tests {
 
     fn initial_server_row(case: &str) -> Value {
         include_str!("../fixtures/imap_put_initial_refresh_rows.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|row| row["case"] == case)
+            .unwrap_or_else(|| panic!("missing {case}"))
+    }
+
+    fn observed_initial_server_row(case: &str) -> Value {
+        include_str!("../fixtures/imap_put_initial_wait_rows.jsonl")
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .find(|row| row["case"] == case)
@@ -6401,8 +7261,922 @@ mod tests {
             }
             original["cut"]["node"] = node.clone();
         }
+        if row["path"]["observed_initial"] == true {
+            fn translate_nodes(value: &mut Value, raw: &Value, node: &Value) {
+                match value {
+                    Value::Object(fields) => {
+                        if let Some(from) = fields.get_mut("node").filter(|from| *from == raw) {
+                            *from = node.clone();
+                        }
+                        for item in fields.values_mut() {
+                            translate_nodes(item, raw, node);
+                        }
+                    }
+                    Value::Array(values) => {
+                        for item in values {
+                            translate_nodes(item, raw, node);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            translate_nodes(&mut row, &registration_node, &node);
+        }
         row["path"]["continuity"]["registration"]["cut"]["node"] = node;
-        replay_captured_reply(&row, 1, sdk_outcome, error)
+        let backups = row["path"]["replication"]["roles"]["backups"]
+            .as_array()
+            .map_or(1, Vec::len);
+        replay_captured_reply(&row, backups, sdk_outcome, error)
+    }
+
+    #[test]
+    fn plan027_m3_round2_retains_the_original_fence_generation() {
+        let mut row = observed_initial_server_row("InitialTransferThenRetain");
+        assert_eq!(replay_initial_server_row(&row), Ok(()));
+        let generation = &mut row["path"]["continuity"]["proposal_refusals"][0]["generation"];
+        assert!(generation.as_u64().unwrap() > 0);
+        *generation = json!(0);
+        assert_eq!(
+            replay_initial_server_row(&row),
+            Err("invalid_installed_proposal_history")
+        );
+    }
+
+    #[test]
+    fn plan027_m3_round3_terminal_initial_fence() {
+        let row = observed_initial_server_row("InitialFenceLeaderDeadline");
+        assert_eq!(row["reads"].as_array().unwrap().len(), 3);
+        assert_eq!(row["reads"][2]["outcome"], "completed");
+        assert_eq!(row["path"]["initial_fences"].as_array().unwrap().len(), 1);
+        assert!(
+            row["path"]["initial_authority_waits"][0]["woke_remaining_ns"]
+                .as_i64()
+                .unwrap()
+                < 0
+        );
+        assert!(row["path"]["replication"].is_null());
+        assert!(row["path"]["continuity"]["proposal"].is_null());
+        assert_eq!(row["path"]["replica_acks"], json!([]));
+        assert_eq!(replay_initial_deadline(&row), Ok(()));
+        for (pointer, value) in [
+            (
+                "/path/initial_fences/0/context",
+                json!("00000000000000000000000000000000"),
+            ),
+            (
+                "/path/initial_fences/0/refusal/leader_changed",
+                json!(false),
+            ),
+            (
+                "/path/initial_fences/0/refresh/reason",
+                json!("configuration"),
+            ),
+            ("/path/initial_fences/0/refresh", Value::Null),
+        ] {
+            reject_initial_mutation(&row, pointer, value, replay_initial_deadline);
+        }
+    }
+
+    fn replay_initial_deadline(row: &Value) -> Result<(), &'static str> {
+        replay_initial_reply(
+            row,
+            "sdk_error",
+            Some(StableErrorCode::StableErrorDeadlineExceeded),
+        )
+    }
+
+    fn reject_initial_mutation(
+        row: &Value,
+        pointer: &str,
+        value: Value,
+        replay: fn(&Value) -> Result<(), &'static str>,
+    ) {
+        let mut damaged = row.clone();
+        let field = damaged.pointer_mut(pointer).unwrap();
+        assert_ne!(*field, value);
+        *field = value;
+        assert!(replay(&damaged).is_err(), "{pointer} was accepted");
+        assert_eq!(replay(row), Ok(()));
+    }
+
+    #[test]
+    fn plan027_m3_round3_first_quorum_deadline() {
+        for (case, generation) in [
+            ("InitialQuorumDeadline", 0),
+            ("InitialElectionQuorumDeadline", 2),
+        ] {
+            let row = observed_initial_server_row(case);
+            assert_ne!(row["path"]["observed_initial"], true);
+            assert!(row["path"]["initial_authority_waits"].is_null());
+            assert!(row["path"]["replication"].is_null());
+            assert_eq!(row["reads"][1]["initial_put"][1], generation);
+            assert_eq!(row["reads"][2]["outcome"], "timeout");
+            assert_eq!(replay_initial_deadline(&row), Ok(()), "{case}");
+        }
+    }
+
+    #[test]
+    fn plan027_m3_round3_initial_role() {
+        reject_initial_mutation(
+            &observed_initial_server_row("InitialLeaderTransfer"),
+            "/path/continuity/authority_changes/0/role",
+            json!("leader"),
+            replay_initial_server_row,
+        );
+    }
+
+    #[test]
+    fn plan027_m3_round3_initial_source() {
+        reject_initial_mutation(
+            &observed_initial_server_row("InitialLeaderTransfer"),
+            "/path/continuity/authority_changes/0/source",
+            json!(["MsgTimeoutNow", 3, 2]),
+            replay_initial_server_row,
+        );
+    }
+
+    #[test]
+    fn plan027_m3_round3_initial_eligible() {
+        reject_initial_mutation(
+            &observed_initial_server_row("InitialLeaderTransfer"),
+            "/reads/3/initial_refresh/after/eligible",
+            json!(true),
+            replay_initial_server_row,
+        );
+    }
+
+    #[test]
+    fn plan027_m3_round3_terminal_pending_generation() {
+        reject_initial_mutation(
+            &observed_initial_server_row("InitialTwoWaitsDeadline"),
+            "/reads/2/put_generation",
+            json!(999),
+            replay_initial_deadline,
+        );
+    }
+
+    #[test]
+    fn plan027_m3_round3_waits_require_retired_context() {
+        let row = observed_initial_server_row("InitialAbsentLeaderRestored");
+        assert_eq!(replay_initial_server_row(&row), Ok(()));
+        let mut damaged = row.clone();
+        let context = row["reads"][1]["context"].clone();
+        let waits = damaged["path"]["initial_authority_waits"]
+            .as_array_mut()
+            .unwrap();
+        assert_eq!(waits.len(), 2);
+        for wait in waits {
+            assert!(wait["after_context"].is_null());
+            wait["after_context"] = context.clone();
+        }
+        assert!(replay_initial_server_row(&damaged).is_err());
+        assert_eq!(
+            replay_initial_deadline(&observed_initial_server_row("InitialTwoWaitsDeadline")),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn plan027_m3_round3_reused_pending_is_ordinary() {
+        let row = observed_initial_server_row("InitialReusedPending");
+        assert_eq!(row["reads"].as_array().unwrap().len(), 3);
+        assert_eq!(row["reads"][1]["initial_put"][1], 0);
+        assert_eq!(
+            row["path"]["continuity"]["candidate_refusal"],
+            "reused_pending"
+        );
+        assert_eq!(replay_initial_server_row(&row), Ok(()));
+        reject_initial_mutation(
+            &row,
+            "/path/continuity/candidate_refusal",
+            json!("revoked"),
+            replay_initial_server_row,
+        );
+    }
+
+    #[test]
+    fn plan027_m3_round3_reused_pending_cannot_claim_a_watched_certificate() {
+        let row = observed_initial_server_row("InitialReusedPending");
+        let mut damaged = row.clone();
+        assert!(damaged["path"]["certificate_cut"]["generation"].is_null());
+        damaged["path"]["certificate_cut"]["generation"] = json!(0);
+        assert_eq!(
+            replay_initial_server_row(&damaged),
+            Err("invalid_reused_pending_success")
+        );
+        assert_eq!(replay_initial_server_row(&row), Ok(()));
+    }
+
+    #[test]
+    fn plan027_m3_round4_replays_no_pause_before_first_q() {
+        for case in ["InitialRound3StableBeforeQ", "InitialRound3ElectionBeforeQ"] {
+            let row = observed_initial_server_row(case);
+            let reads = row["reads"].as_array().unwrap();
+            assert_eq!(reads.len(), 2, "{case}");
+            assert_eq!(reads[0]["stage"], "entered", "{case}");
+            assert_eq!(reads[1]["stage"], "finished", "{case}");
+            assert_eq!(reads[1]["outcome"], "timeout", "{case}");
+            let path = &row["path"];
+            assert!(path["initial_authority_waits"].is_null(), "{case}");
+            assert!(path["replication"].is_null(), "{case}");
+            assert!(path["continuity"]["fresh_install"].is_null(), "{case}");
+            assert!(path["continuity"]["proposal"].is_null(), "{case}");
+            if case.contains("Election") {
+                assert!(path["continuity"]["initial_transitions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|transition| transition["generation"].as_u64().unwrap() > 0));
+                let mut missing = row.clone();
+                missing["path"]["continuity"]["registration"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("initial_joint")
+                    .unwrap();
+                assert!(replay_initial_deadline(&missing).is_err());
+            }
+            assert_eq!(replay_initial_deadline(&row), Ok(()), "{case}");
+        }
+    }
+
+    fn replay_initial_refusal(row: &Value) -> Result<(), &'static str> {
+        replay_initial_reply(
+            row,
+            "sdk_error",
+            Some(StableErrorCode::StableErrorUnavailable),
+        )
+    }
+
+    #[test]
+    fn plan027_m3_round5_replays_backup_deadlines() {
+        let results = [
+            "InitialRound5BackupLeaderGap",
+            "InitialRound5BackupRecovered",
+        ]
+        .map(|case| {
+            let row = observed_initial_server_row(case);
+            (case, replay_initial_refusal(&row))
+        });
+        assert_eq!(
+            results.map(|(_, result)| result),
+            [Ok(()); 2],
+            "{results:?}"
+        );
+    }
+
+    #[test]
+    fn plan027_m3_round5_backup_deadline_requires_recovery_and_zero_budget() {
+        for case in [
+            "InitialRound5BackupLeaderGap",
+            "InitialRound5BackupRecovered",
+        ] {
+            let row = observed_initial_server_row(case);
+            for (field, replacement) in [
+                ("/path/replica_applies/0/recovery", Value::Null),
+                ("/path/decision_remaining_ns", json!(1)),
+            ] {
+                let mut damaged = row.clone();
+                *damaged.pointer_mut(field).unwrap() = replacement;
+                assert_eq!(
+                    replay_initial_refusal(&damaged),
+                    Err("invalid_put_path_order"),
+                    "{case} {field}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn plan027_m3_round5_replays_fence_deadlines() {
+        let results = [
+            "InitialRound5LocalFenceLeaderGap",
+            "InitialRound5ProposalFenceLeaderGap",
+        ]
+        .map(|case| {
+            let row = observed_initial_server_row(case);
+            (case, replay_initial_refusal(&row))
+        });
+        assert_eq!(
+            results.map(|(_, result)| result),
+            [Ok(()); 2],
+            "{results:?}"
+        );
+        for (case, _) in results {
+            let mut row = observed_initial_server_row(case);
+            row["path"]["fence_refusal"]["term_changed"] = json!(true);
+            assert_eq!(
+                replay_initial_refusal(&row),
+                Err("invalid_fence_refusal"),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan027_m3_round5_binds_pre_replication_successor_prior() {
+        let row = observed_initial_server_row("InitialRound4SuccessorPrepareD0");
+        assert!(row["path"]["replication"].is_null());
+        assert_eq!(
+            row["path"]["continuity"]["registration"]["prior"],
+            row["path"]["predecessor_read"]["prefix"]
+        );
+        assert_eq!(replay_initial_refusal(&row), Ok(()));
+        for field in [
+            "/path/predecessor_read/prefix/digest/0",
+            "/path/continuity/registration/prior/digest/0",
+        ] {
+            let mut damaged = row.clone();
+            *damaged.pointer_mut(field).unwrap() = json!(0);
+            assert_eq!(
+                replay_initial_refusal(&damaged),
+                Err("invalid_successor_watch"),
+                "{field}"
+            );
+        }
+        let mut missing = row;
+        missing["path"]["continuity"]["registration"]
+            .as_object_mut()
+            .unwrap()
+            .remove("prior")
+            .unwrap();
+        assert_eq!(
+            replay_initial_refusal(&missing),
+            Err("invalid_successor_watch")
+        );
+    }
+
+    #[test]
+    fn plan027_m3_round4_replays_successor_deadline() {
+        for (stage, terminal) in [("Prepare", "prepare"), ("Install", "local_install")] {
+            for offset in [0, 1] {
+                let case = format!("InitialRound4Successor{stage}D{offset}");
+                let row = observed_initial_server_row(&case);
+                let path = &row["path"];
+                let events = path["events"].as_array().unwrap();
+                let last = &events[events.len() - 2];
+                assert_eq!(last["stage"], terminal, "{case}");
+                assert_eq!(last["outcome"], "started", "{case}");
+                assert_eq!(events.last().unwrap()["outcome"], "before_apply", "{case}");
+                assert_eq!(path["decision_remaining_ns"], 0, "{case}");
+                assert_eq!(path["predecessor_read"]["prefix"]["version"], 1, "{case}");
+                assert!(path["replication"].is_null(), "{case}");
+                assert!(path["continuity"]["fresh_install"].is_null(), "{case}");
+                assert_eq!(replay_initial_refusal(&row), Ok(()), "{case}");
+
+                // One nanosecond left still rounds to zero in the event.
+                reject_initial_mutation(
+                    &row,
+                    "/path/decision_remaining_ns",
+                    json!(1),
+                    replay_initial_refusal,
+                );
+                let installed =
+                    &observed_initial_server_row("InitialRound3StablePredecessor")["path"];
+                for (field, value) in [
+                    (
+                        "fresh_install",
+                        installed["continuity"]["fresh_install"].clone(),
+                    ),
+                    ("proposal", installed["continuity"]["proposal"].clone()),
+                ] {
+                    assert!(value.is_object(), "{field}");
+                    let mut damaged = row.clone();
+                    damaged["path"]["continuity"][field] = value;
+                    assert_eq!(
+                        replay_initial_refusal(&damaged),
+                        Err("unexplained_put_decision")
+                    );
+                }
+                let mut damaged = row.clone();
+                damaged["path"]["replication"] = installed["replication"].clone();
+                assert_eq!(
+                    replay_initial_refusal(&damaged),
+                    Err("unexplained_put_decision")
+                );
+                reject_initial_mutation(
+                    &row,
+                    "/path/predecessor_read/proof_index",
+                    Value::Null,
+                    replay_initial_refusal,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn plan027_m3_round4_registration_cannot_hide_missing_install() {
+        let row = observed_initial_server_row("InitialRound3ElectionInstall");
+        let mut damaged = row.clone();
+        damaged["path"]["continuity"]
+            .as_object_mut()
+            .unwrap()
+            .remove("fresh_install")
+            .unwrap();
+        damaged["path"]["observed_initial"] = json!(false);
+        assert!(replay_initial_server_row(&damaged).is_err());
+        damaged["path"]["observed_initial"] = json!(true);
+        assert_eq!(
+            replay_initial_server_row(&damaged),
+            Err("invalid_installed_authority_history")
+        );
+        let mut path = captured_path(&damaged).unwrap();
+        path.replication = None;
+        path.certificate_cut = None;
+        path.replica_applies.clear();
+        path.replica_acks.clear();
+        let watch = path.continuity.as_mut().unwrap().as_object_mut().unwrap();
+        for field in ["proposal", "proposals", "effect_index", "effect_cut"] {
+            watch.remove(field);
+        }
+        // Even when all the later records are missing, the pending event
+        // establishes that the install was reached.
+        assert_eq!(
+            installed_authority_history(&path, None, true).map(|_| ()),
+            Err("invalid_installed_authority_history")
+        );
+        assert_eq!(replay_initial_server_row(&row), Ok(()));
+    }
+
+    #[test]
+    fn plan027_m3_round4_replays_predecessor_prepare_refusal() {
+        for offset in [0, 1] {
+            let row =
+                observed_initial_server_row(&format!("InitialRound4PredecessorPrepareD{offset}"));
+            let path = &row["path"];
+            let events = path["events"].as_array().unwrap();
+            let last = &events[events.len() - 2];
+            assert_eq!(last["stage"], "prepare");
+            assert_eq!(last["outcome"], "predecessor_failed");
+            assert_eq!(path["decision_remaining_ns"], 0);
+            assert!(path["predecessor_read"].is_null());
+            assert!(path["continuity"]["fresh_install"].is_null());
+            assert_eq!(replay_initial_refusal(&row), Ok(()));
+        }
+    }
+
+    #[test]
+    fn plan027_m3_round4_prepare_terminal_pairs() {
+        let empty = path(None, vec![]);
+        for (stage, outcomes, result) in [
+            ("authority", &["refused"][..], "before_apply"),
+            (
+                "prepare",
+                &[
+                    "gate_refused",
+                    "storage_busy",
+                    "refreshed_route_refused",
+                    "deadline_expired",
+                    "predecessor_failed",
+                    "predecessor_uncertified",
+                    "predecessor_route_refused",
+                    "roster_refused",
+                    "route_epoch_refused",
+                    "placement_missing",
+                    "owner_refused",
+                    "journal_unavailable",
+                    "prior_unverified",
+                    "pending_reuse_refused",
+                    "promotion_unready",
+                    "prior_read_failed",
+                    "version_exhausted",
+                    "clock_refused",
+                    "record_refused",
+                ][..],
+                "before_apply",
+            ),
+            ("local_install", &["busy"][..], "before_apply"),
+            ("prepare", &["identity_epoch_refused"][..], "refused"),
+            ("local_install", &["snapshot_capacity"][..], "refused"),
+            ("local_install", &["failed"][..], "ambiguous"),
+        ] {
+            for outcome in outcomes {
+                for decision in ["before_apply", "refused", "ambiguous", "success"] {
+                    let event = serde_json::from_value(event("decision", decision, None)).unwrap();
+                    assert_eq!(
+                        valid_put_decision((stage, outcome), &event, &empty),
+                        decision == result,
+                        "{stage}/{outcome} -> {decision}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plan027_m3_round4_requires_modern_fence_refresh() {
+        let row = observed_initial_server_row("InitialRound3StableFenceRefresh");
+        let mut damaged = row.clone();
+        damaged["path"]["initial_fences"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("refresh")
+            .unwrap();
+        assert!(replay_initial_server_row(&damaged).is_err());
+        assert_eq!(replay_initial_server_row(&row), Ok(()));
+    }
+
+    #[test]
+    fn plan027_m3_round4_rejects_tick_for_leader_removal() {
+        reject_initial_mutation(
+            &observed_initial_server_row("InitialRound3StableFenceRemoved"),
+            "/path/continuity/authority_changes/0/source",
+            json!(["tick", 0, 0]),
+            replay_initial_deadline,
+        );
+    }
+
+    #[test]
+    fn plan027_m3_round3_replays_first_q_exits() {
+        for (authority, waited, generation) in [
+            ("Stable", false, 0),
+            ("Joint", true, 0),
+            ("Election", false, 2),
+            ("Restored", true, 1),
+        ] {
+            for (stage, last_stage, outcome) in [
+                ("BeforeQ", "read_index", "deadline_expired"),
+                ("Quorum", "read_index", "deadline_expired"),
+                ("PendingRetired", "read_index", "refused"),
+                ("PendingWait", "read_index", "deadline_expired"),
+                ("FenceDeadline", "authority", "refused"),
+                ("FenceRefresh", "certificate", "observed"),
+                ("FenceWait", "read_index", "deadline_expired"),
+                ("Readiness", "prepare", "promotion_unready"),
+                ("Prepare", "prepare", "storage_busy"),
+                ("Install", "certificate", "observed"),
+                ("ReuseRefused", "prepare", "pending_reuse_refused"),
+                ("Predecessor", "certificate", "observed"),
+                ("PredecessorDeadline", "prepare", "predecessor_failed"),
+                ("PredecessorUnready", "prepare", "predecessor_failed"),
+            ] {
+                if (stage == "ReuseRefused" && authority == "Stable")
+                    || (stage == "PredecessorUnready" && authority != "Joint")
+                {
+                    continue;
+                }
+                let case = format!("InitialRound3{authority}{stage}");
+                let row = observed_initial_server_row(&case);
+                let reads = row["reads"].as_array().unwrap();
+                match stage {
+                    "BeforeQ" => {
+                        assert_eq!(reads.len(), if waited { 0 } else { 2 }, "{case}");
+                        assert_eq!(
+                            row["path"]["continuity"]["authority_changes"].is_array(),
+                            matches!(authority, "Restored" | "Election"),
+                            "{case}"
+                        );
+                    }
+                    "FenceRefresh"
+                    | "Predecessor"
+                    | "PredecessorDeadline"
+                    | "PredecessorUnready" => {
+                        assert_eq!(reads.len(), 6, "{case}")
+                    }
+                    _ => assert_eq!(reads.len(), 3, "{case}"),
+                }
+                if stage != "BeforeQ" {
+                    assert_eq!(reads[1]["initial_put"][1], generation, "{case}");
+                }
+                assert_eq!(
+                    row["path"]["initial_authority_waits"].is_array(),
+                    waited || matches!(stage, "PendingWait" | "FenceWait"),
+                    "{case}"
+                );
+                assert_eq!(
+                    row["path"]["initial_fences"].is_array(),
+                    matches!(stage, "FenceRefresh" | "FenceWait"),
+                    "{case}"
+                );
+                assert_eq!(
+                    row["path"]["replication"].is_object(),
+                    matches!(stage, "Install" | "FenceRefresh" | "Predecessor"),
+                    "{case}"
+                );
+                assert_eq!(
+                    row["path"]["predecessor_read"].is_object(),
+                    matches!(
+                        stage,
+                        "Predecessor" | "PredecessorDeadline" | "PredecessorUnready"
+                    ),
+                    "{case}"
+                );
+                let events = row["path"]["events"].as_array().unwrap();
+                let last = &events[events.len() - 2];
+                assert_eq!(last["stage"], last_stage, "{case}");
+                assert_eq!(last["outcome"], outcome, "{case}");
+                let replay = match stage {
+                    "BeforeQ" | "Quorum" | "PendingWait" | "FenceWait" | "PredecessorDeadline" => {
+                        replay_initial_deadline(&row)
+                    }
+                    "Install" | "FenceRefresh" | "Predecessor" => replay_initial_server_row(&row),
+                    _ => replay_initial_reply(
+                        &row,
+                        "sdk_error",
+                        Some(StableErrorCode::StableErrorUnavailable),
+                    ),
+                };
+                assert_eq!(replay, Ok(()), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn plan027_m3_round3_replays_fence_after_removing_the_leader() {
+        let row = observed_initial_server_row("InitialRound3StableFenceRemoved");
+        let witness = &row["path"]["initial_fences"][0]["refresh"];
+        assert!(witness["after"]["leader"].is_null());
+        assert!(witness["fence_leader"].as_u64().unwrap() > 0);
+        assert_eq!(replay_initial_deadline(&row), Ok(()));
+    }
+
+    #[test]
+    fn plan027_m3_round3_replays_prepare_and_fence_refusals() {
+        for case in [
+            "InitialFenceEpoch",
+            "InitialFenceConfiguration",
+            "InitialThenPredecessor",
+        ] {
+            assert_eq!(
+                replay_initial_server_row(&observed_initial_server_row(case)),
+                Ok(()),
+                "{case}"
+            );
+        }
+        assert_eq!(
+            replay_initial_deadline(&observed_initial_server_row(
+                "InitialThenPredecessorDeadline"
+            )),
+            Ok(())
+        );
+        for case in [
+            "InitialFenceRevoked",
+            "InitialThenPredecessorCoverageRefused",
+        ] {
+            assert_eq!(
+                replay_initial_reply(
+                    &observed_initial_server_row(case),
+                    "sdk_error",
+                    Some(StableErrorCode::StableErrorUnavailable)
+                ),
+                Ok(()),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan027_m3_round3_replays_refusals_before_first_q() {
+        for (case, expected) in [
+            ("InitialRound3BusyWithLeader", Ok(())),
+            ("InitialLeaderGapContender", Err("missing_put_path")),
+        ] {
+            let row = observed_initial_server_row(case);
+            assert!(row["reads"].as_array().unwrap().is_empty());
+            let mut writer = attempt(1, "sdk_error");
+            writer.partition = row["partition"].as_u64().unwrap() as u32;
+            writer.error_code = Some("Unavailable");
+            writer.retry_advice = Some("Never");
+            let rows = InvocationRows {
+                owner: Vec::new(),
+                put_path: row["path"]
+                    .as_object()
+                    .map(|_| ServerRow {
+                        member_slot: 1,
+                        line: 1,
+                        record: captured_path(&row).unwrap(),
+                    })
+                    .into_iter()
+                    .collect(),
+                reply: vec![ServerRow {
+                    member_slot: 1,
+                    line: 2,
+                    record: reply(
+                        ReplyKind::None,
+                        Some(StableErrorCode::StableErrorUnavailable as i32),
+                        None,
+                    ),
+                }],
+            };
+            assert_eq!(
+                validate_server(writer, &RequestStages::default(), &rows, None, 1).map(|_| ()),
+                expected,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan027_m3_round2_waits_before_install_through_elections() {
+        let replay = |case| {
+            replay_initial_reply(
+                &observed_initial_server_row(case),
+                "sdk_error",
+                Some(StableErrorCode::StableErrorDeadlineExceeded),
+            )
+        };
+        let retired = replay("InitialRetiredLeaderDeadline");
+        let elections = replay("InitialTwoWaitsDeadline");
+        assert_eq!((retired, elections), (Ok(()), Ok(())));
+    }
+
+    #[test]
+    fn plan027_m3_round2_validates_separate_authority_waits_and_wakeup() {
+        let row = observed_initial_server_row("InitialTwoWaitsDeadline");
+        let replay = |row: &Value| {
+            replay_initial_reply(
+                row,
+                "sdk_error",
+                Some(StableErrorCode::StableErrorDeadlineExceeded),
+            )
+        };
+        assert_eq!(replay(&row), Ok(()));
+        let waits = row["path"]["initial_authority_waits"].as_array().unwrap();
+        assert_eq!(waits.len(), 2);
+        assert!(waits[0]["after_context"].is_null());
+        assert_eq!(waits[1]["after_context"], row["reads"][1]["context"]);
+        assert!(waits[1]["woke_remaining_ns"].as_i64().unwrap() < 0);
+        let second_start = waits[1]["started_remaining_ns"].as_i64().unwrap();
+        let overrun = row["path"]["initial_wait_deadline_overrun_ns"]
+            .as_i64()
+            .unwrap();
+        for (pointer, value) in [
+            ("/path/initial_authority_waits/1/after_context", Value::Null),
+            (
+                "/path/initial_authority_waits/1/scheduled_remaining_ns",
+                json!(second_start - 10_000_000),
+            ),
+            (
+                "/path/initial_authority_waits/1/woke_remaining_ns",
+                json!(-overrun - 1),
+            ),
+        ] {
+            let mut corrupted = row.clone();
+            *corrupted.pointer_mut(pointer).unwrap() = value;
+            assert_eq!(
+                replay(&corrupted),
+                Err("invalid_initial_authority_waits"),
+                "{pointer}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan027_m3_round2_requires_fresh_readiness_for_each_replica() {
+        let mut accepted = Vec::new();
+        for (case, backups) in [("InitialCombined", 1), ("InitialCombinedTwoBackups", 2)] {
+            let mut row = observed_initial_server_row(case);
+            assert_eq!(replay_initial_server_row(&row), Ok(()), "{case}");
+            let probes = row["path"]["readiness_probes"].as_array_mut().unwrap();
+            assert_eq!(probes.len(), backups);
+            probes.pop().unwrap();
+            if replay_initial_server_row(&row).is_ok() {
+                accepted.push(case);
+            }
+            if backups == 2 {
+                row["path"]["readiness_probes"] = json!([]);
+                if replay_initial_server_row(&row).is_ok() {
+                    accepted.push(case);
+                }
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "accepted missing readiness: {accepted:?}"
+        );
+    }
+
+    #[test]
+    fn plan027_m3_round2_checks_the_initial_authority_witnesses() {
+        let mut accepted = Vec::new();
+        for (case, pointer, changed) in [
+            (
+                "InitialLeaderTransfer",
+                "/path/continuity/authority_changes/0/reason",
+                json!("leader_lost"),
+            ),
+            (
+                "InitialCombined",
+                "/path/initial_fences/0/refusal/leader_changed",
+                json!(true),
+            ),
+            (
+                "InitialCombined",
+                "/path/initial_fences/0/refusal/ineligible",
+                json!(true),
+            ),
+        ] {
+            let mut row = observed_initial_server_row(case);
+            assert_eq!(replay_initial_server_row(&row), Ok(()), "{case}");
+            *row.pointer_mut(pointer).unwrap() = changed;
+            if replay_initial_server_row(&row).is_ok() {
+                accepted.push(pointer);
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "accepted damaged authority evidence: {accepted:?}"
+        );
+    }
+
+    #[test]
+    fn plan027_m3_replays_initial_leader_transfer_and_combined_cut() {
+        for case in [
+            "InitialLeaderTransfer",
+            "InitialCombined",
+            "InitialAbsentLeaderRestored",
+            "InitialSameTermLeaderRestored",
+        ] {
+            assert_eq!(
+                replay_initial_server_row(&observed_initial_server_row(case)),
+                Ok(()),
+                "{case}"
+            );
+        }
+        for case in [
+            "InitialAbsentLeaderDeadline",
+            "InitialRetiredLeaderDeadline",
+        ] {
+            let row = observed_initial_server_row(case);
+            assert_eq!(
+                replay_initial_reply(
+                    &row,
+                    "sdk_error",
+                    Some(StableErrorCode::StableErrorDeadlineExceeded)
+                ),
+                Ok(()),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan027_m3_rejects_damaged_initial_authority_evidence() {
+        use sha2::{Digest, Sha256};
+        let leader = "InitialLeaderTransfer";
+        let combined = "InitialCombined";
+        for (case, field, changed) in [
+            (leader, "/reads/4/initial_put/0", json!(99)),
+            (leader, "/reads/4/initial_put/1", json!(0)),
+            (leader, "/reads/4/initial_put/2", json!(99)),
+            (leader, "/reads/4/initial_put/3", json!(1)),
+            (leader, "/reads/4/authority/node", json!(99)),
+            (leader, "/reads/3/initial_refresh/generations/1", json!(2)),
+            (
+                leader,
+                "/reads/3/initial_refresh/remaining_us",
+                json!(100001),
+            ),
+            (leader, "/reads/3/initial_refresh/source", json!("fence")),
+            (
+                leader,
+                "/reads/3/refresh_of",
+                json!("00000000000000000000000000000000"),
+            ),
+            (
+                leader,
+                "/path/continuity/initial_transitions/1/cut/leader",
+                json!(1),
+            ),
+            (
+                leader,
+                "/path/continuity/fresh_install/generation",
+                json!(0),
+            ),
+            (
+                leader,
+                "/path/continuity/fresh_install/prepare_started",
+                json!(false),
+            ),
+            (
+                combined,
+                "/path/continuity/initial_transitions/0/cut/epoch",
+                json!(7),
+            ),
+            (
+                combined,
+                "/path/continuity/initial_transitions/2/cut/configuration_index",
+                json!(0),
+            ),
+            (
+                combined,
+                "/path/continuity/initial_transitions/2/joint",
+                json!(true),
+            ),
+        ] {
+            let original = observed_initial_server_row(case);
+            let sha = Sha256::digest(serde_json::to_vec(&original).unwrap());
+            assert_eq!(replay_initial_server_row(&original), Ok(()), "{case}");
+            let mut corrupted = original;
+            let entry = corrupted.pointer_mut(field).unwrap();
+            assert_ne!(entry, &changed, "{field}");
+            let saved = std::mem::replace(entry, changed);
+            let refusal = replay_initial_server_row(&corrupted).expect_err(field);
+            *corrupted.pointer_mut(field).unwrap() = saved;
+            assert_eq!(Sha256::digest(serde_json::to_vec(&corrupted).unwrap()), sha);
+            assert_eq!(replay_initial_server_row(&corrupted), Ok(()), "{field}");
+            let digest = crate::hex_digest(&sha);
+            eprintln!("{case} {field} {refusal} restored_sha256={digest}");
+        }
     }
 
     #[test]
@@ -6638,7 +8412,7 @@ mod tests {
         let owner = captured_owner_rows(&refused, &path);
         assert_eq!(validate_owner(1, false, &owner).unwrap().len(), 1);
         assert_eq!(
-            validate_put_path(&path, Some(Outcome::Completed)),
+            validate_put_path(&path, Some(Outcome::Completed), false),
             Ok(("before_apply", ("authority", "refused")))
         );
         let revoked = initial_server_row("InitialFenceRevoked");
@@ -6653,7 +8427,7 @@ mod tests {
             Outcome::BeginUnavailable
         ));
         assert_eq!(
-            validate_put_path(&path, Some(Outcome::BeginUnavailable)),
+            validate_put_path(&path, Some(Outcome::BeginUnavailable), false),
             Ok(("before_apply", ("read_index", "refused")))
         );
     }
@@ -6929,7 +8703,11 @@ mod tests {
             validate_owner(1, false, initial)?
         };
         let read = reads.last().ok_or("missing_owner_trace")?;
-        validate_put_path(&path, Some(read.outcome))?;
+        validate_put_path(
+            &path,
+            Some(read.outcome),
+            uses_observed_initial(&path, initial),
+        )?;
         validate_readiness_probes(&path, Some(read), partition, backups)?;
         let (predecessor, followups) =
             validate_predecessor_read(&path, Some(read), followups, partition)?;
@@ -6939,6 +8717,7 @@ mod tests {
             followups,
             partition,
             backups,
+            uses_observed_initial(&path, initial),
         )?;
         let mut writer = attempt(1, "applied");
         writer.partition = partition;
@@ -7699,7 +9478,7 @@ mod tests {
     #[test]
     fn plan012_requires_every_stage_up_to_the_recorded_exit() {
         let validate = |events| {
-            validate_put_path(&path(Some((3, 5)), events), Some(Outcome::Completed))
+            validate_put_path(&path(Some((3, 5)), events), Some(Outcome::Completed), false)
                 .map(|(decision, _)| decision.to_owned())
         };
         assert_eq!(validate(success_events()).as_deref(), Ok("success"));
@@ -7804,46 +9583,67 @@ mod tests {
                 proof.fence_refusal = Some(fence_refusal(true, false, false));
             }
             assert_eq!(
-                validate_put_path(&proof, Some(Outcome::Completed)),
+                validate_put_path(&proof, Some(Outcome::Completed), false),
                 Ok((decision, cause)),
             );
             steps.remove(prefix);
             assert!(
-                validate_put_path(&path(Some((3, 5)), steps), Some(Outcome::Completed)).is_err()
+                validate_put_path(&path(Some((3, 5)), steps), Some(Outcome::Completed), false)
+                    .is_err()
             );
         }
 
         let mut steps = success_events();
         steps[17] = event("certificate", "observed", Some((4, 5)));
         assert_eq!(
-            validate_put_path(&path(Some((3, 5)), steps.clone()), Some(Outcome::Completed)),
+            validate_put_path(
+                &path(Some((3, 5)), steps.clone()),
+                Some(Outcome::Completed),
+                false
+            ),
             Err("unexplained_certificate_term")
         );
         steps.insert(17, event("certificate", "term_changed", Some((4, 5))));
         assert_eq!(
-            validate_put_path(&path(Some((3, 5)), steps.clone()), Some(Outcome::Completed)),
+            validate_put_path(
+                &path(Some((3, 5)), steps.clone()),
+                Some(Outcome::Completed),
+                false
+            ),
             Ok(("success", ("certificate", "observed")))
         );
         steps[18] = event("certificate", "observed", Some((3, 5)));
         assert_eq!(
-            validate_put_path(&path(Some((3, 5)), steps.clone()), Some(Outcome::Completed)),
+            validate_put_path(
+                &path(Some((3, 5)), steps.clone()),
+                Some(Outcome::Completed),
+                false
+            ),
             Err("unexplained_certificate_term")
         );
         steps[18] = event("certificate", "observed", Some((4, 6)));
         assert_eq!(
-            validate_put_path(&path(Some((3, 5)), steps.clone()), Some(Outcome::Completed)),
+            validate_put_path(
+                &path(Some((3, 5)), steps.clone()),
+                Some(Outcome::Completed),
+                false
+            ),
             Err("invalid_put_path_observation")
         );
         steps[17] = event("certificate", "term_changed", Some((4, 6)));
         steps[18] = event("certificate", "observed", Some((4, 5)));
         assert_eq!(
-            validate_put_path(&path(Some((3, 5)), steps.clone()), Some(Outcome::Completed)),
+            validate_put_path(
+                &path(Some((3, 5)), steps.clone()),
+                Some(Outcome::Completed),
+                false
+            ),
             Err("unexplained_certificate_epoch")
         );
         steps[18] = event("certificate", "epoch_changed_exact", Some((4, 6)));
         steps[19] = event("decision", "ambiguous", None);
         assert_eq!(
-            validate_put_path(&path(Some((3, 5)), steps), Some(Outcome::Completed)),
+            validate_put_path(&path(Some((3, 5)), steps), Some(Outcome::Completed), false),
             Ok(("ambiguous", ("certificate", "epoch_changed_exact")))
         );
     }
@@ -7852,7 +9652,7 @@ mod tests {
     fn plan012_checks_fence_refusal_causes_and_requires_an_observed_authority() {
         let start = Some((3, 5));
         let validate =
-            |proof: &PutPath| validate_put_path(proof, Some(Outcome::Completed)).map(|_| ());
+            |proof: &PutPath| validate_put_path(proof, Some(Outcome::Completed), false).map(|_| ());
         let mut steps = success_events();
         steps.truncate(5);
         steps.push(event("authority", "refused", None));
@@ -8098,6 +9898,7 @@ mod tests {
         let mut first = owner_rows(1, PREVIOUS);
         first[1].event = Event::Issued {
             installed_put: None,
+            initial_put: None,
             context: PREVIOUS.to_owned(),
             authority: previous,
         };
@@ -8283,6 +10084,7 @@ mod tests {
             .unwrap();
             proof_rows[1].event = Event::Issued {
                 installed_put: None,
+                initial_put: None,
                 context: context.to_owned(),
                 authority,
             };

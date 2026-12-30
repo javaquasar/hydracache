@@ -132,13 +132,15 @@ async fn plan006_fresh_proof_cannot_rewrite_the_direct_call_epoch() {
     let _permit = lane.writer.try_acquire().unwrap();
     // Give the candidate the strongest case: a fresh valid proof despite an old
     // route. Production still has to reject that route before any installation.
+    let mut authority_wait = Vec::new();
     let wait = request_initial_put_read_index(
         &backend.raft,
         &backend.raft_transport,
         deadline,
         crate::imap_owner_read::InitialPutRead::First(before.epoch, None),
         |_, _, _| true,
-        |_| {},
+        |_| true,
+        (|_| {}, &mut authority_wait),
     );
     tokio::pin!(wait);
     let journals = || {
@@ -179,7 +181,7 @@ async fn plan006_fresh_proof_cannot_rewrite_the_direct_call_epoch() {
                 [fixture.transport.replicas[0].local.clone()]
             );
             assert!(admitted(&view, &placement.primary) && admitted(&view, &placement.backups[0]));
-            backend.prepare(input, &view, ready, deadline, false, None)
+            backend.prepare(input, &view, ready, deadline, PrepareStage::Initial, None)
         })
         .unwrap();
     assert_eq!(prepared.err(), Some(before_apply()));

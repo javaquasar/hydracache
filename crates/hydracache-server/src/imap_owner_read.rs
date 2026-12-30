@@ -546,7 +546,79 @@ pub(crate) enum InitialPutRead<'a, 'w, S: RaftLogStore> {
         ClusterEpoch,
         Option<&'w hydracache_cluster_raft::RaftPutWatch<'a, S>>,
     ),
-    Refresh(hydracache_cluster_raft::RaftReadIndexRefresh<'a, S>),
+    Observed(&'w hydracache_cluster_raft::RaftPutWatch<'a, S>),
+    Refresh(Box<hydracache_cluster_raft::RaftReadIndexRefresh<'a, S>>),
+}
+
+const FIRST_AUTHORITY_PAUSE: Duration = Duration::from_millis(5);
+const MAX_AUTHORITY_PAUSE: Duration = Duration::from_millis(20);
+
+pub(crate) struct PutAuthorityWait {
+    delay: Duration,
+    #[cfg(feature = "od7-read-trace")]
+    elapsed: (u64, u64),
+}
+
+#[cfg(feature = "od7-read-trace")]
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct InitialAuthorityPause {
+    after_context: Option<String>,
+    started_remaining_ns: i64,
+    scheduled_remaining_ns: i64,
+    woke_remaining_ns: i64,
+}
+
+#[cfg(feature = "od7-read-trace")]
+fn signed_remaining_ns(deadline: Instant, at: Instant) -> i64 {
+    let ns = |duration: Duration| duration.as_nanos().min(i64::MAX as u128) as i64;
+    if at > deadline {
+        -ns(at - deadline)
+    } else {
+        ns(deadline - at)
+    }
+}
+
+impl Default for PutAuthorityWait {
+    fn default() -> Self {
+        Self {
+            delay: FIRST_AUTHORITY_PAUSE,
+            #[cfg(feature = "od7-read-trace")]
+            elapsed: (0, 0),
+        }
+    }
+}
+
+impl PutAuthorityWait {
+    pub(crate) async fn pause(&mut self, deadline: Instant) {
+        let started = Instant::now();
+        self.pause_until(started, self.wake_at(started, deadline))
+            .await;
+    }
+
+    fn wake_at(&self, started: Instant, deadline: Instant) -> Instant {
+        (started + self.delay).min(deadline)
+    }
+
+    async fn pause_until(&mut self, started: Instant, wake_at: Instant) {
+        tokio::time::sleep_until(wake_at).await;
+        self.delay = (self.delay * 2).min(MAX_AUTHORITY_PAUSE);
+        #[cfg(not(feature = "od7-read-trace"))]
+        let _ = started;
+        #[cfg(feature = "od7-read-trace")]
+        {
+            self.elapsed.0 += 1;
+            self.elapsed.1 += started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        }
+    }
+
+    pub(crate) fn ready(&mut self) {
+        self.delay = FIRST_AUTHORITY_PAUSE;
+    }
+
+    #[cfg(feature = "od7-read-trace")]
+    pub(crate) fn take_elapsed(&mut self) -> (u64, u64) {
+        std::mem::take(&mut self.elapsed)
+    }
 }
 
 /// Obtain the initial proof for a direct unconditional PUT, using only
@@ -557,14 +629,29 @@ pub(crate) async fn request_initial_put_read_index<'a, S: RaftLogStore>(
     deadline: Instant,
     mut read: InitialPutRead<'a, '_, S>,
     mut allow_refresh: impl FnMut(ClusterEpoch, u64, bool) -> bool,
-    #[cfg(feature = "od7-read-trace")] mut on_refresh: impl FnMut(
-        &hydracache_cluster_raft::RaftReadIndexRefresh<'a, S>,
+    allow_observed: impl Fn(&hydracache_cluster_raft::RaftPartitionSnapshot) -> bool + Sync,
+    #[cfg(feature = "od7-read-trace")] trace: (
+        impl FnMut(&hydracache_cluster_raft::RaftReadIndexRefresh<'a, S>),
+        &mut Vec<InitialAuthorityPause>,
     ),
 ) -> Result<RaftReadIndexProof<'a, S>, ClientErrorEnvelope> {
+    #[cfg(feature = "od7-read-trace")]
+    let (mut on_refresh, waits) = trace;
+    let mut pause = PutAuthorityWait::default();
+    let mut waited = false;
     loop {
+        if waited && Instant::now() >= deadline {
+            return Err(deadline_exceeded());
+        }
+        let observed = match &read {
+            InitialPutRead::Observed(..) => true,
+            InitialPutRead::Refresh(refresh) => refresh.observed_initial(),
+            InitialPutRead::First(..) => false,
+        };
         #[cfg(feature = "od7-read-trace")]
         let (attempt, first) = match &read {
             InitialPutRead::First(..) => (m3_read_trace::Attempt::start(), true),
+            InitialPutRead::Observed(..) => (m3_read_trace::Attempt::start_initial(), true),
             InitialPutRead::Refresh(refresh) => {
                 on_refresh(refresh);
                 (m3_read_trace::Attempt::refresh(refresh, deadline), false)
@@ -573,11 +660,13 @@ pub(crate) async fn request_initial_put_read_index<'a, S: RaftLogStore>(
         if let InitialPutRead::Refresh(refresh) = &read {
             let refusal: Option<ReadIndexAttemptError<()>> = if Instant::now() >= deadline {
                 Some(ReadIndexAttemptError::Deadline)
-            } else if !allow_refresh(
-                refresh.epoch(),
-                refresh.leader_id(),
-                refresh.changes_epoch(),
-            ) {
+            } else if !observed
+                && !allow_refresh(
+                    refresh.epoch(),
+                    refresh.leader_id(),
+                    refresh.changes_epoch(),
+                )
+            {
                 Some(ReadIndexAttemptError::Begin)
             } else {
                 None
@@ -598,30 +687,49 @@ pub(crate) async fn request_initial_put_read_index<'a, S: RaftLogStore>(
                 return Err(error);
             }
         }
+        let mut current = Some(read);
         let begin = |#[cfg_attr(not(feature = "od7-read-trace"), allow(unused_variables))]
                      observe| {
-            match read {
-                InitialPutRead::Refresh(refresh) => {
+            match current.as_ref().expect("initial PUT request") {
+                InitialPutRead::Observed(watch) => raft.begin_observed_initial_put(
+                    watch,
+                    deadline,
+                    waited,
+                    &allow_observed,
                     #[cfg(feature = "od7-read-trace")]
-                    if observe {
-                        return refresh.begin_observed();
-                    }
-                    refresh.begin()
-                }
-                InitialPutRead::First(epoch, Some(watch)) => raft
-                    .begin_watched_initial_put_read_index(
-                        epoch,
-                        watch,
+                    observe,
+                ),
+                InitialPutRead::Refresh(refresh) if observed => refresh.begin_observed_initial(
+                    deadline,
+                    waited,
+                    &allow_observed,
+                    #[cfg(feature = "od7-read-trace")]
+                    observe,
+                ),
+                _ => match current.take().expect("legacy initial PUT request") {
+                    InitialPutRead::Refresh(refresh) => {
                         #[cfg(feature = "od7-read-trace")]
-                        observe,
-                    ),
-                InitialPutRead::First(epoch, None) => {
-                    #[cfg(feature = "od7-read-trace")]
-                    if observe {
-                        return raft.begin_initial_put_read_index_observed(epoch);
+                        if observe {
+                            return refresh.begin_observed();
+                        }
+                        refresh.begin()
                     }
-                    raft.begin_initial_put_read_index(epoch)
-                }
+                    InitialPutRead::First(epoch, Some(watch)) => raft
+                        .begin_watched_initial_put_read_index(
+                            epoch,
+                            watch,
+                            #[cfg(feature = "od7-read-trace")]
+                            observe,
+                        ),
+                    InitialPutRead::First(epoch, None) => {
+                        #[cfg(feature = "od7-read-trace")]
+                        if observe {
+                            return raft.begin_initial_put_read_index_observed(epoch);
+                        }
+                        raft.begin_initial_put_read_index(epoch)
+                    }
+                    InitialPutRead::Observed(..) => unreachable!("handled observed request"),
+                },
             }
         };
         #[cfg(feature = "od7-read-trace")]
@@ -635,17 +743,46 @@ pub(crate) async fn request_initial_put_read_index<'a, S: RaftLogStore>(
         )
         .await;
         #[cfg(not(feature = "od7-read-trace"))]
-        let result = read_index_attempt(
-            transport,
-            deadline,
-            true,
-            || begin(false),
-            RaftReadIndexRequest::complete_initial_put,
-        )
-        .await;
+        let result = {
+            let mut begin = begin;
+            read_index_attempt(
+                transport,
+                deadline,
+                true,
+                || begin(false),
+                RaftReadIndexRequest::complete_initial_put,
+            )
+            .await
+        };
         match result {
             Err(ReadIndexAttemptError::Complete(Some(refresh))) => {
-                read = InitialPutRead::Refresh(refresh);
+                pause.ready();
+                waited = false;
+                read = InitialPutRead::Refresh(Box::new(refresh));
+            }
+            Err(ReadIndexAttemptError::WaitForPutLeader) if observed => {
+                read = current.expect("unissued observed initial PUT request");
+                #[cfg(not(feature = "od7-read-trace"))]
+                pause.pause(deadline).await;
+                #[cfg(feature = "od7-read-trace")]
+                {
+                    let started = Instant::now();
+                    let wake_at = pause.wake_at(started, deadline);
+                    pause.pause_until(started, wake_at).await;
+                    let woke = Instant::now();
+                    waits.push(InitialAuthorityPause {
+                        after_context: match &read {
+                            InitialPutRead::Refresh(permit) => {
+                                Some(m3_read_trace::context_hex(permit.trace_previous_context()))
+                            }
+                            _ => None,
+                        },
+                        started_remaining_ns: signed_remaining_ns(deadline, started),
+                        scheduled_remaining_ns: signed_remaining_ns(deadline, wake_at),
+                        woke_remaining_ns: signed_remaining_ns(deadline, woke),
+                    });
+                }
+                waited = true;
             }
             Ok(_) if Instant::now() >= deadline => return Err(deadline_exceeded()),
             result => return result.map_err(ClientErrorEnvelope::from),
@@ -802,6 +939,7 @@ pub(crate) async fn request_put_continuation<'a, S: RaftLogStore>(
 
 enum ReadIndexAttemptError<E> {
     Begin,
+    WaitForPutLeader,
     Complete(E),
     Deadline,
 }
@@ -809,7 +947,9 @@ enum ReadIndexAttemptError<E> {
 impl<E> From<ReadIndexAttemptError<E>> for ClientErrorEnvelope {
     fn from(error: ReadIndexAttemptError<E>) -> Self {
         match error {
-            ReadIndexAttemptError::Begin | ReadIndexAttemptError::Complete(_) => unavailable(),
+            ReadIndexAttemptError::Begin
+            | ReadIndexAttemptError::WaitForPutLeader
+            | ReadIndexAttemptError::Complete(_) => unavailable(),
             ReadIndexAttemptError::Deadline => deadline_exceeded(),
         }
     }
@@ -839,7 +979,13 @@ where
         if check_before_issue && Instant::now() >= deadline {
             return Err(ReadIndexAttemptError::Deadline);
         }
-        let (pending, outbound) = begin().map_err(|_| ReadIndexAttemptError::Begin)?;
+        let (pending, outbound) = begin().map_err(|error| match error {
+            RaftReadIndexError::WaitForPutLeader => ReadIndexAttemptError::WaitForPutLeader,
+            RaftReadIndexError::Unavailable if check_before_issue && Instant::now() >= deadline => {
+                ReadIndexAttemptError::Deadline
+            }
+            _ => ReadIndexAttemptError::Begin,
+        })?;
         #[cfg(feature = "od7-read-trace")]
         {
             let pending_context = pending.trace_context();

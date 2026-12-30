@@ -114,14 +114,22 @@ owner pauses 5 ms before each Apply recovery probe and between coverage attempts
 original deadline. A verified cut change requires a new set of acknowledgements. Earlier exact
 acknowledgements remain valid only within their own cut.
 Until the first entry into the write-fence callback, a direct anonymous,
-unconditional point PUT without TTL can replace its initial Safe ReadIndex
-after Raft witnesses a configuration-only advance that preserves the registration
-and both voters, or an unrelated epoch advance. The registration, issued proof
-and new cut must fit within the single route update shared with PLAN-019 and
-PLAN-027.4. Each replacement reauthorizes the route and checks readiness under
-the fresh proof within the original deadline. A combined epoch and configuration
-advance refuses the write. The first callback entry ends initial proof
-replacement even if the callback starts PLAN-022 predecessor handling.
+unconditional point PUT without TTL can wait for an eligible leader under the
+registration from its first local route. That registration preserves the exact
+predecessor, owner, ordered backup identities and scope. Raft observes each
+unrelated consecutive epoch advance and each saved configuration advance, including
+when they occur together. The owner remains a voter throughout. A different known
+leader in the same term revokes the registration, including across a leader gap.
+
+Each Safe ReadIndex requires an eligible voting leader, a commit in its term, an
+applied non-joint configuration, and no known local leadership transfer. The proof
+binds the watch, authority generation and applied admission index. A replacement
+requires a witnessed change and monotone progress in epoch, configuration index
+or generation. Before the first callback, the owner reauthorizes the route and
+checks readiness under the current proof within the original absolute deadline.
+The callback ends this permission, including when it starts PLAN-022 predecessor
+handling. The successor uses its own registration under its certified authority.
+The existing PLAN-019 route update rules apply to callers outside this observation.
 Catch-up on an unchanged cut keeps the ordinary reply: `Stored` once the exact certificate
 is applied in the same epoch. The M3 trace validator is stricter and accepts a later watch
 revocation only when the recorded effect precedes it.

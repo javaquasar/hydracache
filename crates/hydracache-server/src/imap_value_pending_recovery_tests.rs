@@ -212,6 +212,10 @@ async fn plan027_ordinary_direct_put_cost_is_unchanged() {
                 calls, expected_certificates,
                 "backups={backups} pinned={pinned} leader={leader}"
             );
+            eprintln!(
+                "ordinary PUT: backups={backups} pinned={pinned} leader={leader} Q=1 certified=1 Apply={} coverage={} journal={cost:?} certificates={calls}",
+                link.calls.lock().unwrap().len(), link.probes.load(Ordering::Relaxed)
+            );
         }
     }
 }

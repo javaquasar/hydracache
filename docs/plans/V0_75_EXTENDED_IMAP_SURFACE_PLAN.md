@@ -1174,13 +1174,13 @@ unreadable or mismatched response ends the attempt. A failed coverage call durin
 pinned assignment readiness can wait under its current proof and cut. The owner pauses 5 ms
 before each Apply recovery probe and between coverage attempts, within the original deadline.
 
-PLAN-027.5b2a allows a direct anonymous, unconditional point PUT without TTL to replace its
-initial Safe ReadIndex before the first entry into the write-fence callback. A verified
-configuration-only advance must preserve the live registration and both voters. The registration,
-issued proof and new cut must fit within the single route update shared with PLAN-019 and
-PLAN-027.4. The owner reauthorizes the route and repeats readiness with fresh proof under the
-original deadline. A combined epoch and configuration advance refuses the write. The first
-callback entry ends initial proof replacement even if it starts PLAN-022 predecessor handling.
+PLAN-027.5b2c allows a direct anonymous, unconditional point PUT without TTL to wait for an eligible
+leader and renew its initial Safe ReadIndex before the first entry into the write-fence callback.
+The original live registration must witness each intervening epoch or configuration advance and
+preserve the partition, exact predecessor and replica identities. Every replacement advances the
+observed epoch, configuration index or authority generation. The owner reauthorizes the route
+and repeats readiness with the fresh proof within the original deadline. The first callback entry
+ends this permission, including when it starts PLAN-022 predecessor handling.
 
 Missing evidence after installation
 means `outcome_unknown`. Internal confirmation gives the client no permission to retry the

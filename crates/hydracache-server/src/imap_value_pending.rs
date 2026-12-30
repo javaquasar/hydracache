@@ -9,6 +9,10 @@ pub(super) mod test_point {
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(crate) enum Point {
         ReadCurrent,
+        #[cfg(feature = "od7-read-trace")]
+        BeforeSuccessorDecision,
+        #[cfg(feature = "od7-read-trace")]
+        BeforePredecessorPrepare,
         CertifiedSuccessor,
         ReplaySuccessor,
         CheckProposedPrefix,
@@ -259,6 +263,8 @@ impl<S: RaftLogStore> ValueBackend<S> {
         cut: Option<PromotionWriteCut>,
         deadline: Instant,
     ) -> Result<PreparedWrite<'_, 'a>, ClientErrorEnvelope> {
+        #[cfg(all(test, feature = "od7-read-trace"))]
+        test_point::reach(test_point::Point::BeforePredecessorPrepare);
         let predecessor = Predecessor {
             mutation: image.clone(),
             cut,

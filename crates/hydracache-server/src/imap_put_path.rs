@@ -86,6 +86,12 @@ pub(super) struct Path {
     initial_registration: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     initial_fences: Vec<InitialFence>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    initial_authority_waits: Vec<crate::imap_owner_read::InitialAuthorityPause>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    initial_wait_deadline_overrun_ns: Option<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    observed_initial: bool,
     pub(super) fence_refusal: Option<RaftFenceRefusal>,
     pub(super) confirmations: Vec<ConfirmationAttempt>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -112,6 +118,8 @@ struct InitialFence {
     context: String,
     refusal: RaftFenceRefusal,
     readiness_probes: Vec<ProbeSlot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refresh: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -180,7 +188,8 @@ impl Trace {
         permit: &hydracache_cluster_raft::RaftReadIndexRefresh<'_, S>,
     ) {
         let path = self.path.as_mut().expect("active PUT path");
-        path.refreshed |= permit.changes_epoch();
+        path.refreshed |= !permit.observed_initial() && permit.changes_epoch();
+        path.observed_initial |= permit.observed_initial();
         if permit.trace_initial_refresh().is_some() {
             path.first_read_context.get_or_insert_with(|| {
                 crate::imap_owner_read::m3_read_trace::context_hex(permit.trace_previous_context())
@@ -188,16 +197,45 @@ impl Trace {
         }
     }
 
-    pub(super) fn discard_initial_proof(&mut self, refusal: RaftFenceRefusal) {
+    pub(super) fn discard_initial_proof<S: hydracache_cluster_raft::RaftLogStore>(
+        &mut self,
+        refusal: RaftFenceRefusal,
+        permit: &hydracache_cluster_raft::RaftReadIndexRefresh<'_, S>,
+    ) {
         let path = self.path.as_mut().expect("active PUT path");
+        let refresh = permit.observed_initial().then(|| {
+            let mut witness = serde_json::json!(permit
+                .trace_initial_refresh()
+                .expect("observed fence permit"));
+            witness["remaining_us"] =
+                serde_json::json!(path.events.last().expect("fence refusal").remaining_us);
+            witness
+        });
         path.initial_fences.push(InitialFence {
             context: path.proof_context.take().expect("refused PUT proof"),
             refusal,
             readiness_probes: std::mem::take(&mut path.readiness_probes),
+            refresh,
         });
         self.fence_checks = None;
         path.start_term = None;
         path.start_epoch = None;
+    }
+
+    pub(super) fn initial_authority_waits(
+        &mut self,
+        waits: Vec<crate::imap_owner_read::InitialAuthorityPause>,
+    ) {
+        let path = self.path.as_mut().expect("active PUT path");
+        path.observed_initial = true;
+        path.initial_authority_waits.extend(waits);
+    }
+
+    pub(super) fn observed_initial_context(&mut self, context: [u8; 16]) {
+        let path = self.path.as_mut().expect("active PUT path");
+        path.observed_initial = true;
+        path.first_read_context
+            .get_or_insert_with(|| crate::imap_owner_read::m3_read_trace::context_hex(context));
     }
 
     pub(super) fn direct_route(&mut self, epoch: u64) {
@@ -373,7 +411,14 @@ impl Trace {
         let path = self.path.as_mut().expect("active PUT path");
         if path.first_read_context.is_some() && path.initial_registration.is_none() {
             if let Some(original) = &self.watch {
-                path.initial_registration = Some(serde_json::json!(original.trace_registration()));
+                let mut registration = serde_json::json!(original.trace_registration());
+                let observation = serde_json::json!(original.snapshot());
+                for field in ["initial_transitions", "authority_changes"] {
+                    if let Some(history) = observation.get(field) {
+                        registration[field] = history.clone();
+                    }
+                }
+                path.initial_registration = Some(registration);
             }
         }
         self.watch = Some(watch);
@@ -672,24 +717,27 @@ impl Trace {
         outcome: &'static str,
         authority: Option<(u64, u64)>,
     ) {
+        let now = Instant::now();
         let remaining_us = self
             .deadline
-            .saturating_duration_since(Instant::now())
+            .saturating_duration_since(now)
             .as_micros()
             .min(u64::MAX as u128) as u64;
         let (term, epoch) =
             authority.map_or((None, None), |(term, epoch)| (Some(term), Some(epoch)));
-        self.path
-            .as_mut()
-            .expect("active PUT path")
-            .events
-            .push(Event {
-                stage,
-                outcome,
-                remaining_us,
-                term,
-                epoch,
-            });
+        let path = self.path.as_mut().expect("active PUT path");
+        if (stage, outcome) == ("read_index", "deadline_expired")
+            && !path.initial_authority_waits.is_empty()
+        {
+            path.initial_wait_deadline_overrun_ns = Some(remaining_ns(now, self.deadline));
+        }
+        path.events.push(Event {
+            stage,
+            outcome,
+            remaining_us,
+            term,
+            epoch,
+        });
     }
 
     pub(super) fn finish<T>(&mut self, result: &Result<T, ClientErrorEnvelope>) {

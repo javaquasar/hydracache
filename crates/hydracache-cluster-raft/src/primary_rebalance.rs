@@ -46,7 +46,20 @@ pub(super) fn placement(
     promotion: Option<&PartitionPromotion>,
     repair: Option<&PartitionReplicaRepair>,
 ) -> Option<(PartitionReplicaIdentity, Vec<PartitionReplicaIdentity>)> {
-    if partition.value() >= 271 || !(1..=2).contains(&backups) {
+    if backups == 0 {
+        return None;
+    }
+    write_placement(partition, backups, members, promotion, repair)
+}
+
+pub(super) fn write_placement(
+    partition: PartitionId,
+    backups: usize,
+    members: &[ClusterMember],
+    promotion: Option<&PartitionPromotion>,
+    repair: Option<&PartitionReplicaRepair>,
+) -> Option<(PartitionReplicaIdentity, Vec<PartitionReplicaIdentity>)> {
+    if partition.value() >= 271 || backups > 2 {
         return None;
     }
     if let Some(promotion) = promotion {

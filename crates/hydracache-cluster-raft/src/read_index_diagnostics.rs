@@ -16,27 +16,36 @@ pub(super) struct InitialRefresh {
     after: InitialAuthority,
     applied: u64,
     commit: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generations: Option<[u64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fence_leader: Option<u64>,
 }
 
 #[derive(serde::Serialize)]
 struct InitialAuthority {
     node: u64,
     term: u64,
-    leader: u64,
+    leader: Option<u64>,
     epoch: u64,
     configuration_index: u64,
     eligible: bool,
 }
 
 impl InitialRefresh {
-    pub(super) fn new(watch: u64, old: super::Authority, cut: super::RefreshCut) -> Self {
+    pub(super) fn new(
+        watch: u64,
+        old: super::Authority,
+        cut: super::RefreshCut,
+        previous_generation: Option<u64>,
+    ) -> Self {
         let authority = |a: super::Authority| InitialAuthority {
             node: cut.node,
             term: a.term,
-            leader: a.leader,
+            leader: (a.leader != 0).then_some(a.leader),
             epoch: a.epoch.value(),
             configuration_index: a.configuration_index,
-            eligible: true,
+            eligible: a.leader != 0,
         };
         Self {
             watch,
@@ -45,15 +54,21 @@ impl InitialRefresh {
             } else {
                 "pending"
             },
-            reason: if old.epoch == cut.authority.epoch {
+            reason: if cut.initial_generation.is_some() {
+                "observed"
+            } else if old.epoch == cut.authority.epoch {
                 "configuration"
             } else {
                 "epoch"
             },
             before: authority(old),
             after: authority(cut.authority),
+            fence_leader: cut.initial_generation.and(cut.fence_leader),
             applied: cut.applied,
             commit: cut.commit,
+            generations: previous_generation
+                .zip(cut.initial_generation)
+                .map(|(old, new)| [old, new]),
         }
     }
 }
@@ -226,6 +241,8 @@ pub struct ReadIndexDiagnostic {
     pub issued: ReadIndexAuthority,
     /// Watch, attempt number and authority generation of an installed PUT read.
     pub installed_put: Option<[u64; 3]>,
+    /// Direct-route watch, authority generation, applied issue index and commit term.
+    pub initial_put: Option<[u64; 4]>,
     /// Reservation retirement, when it has happened.
     pub retired: Option<ReadIndexRetirement>,
     /// Caller disposition.
@@ -236,6 +253,7 @@ struct Observation {
     context: ReadContext,
     issued: ReadIndexAuthority,
     installed_put: Option<[u64; 3]>,
+    initial_put: Option<[u64; 4]>,
     retired: OnceLock<ReadIndexRetirement>,
     caller: OnceLock<ReadIndexCallerOutcome>,
     caller_timeout: OnceLock<()>,
@@ -250,11 +268,16 @@ impl ReadIndexObservation {
         context: ReadContext,
         state: &RaftRuntimeState<S>,
         installed_put: Option<[u64; 3]>,
+        initial: Option<&super::InitialPut>,
     ) -> Self {
         Self(Arc::new(Observation {
             context,
             issued: ReadIndexAuthority::capture(state),
             installed_put,
+            initial_put: initial.and_then(|initial| {
+                let cut = initial.cut?;
+                Some([initial.watch_id, cut.generation, cut.index, cut.commit_term])
+            }),
             retired: OnceLock::new(),
             caller: OnceLock::new(),
             caller_timeout: OnceLock::new(),
@@ -267,6 +290,7 @@ impl ReadIndexObservation {
         read_state_index: Option<NonZeroU64>,
         reason: ReadIndexRetirementReason,
         put_attempt: Option<&super::PutAttempt>,
+        initial: Option<&super::InitialPut>,
     ) {
         let authority = ReadIndexAuthority::capture(state);
         let _ = self.0.retired.set(ReadIndexRetirement {
@@ -274,9 +298,13 @@ impl ReadIndexObservation {
             changes: ReadIndexAuthorityChanges::between(self.0.issued, authority),
             read_state_index,
             reason,
-            put_generation: self.0.installed_put.and_then(|_| {
-                put_attempt.and_then(|attempt| state.put_attempt_generation(attempt))
-            }),
+            put_generation: initial
+                .and_then(|initial| state.initial_generation(initial))
+                .or_else(|| {
+                    self.0.installed_put.and_then(|_| {
+                        put_attempt.and_then(|attempt| state.put_attempt_generation(attempt))
+                    })
+                }),
         });
     }
 
@@ -306,6 +334,7 @@ impl ReadIndexObservation {
             context: self.0.context,
             issued: self.0.issued,
             installed_put: self.0.installed_put,
+            initial_put: self.0.initial_put,
             retired,
             caller,
         }

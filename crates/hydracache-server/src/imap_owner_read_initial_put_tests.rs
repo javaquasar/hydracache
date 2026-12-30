@@ -44,8 +44,9 @@ async fn request_initial_put_read_index<'a, S: RaftLogStore>(
         deadline,
         super::InitialPutRead::First(owner.partition_snapshot().unwrap().epoch, None),
         |_, _, _| allow_refresh(),
+        |_| true,
         #[cfg(feature = "od7-read-trace")]
-        |_| {},
+        (|_| {}, &mut Vec::new()),
     )
     .await
 }

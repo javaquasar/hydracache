@@ -1,5 +1,5 @@
 use super::*;
-use crate::imap_owner_read::request_put_confirmation;
+use crate::imap_owner_read::{request_put_confirmation, PutAuthorityWait};
 use hydracache_cluster_raft::{RaftPutCandidate, RaftPutCheck};
 
 #[cfg(feature = "od7-read-trace")]
@@ -11,7 +11,6 @@ use super::confirmation_trace::{
 type Trace<'a> = (&'a mut put_path::Trace, Option<PartitionValuePrefix>);
 
 pub(super) const RETRY_DELAY: Duration = Duration::from_millis(5);
-pub(super) const MAX_AUTHORITY_POLL_DELAY: Duration = Duration::from_millis(20);
 
 type Route<'a, 'r, S> = (&'a mut PutRouteWatch<'r, S>, Option<RefreshRoute<'a>>);
 
@@ -29,20 +28,11 @@ impl<S: RaftLogStore> ValueBackend<S> {
         if let Some((trace, _)) = &mut trace {
             trace.track_image(mutation, prefix);
         }
-        let mut poll_delay = RETRY_DELAY;
-        #[cfg(feature = "od7-read-trace")]
-        let mut authority_wait = (0u64, 0u64);
+        let mut wait = PutAuthorityWait::default();
         loop {
             self.check_confirmation_live(watch, deadline)?;
             let Some(candidate) = watch.guard.candidate() else {
-                let started = Instant::now();
-                tokio::time::sleep_until((started + poll_delay).min(deadline)).await;
-                #[cfg(feature = "od7-read-trace")]
-                {
-                    authority_wait.0 += 1;
-                    authority_wait.1 += started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                }
-                poll_delay = (poll_delay * 2).min(MAX_AUTHORITY_POLL_DELAY);
+                wait.pause(deadline).await;
                 continue;
             };
             if let Some(decided) = self
@@ -53,15 +43,15 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     candidate,
                     deadline,
                     #[cfg(feature = "od7-read-trace")]
-                    trace.as_mut().map(|(trace, prior)| {
-                        ((&mut **trace, *prior), std::mem::take(&mut authority_wait))
-                    }),
+                    trace
+                        .as_mut()
+                        .map(|(trace, prior)| ((&mut **trace, *prior), wait.take_elapsed())),
                 )
                 .await?
             {
                 return Ok(decided);
             }
-            poll_delay = RETRY_DELAY;
+            wait.ready();
             self.check_confirmation_live(watch, deadline)?;
             tokio::time::sleep_until((Instant::now() + RETRY_DELAY).min(deadline)).await;
         }

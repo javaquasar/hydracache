@@ -821,6 +821,94 @@ enum DuringProbe {
     CancelApply,
 }
 
+#[tokio::test(start_paused = true)]
+async fn plan027_initial_election_during_pinned_readiness() {
+    use super::super::super::route_tests::{deliver_after_read_index, hold_round, Entry, Origin};
+
+    let mut group =
+        Group::with_backup_count(2, |member, config| replica(member, config, scope)).await;
+    group.pin_original_placement();
+    let Group {
+        mut cluster,
+        fixture,
+        mut backend,
+        mut messages,
+        ..
+    } = group;
+    let epoch = backend.raft.partition_snapshot().unwrap().epoch;
+    let calls = Arc::new(Calls::new(
+        fixture.transport.clone(),
+        0,
+        ClusterEpoch::new(epoch.value() + 1),
+        Fault::Request,
+    ));
+    calls.hold_probe.store(true, Ordering::Release);
+    backend.value_transport = Some(calls.clone());
+    let entry = Entry::new(backend);
+    let route = fixture
+        .owner
+        .placement(
+            &cluster.node(2).partition_snapshot().unwrap(),
+            fixture.partition,
+        )
+        .unwrap();
+    let deadline = Instant::now() + WRITE_WAIT;
+    let mut attempt = std::pin::pin!(entry.dispatch(
+        Origin::Unarmed,
+        &route,
+        ClientRequestEnvelope::new("initial-election-readiness", put(b"new")),
+        deadline,
+    ));
+    let (first, replies) = hold_round(&mut cluster, attempt.as_mut(), &mut messages, false).await;
+    cluster.drain_until_idle(replies);
+    tokio::select! {
+        reply = attempt.as_mut() => panic!("completed before the first readiness response: {reply:?}"),
+        () = calls.probed.notified() => {},
+    }
+    assert_eq!(calls.calls.lock().unwrap().len(), 1);
+    assert_eq!(fixture.owner.owner_applies(), 0);
+    cluster.request_leadership_transfer(1, 3).unwrap();
+    cluster.tick_node(3);
+    calls.resume_probe.add_permits(1);
+    let (second, fresh) = hold_round(&mut cluster, attempt.as_mut(), &mut messages, false).await;
+    assert_ne!(first, second);
+    assert_eq!(
+        calls.calls.lock().unwrap().len(),
+        1,
+        "the withdrawn proof started another probe"
+    );
+    cluster.drain_until_idle(fresh);
+    let mut proposals = 0;
+    let reply = loop {
+        tokio::select! {
+            result = attempt.as_mut() => break result,
+            message = messages.recv() => {
+                let message = message.unwrap();
+                proposals += usize::from(message.decode().unwrap().get_msg_type() == raft::eraftpb::MessageType::MsgPropose);
+                deliver_after_read_index(&mut cluster, message);
+            }
+        }
+    };
+    assert_eq!(reply, Ok(ClientResponse::Stored));
+    let seen = calls.calls.lock().unwrap();
+    assert_eq!(
+        seen.iter()
+            .filter(|call| matches!(call, Call::Probe(..)))
+            .count(),
+        3
+    );
+    assert_eq!(
+        seen.iter()
+            .filter(|call| matches!(call, Call::Apply(..)))
+            .count(),
+        2
+    );
+    assert_eq!(proposals, 1);
+    assert_eq!(fixture.owner.owner_applies(), 1);
+    assert_eq!(fixture.version(), 1);
+    assert!(Instant::now() < deadline);
+}
+
 async fn interrupt_probe(at: DuringProbe) {
     let Group {
         mut cluster,

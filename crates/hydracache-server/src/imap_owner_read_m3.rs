@@ -14,6 +14,7 @@ pub(super) struct Attempt<'a> {
     observation: Option<ReadIndexObservation>,
     begin_error: Option<&'static str>,
     finished: bool,
+    deferred: Option<Value>,
     context: Option<&'a mut Option<String>>,
     #[cfg(test)]
     capture: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
@@ -26,7 +27,11 @@ tokio::task_local! {
 
 impl<'a> Attempt<'a> {
     pub(super) fn start() -> Option<Self> {
-        Self::entered(|| json!({"stage":"entered"}), None)
+        Self::entered(|| json!({"stage":"entered"}), None, false)
+    }
+
+    pub(super) fn start_initial() -> Option<Self> {
+        Self::entered(|| json!({"stage":"entered"}), None, true)
     }
 
     pub(super) fn refresh<S: super::RaftLogStore>(
@@ -50,6 +55,7 @@ impl<'a> Attempt<'a> {
                 row
             },
             None,
+            permit.observed_initial(),
         )
     }
 
@@ -61,6 +67,7 @@ impl<'a> Attempt<'a> {
         Self::entered(
             || json!({"stage":"entered", "confirmation_of":confirmation_of, "attempt":attempt}),
             Some(context),
+            false,
         )
     }
 
@@ -72,12 +79,14 @@ impl<'a> Attempt<'a> {
         Self::entered(
             || json!({"stage":"entered", "continuation_of":initial, "attempt":attempt}),
             Some(context),
+            false,
         )
     }
 
     fn entered(
         record: impl FnOnce() -> Value,
         context: Option<&'a mut Option<String>>,
+        defer: bool,
     ) -> Option<Self> {
         let invocation = crate::hc2::m3_writer_invocation();
         #[cfg(test)]
@@ -89,28 +98,35 @@ impl<'a> Attempt<'a> {
         if !enabled {
             return None;
         }
-        let attempt = Self {
+        let mut attempt = Self {
             invocation,
             observation: None,
             begin_error: None,
             finished: false,
+            deferred: None,
             context,
             #[cfg(test)]
             capture,
         };
-        attempt.emit(record());
+        if defer {
+            attempt.deferred = Some(record());
+        } else {
+            attempt.emit(record());
+        }
         Some(attempt)
     }
 
     pub(super) fn begin_failed(&mut self, error: &RaftReadIndexError) {
         self.begin_error = Some(match error {
             RaftReadIndexError::Unavailable => "begin_unavailable",
+            RaftReadIndexError::WaitForPutLeader => "wait_for_leader",
             RaftReadIndexError::Busy => "begin_busy",
             RaftReadIndexError::Runtime(_) => "begin_runtime",
         });
     }
 
     pub(super) fn issued(&mut self, observation: ReadIndexObservation) {
+        self.emit_entered();
         let snapshot = observation.snapshot();
         let context = context_hex(snapshot.context);
         if let Some(record) = self.context.as_deref_mut() {
@@ -123,14 +139,23 @@ impl<'a> Attempt<'a> {
         if let Some(binding) = snapshot.installed_put {
             row["installed_put"] = json!(binding);
         }
+        if let Some(binding) = snapshot.initial_put {
+            row["initial_put"] = json!(binding);
+        }
         self.emit(row);
         self.observation = Some(observation);
     }
 
     pub(super) fn finish<T, E>(mut self, result: &Result<T, ReadIndexAttemptError<E>>) {
+        if matches!(result, Err(ReadIndexAttemptError::WaitForPutLeader)) {
+            self.finished = true;
+            return;
+        }
+        self.emit_entered();
         let outcome = match result {
             Ok(_) => "completed",
             Err(ReadIndexAttemptError::Begin) => self.begin_error.unwrap_or("missing_begin_reason"),
+            Err(ReadIndexAttemptError::WaitForPutLeader) => "wait_for_leader",
             Err(ReadIndexAttemptError::Complete(_)) => "unavailable",
             Err(ReadIndexAttemptError::Deadline) => {
                 if let Some(observation) = &self.observation {
@@ -178,7 +203,9 @@ impl<'a> Attempt<'a> {
             "authority_changes":changes,
             "retired_authority":retired.map(|retired| authority(retired.authority)),
         });
-        if observed.is_some_and(|snapshot| snapshot.installed_put.is_some()) {
+        if observed.is_some_and(|snapshot| {
+            snapshot.installed_put.is_some() || snapshot.initial_put.is_some()
+        }) {
             row["put_generation"] = json!(retired.and_then(|retired| retired.put_generation));
         }
         self.emit(row);
@@ -197,11 +224,18 @@ impl<'a> Attempt<'a> {
             let _ = capture.send(record);
         }
     }
+
+    fn emit_entered(&mut self) {
+        if let Some(row) = self.deferred.take() {
+            self.emit(row);
+        }
+    }
 }
 
 impl Drop for Attempt<'_> {
     fn drop(&mut self) {
         if !self.finished {
+            self.emit_entered();
             self.emit_finish("cancelled");
         }
     }

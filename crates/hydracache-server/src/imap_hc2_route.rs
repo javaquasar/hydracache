@@ -322,11 +322,14 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
         watch: Option<PutRouteWatch<'a, S>>,
     ) -> ClientBackendOutcome {
         let _admission = self.admit_owner()?;
+        if route_leader == 0 && watch.is_none() {
+            return Err(crate::imap_value_plane::before_apply());
+        }
         let scope = self.event_scope();
         let refresh_epoch = |view: &hydracache_cluster_raft::RaftPartitionSnapshot,
                              proof_leader: Option<u64>| {
-            // Initial refresh uses the original authority. Installed continuation
-            // and confirmation provide their own Raft fences and recheck this route.
+            // Legacy initial reads name the original leader. Observed attempts
+            // bind their own authority under the Raft lock.
             if proof_leader.is_some_and(|leader| leader != route_leader) {
                 return None;
             }
@@ -530,9 +533,26 @@ impl<S: RaftLogStore + 'static> ClientDataBackend for RoutedValueBackend<S> {
                 let partition = self.route_partition(&tenant, &request.envelope().request)?;
                 let (view, watch, leader) = self
                     .owner
-                    .watch_put_route_with_leader(partition)
+                    .watch_direct_put_route(partition)
                     .ok_or_else(unavailable)?;
-                (self.placement_at(&view, partition)?, watch, leader)
+                let placement = if self.owner.owner_only() && watch.is_some() {
+                    if !self.owner.replica.roster_compatible(&view) {
+                        return Err(unavailable());
+                    }
+                    // Raft registration already verified the sole owner in this view.
+                    (
+                        PartitionPlacement {
+                            partition,
+                            epoch: view.epoch,
+                            primary: self.local_member().clone(),
+                            backups: Vec::new(),
+                        },
+                        view.term,
+                    )
+                } else {
+                    self.placement_at(&view, partition)?
+                };
+                (placement, watch, leader)
             } else {
                 (
                     self.placement_with_term(&tenant, &request.envelope().request)?,

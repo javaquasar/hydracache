@@ -1,9 +1,13 @@
 //! Continue the installed image of a direct anonymous PUT after lost authority.
 
-use super::put_confirmation::{MAX_AUTHORITY_POLL_DELAY, RETRY_DELAY};
 use super::*;
-use crate::imap_owner_read::request_put_continuation;
+use crate::imap_owner_read::{request_put_continuation, PutAuthorityWait};
 use hydracache_cluster_raft::{RaftFenceRefusal, RaftPutContinuationRefusal, RaftValueWriteFence};
+
+#[cfg(all(test, feature = "od7-read-trace"))]
+tokio::task_local! {
+    pub(super) static AFTER_RECOVERY: Box<dyn Fn()>;
+}
 
 pub(super) async fn pause_backup_probe(deadline: Instant) {
     tokio::time::sleep_until((Instant::now() + Duration::from_millis(5)).min(deadline)).await;
@@ -68,6 +72,8 @@ impl<S: RaftLogStore> ValueBackend<S> {
         if let Some(trace) = trace {
             trace.recovery_image_exact();
         }
+        #[cfg(all(test, feature = "od7-read-trace"))]
+        let _ = AFTER_RECOVERY.try_with(|after| after());
         Ok(())
     }
 
@@ -94,9 +100,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
             configuration,
         } = installed;
         let mut last_cut = None;
-        let mut poll_delay = RETRY_DELAY;
-        #[cfg(feature = "od7-read-trace")]
-        let mut authority_wait = (0u64, 0u64);
+        let mut wait = PutAuthorityWait::default();
         'cut: while Instant::now() < deadline {
             let mut permit = match watch
                 .guard
@@ -104,14 +108,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
             {
                 Ok(permit) => permit,
                 Err(RaftPutContinuationRefusal::WaitForLeader) => {
-                    let start = Instant::now();
-                    tokio::time::sleep_until((start + poll_delay).min(deadline)).await;
-                    #[cfg(feature = "od7-read-trace")]
-                    {
-                        authority_wait.0 += 1;
-                        authority_wait.1 += start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                    }
-                    poll_delay = (poll_delay * 2).min(MAX_AUTHORITY_POLL_DELAY);
+                    wait.pause(deadline).await;
                     continue;
                 }
                 Err(RaftPutContinuationRefusal::Rejected) => {
@@ -119,7 +116,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     break;
                 }
             };
-            poll_delay = RETRY_DELAY;
+            wait.ready();
             let epoch = permit.epoch();
             let generation = permit.authority_generation();
             let authority = (epoch, permit.configuration_index(), generation);
@@ -148,7 +145,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     prior,
                     configuration,
                     &permit,
-                    std::mem::take(&mut authority_wait),
+                    wait.take_elapsed(),
                 );
             }
             let proof = match request_put_continuation(
