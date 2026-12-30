@@ -10,8 +10,8 @@ use super::confirmation_trace::{
 #[cfg(feature = "od7-read-trace")]
 type Trace<'a> = (&'a mut put_path::Trace, Option<PartitionValuePrefix>);
 
-const RETRY_DELAY: Duration = Duration::from_millis(5);
-const MAX_AUTHORITY_POLL_DELAY: Duration = Duration::from_millis(20);
+pub(super) const RETRY_DELAY: Duration = Duration::from_millis(5);
+pub(super) const MAX_AUTHORITY_POLL_DELAY: Duration = Duration::from_millis(20);
 
 type Route<'a, 'r, S> = (&'a mut PutRouteWatch<'r, S>, Option<RefreshRoute<'a>>);
 

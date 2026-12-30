@@ -758,6 +758,44 @@ fn preregister(
     (image, encoded_bytes)
 }
 
+#[cfg(feature = "od7-read-trace")]
+async fn select_drain_leader(http: &reqwest::Client, cluster: &MemberCluster) -> Value {
+    use super::super::imap_od7_read_refusal::{agreed_leader, leaders};
+
+    let target = &cluster.spec.names[0];
+    timeout(Duration::from_secs(8), async {
+        let mut requested = None;
+        loop {
+            let views = leaders(http, cluster).await;
+            if let Some(leader) = agreed_leader(&views) {
+                if leader.node_id == *target {
+                    return json!({"slot":0, "term":leader.term, "epoch":leader.epoch});
+                }
+                if requested != Some(leader.term) {
+                    let slot = cluster.spec.names.iter().position(|name| *name == leader.node_id)
+                        .expect("clean M3 observed a leader outside the fixture roster");
+                    let control = cluster.spec.root.join(format!("controls-{slot}"));
+                    let action = control.join("authority.json");
+                    let response = control.join("authority-result.json");
+                    let temporary = action.with_extension("tmp");
+                    std::fs::write(&temporary, json!({"action":"transfer", "target":target}).to_string()).unwrap();
+                    std::fs::rename(temporary, action).unwrap();
+                    while !response.is_file() {
+                        tokio::time::sleep(LOG_INTERVAL).await;
+                    }
+                    let result: Result<Value, String> = serde_json::from_slice(&std::fs::read(&response).unwrap()).unwrap();
+                    std::fs::remove_file(response).unwrap();
+                    result.expect("clean M3 leadership transfer to departing slot 0 was refused");
+                    requested = Some(leader.term);
+                }
+            }
+            tokio::time::sleep(LOG_INTERVAL).await;
+        }
+    })
+    .await
+    .expect("HYDRACACHE_M3_DRAIN_LEADER=1: all three participants must observe slot 0 as leader before writes or drain begin")
+}
+
 pub(super) async fn run(root: PathBuf, writer_count: usize) {
     let mut evidence = Evidence::new(root);
     let expected_image_sha256 = std::env::var("HYDRACACHE_M3_IMAGE_SHA256").ok();
@@ -769,6 +807,8 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
         .iter()
         .map(|port| format!("member-127-0-0-1-{port}"))
         .collect::<Vec<_>>();
+    #[cfg(feature = "od7-read-trace")]
+    let drain_leader = std::env::var("HYDRACACHE_M3_DRAIN_LEADER").as_deref() == Ok("1");
     let roster = serde_json::from_value(json!({"ports":PORTS, "identities":names})).unwrap();
     evidence.record("registration", json!({
         "mode":"clean", "writers":writer_count, "ports":PORTS, "members":names, "drain_ms":DRAIN_MS,
@@ -790,6 +830,8 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
                 artifact_root: Some(evidence.root.join("processes")),
                 fixed_owners: Some(roster),
                 drain_timeout_ms: Some(DRAIN_MS),
+                #[cfg(feature = "od7-read-trace")]
+                authority_control: drain_leader,
                 ..Default::default()
             },
         ),
@@ -805,6 +847,11 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
     )
     .await
     .expect("clean M3 readiness deadline");
+    #[cfg(feature = "od7-read-trace")]
+    if drain_leader {
+        let verified = select_drain_leader(&http, &cluster).await;
+        evidence.record("drain_leader_before_seed", verified);
+    }
     let epoch = ready["epoch"].as_u64().unwrap();
     let writers = [
         seed_writer(&cluster, &http, 1, None, epoch, &mut evidence).await,
@@ -874,6 +921,11 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
         "pre_post_disk",
         &member_dirs.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
     );
+    #[cfg(feature = "od7-read-trace")]
+    if drain_leader {
+        let verified = select_drain_leader(&http, &cluster).await;
+        evidence.record("drain_leader_before_post", verified);
+    }
     let tails = std::array::from_fn(|slot| LogTail::new(&cluster.spec.root, slot));
     evidence.record(
         "admin_post",

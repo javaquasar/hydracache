@@ -124,11 +124,10 @@ async fn plan022_ordinary_write_has_zero_extra_rpcs() {
             );
             // Readiness checks both copies. The older-epoch pending image
             // skips the retry certificate check, balancing the owner check.
-            let expected_certificates = 2
+            let expected_certificates = 1
                 + backups
                 + usize::from(certified) * (3 + backups)
-                + usize::from(pinned) * backups
-                + 3 * usize::from(cfg!(feature = "od7-read-trace"));
+                + usize::from(pinned) * backups;
             assert_eq!(calls, expected_certificates);
             drop(op);
             group.cluster.tick_node(1);
@@ -206,9 +205,9 @@ async fn plan027_ordinary_direct_put_cost_is_unchanged() {
                     decisions: 1
                 }
             );
-            // These writes start with an empty prior, including pinned routes.
-            let expected_certificates =
-                2 + backups + 3 * usize::from(cfg!(feature = "od7-read-trace"));
+            // These writes start with an empty prior. The owner reuses the
+            // prepare-time certificate for the watch, proposal and diagnostics.
+            let expected_certificates = 1 + backups;
             assert_eq!(
                 calls, expected_certificates,
                 "backups={backups} pinned={pinned} leader={leader}"

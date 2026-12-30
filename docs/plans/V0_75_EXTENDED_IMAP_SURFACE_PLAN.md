@@ -1153,8 +1153,16 @@ across elections if the registration already observed the effect. An applied con
 verifiably removes the old leader preserves that effect while the owner keeps its vote and the
 partition stays continuous. Confirmation waits for an eligible leader with an applied commit in
 its term and no local transfer in progress, then collects fresh probes and a Safe ReadIndex within
-the original deadline. The reply carries the original version and installation epoch. A term
-change before the observed effect revokes eligibility for confirmation and continuation.
+the original deadline. The reply carries the original version and installation epoch.
+
+PLAN-027.5b2d keeps observing a fresh direct PUT through elections, including after confirmed
+or possible submission. The owner never resubmits that certificate. An unrelated applied epoch
+advance that precedes its effect permits a fresh installation and flush in the current epoch.
+An unsubmitted fresh image can be retained after elections at the same epoch, including a fresh
+replacement. Both paths obtain a Safe ReadIndex bound to the current authority generation,
+verify the exact predecessor at every backup and collect a fresh set of durable acknowledgements
+within the original deadline. A Ready error fences the runtime and revokes the registration.
+The ordinary `Stored` rule applies equally to the first and replacement proposals.
 
 Proof collection may repeat within that deadline. Use one attempt's evidence for the accepted
 image and return its version and installation epoch. In PLAN-027.5b1 a direct PUT with a fresh

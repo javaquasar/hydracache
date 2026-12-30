@@ -120,9 +120,11 @@ pub(super) struct Continuity {
     #[serde(flatten)]
     watch: Option<RaftPutDiagnostic>,
     mutation: Option<InstalledImage>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    proposed_images: Vec<InstalledImage>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 struct InstalledImage {
     prefix: super::confirmation_trace::Prefix,
     key_sha256: [u8; 32],
@@ -390,11 +392,15 @@ impl Trace {
         use crate::imap_value_repair::bytes_digest;
         use hydracache::ReplicatedSlot;
 
-        self.path
-            .as_mut()
-            .expect("active PUT path")
-            .continuity
-            .mutation = Some(InstalledImage {
+        let continuity = &mut self.path.as_mut().expect("active PUT path").continuity;
+        if continuity
+            .mutation
+            .as_ref()
+            .is_some_and(|image| image.prefix == prefix.into())
+        {
+            return;
+        }
+        continuity.mutation = Some(InstalledImage {
             prefix: prefix.into(),
             key_sha256: bytes_digest(mutation.key.as_bytes()),
             value_sha256: match &mutation.record.state {
@@ -402,6 +408,15 @@ impl Trace {
                 ReplicatedSlot::Tombstone { .. } => None,
             },
         });
+    }
+
+    pub(super) fn proposed_image(&mut self, mutation: &Mutation, prefix: PartitionValuePrefix) {
+        self.reply_term_changed = false;
+        self.track_image(mutation, prefix);
+        let continuity = &mut self.path.as_mut().expect("active PUT path").continuity;
+        continuity
+            .proposed_images
+            .extend(continuity.mutation.clone());
     }
 
     pub(super) fn predecessor_read(
@@ -428,9 +443,39 @@ impl Trace {
         prior: Option<PartitionValuePrefix>,
         configuration_before: u64,
         permit: &hydracache_cluster_raft::RaftPutContinuation,
+        (polls, waited_ns): (u64, u64),
     ) {
+        let remaining_ns = self.remaining_ns(Instant::now());
         let path = self.path.as_mut().expect("active PUT path");
         let (invalidated, last_transition_index) = permit.trace_transition();
+        let authority =
+            permit
+                .trace_installed_authority()
+                .map(|(watch, term, leader, commit_term)| {
+                    let previous_context = path
+                        .continuations
+                        .iter()
+                        .rev()
+                        .find_map(|attempt| attempt.context.clone())
+                        .or_else(|| {
+                            path.predecessor_read
+                                .as_ref()
+                                .and_then(|read| read.context.clone())
+                        })
+                        .or_else(|| path.proof_context.clone())
+                        .expect("installed PUT proof context");
+                    super::confirmation_trace::InstalledAuthority {
+                        watch,
+                        generation: permit.authority_generation(),
+                        term,
+                        leader,
+                        commit_term,
+                        previous_context,
+                        polls,
+                        waited_ns,
+                        remaining_ns,
+                    }
+                });
         path.continuations.push(ContinuationAttempt {
             attempt: path.continuations.len() as u64 + 1,
             image: self.image,
@@ -450,6 +495,7 @@ impl Trace {
             local_image_exact: false,
             prepared: None,
             durable: false,
+            authority,
         });
     }
 
@@ -607,9 +653,14 @@ impl Trace {
     }
 
     pub(super) fn observe_reply_term(&mut self, authority: (u64, u64)) {
-        if !self.reply_term_changed
-            && self.path.as_ref().and_then(|path| path.start_term) != Some(authority.0)
-        {
+        let proof_term = self.path.as_ref().and_then(|path| {
+            path.continuations
+                .last()
+                .and_then(|attempt| attempt.prepared.as_ref())
+                .map(|cut| cut.term)
+                .or(path.start_term)
+        });
+        if !self.reply_term_changed && proof_term != Some(authority.0) {
             self.reply_term_changed = true;
             self.record("certificate", "term_changed", Some(authority));
         }

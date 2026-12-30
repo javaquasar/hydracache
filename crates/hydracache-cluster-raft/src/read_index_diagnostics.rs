@@ -198,6 +198,8 @@ pub struct ReadIndexRetirement {
     pub read_state_index: Option<NonZeroU64>,
     /// The path that removed the reservation.
     pub reason: ReadIndexRetirementReason,
+    /// Generation of the same installed watch at retirement, if it is still live.
+    pub put_generation: Option<u64>,
 }
 
 /// Result seen by the caller of this exact ReadIndex.
@@ -222,6 +224,8 @@ pub struct ReadIndexDiagnostic {
     pub context: ReadContext,
     /// Authority when the invocation was issued.
     pub issued: ReadIndexAuthority,
+    /// Watch, attempt number and authority generation of an installed PUT read.
+    pub installed_put: Option<[u64; 3]>,
     /// Reservation retirement, when it has happened.
     pub retired: Option<ReadIndexRetirement>,
     /// Caller disposition.
@@ -231,6 +235,7 @@ pub struct ReadIndexDiagnostic {
 struct Observation {
     context: ReadContext,
     issued: ReadIndexAuthority,
+    installed_put: Option<[u64; 3]>,
     retired: OnceLock<ReadIndexRetirement>,
     caller: OnceLock<ReadIndexCallerOutcome>,
     caller_timeout: OnceLock<()>,
@@ -244,10 +249,12 @@ impl ReadIndexObservation {
     pub(super) fn issued<S: RaftLogStore>(
         context: ReadContext,
         state: &RaftRuntimeState<S>,
+        installed_put: Option<[u64; 3]>,
     ) -> Self {
         Self(Arc::new(Observation {
             context,
             issued: ReadIndexAuthority::capture(state),
+            installed_put,
             retired: OnceLock::new(),
             caller: OnceLock::new(),
             caller_timeout: OnceLock::new(),
@@ -259,6 +266,7 @@ impl ReadIndexObservation {
         state: &RaftRuntimeState<S>,
         read_state_index: Option<NonZeroU64>,
         reason: ReadIndexRetirementReason,
+        put_attempt: Option<&super::PutAttempt>,
     ) {
         let authority = ReadIndexAuthority::capture(state);
         let _ = self.0.retired.set(ReadIndexRetirement {
@@ -266,6 +274,9 @@ impl ReadIndexObservation {
             changes: ReadIndexAuthorityChanges::between(self.0.issued, authority),
             read_state_index,
             reason,
+            put_generation: self.0.installed_put.and_then(|_| {
+                put_attempt.and_then(|attempt| state.put_attempt_generation(attempt))
+            }),
         });
     }
 
@@ -294,6 +305,7 @@ impl ReadIndexObservation {
         ReadIndexDiagnostic {
             context: self.0.context,
             issued: self.0.issued,
+            installed_put: self.0.installed_put,
             retired,
             caller,
         }

@@ -1024,19 +1024,19 @@ async fn interrupt_probe(at: DuringProbe) {
     #[cfg(feature = "od7-read-trace")]
     if matches!(at, DuringProbe::NewTerm | DuringProbe::RouteRefused) {
         let path = paths.try_recv().unwrap();
-        assert!(
-            path.events
-                .iter()
-                .all(|event| event.stage != "continuation"),
-            "{at:?} entered continuation: {:?}",
-            path.events
-        );
         if matches!(at, DuringProbe::NewTerm) {
+            let [attempt] = path.continuations.as_slice() else {
+                panic!("a new term must get a fresh proof before rechecking the route");
+            };
+            assert!(attempt.proof_index.is_some() && attempt.prepared.is_none());
+            event(&path, "continuation", "route_refused");
             let reads: Vec<_> = std::iter::from_fn(|| reads.try_recv().ok()).collect();
             eprintln!(
-                "PLAN027_5A_M3 {}",
+                "PLAN027_INSTALLED_M3 {}",
                 serde_json::json!({"case":"CatchupNewTerm","path":path,"reads":reads})
             );
+        } else {
+            assert!(path.continuations.is_empty());
         }
     }
 }

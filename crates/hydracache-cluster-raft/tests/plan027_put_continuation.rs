@@ -20,8 +20,14 @@ const WAIT: Duration = Duration::from_secs(2);
 enum OldDelivery {
     BeforeEpoch,
     AfterEpoch,
+    AfterElection,
     AfterReplacement,
     AfterRestart,
+    SavedTail,
+    ReplacedTail,
+    SnapshotBeforeEffect,
+    SnapshotAfterExpiry,
+    SnapshotAfterRevocation,
 }
 
 fn roles(view: &RaftPartitionSnapshot, p: PartitionId) -> [PartitionReplicaIdentity; 2] {
@@ -41,10 +47,35 @@ fn roles(view: &RaftPartitionSnapshot, p: PartitionId) -> [PartitionReplicaIdent
     })
 }
 
+fn start_test_wave(cluster: &mut RuntimeRaftCluster, partition: PartitionId) -> ClusterEpoch {
+    let leader = cluster.node(1);
+    let view = leader.partition_snapshot().unwrap();
+    let epoch = ClusterEpoch::new(view.epoch.value() + 1);
+    let [source, target] = roles(&view, partition);
+    leader
+        .propose_primary_rebalance(PrimaryRebalanceCommand::Start {
+            id: epoch,
+            scope: [1; 32],
+            sync_backups: 1,
+            tasks: vec![PrimaryTransferTask {
+                partition,
+                source,
+                target,
+                recovery: false,
+            }],
+        })
+        .unwrap();
+    cluster.drain_until_idle(leader.take_outbound_messages());
+    cluster.tick_node(1);
+    assert_eq!(cluster.node(2).partition_snapshot().unwrap().epoch, epoch);
+    epoch
+}
+
 #[tokio::test]
 async fn plan027_expired_prefix_survives_late_real_msg_propose() {
     for delivery in [
         OldDelivery::AfterEpoch,
+        OldDelivery::AfterElection,
         OldDelivery::AfterReplacement,
         OldDelivery::AfterRestart,
     ] {
@@ -55,6 +86,24 @@ async fn plan027_expired_prefix_survives_late_real_msg_propose() {
 #[tokio::test]
 async fn plan027_tester_proposal_delivered_before_f_keeps_first_effect() {
     check_real_proposal_delivery(OldDelivery::BeforeEpoch).await;
+}
+
+#[tokio::test]
+async fn plan027_fresh_proposal_observes_saved_and_replaced_leader_tails() {
+    for delivery in [OldDelivery::SavedTail, OldDelivery::ReplacedTail] {
+        check_real_proposal_delivery(delivery).await;
+    }
+}
+
+#[tokio::test]
+async fn plan027_fresh_proposal_snapshot_cannot_restore_continuity() {
+    for delivery in [
+        OldDelivery::SnapshotBeforeEffect,
+        OldDelivery::SnapshotAfterExpiry,
+        OldDelivery::SnapshotAfterRevocation,
+    ] {
+        check_real_proposal_delivery(delivery).await;
+    }
 }
 
 async fn check_real_proposal_delivery(delivery: OldDelivery) {
@@ -77,29 +126,56 @@ async fn check_real_proposal_delivery(delivery: OldDelivery) {
         .unwrap();
     cluster.drain_until_idle(leader.take_outbound_messages());
     cluster.tick_node(1);
+    let prior = (delivery == OldDelivery::SnapshotAfterRevocation).then(|| PartitionValuePrefix {
+        partition: P,
+        epoch: leader.partition_snapshot().unwrap().epoch,
+        version: 1,
+        previous: [0; 32],
+        digest: [8; 32],
+    });
+    if let Some(prior) = prior {
+        leader.propose_value_prefix(prior).unwrap();
+        cluster.drain_until_idle(leader.take_outbound_messages());
+        cluster.tick_node(1);
+    }
     let before = follower.partition_snapshot().unwrap();
     let [owner, _] = roles(&before, P);
     let mut watch = follower.watch_put(P, &owner, 1).unwrap().1.unwrap();
     let (read, messages) = follower.begin_read_index().unwrap();
     cluster.drain_until_idle(messages);
-    let (_, fence) = timeout(WAIT, read.complete())
-        .await
-        .unwrap()
-        .unwrap()
-        .with_value_write_fence(|_, _| ())
-        .unwrap();
     let old = PartitionValuePrefix {
         partition: P,
         epoch: before.epoch,
-        version: 1,
-        previous: [0; 32],
+        version: prior.map_or(1, |prefix| prefix.version + 1),
+        previous: prior.map_or([0; 32], |prefix| prefix.digest),
         digest: [1; 32],
     };
+    let proof = timeout(WAIT, read.complete()).await.unwrap().unwrap();
+    let fresh = !matches!(
+        delivery,
+        OldDelivery::BeforeEpoch
+            | OldDelivery::AfterEpoch
+            | OldDelivery::AfterReplacement
+            | OldDelivery::AfterRestart
+    );
+    let fence = if fresh {
+        let (((), true), fence) = proof
+            .with_initial_put_install(Some(&watch), |_, _| (), |_| Some(old))
+            .unwrap_or_else(|_| panic!("fresh installation was not recorded"))
+        else {
+            panic!("fresh installation was not recorded");
+        };
+        fence
+    } else {
+        proof.with_value_write_fence(|_, _| ()).unwrap().1
+    };
     let configuration = fence.configuration_index();
-    assert!(matches!(
-        fence.propose_observed_put(&mut watch, old, None, |_| true),
-        RaftPutProposal::Submitted
-    ));
+    let result = if fresh {
+        fence.propose_direct_put(&mut watch, old, prior, |_| true)
+    } else {
+        fence.propose_observed_put(&mut watch, old, None, |_| true)
+    };
+    assert!(matches!(result, RaftPutProposal::Submitted));
     let held = follower.take_outbound_messages();
     assert_eq!(held.len(), 1);
     let envelope = held[0].decode().unwrap();
@@ -110,6 +186,141 @@ async fn check_real_proposal_delivery(delivery: OldDelivery) {
         old_command.command,
         RaftMetadataCommand::CommitValuePrefix(old)
     );
+
+    if matches!(delivery, OldDelivery::SavedTail | OldDelivery::ReplacedTail) {
+        let append = leader
+            .step(held[0].clone())
+            .unwrap()
+            .into_iter()
+            .find(|message| {
+                message.to == 3
+                    && message.decode().unwrap().get_msg_type() == MessageType::MsgAppend
+            })
+            .expect("old leader appended the proposed PUT");
+        assert!(append
+            .decode()
+            .unwrap()
+            .entries
+            .iter()
+            .any(|entry| entry.data == envelope.entries[0].data));
+        let saved = delivery == OldDelivery::SavedTail;
+        if saved {
+            // Persist on the candidate and withhold its ACK from the old leader.
+            let ack = cluster.node(3).step(append).unwrap();
+            assert!(ack.iter().any(|message| message.to == 1
+                && message.decode().unwrap().get_msg_type() == MessageType::MsgAppendResponse));
+        }
+        assert_eq!(
+            follower.partition_snapshot().unwrap().applied_index,
+            before.applied_index
+        );
+        assert!(!leader.command_applied(&old_command.command_id));
+        cluster.campaign(3);
+        cluster.tick_node(3);
+        assert_eq!(cluster.leader_id(), Some(3));
+        let after = follower.partition_snapshot().unwrap();
+        assert!(after.term > before.term);
+        assert_eq!(after.epoch, before.epoch);
+        assert_eq!(after.value_prefixes.get(&P).copied(), saved.then_some(old));
+        assert!(watch.intact());
+        assert!(watch.continuation(old, prior, configuration).is_none());
+        if !saved {
+            // Absence at a new barrier does not invalidate the original envelope.
+            let (read, messages) = follower.begin_read_index().unwrap();
+            cluster.drain_until_idle(messages);
+            timeout(WAIT, read.complete()).await.unwrap().unwrap();
+            assert!(!follower
+                .partition_snapshot()
+                .unwrap()
+                .value_prefixes
+                .contains_key(&P));
+            assert!(watch.continuation(old, None, configuration).is_none());
+            assert_eq!(leader.leader_id(), Some(3));
+            cluster.drain_until_idle(held);
+            cluster.tick_node(3);
+        }
+        assert_eq!(
+            follower.with_put_reply_cut(P, Some(&watch), |cut| cut.prefix),
+            Some(Some(old))
+        );
+        assert_eq!(
+            follower
+                .command_envelopes()
+                .iter()
+                .filter(|entry| entry.command == old_command.command)
+                .count(),
+            1
+        );
+        return;
+    }
+
+    if matches!(
+        delivery,
+        OldDelivery::SnapshotBeforeEffect
+            | OldDelivery::SnapshotAfterExpiry
+            | OldDelivery::SnapshotAfterRevocation
+    ) {
+        if delivery == OldDelivery::SnapshotAfterExpiry {
+            let f = start_test_wave(&mut cluster, Q);
+            assert_eq!(watch.expired_proposal().unwrap().1, f);
+        }
+        if delivery == OldDelivery::SnapshotAfterRevocation {
+            let own = start_test_wave(&mut cluster, P);
+            leader
+                .propose_primary_rebalance(PrimaryRebalanceCommand::Cancel {
+                    id: own,
+                    at_epoch: own,
+                })
+                .unwrap();
+            cluster.drain_until_idle(leader.take_outbound_messages());
+            cluster.tick_node(1);
+            assert!(!watch.intact());
+        } else {
+            assert!(watch.intact());
+        }
+        #[cfg(feature = "od7-read-trace")]
+        let observation = watch.observation();
+        cluster.filters().isolate(2, cluster.node_ids());
+        cluster.join_member(1, "snapshot-tail").await.unwrap();
+        let index = cluster.compact_applied_log_to_snapshot(1).unwrap();
+        let delivered_before = cluster.delivered().len();
+        cluster.filters().recover();
+        for _ in 0..8 {
+            cluster.tick_node(1);
+        }
+        let snapshot = follower.partition_snapshot().unwrap();
+        assert!(snapshot.applied_index >= index);
+        assert!(cluster.delivered()[delivered_before..]
+            .iter()
+            .any(|message| { message.to == 2 && message.is_snapshot().unwrap() }));
+        assert!(!watch.intact());
+        assert!(watch.expired_proposal().is_none());
+        assert!(watch.continuation(old, prior, configuration).is_none());
+        #[cfg(feature = "od7-read-trace")]
+        if delivery == OldDelivery::SnapshotAfterRevocation {
+            assert_eq!(
+                serde_json::to_value(observation.snapshot()).unwrap()["revocation"]["reason"],
+                "own_task_started"
+            );
+        }
+        let [owner, _] = roles(&snapshot, P);
+        let mut replacement = follower.watch_put(P, &owner, 1).unwrap().1.unwrap();
+        assert!(replacement
+            .continuation(old, prior, configuration)
+            .is_none());
+        cluster.drain_until_idle(held);
+        cluster.tick_node(1);
+        assert_eq!(
+            follower
+                .partition_snapshot()
+                .unwrap()
+                .value_prefixes
+                .get(&P)
+                .copied(),
+            prior
+        );
+        return;
+    }
 
     cluster.propose_remove_voter(1, 4).unwrap();
     cluster.tick_node(1);
@@ -142,23 +353,7 @@ async fn check_real_proposal_delivery(delivery: OldDelivery) {
         assert_eq!(applied.value_prefixes[&P], old);
     }
 
-    let f = ClusterEpoch::new(before.epoch.value() + 1);
-    let [source, target] = roles(&before, Q);
-    leader
-        .propose_primary_rebalance(PrimaryRebalanceCommand::Start {
-            id: f,
-            scope: [1; 32],
-            sync_backups: 1,
-            tasks: vec![PrimaryTransferTask {
-                partition: Q,
-                source,
-                target,
-                recovery: false,
-            }],
-        })
-        .unwrap();
-    cluster.drain_until_idle(leader.take_outbound_messages());
-    cluster.tick_node(1);
+    let f = start_test_wave(&mut cluster, Q);
     let at_f = follower.partition_snapshot().unwrap();
     assert_eq!(at_f.epoch, f);
     assert_eq!(at_f.applied_index, previous_index + 1);
@@ -178,21 +373,40 @@ async fn check_real_proposal_delivery(delivery: OldDelivery) {
         serde_json::Value::Null
     );
 
-    if delivery == OldDelivery::AfterEpoch {
+    if delivery == OldDelivery::AfterElection {
+        for (from, to) in [(1, 3), (3, 1)] {
+            cluster.request_leadership_transfer(from, to).unwrap();
+            cluster.tick_node(to);
+        }
+        assert_eq!(watch.expired_proposal(), Some((old, f, at_f.applied_index)));
+        assert!(follower.partition_snapshot().unwrap().term > at_f.term);
+    }
+    let after_election = follower.partition_snapshot().unwrap().applied_index;
+    if matches!(
+        delivery,
+        OldDelivery::AfterEpoch | OldDelivery::AfterElection
+    ) {
         cluster.drain_until_idle(held.clone());
         cluster.tick_node(1);
     }
     let late = follower.partition_snapshot().unwrap();
     assert_eq!(
         late.applied_index,
-        at_f.applied_index + u64::from(delivery == OldDelivery::AfterEpoch)
+        after_election
+            + u64::from(matches!(
+                delivery,
+                OldDelivery::AfterEpoch | OldDelivery::AfterElection
+            ))
     );
     assert_eq!(late.applied_index, late.commit_index);
     assert_eq!(late.epoch, f);
     assert!(!late.value_prefixes.contains_key(&P));
     assert_eq!(
         follower.command_applied(&old_command.command_id),
-        delivery == OldDelivery::AfterEpoch
+        matches!(
+            delivery,
+            OldDelivery::AfterEpoch | OldDelivery::AfterElection
+        )
     );
     assert!(watch.candidate().is_none());
     assert!(
@@ -240,10 +454,12 @@ async fn check_real_proposal_delivery(delivery: OldDelivery) {
         .unwrap();
     assert!(watch.expired_proposal().is_none());
     assert!(watch.continuation(old, None, configuration).is_none());
-    assert!(matches!(
-        fence.propose_observed_put(&mut watch, replacement, None, |_| true),
-        RaftPutProposal::Submitted
-    ));
+    let result = if fresh {
+        fence.propose_direct_put(&mut watch, replacement, None, |_| true)
+    } else {
+        fence.propose_observed_put(&mut watch, replacement, None, |_| true)
+    };
+    assert!(matches!(result, RaftPutProposal::Submitted));
     let pending_replacement = follower.take_outbound_messages();
     assert_eq!(pending_replacement.len(), 1);
     let new_envelope = pending_replacement[0].decode().unwrap();
@@ -279,10 +495,12 @@ async fn check_real_proposal_delivery(delivery: OldDelivery) {
     let fence = watch
         .continue_write(permit, proof, effective, |_, _| true)
         .unwrap();
-    assert!(matches!(
-        fence.propose_observed_put(&mut watch, effective, None, |_| true),
-        RaftPutProposal::Submitted
-    ));
+    let result = if fresh {
+        fence.propose_direct_put(&mut watch, effective, None, |_| true)
+    } else {
+        fence.propose_observed_put(&mut watch, effective, None, |_| true)
+    };
+    assert!(matches!(result, RaftPutProposal::Submitted));
     let effective_messages = follower.take_outbound_messages();
     let applied_envelope = effective_messages[0].decode().unwrap();
     let applied_command =
@@ -300,7 +518,10 @@ async fn check_real_proposal_delivery(delivery: OldDelivery) {
 
     assert_eq!(
         follower.command_applied(&old_command.command_id),
-        delivery == OldDelivery::AfterEpoch
+        matches!(
+            delivery,
+            OldDelivery::AfterEpoch | OldDelivery::AfterElection
+        )
     );
     if delivery != OldDelivery::AfterRestart {
         cluster.drain_until_idle(held.clone());

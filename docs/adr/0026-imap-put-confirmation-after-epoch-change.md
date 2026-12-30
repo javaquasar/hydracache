@@ -71,8 +71,23 @@ that removes the former leader preserves the eligible effect while the owner rem
 Raft keeps observing the partition and invalidates earlier proofs. Confirmation waits for an
 eligible leader, an applied commit in its term and the end of any local leadership transfer.
 Each attempt probes every original backup and obtains a fresh Safe ReadIndex within the original
-deadline. A different leader in the same term or a term change before the observed effect
-revokes eligibility for confirmation and continuation.
+deadline. A different leader in the same term revokes eligibility.
+
+PLAN-027.5b2d preserves the live registration of a direct PUT with a fresh installation across
+elections, including after confirmed or possible submission. A submitted certificate is observed
+until its exact effect or until an unrelated applied epoch advance permanently excludes it.
+The owner never submits that certificate again. A Ready error fences the runtime and revokes
+the registration, as do snapshot restore and removal of the owner from the voters.
+
+An unsubmitted fresh image can be retained in the same epoch. An invalidated proposal requires
+a new image at the current epoch. The owner waits for eligible authority and a commit in its
+term, obtains a new Safe ReadIndex tied to that authority generation, proves exact predecessor
+coverage at every original backup and verifies the local pending image. An epoch advance requires
+installation and flush. A fresh replacement has the same pre-submission rights as the initial
+image. The owner collects new durable acknowledgements from every original backup before proposing
+within the original deadline. At unchanged epoch and configuration, the same ordinary reply rule
+applies to the first proposal and to a replacement. A changed epoch or configuration requires
+confirmation of the exact effect through the live registration.
 
 The owner decides strictly before its original deadline. For a forwarded PUT, the ingress
 also decides strictly before its original deadline. The response carries the version and

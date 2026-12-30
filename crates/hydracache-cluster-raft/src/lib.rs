@@ -133,8 +133,8 @@ pub use read_index::put_progress::RaftPutProgress;
 pub use read_index::RaftFenceTrace;
 
 pub use read_index::put_continuity::{
-    RaftPutCandidate, RaftPutCandidateRefusal, RaftPutCheck, RaftPutContinuation, RaftPutProposal,
-    RaftPutReplyCut, RaftPutWatch,
+    RaftPutCandidate, RaftPutCandidateRefusal, RaftPutCheck, RaftPutContinuation,
+    RaftPutContinuationRefusal, RaftPutProposal, RaftPutReplyCut, RaftPutWatch,
 };
 pub use read_index::{
     RaftFenceRefusal, RaftPrimaryCancelProposal, RaftReadIndexError, RaftReadIndexProof,
@@ -917,6 +917,7 @@ where
     value_promotions: BTreeMap<hydracache::PartitionId, hydracache::PartitionPromotion>,
     reads: read_index::ReadIndexes,
     put_watches: read_index::put_continuity::PutWatches,
+    put_reply_history: Arc<()>,
     #[cfg(feature = "od7-read-trace")]
     put_effects: read_index::put_epoch_probe::PutEffects,
     #[cfg(feature = "od7-read-trace")]
@@ -1211,6 +1212,7 @@ where
             primary_rebalance: None,
             reads: read_index::ReadIndexes::default(),
             put_watches: read_index::put_continuity::PutWatches::default(),
+            put_reply_history: Arc::new(()),
             #[cfg(feature = "od7-read-trace")]
             put_effects: read_index::put_epoch_probe::PutEffects::default(),
             #[cfg(feature = "od7-read-trace")]
@@ -1413,7 +1415,10 @@ where
         #[cfg(feature = "od7-read-trace")]
         let transition =
             state.timing_transition(before, od7_raft_timing::Source::Transfer(transferee));
-        state.check_put_authority();
+        state.check_put_authority_inner(
+            #[cfg(feature = "od7-read-trace")]
+            Some(("transfer", transferee, 0)),
+        );
         let result = state.drain_ready();
         #[cfg(feature = "od7-read-trace")]
         {
@@ -1480,7 +1485,10 @@ where
                     state.timing_transition(Some(before), od7_raft_timing::Source::Tick);
                 (tick, summary, transition)
             });
-        state.check_put_authority();
+        state.check_put_authority_inner(
+            #[cfg(feature = "od7-read-trace")]
+            Some(("tick", 0, 0)),
+        );
         let result = state.drain_ready();
         #[cfg(feature = "od7-read-trace")]
         {
@@ -1616,11 +1624,27 @@ where
                 ),
             )
         });
+        #[cfg(feature = "od7-read-trace")]
+        let put_source = (
+            match message.get_msg_type() {
+                MessageType::MsgTimeoutNow => "MsgTimeoutNow",
+                MessageType::MsgAppend => "MsgAppend",
+                MessageType::MsgHeartbeat => "MsgHeartbeat",
+                MessageType::MsgRequestVote => "MsgRequestVote",
+                MessageType::MsgRequestVoteResponse => "MsgRequestVoteResponse",
+                _ => "inbound",
+            },
+            message.from,
+            message.term,
+        );
         let accepted = state.step_with_read_index_validation(message);
         #[cfg(feature = "od7-read-trace")]
         let transition =
             timing.and_then(|(before, source)| state.timing_transition(Some(before), source));
-        state.check_put_authority();
+        state.check_put_authority_inner(
+            #[cfg(feature = "od7-read-trace")]
+            Some(put_source),
+        );
         #[cfg(feature = "od7-read-trace")]
         if let Some(proposal) = incoming {
             proposal.finish(&state, matches!(accepted, Ok(true)));
@@ -1871,7 +1895,7 @@ where
         {
             let mut state = self.raft.lock().expect("raft metadata state poisoned");
             state.cached_partition_snapshot = None;
-            state.clear_put_watches("committed_state_restored", Some(recovered_applied_index));
+            state.reset_put_history("committed_state_restored", Some(recovered_applied_index));
             state.commands.clear();
             state.value_prefixes.clear();
             state.value_promotions.clear();
@@ -2603,7 +2627,10 @@ where
 
     fn campaign(&mut self) -> CacheResult<()> {
         let result = self.raw_node.campaign();
-        self.check_put_authority();
+        self.check_put_authority_inner(
+            #[cfg(feature = "od7-read-trace")]
+            Some(("campaign", 0, 0)),
+        );
         result.map_err(to_cache_error)
     }
 
@@ -2621,7 +2648,7 @@ where
         }
 
         self.cached_partition_snapshot = None;
-        self.clear_put_watches("metadata_snapshot_published", None);
+        self.reset_put_history("metadata_snapshot_published", None);
         #[cfg(feature = "od7-read-trace")]
         self.clear_put_effects();
         self.commands = staged.commands;
@@ -2917,7 +2944,7 @@ where
             }
 
             if !ready.snapshot().is_empty() {
-                self.clear_put_watches(
+                self.reset_put_history(
                     "raft_snapshot_received",
                     Some(ready.snapshot().get_metadata().index),
                 );
@@ -3159,7 +3186,7 @@ where
     }
 
     fn install_metadata_snapshot(&mut self, snapshot: &Snapshot) -> CacheResult<()> {
-        self.clear_put_watches(
+        self.reset_put_history(
             "metadata_snapshot_installed",
             Some(snapshot.get_metadata().index),
         );

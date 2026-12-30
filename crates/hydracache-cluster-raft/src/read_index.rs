@@ -23,7 +23,7 @@ type InitialPutFenceResult<'a, S, T> =
     Result<(T, RaftValueWriteFence<'a, S>), InitialPutFenceRefusal<'a, S>>;
 #[path = "put_continuity.rs"]
 pub(super) mod put_continuity;
-use put_continuity::{InitialPut, PutAttempt, RaftPutCandidate, RaftPutContinuation};
+use put_continuity::{InitialPut, PutAttempt, RaftPutCandidate, RaftPutContinuation, RaftPutWatch};
 
 #[cfg(feature = "od7-read-trace")]
 use super::od7_read_trace as trace;
@@ -76,6 +76,7 @@ struct PendingRead {
     completed: oneshot::Sender<NonZeroU64>,
     refresh: Option<Arc<OnceLock<RefreshCut>>>,
     initial: Option<InitialPut>,
+    put_attempt: Option<PutAttempt>,
     #[cfg(feature = "od7-read-trace")]
     observation: Option<ReadIndexObservation>,
     #[cfg(feature = "od7-read-trace")]
@@ -393,6 +394,11 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
             _ => (None, false),
         };
         let refresh = allow_refresh.then(|| Arc::new(OnceLock::new()));
+        #[cfg(feature = "od7-read-trace")]
+        let installed_put = match &mode {
+            ReadIndexMode::ContinuePut(permit) => permit.trace_read_binding(),
+            _ => None,
+        };
         let put_attempt = match mode {
             ReadIndexMode::ConfirmPut(candidate) => Some(candidate.bind_context(context)),
             ReadIndexMode::ContinuePut(permit) => Some(permit.bind_context(context)),
@@ -400,7 +406,8 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
         };
         let (sender, completed) = oneshot::channel();
         #[cfg(feature = "od7-read-trace")]
-        let observation = observe.then(|| ReadIndexObservation::issued(context, &state));
+        let observation =
+            observe.then(|| ReadIndexObservation::issued(context, &state, installed_put));
         state.reads.pending.insert(
             context,
             PendingRead {
@@ -409,6 +416,7 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
                 completed: sender,
                 refresh: refresh.clone(),
                 initial: initial.clone(),
+                put_attempt: put_attempt.clone(),
                 #[cfg(feature = "od7-read-trace")]
                 observation: observation.clone(),
                 #[cfg(feature = "od7-read-trace")]
@@ -823,6 +831,18 @@ impl<'a, S: RaftLogStore> RaftReadIndexProof<'a, S> {
         self,
         install: impl FnOnce(Arc<RaftPartitionSnapshot>, NonZeroU64) -> T,
     ) -> InitialPutFenceResult<'a, S, T> {
+        self.with_initial_put_install(None, install, |_| None)
+            .map(|((result, _), fence)| (result, fence))
+    }
+
+    /// Record a direct PUT's fresh installed certificate under the same lock as its callback.
+    /// The caller must complete its journal flush before using the installed watch.
+    pub fn with_initial_put_install<T>(
+        self,
+        watch: Option<&RaftPutWatch<'_, S>>,
+        install: impl FnOnce(Arc<RaftPartitionSnapshot>, NonZeroU64) -> T,
+        fresh_certificate: impl FnOnce(&T) -> Option<PartitionValuePrefix>,
+    ) -> InitialPutFenceResult<'a, S, (T, bool)> {
         if self.put_attempt.is_some() {
             return Err((
                 RaftFenceRefusal {
@@ -832,8 +852,18 @@ impl<'a, S: RaftLogStore> RaftReadIndexProof<'a, S> {
                 None,
             ));
         }
-        let result =
-            self.inspect_snapshot_inner(install, self.initial.as_ref(), |state, refusal| {
+        let result = self.inspect_snapshot_inner(
+            |state, snapshot, index| {
+                let result = install(snapshot.clone(), index);
+                let watching_install = watch.is_some_and(|watch| {
+                    fresh_certificate(&result).is_some_and(|prefix| {
+                        watch.record_fresh_install(state, &self, &snapshot, prefix)
+                    })
+                });
+                (result, watching_install)
+            },
+            self.initial.as_ref(),
+            |state, refusal| {
                 let refresh = self
                     .initial
                     .as_ref()
@@ -853,7 +883,8 @@ impl<'a, S: RaftLogStore> RaftReadIndexProof<'a, S> {
                             })
                     });
                 (refusal, refresh)
-            })?;
+            },
+        )?;
         Ok((result, RaftValueWriteFence(self)))
     }
 
@@ -881,12 +912,16 @@ impl<'a, S: RaftLogStore> RaftReadIndexProof<'a, S> {
         &self,
         action: impl FnOnce(Arc<RaftPartitionSnapshot>, NonZeroU64) -> T,
     ) -> Result<T, RaftFenceRefusal> {
-        self.inspect_snapshot_inner(action, None, |_, refusal| refusal)
+        self.inspect_snapshot_inner(
+            |_, snapshot, index| action(snapshot, index),
+            None,
+            |_, refusal| refusal,
+        )
     }
 
     fn inspect_snapshot_inner<T, E>(
         &self,
-        action: impl FnOnce(Arc<RaftPartitionSnapshot>, NonZeroU64) -> T,
+        action: impl FnOnce(&mut RaftRuntimeState<S>, Arc<RaftPartitionSnapshot>, NonZeroU64) -> T,
         initial: Option<&InitialPut>,
         on_refusal: impl FnOnce(&mut RaftRuntimeState<S>, RaftFenceRefusal) -> E,
     ) -> Result<T, E> {
@@ -922,7 +957,7 @@ impl<'a, S: RaftLogStore> RaftReadIndexProof<'a, S> {
         }
         #[cfg(feature = "od7-read-trace")]
         let snapshot_ns = trace::elapsed_ns(snapshot_started);
-        let result = action(snapshot, self.index);
+        let result = action(&mut state, snapshot, self.index);
         #[cfg(feature = "od7-read-trace")]
         {
             drop(state);
@@ -1297,7 +1332,12 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
             .pending
             .iter()
             .filter_map(|(context, pending)| {
-                if authority != Some(pending.authority) {
+                if authority != Some(pending.authority)
+                    || pending
+                        .put_attempt
+                        .as_ref()
+                        .is_some_and(|attempt| !self.put_attempt_current(attempt))
+                {
                     if let (Some(slot), Some(new)) = (&pending.refresh, authority) {
                         let allowed = pending.initial.as_ref().map_or_else(
                             || one_epoch_later(pending.authority, new),
@@ -1342,6 +1382,7 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
                             ReadIndexRetirementReason::Applied {
                                 delivered: delivered.is_ok(),
                             },
+                            pending.put_attempt.as_ref(),
                         );
                     }
                     #[cfg(feature = "od7-read-trace")]
@@ -1378,7 +1419,7 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
         #[cfg(feature = "od7-read-trace")]
         if let Some(pending) = &_removed {
             if let Some(observation) = &pending.observation {
-                observation.retire(self, pending.index, reason);
+                observation.retire(self, pending.index, reason, pending.put_attempt.as_ref());
             }
             trace::record("cancel", Some(*context), format_args!(""));
         }

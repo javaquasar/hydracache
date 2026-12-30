@@ -52,10 +52,17 @@ struct Slot {
     surviving_proposal: bool,
     authority_generation: u64,
     continued: Option<PartitionValuePrefix>,
+    fresh_install: Option<FreshInstall>,
     #[cfg(feature = "od7-read-trace")]
     diagnostic: RaftPutObservation,
     #[cfg(feature = "od7-read-trace")]
     legacy_proposal: bool,
+}
+
+#[derive(Clone, Copy)]
+struct FreshInstall {
+    prefix: PartitionValuePrefix,
+    generation: u64,
 }
 
 enum Phase {
@@ -74,13 +81,15 @@ enum Phase {
 enum WatchedSubmission {
     Compatible,
     Observed,
-    Direct,
+    Direct(Option<tokio::time::Instant>),
 }
 
 #[derive(Clone)]
 pub(super) struct PutAttempt {
+    partition: PartitionId,
     token: Arc<()>,
     number: u64,
+    generation: u64,
 }
 
 #[derive(Clone)]
@@ -95,7 +104,16 @@ pub(super) struct InitialPut {
 
 impl PutAttempt {
     fn matches(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.token, &other.token) && self.number == other.number
+        self.partition == other.partition
+            && Arc::ptr_eq(&self.token, &other.token)
+            && self.number == other.number
+            && self.generation == other.generation
+    }
+
+    fn matches_slot(&self, slot: &Slot) -> bool {
+        Arc::ptr_eq(&self.token, &slot.token)
+            && self.number == slot.attempt
+            && self.generation == slot.authority_generation
     }
 }
 
@@ -104,6 +122,7 @@ pub struct RaftPutWatch<'a, S: RaftLogStore> {
     runtime: &'a RaftMetadataRuntime<S>,
     partition: PartitionId,
     token: Arc<()>,
+    reply_history: Arc<()>,
     submission_attempted: bool,
     #[cfg(feature = "od7-read-trace")]
     diagnostic: RaftPutObservation,
@@ -125,6 +144,16 @@ pub struct RaftPutDiagnostic {
     effect_cut: Option<PutWatchCut>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     authority_changes: Vec<AuthorityChange>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fresh_install: Option<FreshInstallTrace>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    proposal_refusals: Vec<Proposal>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    proposals: Vec<Proposal>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    invalidations: Vec<ProposalInvalidation>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    effects: Vec<ProposalEffect>,
     revocation: Option<Revocation>,
     proposal: Option<Proposal>,
     last_epoch_transition: Option<EpochTransition>,
@@ -200,6 +229,18 @@ struct Proposal {
     cut: PutWatchCut,
     entered: bool,
     result: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generation: Option<u64>,
+}
+
+#[cfg(feature = "od7-read-trace")]
+#[derive(Clone, Debug, Serialize)]
+struct FreshInstallTrace {
+    prefix: PartitionValuePrefix,
+    prior: Option<PartitionValuePrefix>,
+    proof_context: ReadContext,
+    prepare_started: bool,
+    cut: PutWatchCut,
 }
 
 #[cfg(feature = "od7-read-trace")]
@@ -216,6 +257,22 @@ struct EpochTransition {
 
 #[cfg(feature = "od7-read-trace")]
 #[derive(Clone, Debug, Serialize)]
+struct ProposalInvalidation {
+    prefix: PartitionValuePrefix,
+    prior: Option<PartitionValuePrefix>,
+    transition: EpochTransition,
+}
+
+#[cfg(feature = "od7-read-trace")]
+#[derive(Clone, Debug, Serialize)]
+struct ProposalEffect {
+    before: Option<PartitionValuePrefix>,
+    after: PartitionValuePrefix,
+    cut: PutWatchCut,
+}
+
+#[cfg(feature = "od7-read-trace")]
+#[derive(Clone, Debug, Serialize)]
 struct AuthorityChange {
     watch: u64,
     partition: u32,
@@ -225,6 +282,8 @@ struct AuthorityChange {
     previous: Authority,
     cut: PutWatchCut,
     role: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<(&'static str, u64, u64)>,
 }
 
 #[cfg(feature = "od7-read-trace")]
@@ -294,6 +353,7 @@ pub struct RaftPutContinuation {
     prior: Option<PartitionValuePrefix>,
     installed_configuration: u64,
     attempt: PutAttempt,
+    fresh: bool,
     authority: Authority,
     index: u64,
     begin_attempted: bool,
@@ -302,6 +362,16 @@ pub struct RaftPutContinuation {
     invalidation: Option<(u64, u64)>,
     #[cfg(feature = "od7-read-trace")]
     last_transition_index: u64,
+    #[cfg(feature = "od7-read-trace")]
+    trace_authority: Option<(u64, u64, u64, u64)>,
+}
+
+/// Why a new attempt on the same live PUT cannot issue a Safe ReadIndex yet.
+pub enum RaftPutContinuationRefusal {
+    /// The installed image is still watched, but Raft authority is not ready.
+    WaitForLeader,
+    /// The registration was lost or there is no eligible new cut.
+    Rejected,
 }
 
 /// Outcome at the proposal boundary for a watched PUT.
@@ -360,35 +430,28 @@ pub struct RaftPutReplyCut {
 
 impl<S: RaftLogStore> RaftMetadataRuntime<S> {
     /// Check the exact certificate and decide under the same lock as Raft apply.
-    /// Continued PUTs also require their registration at this cut.
+    /// A required registration must already have observed this exact effect.
     pub fn with_put_reply_cut<T>(
         &self,
         partition: PartitionId,
-        continued: Option<&RaftPutWatch<'_, S>>,
+        required: Option<&RaftPutWatch<'_, S>>,
         decide: impl FnOnce(RaftPutReplyCut) -> T,
     ) -> Option<T> {
         let mut state = self.raft.lock().expect("raft metadata state poisoned");
-        if let Some(watch) = continued {
+        if let Some(watch) = required {
             if watch.partition != partition {
                 return None;
             }
             state.check_put_authority();
-            watch.slot_mut(&mut state.put_watches)?;
+            let slot = watch.slot_mut(&mut state.put_watches)?;
+            let Phase::Applied(prefix, _) = slot.phase else {
+                return None;
+            };
+            if state.value_prefixes.get(&partition) != Some(&prefix) {
+                return None;
+            }
         }
-        let raft = &state.raw_node.raft;
-        (!state.partition_view_fenced).then(|| {
-            decide(RaftPutReplyCut {
-                term: raft.term,
-                epoch: state.cluster.epoch(),
-                leader: state
-                    .put_observed_authority()
-                    .map_or(0, |authority| authority.leader),
-                configuration_index: state.reads.configuration_index,
-                applied: state.applied_index,
-                commit: raft.raft_log.committed,
-                prefix: state.value_prefixes.get(&partition).copied(),
-            })
-        })
+        state.put_reply_cut(partition).map(decide)
     }
 
     /// Capture the route and, if eligible, register a PUT at the same applied cut.
@@ -491,6 +554,11 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
                     effect_index: None,
                     effect_cut: None,
                     authority_changes: Vec::new(),
+                    fresh_install: None,
+                    proposal_refusals: Vec::new(),
+                    proposals: Vec::new(),
+                    invalidations: Vec::new(),
+                    effects: Vec::new(),
                     revocation: None,
                     proposal: None,
                     last_epoch_transition: None,
@@ -527,6 +595,7 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
                     surviving_proposal: false,
                     authority_generation: 0,
                     continued: None,
+                    fresh_install: None,
                     #[cfg(feature = "od7-read-trace")]
                     diagnostic: diagnostic.clone(),
                     #[cfg(feature = "od7-read-trace")]
@@ -537,12 +606,46 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
                 runtime: self,
                 partition: p,
                 token,
+                reply_history: state.put_reply_history.clone(),
                 submission_attempted: false,
                 #[cfg(feature = "od7-read-trace")]
                 diagnostic,
             })
         })();
         Some((snapshot, watch, state.raw_node.raft.leader_id))
+    }
+}
+
+impl<S: RaftLogStore> RaftPutWatch<'_, S> {
+    /// Decide a direct reply at the applied cut. A changed epoch or voter
+    /// configuration requires the registration to have observed this effect.
+    /// A continued PUT also requires uninterrupted applied history.
+    pub fn with_reply_cut<T>(
+        &self,
+        prefix: PartitionValuePrefix,
+        configuration: u64,
+        continued: bool,
+        decide: impl FnOnce(RaftPutReplyCut) -> T,
+    ) -> Option<T> {
+        let mut state = self
+            .runtime
+            .raft
+            .lock()
+            .expect("raft metadata state poisoned");
+        let cut = state.put_reply_cut(self.partition)?;
+        if cut.prefix != Some(prefix)
+            || (continued && !Arc::ptr_eq(&self.reply_history, &state.put_reply_history))
+        {
+            return None;
+        }
+        if cut.epoch != prefix.epoch || cut.configuration_index != configuration {
+            state.check_put_authority();
+            let slot = self.slot_mut(&mut state.put_watches)?;
+            if !matches!(slot.phase, Phase::Applied(expected, _) if expected == prefix) {
+                return None;
+            }
+        }
+        Some(decide(cut))
     }
 }
 
@@ -593,7 +696,25 @@ impl<'a, S: RaftLogStore> RaftValueWriteFence<'a, S> {
         prior: Option<PartitionValuePrefix>,
         ready: impl FnOnce(&RaftPartitionSnapshot) -> bool,
     ) -> RaftPutProposal {
-        self.submit_watched(watch, prefix, prior, ready, WatchedSubmission::Direct)
+        self.submit_watched(watch, prefix, prior, ready, WatchedSubmission::Direct(None))
+    }
+
+    /// Submit under the original direct PUT deadline, checked at Raft admission.
+    pub fn propose_direct_put_before(
+        self,
+        watch: &mut RaftPutWatch<'a, S>,
+        prefix: PartitionValuePrefix,
+        prior: Option<PartitionValuePrefix>,
+        deadline: tokio::time::Instant,
+        ready: impl FnOnce(&RaftPartitionSnapshot) -> bool,
+    ) -> RaftPutProposal {
+        self.submit_watched(
+            watch,
+            prefix,
+            prior,
+            ready,
+            WatchedSubmission::Direct(Some(deadline)),
+        )
     }
 
     fn submit_watched(
@@ -606,6 +727,7 @@ impl<'a, S: RaftLogStore> RaftValueWriteFence<'a, S> {
     ) -> RaftPutProposal {
         use RaftPutProposal::{BeforeProposal, Fatal, PossiblySubmitted, Submitted};
         let require_watch = submission != WatchedSubmission::Compatible;
+        let direct = matches!(submission, WatchedSubmission::Direct(_));
         if watch.submission_attempted
             || (require_watch
                 && (!std::ptr::eq(self.0.runtime, watch.runtime)
@@ -627,9 +749,26 @@ impl<'a, S: RaftLogStore> RaftValueWriteFence<'a, S> {
         let proposal_cut = PutWatchCut::capture(&state, None);
         #[cfg(feature = "od7-read-trace")]
         let mut entered = false;
+        let fresh = watch
+            .slot_mut(&mut state.put_watches)
+            .is_some_and(|slot| slot.watching_installed(prefix, prior));
+        let generation_changed = direct
+            && watch.slot_mut(&mut state.put_watches).is_some_and(|slot| {
+                slot.watching_installed(prefix, prior)
+                    && slot.authority_generation > self.authority_generation()
+            });
         let result = (|| {
+            if generation_changed {
+                return BeforeProposal(self.0.refusal(&state, false));
+            }
             if let Some(reason) = self.0.authority_refusal(&state) {
                 return BeforeProposal(reason);
+            }
+            if direct
+                && self.authority_generation() != 0
+                && state.check_confirmation_leader(self.0.authority).is_err()
+            {
+                return BeforeProposal(self.0.refusal(&state, true));
             }
             let continued = self.0.put_attempt.as_ref();
             match watch.slot_mut(&mut state.put_watches) {
@@ -652,9 +791,8 @@ impl<'a, S: RaftLogStore> RaftValueWriteFence<'a, S> {
             let configuration_index = state.reads.configuration_index;
             let raft = &state.raw_node.raft;
             let voters = raft.prs().conf().voters();
-            let surviving_proposal = submission == WatchedSubmission::Direct
-                && voters.contains(raft.id)
-                && voters.contains(self.0.authority.leader);
+            let surviving_proposal =
+                direct && voters.contains(raft.id) && voters.contains(self.0.authority.leader);
             if let Some(slot) = watch.slot_mut(&mut state.put_watches) {
                 let eligible = watch.partition == prefix.partition
                     && slot.prior == prior
@@ -663,6 +801,9 @@ impl<'a, S: RaftLogStore> RaftValueWriteFence<'a, S> {
                 if eligible {
                     slot.proposal_configuration = configuration_index;
                     slot.surviving_proposal = surviving_proposal;
+                    if !fresh || !surviving_proposal {
+                        slot.fresh_install = None;
+                    }
                     #[cfg(feature = "od7-read-trace")]
                     {
                         slot.legacy_proposal = !require_watch;
@@ -686,12 +827,20 @@ impl<'a, S: RaftLogStore> RaftValueWriteFence<'a, S> {
             let mut called_raft = false;
             // The admission callback runs immediately before raw_node.propose.
             let result = state.commit_command_if(prefix_envelope(prefix), || {
+                if matches!(submission, WatchedSubmission::Direct(Some(deadline)) if tokio::time::Instant::now() >= deadline) {
+                    return false;
+                }
                 called_raft = true;
                 true
             });
-            watch.submission_attempted = called_raft || result.is_ok();
+            watch.submission_attempted = called_raft || matches!(result, Ok(Some(_)));
+            #[cfg(feature = "od7-read-trace")]
+            if fresh {
+                entered = called_raft;
+            }
             match result {
-                Ok(_) => Submitted,
+                Ok(Some(_)) => Submitted,
+                Ok(None) => Fatal(RaftReadIndexError::Unavailable),
                 Err(error) if called_raft => PossiblySubmitted(error),
                 Err(error) => Fatal(RaftReadIndexError::Runtime(error)),
             }
@@ -710,13 +859,26 @@ impl<'a, S: RaftLogStore> RaftValueWriteFence<'a, S> {
                     (_, true) => "possibly_submitted",
                     (_, false) => "before_proposal",
                 },
+                generation: fresh.then(|| self.authority_generation()),
             };
             trace::put_record("proposal", &(diagnostic.registration.watch, &proposal));
+            if fresh && matches!(result, BeforeProposal(_)) {
+                diagnostic.proposal_refusals.push(proposal.clone());
+            }
+            if direct && fresh && entered {
+                diagnostic.proposals.push(proposal.clone());
+            }
             diagnostic.proposal = Some(proposal);
         });
         let preserve = match &result {
             Submitted => true,
-            BeforeProposal(reason) => reason.permits_put_continuation(),
+            BeforeProposal(reason) => generation_changed || reason.permits_put_continuation(),
+            PossiblySubmitted(_) => {
+                !state.partition_view_fenced
+                    && watch
+                        .slot_mut(&mut state.put_watches)
+                        .is_some_and(|slot| slot.observes_submitted(prefix))
+            }
             _ => false,
         };
         if !preserve {
@@ -766,6 +928,22 @@ impl<S: RaftLogStore> RaftReadIndexProof<'_, S> {
 }
 
 impl<S: RaftLogStore> RaftValueWriteFence<'_, S> {
+    /// The generation of the continuation proof, or zero for the first proof.
+    pub fn authority_generation(&self) -> u64 {
+        self.0.put_attempt.as_ref().map_or(0, |tag| tag.generation)
+    }
+
+    /// Only a still-watched image can discard a cut on an observed authority change.
+    pub fn installed_authority_changed(
+        &self,
+        watch: &RaftPutWatch<'_, S>,
+        prefix: PartitionValuePrefix,
+        prior: Option<PartitionValuePrefix>,
+    ) -> bool {
+        std::ptr::eq(self.0.runtime, watch.runtime)
+            && watch.installed_authority_changed(prefix, prior, self.authority_generation())
+    }
+
     /// Recheck authority and the watched image at the failed replica RPC boundary.
     pub fn check_replica_retry(
         &self,
@@ -790,10 +968,16 @@ impl<S: RaftLogStore> RaftValueWriteFence<'_, S> {
             .raft
             .lock()
             .expect("raft metadata state poisoned");
+        state.check_put_authority();
+        if watch.slot_mut(&mut state.put_watches).is_some_and(|slot| {
+            slot.watching_installed(prefix, prior)
+                && slot.authority_generation > self.authority_generation()
+        }) {
+            return Err(self.0.refusal(&state, false));
+        }
         if let Some(reason) = self.0.authority_refusal(&state) {
             return Err(reason);
         }
-        state.check_put_authority();
         let snapshot = state.cached_partition_snapshot().ok_or(refused)?;
         if state.put_watches.joint
             || snapshot.applied_index != snapshot.commit_index
@@ -813,6 +997,76 @@ impl<S: RaftLogStore> RaftValueWriteFence<'_, S> {
 }
 
 impl<'a, S: RaftLogStore> RaftPutWatch<'a, S> {
+    /// Check the exact installed registration against the preceding fence generation.
+    pub fn installed_authority_changed(
+        &self,
+        prefix: PartitionValuePrefix,
+        prior: Option<PartitionValuePrefix>,
+        generation: u64,
+    ) -> bool {
+        let mut state = self
+            .runtime
+            .raft
+            .lock()
+            .expect("raft metadata state poisoned");
+        state.check_put_authority();
+        !self.submission_attempted
+            && self.slot_mut(&mut state.put_watches).is_some_and(|slot| {
+                slot.watching_installed(prefix, prior) && slot.authority_generation > generation
+            })
+    }
+    pub(super) fn record_fresh_install(
+        &self,
+        state: &mut RaftRuntimeState<S>,
+        proof: &RaftReadIndexProof<'_, S>,
+        snapshot: &RaftPartitionSnapshot,
+        prefix: PartitionValuePrefix,
+    ) -> bool {
+        if !std::ptr::eq(self.runtime, proof.runtime)
+            || self.submission_attempted
+            || prefix.partition != self.partition
+            || prefix.epoch != proof.authority.epoch
+            || proof
+                .initial
+                .as_ref()
+                .is_some_and(|initial| !Arc::ptr_eq(&initial.token, &self.token))
+            || state.put_watches.authority != Some(proof.authority)
+        {
+            return false;
+        }
+        #[cfg(feature = "od7-read-trace")]
+        let cut = PutWatchCut::capture(state, None);
+        if let Some(slot) = self.slot_mut(&mut state.put_watches).filter(|slot| {
+            matches!(slot.phase, Phase::Watching)
+                && slot.attempt == 0
+                && slot.fresh_install.is_none()
+                && !slot.placement.1.is_empty()
+                && snapshot.value_prefixes.get(&prefix.partition).copied() == slot.prior
+                // Applied placement changes and authority loss revoke this slot
+                // before installation. Its token still binds the original roles.
+                && follows_prefix(prefix, slot.prior)
+        }) {
+            slot.initial_prepare_started = true;
+            slot.proposal_configuration = proof.authority.configuration_index;
+            slot.fresh_install = Some(FreshInstall {
+                prefix,
+                generation: 0,
+            });
+            #[cfg(feature = "od7-read-trace")]
+            slot.diagnostic.update(|diagnostic| {
+                diagnostic.fresh_install = Some(FreshInstallTrace {
+                    prefix,
+                    prior: slot.prior,
+                    proof_context: proof.context,
+                    prepare_started: true,
+                    cut,
+                });
+            });
+            return true;
+        }
+        false
+    }
+
     pub(super) fn initial_put(&self, runtime: &RaftMetadataRuntime<S>) -> Option<InitialPut> {
         (std::ptr::eq(self.runtime, runtime) && !self.submission_attempted).then(|| InitialPut {
             partition: self.partition,
@@ -917,31 +1171,70 @@ impl<'a, S: RaftLogStore> RaftPutWatch<'a, S> {
         prior: Option<PartitionValuePrefix>,
         installed_configuration: u64,
     ) -> Option<RaftPutContinuation> {
+        self.continuation_status(installed, prior, installed_configuration)
+            .ok()
+    }
+
+    /// Inspect the installed watch before deciding to wait, issue, or stop.
+    pub fn continuation_status(
+        &mut self,
+        installed: PartitionValuePrefix,
+        prior: Option<PartitionValuePrefix>,
+        installed_configuration: u64,
+    ) -> Result<RaftPutContinuation, RaftPutContinuationRefusal> {
+        use RaftPutContinuationRefusal::{Rejected, WaitForLeader};
         let mut state = self
             .runtime
             .raft
             .lock()
             .expect("raft metadata state poisoned");
         state.check_put_authority();
-        let authority = state.read_authority()?;
-        let snapshot = state.cached_partition_snapshot()?;
-        if self.partition != installed.partition
-            || state.put_watches.joint
-            || snapshot.applied_index != snapshot.commit_index
-            || snapshot.applied_index < authority.configuration_index
-        {
-            return None;
+        let authority = state.read_authority();
+        #[cfg(feature = "od7-read-trace")]
+        let committed_term = state
+            .raw_node
+            .raft
+            .raft_log
+            .term(state.raw_node.raft.raft_log.committed)
+            .ok();
+        let joint = state.put_watches.joint;
+        let snapshot = state.cached_partition_snapshot();
+        let ready = authority.zip(snapshot).filter(|(authority, snapshot)| {
+            !joint
+                && snapshot.applied_index == snapshot.commit_index
+                && snapshot.applied_index >= authority.configuration_index
+        });
+        let leader_ready =
+            authority.is_some_and(|authority| state.check_confirmation_leader(authority).is_ok());
+        let Some(slot) = self.slot_mut(&mut state.put_watches) else {
+            return Err(Rejected);
+        };
+        let fresh = (!self.submission_attempted && slot.watching_installed(installed, prior))
+            || (self.submission_attempted
+                && matches!(slot.phase, Phase::ProposalExpired { prefix, .. } if prefix == installed)
+                && slot.observes_submitted(installed)
+                && slot.prior == prior
+                && slot.proposal_configuration == installed_configuration);
+        if self.partition != installed.partition || matches!(slot.phase, Phase::Revoked) {
+            return Err(Rejected);
         }
-        let slot = self.slot_mut(&mut state.put_watches)?;
-        let attempt = slot.attempt.checked_add(1)?;
+        let Some((authority, snapshot)) = ready.filter(|_| !fresh || leader_ready) else {
+            return Err(if fresh { WaitForLeader } else { Rejected });
+        };
+        let Some(attempt) = slot.attempt.checked_add(1) else {
+            return Err(Rejected);
+        };
         let permit = RaftPutContinuation {
             installed,
             prior,
             installed_configuration,
             attempt: PutAttempt {
+                partition: self.partition,
                 token: self.token.clone(),
                 number: attempt,
+                generation: slot.authority_generation,
             },
+            fresh,
             authority,
             index: snapshot.applied_index,
             begin_attempted: false,
@@ -957,12 +1250,39 @@ impl<'a, S: RaftLogStore> RaftPutWatch<'a, S> {
             },
             #[cfg(feature = "od7-read-trace")]
             last_transition_index: slot.last_transition_index,
+            #[cfg(feature = "od7-read-trace")]
+            trace_authority: fresh.then(|| {
+                (
+                    slot.diagnostic.watch_id(),
+                    authority.term,
+                    authority.leader,
+                    committed_term.unwrap_or_default(),
+                )
+            }),
         };
         if !slot.allows_continuation(&snapshot, &permit) {
-            return None;
+            return Err(Rejected);
         }
         slot.attempt = attempt;
-        Some(permit)
+        Ok(permit)
+    }
+
+    /// An interrupted RPC can be retried only when this registration observed a new cut.
+    pub fn continuation_cut_changed(&self, permit: &RaftPutContinuation) -> bool {
+        let mut state = self
+            .runtime
+            .raft
+            .lock()
+            .expect("raft metadata state poisoned");
+        state.check_put_authority();
+        let current = state.put_watches.authority;
+        self.slot_mut(&mut state.put_watches).is_some_and(|slot| {
+            Arc::ptr_eq(&permit.attempt.token, &slot.token)
+                && permit.attempt.number == slot.attempt
+                && matches!(slot.phase, Phase::Watching | Phase::ProposalExpired { .. })
+                && (current != Some(permit.authority)
+                    || permit.attempt.generation < slot.authority_generation)
+        })
     }
 
     /// Issue the only Safe ReadIndex that can satisfy this continuation permit.
@@ -1041,6 +1361,12 @@ impl<'a, S: RaftLogStore> RaftPutWatch<'a, S> {
             return Err(refused);
         }
         slot.continued = Some(next);
+        if permit.fresh {
+            slot.fresh_install = Some(FreshInstall {
+                prefix: next,
+                generation: permit.attempt.generation,
+            });
+        }
         slot.proposal_configuration = proof.authority.configuration_index;
         slot.set_phase(Phase::Watching);
         self.submission_attempted = false;
@@ -1145,8 +1471,10 @@ impl<'a, S: RaftLogStore> RaftPutWatch<'a, S> {
         Some(RaftPutCandidate {
             partition: self.partition,
             attempt: PutAttempt {
+                partition: self.partition,
                 token: self.token.clone(),
                 number: slot.attempt,
+                generation: authority_generation,
             },
             authority,
             authority_generation,
@@ -1373,14 +1701,28 @@ impl RaftPutCandidate {
 
     pub(super) fn bind_context(&mut self, context: ReadContext) -> PutAttempt {
         self.context = Some(context);
-        PutAttempt {
-            token: self.attempt.token.clone(),
-            number: self.attempt.number,
-        }
+        self.attempt.clone()
     }
 }
 
 impl RaftPutContinuation {
+    #[cfg(feature = "od7-read-trace")]
+    pub(super) fn trace_read_binding(&self) -> Option<[u64; 3]> {
+        self.trace_authority
+            .map(|(watch, _, _, _)| [watch, self.attempt.number, self.attempt.generation])
+    }
+
+    /// Registration and current leader commit term sampled at permit selection.
+    #[cfg(feature = "od7-read-trace")]
+    #[doc(hidden)]
+    pub fn trace_installed_authority(&self) -> Option<(u64, u64, u64, u64)> {
+        self.trace_authority
+    }
+    /// The generation this attempt must match through proposal.
+    pub fn authority_generation(&self) -> u64 {
+        self.attempt.generation
+    }
+
     /// Epoch at the selected cut, which the candidate certificate must use.
     pub fn epoch(&self) -> ClusterEpoch {
         self.authority.epoch
@@ -1409,6 +1751,7 @@ impl RaftPutContinuation {
     ) -> bool {
         self.authority == authority
             && state.read_authority() == Some(authority)
+            && (!self.fresh || state.check_confirmation_leader(authority).is_ok())
             && !state.put_watches.joint
             && state.put_watches.authority == Some(authority)
             && state
@@ -1416,8 +1759,7 @@ impl RaftPutContinuation {
                 .slots
                 .get(&self.installed.partition)
                 .is_some_and(|slot| {
-                    Arc::ptr_eq(&self.attempt.token, &slot.token)
-                        && self.attempt.number == slot.attempt
+                    self.attempt.matches_slot(slot)
                         && matches!(slot.phase, Phase::Watching | Phase::ProposalExpired { .. })
                 })
     }
@@ -1429,6 +1771,25 @@ impl RaftPutContinuation {
 }
 
 impl Slot {
+    fn observes_submitted(&self, prefix: PartitionValuePrefix) -> bool {
+        self.surviving_proposal
+            && self
+                .fresh_install
+                .is_some_and(|image| image.prefix == prefix)
+    }
+
+    fn watching_installed(
+        &self,
+        prefix: PartitionValuePrefix,
+        prior: Option<PartitionValuePrefix>,
+    ) -> bool {
+        matches!(self.phase, Phase::Watching)
+            && self.prior == prior
+            && self
+                .fresh_install
+                .is_some_and(|installed| installed.prefix == prefix)
+    }
+
     fn allows_put_attempt(
         &self,
         attempt: Option<&PutAttempt>,
@@ -1436,11 +1797,7 @@ impl Slot {
     ) -> bool {
         match (attempt, self.continued) {
             (None, None) => true,
-            (Some(tag), Some(installed)) => {
-                installed == prefix
-                    && Arc::ptr_eq(&tag.token, &self.token)
-                    && tag.number == self.attempt
-            }
+            (Some(tag), Some(installed)) => installed == prefix && tag.matches_slot(self),
             _ => false,
         }
     }
@@ -1517,6 +1874,10 @@ impl Slot {
             || installed.epoch > snapshot.epoch
             || permit.installed_configuration < self.proposal_configuration
             || permit.installed_configuration > configuration
+            || self.fresh_install.is_some_and(|image| {
+                image.prefix != installed
+                    || permit.installed_configuration != self.proposal_configuration
+            })
         {
             return false;
         }
@@ -1524,14 +1885,19 @@ impl Slot {
             Phase::Watching => {
                 self.continued.is_none_or(|allowed| installed == allowed)
                     && (installed.epoch < snapshot.epoch
-                        || permit.installed_configuration < configuration)
+                        || permit.installed_configuration < configuration
+                        || (permit.fresh
+                            && self.fresh_install.is_some_and(|installed| {
+                                installed.generation < permit.attempt.generation
+                            })))
             }
             Phase::ProposalExpired {
                 prefix,
                 invalidated_at,
                 invalidated_epoch,
             } => {
-                installed == prefix
+                (permit.fresh || self.authority_generation == 0)
+                    && installed == prefix
                     && prefix.epoch < invalidated_epoch
                     && invalidated_epoch <= snapshot.epoch
                     && invalidated_at <= permit.index
@@ -1580,6 +1946,8 @@ fn admitted_placement(
     promotion: Option<&PartitionPromotion>,
     repair: Option<&PartitionReplicaRepair>,
 ) -> Option<Placement> {
+    #[cfg(test)]
+    tests::PLACEMENT_CALLS.with(|calls| calls.set(calls.get() + 1));
     if members.len() <= backups {
         return None;
     }
@@ -1602,6 +1970,44 @@ pub(crate) struct PutBefore {
 }
 
 impl<S: RaftLogStore> RaftRuntimeState<S> {
+    fn put_reply_cut(&self, partition: PartitionId) -> Option<RaftPutReplyCut> {
+        let raft = &self.raw_node.raft;
+        (!self.partition_view_fenced).then(|| RaftPutReplyCut {
+            term: raft.term,
+            epoch: self.cluster.epoch(),
+            leader: self
+                .put_observed_authority()
+                .map_or(0, |authority| authority.leader),
+            configuration_index: self.reads.configuration_index,
+            applied: self.applied_index,
+            commit: raft.raft_log.committed,
+            prefix: self.value_prefixes.get(&partition).copied(),
+        })
+    }
+
+    pub(crate) fn reset_put_history(&mut self, reason: &'static str, index: Option<u64>) {
+        self.put_reply_history = Arc::new(());
+        self.clear_put_watches(reason, index);
+    }
+
+    #[cfg(feature = "od7-read-trace")]
+    pub(super) fn put_attempt_generation(&self, attempt: &PutAttempt) -> Option<u64> {
+        self.put_watches
+            .slots
+            .get(&attempt.partition)
+            .filter(|slot| {
+                Arc::ptr_eq(&attempt.token, &slot.token) && !matches!(slot.phase, Phase::Revoked)
+            })
+            .map(|slot| slot.authority_generation)
+    }
+
+    pub(super) fn put_attempt_current(&self, attempt: &PutAttempt) -> bool {
+        self.put_watches
+            .slots
+            .get(&attempt.partition)
+            .is_some_and(|slot| attempt.matches_slot(slot) && !matches!(slot.phase, Phase::Revoked))
+    }
+
     pub(super) fn initial_put_prepare_started(&self, initial: &InitialPut) -> bool {
         self.put_watches
             .slots
@@ -1757,10 +2163,19 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
             slot.configuration_transitions += 1;
         }
         if leader_removed {
-            self.observe_put_authority_loss(old, new, "leader_removed");
+            self.observe_put_authority_loss(
+                old,
+                new,
+                "leader_removed",
+                #[cfg(feature = "od7-read-trace")]
+                Some(("configuration", 0, 0)),
+            );
         }
         // Later entries of this batch compare against the readmitted leader.
-        self.check_put_authority();
+        self.check_put_authority_inner(
+            #[cfg(feature = "od7-read-trace")]
+            Some(("configuration", 0, 0)),
+        );
     }
 
     pub(crate) fn clear_put_watches(&mut self, reason: &'static str, index: Option<u64>) {
@@ -1779,6 +2194,16 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
     }
 
     pub(crate) fn check_put_authority(&mut self) {
+        self.check_put_authority_inner(
+            #[cfg(feature = "od7-read-trace")]
+            None,
+        );
+    }
+
+    pub(crate) fn check_put_authority_inner(
+        &mut self,
+        #[cfg(feature = "od7-read-trace")] source: Option<(&'static str, u64, u64)>,
+    ) {
         if self.put_watches.slots.is_empty() {
             return;
         }
@@ -1821,10 +2246,22 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
             self.clear_put_watches(reason, None);
             return;
         }
-        self.observe_put_authority_loss(old, new, reason);
+        self.observe_put_authority_loss(
+            old,
+            new,
+            reason,
+            #[cfg(feature = "od7-read-trace")]
+            source,
+        );
     }
 
-    fn observe_put_authority_loss(&mut self, old: Authority, new: Authority, reason: &'static str) {
+    fn observe_put_authority_loss(
+        &mut self,
+        old: Authority,
+        new: Authority,
+        reason: &'static str,
+        #[cfg(feature = "od7-read-trace")] source: Option<(&'static str, u64, u64)>,
+    ) {
         self.put_watches.authority = Some(new);
         if new.term > old.term || new.leader != 0 {
             self.put_watches.term_leader = new.leader;
@@ -1850,9 +2287,15 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
             super::StateRole::Leader => "leader",
         };
         self.put_watches.slots.retain(|_, slot| {
-            // Only Applied has a safe continuation over this cut. Proposed,
-            // including an expired proposal, cannot establish an effect later.
-            if matches!(slot.phase, Phase::Applied(_, _)) && slot.surviving_proposal {
+            let survives = match slot.phase {
+                Phase::Watching => slot.fresh_install.is_some(),
+                Phase::Proposed(prefix) | Phase::ProposalExpired { prefix, .. } => {
+                    slot.observes_submitted(prefix)
+                }
+                Phase::Applied(..) => slot.surviving_proposal,
+                Phase::Revoked => false,
+            };
+            if survives {
                 if let Some(generation) = slot.authority_generation.checked_add(1) {
                     slot.authority_generation = generation;
                     #[cfg(feature = "od7-read-trace")]
@@ -1862,10 +2305,11 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
                             partition: diagnostic.registration.partition,
                             generation,
                             reason,
-                            phase: "applied",
+                            phase: slot.phase.label(),
                             previous: old,
                             cut,
                             role,
+                            source,
                         };
                         trace::put_record("authority_change", &change);
                         diagnostic.authority_changes.push(change);
@@ -1964,9 +2408,30 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
         let cut = PutWatchCut::capture(self, Some(index));
         match command {
             CommitValuePrefix(prefix) => {
+                #[cfg(feature = "od7-read-trace")]
+                let effect_cut =
+                    cut.with_leader(self.put_observed_authority().map_or(0, |a| a.leader));
                 if let Some(slot) = self.put_watches.slots.get_mut(&prefix.partition) {
                     let after = self.value_prefixes.get(&prefix.partition).copied();
                     if after != before.prefix {
+                        #[cfg(feature = "od7-read-trace")]
+                        if let Some(after) = after {
+                            slot.diagnostic.update(|diagnostic| {
+                                if (matches!(slot.phase, Phase::Proposed(p) if p == after)
+                                    && slot.observes_submitted(after))
+                                    || diagnostic
+                                        .proposals
+                                        .iter()
+                                        .any(|proposal| proposal.prefix == after)
+                                {
+                                    diagnostic.effects.push(ProposalEffect {
+                                        before: before.prefix,
+                                        after,
+                                        cut: effect_cut,
+                                    });
+                                }
+                            });
+                        }
                         match slot.phase {
                             Phase::Proposed(expected)
                                 if before.prefix == slot.prior && after == Some(expected) =>
@@ -1975,7 +2440,7 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
                                 #[cfg(feature = "od7-read-trace")]
                                 if slot.surviving_proposal {
                                     slot.diagnostic.update(|diagnostic| {
-                                        diagnostic.effect_cut = Some(cut);
+                                        diagnostic.effect_cut = Some(effect_cut);
                                     });
                                 }
                             }
@@ -2119,6 +2584,20 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
                     previous_phase,
                     phase: slot.phase.label(),
                 };
+                if let Phase::ProposalExpired {
+                    prefix,
+                    invalidated_at,
+                    ..
+                } = slot.phase
+                {
+                    if invalidated_at == index && slot.observes_submitted(prefix) {
+                        diagnostic.invalidations.push(ProposalInvalidation {
+                            prefix,
+                            prior: slot.prior,
+                            transition: transition.clone(),
+                        });
+                    }
+                }
                 trace::put_record(
                     "epoch_transition",
                     &(diagnostic.registration.watch, &transition),
@@ -2131,7 +2610,7 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
 
 #[cfg(test)]
 mod tests {
-    use std::{future::poll_fn, task::Poll};
+    use std::{cell::Cell, future::poll_fn, task::Poll};
 
     use hydracache::{
         ClusterCandidate, ClusterControlPlane, ClusterGeneration, ClusterNodeId, ClusterRole,
@@ -2151,6 +2630,10 @@ mod tests {
     const Q: PartitionId = PartitionId::new(1);
     const R: PartitionId = PartitionId::new(2);
     type Watch<'a> = RaftPutWatch<'a, InMemoryRaftLogStore>;
+
+    thread_local! {
+        pub(super) static PLACEMENT_CALLS: Cell<u64> = const { Cell::new(0) };
+    }
 
     async fn single(names: &[&str]) -> Box<RaftMetadataRuntime> {
         let runtime = Box::new(RaftMetadataRuntime::single_node("plan020", 1).unwrap());
@@ -3596,6 +4079,237 @@ mod tests {
         value
     }
 
+    async fn fresh_install<'a>(
+        watched: &Watch<'a>,
+    ) -> (
+        PartitionValuePrefix,
+        RaftValueWriteFence<'a, InMemoryRaftLogStore>,
+    ) {
+        let value = prefix(watched.runtime, watched.partition);
+        let Ok((((), true), fence)) = watched_initial_proof(watched.runtime, watched)
+            .await
+            .with_initial_put_install(Some(watched), |_, _| (), |_| Some(value))
+        else {
+            panic!("the prepare callback did not register a fresh installation");
+        };
+        (value, fence)
+    }
+
+    #[tokio::test]
+    async fn plan027_fresh_install_reuses_continuous_placement() {
+        for backups in [1, 2] {
+            let runtime = continuation_fixture().await;
+            let watch = watch(&runtime, P, backups);
+            let value = prefix(&runtime, P);
+            let proof = watched_initial_proof(&runtime, &watch).await;
+            PLACEMENT_CALLS.with(|calls| calls.set(0));
+            let Ok((((), true), _)) =
+                proof.with_initial_put_install(Some(&watch), |_, _| (), |_| Some(value))
+            else {
+                panic!("the prepare callback did not register a fresh installation");
+            };
+            assert_eq!(PLACEMENT_CALLS.with(Cell::get), 0, "{backups} backups");
+        }
+    }
+
+    #[tokio::test]
+    async fn plan027_fresh_possibly_submitted_can_expire_and_reinstall() {
+        let runtime = continuation_fixture().await;
+        let mut watched = watch(&runtime, P, 1);
+        let (old, fence) = fresh_install(&watched).await;
+        let configuration = fence.configuration_index();
+        // The leader admits the request to RawNode, which drops it during transfer.
+        runtime.raft.lock().unwrap().raw_node.raft.lead_transferee = Some(2);
+        assert!(matches!(
+            fence.propose_direct_put(&mut watched, old, None, |_| true),
+            RaftPutProposal::PossiblySubmitted(_)
+        ));
+        runtime.raft.lock().unwrap().raw_node.raft.lead_transferee = None;
+        assert!(watched.intact());
+        assert!(watched.continuation(old, None, configuration).is_none());
+        start(&runtime, vec![task(&runtime, Q)]);
+        let expired = watched.expired_proposal().unwrap();
+        same_term_gap(&runtime);
+        runtime.campaign().unwrap();
+        assert_eq!(watched.expired_proposal(), Some(expired));
+        let mut permit = watched.continuation(old, None, configuration).unwrap();
+        assert!(permit.authority_generation() > 0);
+        let proof = continuation_proof(&watched, &mut permit).await;
+        let next = prefix(&runtime, P);
+        assert_ne!(old, next);
+        let fence = watched
+            .continue_write(permit, proof, next, |_, _| true)
+            .unwrap();
+        assert!(matches!(
+            fence.propose_direct_put(&mut watched, next, None, |_| true),
+            RaftPutProposal::Submitted
+        ));
+        assert_eq!(snapshot(&runtime).value_prefixes[&P], next);
+        runtime.propose_value_prefix(old).unwrap();
+        assert_eq!(snapshot(&runtime).value_prefixes[&P], next);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn plan027_fresh_replacement_checks_deadline_at_raft_submission() {
+        use tokio::time::Instant;
+
+        for offset in [-1, 0, 1] {
+            let runtime = continuation_fixture().await;
+            let mut watched = watch(&runtime, P, 1);
+            let (old, fence) = fresh_install(&watched).await;
+            start(&runtime, vec![task(&runtime, Q)]);
+            let mut permit = watched
+                .continuation(old, None, fence.configuration_index())
+                .unwrap();
+            let proof = continuation_proof(&watched, &mut permit).await;
+            let next = prefix(&runtime, P);
+            let fence = watched
+                .continue_write(permit, proof, next, |_, _| true)
+                .unwrap();
+            let now = Instant::now();
+            let tick = Duration::from_nanos(1);
+            let deadline = match offset {
+                -1 => now + tick,
+                0 => now,
+                _ => now - tick,
+            };
+            let result =
+                fence.propose_direct_put_before(&mut watched, next, None, deadline, |_| true);
+            assert_eq!(matches!(result, RaftPutProposal::Submitted), offset < 0);
+            assert_eq!(
+                snapshot(&runtime).value_prefixes.get(&P).copied(),
+                (offset < 0).then_some(next)
+            );
+            assert_eq!(watched.submission_attempted, offset < 0);
+        }
+    }
+
+    fn same_term_gap(runtime: &RaftMetadataRuntime) {
+        let mut state = runtime.raft.lock().unwrap();
+        let term = state.raw_node.raft.term;
+        state.raw_node.raft.become_follower(term, 0);
+        state.check_put_authority();
+        state.raw_node.raft.become_follower(term, 1);
+        state.check_put_authority();
+    }
+
+    #[tokio::test]
+    async fn plan027_installed_stale_generation_cannot_issue_or_use_read_index() {
+        let runtime = continuation_fixture().await;
+        let mut watched = watch(&runtime, P, 1);
+        let (installed, fence) = fresh_install(&watched).await;
+        let original_configuration = fence.configuration_index();
+        start(&runtime, vec![task(&runtime, Q)]);
+        let mut permit = watched
+            .continuation(installed, None, original_configuration)
+            .unwrap();
+        let proof = continuation_proof(&watched, &mut permit).await;
+        // Isolate generation invalidation from supersession by another attempt.
+        let mut unissued = RaftPutContinuation {
+            attempt: permit.attempt.clone(),
+            begin_attempted: false,
+            context: None,
+            ..permit
+        };
+        same_term_gap(&runtime);
+        assert!(watched.intact());
+        assert!(watched.begin_continuation(&mut unissued, false).is_err());
+        let next = prefix(&runtime, P);
+        assert_continuation_blocked(
+            &mut watched,
+            permit,
+            proof,
+            next,
+            "stale installed generation",
+        );
+        assert!(watched
+            .continuation(installed, None, original_configuration)
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn plan027_installed_original_fence_cannot_propose_after_same_term_gap() {
+        let runtime = single(&["a", "b"]).await;
+        let mut watched = watch(&runtime, P, 1);
+        let (installed, fence) = fresh_install(&watched).await;
+        assert!(watched
+            .continuation(installed, None, fence.configuration_index())
+            .is_none());
+        same_term_gap(&runtime);
+        assert!(matches!(
+            fence.propose_direct_put(&mut watched, installed, None, |_| panic!(
+                "reused the original proof and ACKs"
+            )),
+            RaftPutProposal::BeforeProposal(_)
+        ));
+        assert!(watched.intact());
+        assert!(!snapshot(&runtime).value_prefixes.contains_key(&P));
+    }
+
+    #[tokio::test]
+    async fn plan027_installed_snapshot_restore_cannot_recover_the_watch() {
+        let runtime = single(&["a", "b"]).await;
+        let mut watched = watch(&runtime, P, 1);
+        let (installed, fence) = fresh_install(&watched).await;
+        let view = snapshot(&runtime);
+        receive_empty_snapshot(&runtime, view.term + 1, view.applied_index + 1);
+        assert!(!watched.intact());
+        assert!(watched
+            .continuation(installed, None, fence.configuration_index())
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn plan027_installed_synchronous_effect_is_observed_during_proposal() {
+        let runtime = single(&["a", "b"]).await;
+        let mut watched = watch(&runtime, P, 1);
+        let (installed, fence) = fresh_install(&watched).await;
+        assert!(matches!(
+            fence.propose_direct_put(&mut watched, installed, None, |_| true),
+            RaftPutProposal::Submitted
+        ));
+        assert_eq!(
+            runtime.with_put_reply_cut(P, Some(&watched), |cut| cut.prefix),
+            Some(Some(installed))
+        );
+    }
+
+    #[tokio::test]
+    async fn plan027_exact_reply_respects_metadata_replacement_and_ready_fence() {
+        let runtime = continuation_fixture().await;
+        let mut watched = watch(&runtime, P, 1);
+        let (prefix, fence) = fresh_install(&watched).await;
+        let configuration = fence.configuration_index();
+        assert!(matches!(
+            fence.propose_direct_put(&mut watched, prefix, None, |_| true),
+            RaftPutProposal::Submitted
+        ));
+        assert_eq!(
+            watched.with_reply_cut(prefix, configuration, true, |_| ()),
+            Some(())
+        );
+        runtime.restore_export(runtime.export_snapshot()).unwrap();
+        assert!(!watched.intact());
+        assert_eq!(
+            watched.with_reply_cut(prefix, configuration, false, |_| ()),
+            Some(())
+        );
+        assert_eq!(
+            watched.with_reply_cut(prefix, configuration, true, |_| ()),
+            None
+        );
+        assert_eq!(
+            watched.with_reply_cut(prefix, configuration + 1, false, |_| ()),
+            None
+        );
+
+        runtime.raft.lock().unwrap().fence_partition_view();
+        assert_eq!(
+            watched.with_reply_cut(prefix, configuration, false, |_| ()),
+            None
+        );
+    }
+
     #[tokio::test]
     async fn plan027_election_gap_observes_partition_aba() {
         let runtime = single(&["a", "b", "c"]).await;
@@ -3723,15 +4437,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plan027_election_gap_keeps_only_applied_watch_across_partitions() {
+    async fn plan027_election_gap_revokes_proposed_expired_and_unprepared_watches() {
         let runtime = single(&["a", "b", "c"]).await;
         let mut applied = watch(&runtime, P, 1);
         let proposed = watch(&runtime, Q, 1);
         let watching = watch(&runtime, R, 1);
+        let expired_partition = PartitionId::new(R.value() + 1);
+        let expired = watch(&runtime, expired_partition, 1);
         observed_effect(&mut applied).await;
         let proposal = prefix(&runtime, Q);
+        let expired_prefix = prefix(&runtime, expired_partition);
+        assert!(watched_initial_proof(&runtime, &watching)
+            .await
+            .with_initial_put_fence(|_, _| ())
+            .is_ok());
         {
             let mut state = runtime.raft.lock().unwrap();
+            let applied_index = state.applied_index;
+            let slot = expired.slot_mut(&mut state.put_watches).unwrap();
+            slot.surviving_proposal = true;
+            slot.phase = Phase::ProposalExpired {
+                prefix: expired_prefix,
+                invalidated_at: applied_index,
+                invalidated_epoch: next_epoch(expired_prefix.epoch),
+            };
             let slot = proposed.slot_mut(&mut state.put_watches).unwrap();
             slot.surviving_proposal = true;
             slot.phase = Phase::Proposed(proposal);
@@ -3742,6 +4471,7 @@ mod tests {
         assert!(applied.intact());
         assert!(!proposed.intact());
         assert!(!watching.intact());
+        assert!(!expired.intact());
         let owner = placement(&runtime, Q, 1).0;
         assert!(runtime.watch_put(Q, &owner, 1).unwrap().1.is_none());
         assert!(applied.intact());
@@ -4528,11 +5258,7 @@ mod tests {
     async fn plan027_failed_ready_after_submit_cannot_become_before_proposal() {
         let runtime = continuation_fixture().await;
         let mut watched = watch(&runtime, P, 1);
-        let value = prefix(&runtime, P);
-        let (_, fence) = ordinary(&runtime)
-            .await
-            .with_value_write_fence(|_, _| ())
-            .unwrap();
+        let (value, fence) = fresh_install(&watched).await;
         let store = runtime
             .raft
             .lock()
@@ -4544,7 +5270,7 @@ mod tests {
             .clone();
         store.fail_next_mark_applied();
         assert!(matches!(
-            fence.propose_observed_put(&mut watched, value, None, |_| true),
+            fence.propose_direct_put(&mut watched, value, None, |_| true),
             RaftPutProposal::PossiblySubmitted(_)
         ));
         assert!(runtime.partition_snapshot().is_none());

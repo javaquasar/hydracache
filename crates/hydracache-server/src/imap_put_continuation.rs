@@ -1,8 +1,9 @@
 //! Continue the installed image of a direct anonymous PUT after lost authority.
 
+use super::put_confirmation::{MAX_AUTHORITY_POLL_DELAY, RETRY_DELAY};
 use super::*;
 use crate::imap_owner_read::request_put_continuation;
-use hydracache_cluster_raft::{RaftFenceRefusal, RaftValueWriteFence};
+use hydracache_cluster_raft::{RaftFenceRefusal, RaftPutContinuationRefusal, RaftValueWriteFence};
 
 pub(super) async fn pause_backup_probe(deadline: Instant) {
     tokio::time::sleep_until((Instant::now() + Duration::from_millis(5)).min(deadline)).await;
@@ -93,15 +94,39 @@ impl<S: RaftLogStore> ValueBackend<S> {
             configuration,
         } = installed;
         let mut last_cut = None;
+        let mut poll_delay = RETRY_DELAY;
+        #[cfg(feature = "od7-read-trace")]
+        let mut authority_wait = (0u64, 0u64);
         'cut: while Instant::now() < deadline {
-            let Some(mut permit) = watch.guard.continuation(prefix, prior, configuration) else {
-                put_path!(trace, "continuation", "permit_refused");
-                break;
+            let mut permit = match watch
+                .guard
+                .continuation_status(prefix, prior, configuration)
+            {
+                Ok(permit) => permit,
+                Err(RaftPutContinuationRefusal::WaitForLeader) => {
+                    let start = Instant::now();
+                    tokio::time::sleep_until((start + poll_delay).min(deadline)).await;
+                    #[cfg(feature = "od7-read-trace")]
+                    {
+                        authority_wait.0 += 1;
+                        authority_wait.1 += start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                    }
+                    poll_delay = (poll_delay * 2).min(MAX_AUTHORITY_POLL_DELAY);
+                    continue;
+                }
+                Err(RaftPutContinuationRefusal::Rejected) => {
+                    put_path!(trace, "continuation", "permit_refused");
+                    break;
+                }
             };
+            poll_delay = RETRY_DELAY;
             let epoch = permit.epoch();
-            let authority = (epoch, permit.configuration_index());
+            let generation = permit.authority_generation();
+            let authority = (epoch, permit.configuration_index(), generation);
             // Coverage may retry under this permit. A new permit needs a newer cut.
-            if last_cut.is_some_and(|last| authority <= last) {
+            if last_cut.is_some_and(|(e, k, g)| {
+                epoch < e || authority.1 < k || generation < g || authority == (e, k, g)
+            }) {
                 put_path!(trace, "continuation", "cut_unchanged");
                 break;
             }
@@ -117,7 +142,14 @@ impl<S: RaftLogStore> ValueBackend<S> {
             );
             #[cfg(feature = "od7-read-trace")]
             if let Some(trace) = trace.as_deref_mut() {
-                trace.start_continuation(mutation, prefix, prior, configuration, &permit);
+                trace.start_continuation(
+                    mutation,
+                    prefix,
+                    prior,
+                    configuration,
+                    &permit,
+                    std::mem::take(&mut authority_wait),
+                );
             }
             let proof = match request_put_continuation(
                 &watch.guard,
@@ -132,7 +164,10 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 Ok(proof) => proof,
                 Err(_) => {
                     put_path!(trace, "continuation", "read_index_refused");
-                    continue;
+                    if watch.guard.continuation_cut_changed(&permit) {
+                        continue;
+                    }
+                    break;
                 }
             };
             #[cfg(feature = "od7-read-trace")]
@@ -165,9 +200,15 @@ impl<S: RaftLogStore> ValueBackend<S> {
             let leader = proof.leader_id();
             let ready = |snapshot: &RaftPartitionSnapshot| {
                 watch.scope == self.event_scope()
-                    && refresh.is_none_or(|check| check(snapshot, Some(leader)) == Some(epoch))
+                    && refresh.is_none_or(|check| {
+                        check(snapshot, (generation == 0).then_some(leader)) == Some(epoch)
+                    })
                     && self.allows_installed(snapshot, image, prior, cut.as_ref(), deadline)
             };
+            if watch.guard.continuation_cut_changed(&permit) {
+                put_path!(trace, "continuation", "cut_changed");
+                continue;
+            }
             if !ready(&snapshot) {
                 put_path!(trace, "continuation", "route_refused");
                 break;
@@ -183,6 +224,10 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     wave: None,
                 };
                 loop {
+                    if !watch.guard.continuation_current(&permit, ready) {
+                        put_path!(trace, "continuation", "cut_changed");
+                        continue 'cut;
+                    }
                     #[cfg(feature = "od7-read-trace")]
                     let probe = trace
                         .as_deref_mut()
@@ -215,6 +260,10 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 put_path!(trace, "continuation", "storage_unavailable");
                 ambiguous()
             })?;
+            if watch.guard.continuation_cut_changed(&permit) {
+                put_path!(trace, "continuation", "cut_changed");
+                continue;
+            }
             self.check_installed(mutation).inspect_err(|_| {
                 put_path!(trace, "continuation", "image_unverified");
             })?;

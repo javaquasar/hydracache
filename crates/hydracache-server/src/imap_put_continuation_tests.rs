@@ -1,3 +1,4 @@
+use super::super::route_tests::hold_round;
 use super::*;
 #[cfg(feature = "od7-read-trace")]
 use hydracache::{ClusterControlPlane, ClusterNodeId};
@@ -5,6 +6,726 @@ use hydracache_cluster_testkit::{RaftFilterAction, RaftPacketFilter};
 
 #[path = "imap_put_catchup_tests.rs"]
 mod catchup;
+
+#[tokio::test(start_paused = true)]
+async fn plan027_proposed_leave_then_transfer_retires_read() {
+    proposed_leadership_transfer(ProposedSchedule::RetireRead).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_proposed_leave_reinstall_then_transfer_retains() {
+    proposed_leadership_transfer(ProposedSchedule::Reinstalled).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_proposed_transfer_then_leave_reinstalls() {
+    proposed_leadership_transfer(ProposedSchedule::TransferFirst).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_proposed_leave_then_transfer_before_read_reinstalls() {
+    proposed_leadership_transfer(ProposedSchedule::BeforeRead).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_proposed_schedule_matrix() {
+    use ProposedSchedule::*;
+    for schedule in [
+        TwoTransfers,
+        RetainThenExpire,
+        TwiceExpired,
+        TwoBackups,
+        NoEffect,
+        NoCommit,
+        NoQuorum,
+        BadSecondAck,
+    ] {
+        proposed_leadership_transfer(schedule).await;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProposedSchedule {
+    RetireRead,
+    Reinstalled,
+    TransferFirst,
+    BeforeRead,
+    TwoTransfers,
+    RetainThenExpire,
+    TwiceExpired,
+    TwoBackups,
+    NoEffect,
+    NoCommit,
+    NoQuorum,
+    BadSecondAck,
+}
+
+async fn proposed_leadership_transfer(schedule: ProposedSchedule) {
+    use ProposedSchedule::*;
+
+    let backups = 1 + usize::from(matches!(schedule, TwoBackups | BadSecondAck));
+    let Group {
+        mut cluster,
+        fixture,
+        backend,
+        mut messages,
+        unrelated,
+    } = Group::with_backup_count(backups, |member, replication| {
+        replica(member, replication, scope)
+    })
+    .await;
+    let raft = backend.raft.clone();
+    let profile = deadline_profile();
+    let identity = ClientIdentity::new(profile.principal(), &profile.tenant).unwrap();
+    let dispatcher = ClientSurfaceDispatcher::from_backend(
+        Default::default(),
+        Arc::new(RoutedValueBackend::new(Arc::new(backend), profile, 1024)),
+    )
+    .unwrap();
+    let (mut proposed, release) = fixture.owner.pause_put_reply();
+    fixture
+        .transport
+        .hold_ack
+        .store(schedule == RetainThenExpire, Ordering::Release);
+    let deadline = Instant::now() + WRITE_WAIT;
+    let attempt = dispatcher.dispatch_verified_request_with_deadline(
+        &identity,
+        ClientRequestEnvelope::new("proposed-leave-then-transfer", put(b"new")),
+        Some(deadline),
+    );
+    let attempt = async { attempt.await.result };
+    #[cfg(feature = "od7-read-trace")]
+    let (capture, mut paths) = tokio::sync::mpsc::unbounded_channel();
+    #[cfg(feature = "od7-read-trace")]
+    let (capture_reads, mut reads) = tokio::sync::mpsc::unbounded_channel();
+    #[cfg(feature = "od7-read-trace")]
+    let attempt = put_path::CAPTURE.scope(
+        capture,
+        crate::imap_owner_read::m3_read_trace::CAPTURE.scope(capture_reads, attempt),
+    );
+    let mut attempt = std::pin::pin!(attempt);
+    let (initial, replies) = hold_round(&mut cluster, attempt.as_mut(), &mut messages, false).await;
+    cluster.drain_until_idle(replies);
+    if schedule == RetainThenExpire {
+        tokio::select! {
+            result = attempt.as_mut() => panic!("completed before initial ACK: {result:?}"),
+            permit = fixture.transport.entered.acquire() => permit.unwrap().forget(),
+        }
+        cluster.request_leadership_transfer(1, 3).unwrap();
+        cluster.tick_node(3);
+        fixture.transport.hold_ack.store(false, Ordering::Release);
+        fixture.transport.release.add_permits(1);
+        let (_, replies) = hold_round(&mut cluster, attempt.as_mut(), &mut messages, false).await;
+        cluster.drain_until_idle(replies);
+    }
+    let old = tokio::select! {
+        result = attempt.as_mut() => panic!("completed before submission: {result:?}"),
+        prefix = &mut proposed => prefix.unwrap(),
+    };
+    let mut late = raft.take_outbound_messages();
+    assert!(!late.is_empty());
+    let transfer = |cluster: &mut RuntimeRaftCluster| {
+        cluster.request_leadership_transfer(1, 3).unwrap();
+        cluster.tick_node(3);
+        assert_eq!(cluster.leader_id(), Some(3));
+    };
+    if matches!(schedule, TransferFirst | TwoBackups | NoEffect) {
+        transfer(&mut cluster);
+    }
+    if backups == 2 {
+        start_wave(&mut cluster, &fixture.owner, unrelated);
+    } else if schedule != NoEffect {
+        leave_unrelated_member(&mut cluster, &fixture.owner, fixture.partition).await;
+    }
+    assert_eq!(
+        raft.partition_snapshot().unwrap().epoch.value(),
+        old.epoch.value() + u64::from(schedule != NoEffect)
+    );
+    if schedule == BeforeRead {
+        transfer(&mut cluster);
+    }
+    if schedule == NoCommit {
+        cluster.filters().add_filter(
+            RaftPacketFilter::new()
+                .to(3)
+                .message_type(MessageType::MsgAppendResponse)
+                .action(RaftFilterAction::Hold),
+        );
+        transfer(&mut cluster);
+    }
+    let hold_backup = matches!(
+        schedule,
+        Reinstalled | BeforeRead | TransferFirst | BadSecondAck
+    );
+    fixture
+        .transport
+        .hold_ack
+        .store(hold_backup, Ordering::Release);
+    release.send(()).unwrap();
+    let mut late_before = Some(late.clone());
+    if matches!(schedule, RetireRead | Reinstalled | TwoTransfers) {
+        let (retired, replies) =
+            hold_round(&mut cluster, attempt.as_mut(), &mut messages, false).await;
+        assert_ne!(retired, initial);
+        if schedule == Reinstalled {
+            cluster.drain_until_idle(replies);
+            drive(&mut cluster, &mut messages, std::pin::pin!(async {
+                tokio::select! {
+                    reply = attempt.as_mut() => panic!("completed before replacement ACK: {reply:?}"),
+                    permit = fixture.transport.entered.acquire() => permit.unwrap().forget(),
+                }
+            })).await;
+            assert_eq!(fixture.owner.owner_applies(), 2);
+            transfer(&mut cluster);
+            cluster.drain_until_idle(late_before.take().unwrap());
+            assert!(!raft
+                .partition_snapshot()
+                .unwrap()
+                .value_prefixes
+                .contains_key(&fixture.partition));
+            fixture.transport.hold_ack.store(false, Ordering::Release);
+            fixture.transport.release.add_permits(1);
+        } else {
+            transfer(&mut cluster);
+            cluster.drain_until_idle(replies);
+            if schedule == TwoTransfers {
+                let (_, replies) =
+                    hold_round(&mut cluster, attempt.as_mut(), &mut messages, false).await;
+                cluster.request_leadership_transfer(3, 1).unwrap();
+                cluster.tick_node(1);
+                cluster.drain_until_idle(replies);
+            }
+        }
+    }
+    if !matches!(schedule, NoEffect | NoCommit) {
+        let (fresh, replies) =
+            hold_round(&mut cluster, attempt.as_mut(), &mut messages, false).await;
+        assert_ne!(fresh, initial);
+        if schedule != NoQuorum {
+            cluster.drain_until_idle(replies);
+        }
+    }
+    if matches!(schedule, NoEffect | NoCommit | NoQuorum | BadSecondAck) {
+        if schedule == BadSecondAck {
+            tokio::select! {
+                result = attempt.as_mut() => panic!("completed before the first replacement ACK: {result:?}"),
+                permit = fixture.transport.entered.acquire() => permit.unwrap().forget(),
+            }
+            fixture.transport.corrupt_ack.store(true, Ordering::Release);
+            fixture.transport.hold_ack.store(false, Ordering::Release);
+            fixture.transport.release.add_permits(1);
+        }
+        tokio::select! {
+            biased;
+            message = messages.recv() => panic!("unexpected proposal or proof: {:?}", message.unwrap().decode().unwrap().get_msg_type()),
+            result = attempt.as_mut() => assert_eq!(result, Err(ambiguous())),
+        }
+        if schedule != BadSecondAck {
+            assert_eq!(Instant::now(), deadline);
+        }
+        assert_eq!(
+            fixture.owner.owner_applies(),
+            1 + u64::from(schedule == BadSecondAck)
+        );
+        for backup in &fixture.transport.replicas {
+            assert_eq!(
+                backup.replica_applies(),
+                1 + u64::from(schedule == BadSecondAck)
+            );
+        }
+        assert!(!raft
+            .partition_snapshot()
+            .unwrap()
+            .value_prefixes
+            .contains_key(&fixture.partition));
+        if schedule == NoEffect {
+            cluster.drain_until_idle(late);
+            cluster.tick_node(3);
+            assert_eq!(
+                raft.partition_snapshot().unwrap().value_prefixes[&fixture.partition],
+                old
+            );
+        }
+        #[cfg(feature = "od7-read-trace")]
+        {
+            let path = serde_json::to_value(paths.try_recv().unwrap()).unwrap();
+            assert_eq!(path["continuity"]["proposals"].as_array().unwrap().len(), 1);
+            let count = std::iter::from_fn(|| reads.try_recv().ok())
+                .filter(|row| row["stage"] == "issued")
+                .count();
+            assert_eq!(
+                count,
+                1 + usize::from(matches!(schedule, NoQuorum | BadSecondAck))
+            );
+        }
+        return;
+    }
+    if matches!(schedule, BeforeRead | TransferFirst) {
+        tokio::select! {
+            result = attempt.as_mut() => panic!("completed before replacement ACK: {result:?}"),
+            permit = fixture.transport.entered.acquire() => permit.unwrap().forget(),
+        }
+        cluster.drain_until_idle(late_before.take().unwrap());
+        assert!(!raft
+            .partition_snapshot()
+            .unwrap()
+            .value_prefixes
+            .contains_key(&fixture.partition));
+        fixture.transport.hold_ack.store(false, Ordering::Release);
+        fixture.transport.release.add_permits(1);
+    }
+    if schedule == TwiceExpired {
+        let (mut second, release_second) = fixture.owner.pause_put_reply();
+        let second = tokio::select! {
+            result = attempt.as_mut() => panic!("completed before second submission: {result:?}"),
+            prefix = &mut second => prefix.unwrap(),
+        };
+        assert_ne!(second, old);
+        late.extend(raft.take_outbound_messages());
+        start_wave(&mut cluster, &fixture.owner, unrelated);
+        release_second.send(()).unwrap();
+        let (_, replies) = hold_round(&mut cluster, attempt.as_mut(), &mut messages, false).await;
+        cluster.drain_until_idle(replies);
+    }
+    assert_eq!(
+        drive(&mut cluster, &mut messages, attempt.as_mut()).await,
+        Ok(ClientResponse::Stored)
+    );
+    let snapshot = raft.partition_snapshot().unwrap();
+    let current = snapshot.value_prefixes[&fixture.partition];
+    assert_ne!(current, old);
+    assert_eq!(current.epoch, snapshot.epoch);
+    cluster.drain_until_idle(late_before.into_iter().flatten().chain(late));
+    assert_eq!(
+        raft.partition_snapshot().unwrap().value_prefixes[&fixture.partition],
+        current
+    );
+    assert_eq!(
+        fixture.owner.owner_applies(),
+        2 + u64::from(schedule == TwiceExpired)
+    );
+    let image = fixture.owner.assert_put_history(current, &[b"new"]);
+    for backup in &fixture.transport.replicas {
+        assert_eq!(
+            backup.replica_applies(),
+            2 + u64::from(matches!(
+                schedule,
+                Reinstalled | RetainThenExpire | TwiceExpired
+            ))
+        );
+        assert_eq!(backup.assert_put_history(current, &[b"new"]), image);
+    }
+    assert_single_prefix_proposal(&cluster, current);
+    #[cfg(feature = "od7-read-trace")]
+    {
+        let rows: Vec<_> = std::iter::from_fn(|| reads.try_recv().ok()).collect();
+        let path = serde_json::to_value(paths.try_recv().unwrap()).unwrap();
+        assert_eq!(
+            path["continuity"]["proposals"].as_array().unwrap().len(),
+            2 + usize::from(schedule == TwiceExpired)
+        );
+        assert_eq!(
+            rows.iter().filter(|row| row["stage"] == "issued").count(),
+            2 + match schedule {
+                TwoTransfers => 2,
+                RetireRead | Reinstalled | RetainThenExpire | TwiceExpired => 1,
+                _ => 0,
+            }
+        );
+        eprintln!(
+            "PLAN027_INSTALLED_M3 {}",
+            serde_json::json!({"case":match schedule {
+                RetireRead => "ProposedLeaveThenTransfer",
+                Reinstalled => "ProposedLeaveReinstallThenTransfer",
+                TransferFirst => "ProposedTransferThenLeave",
+                BeforeRead => "ProposedLeaveTransferBeforeRead",
+                TwoTransfers => "ProposedLeaveTwoTransfers",
+                RetainThenExpire => "RetainedProposalExpires",
+                TwiceExpired => "TwoExpiredProposals",
+                TwoBackups => "ProposedTransferTwoBackups",
+                NoEffect | NoCommit | NoQuorum | BadSecondAck => unreachable!(),
+            }, "path":path, "reads":rows})
+        );
+    }
+    if schedule == RetireRead {
+        let (ns, key) = parts();
+        let read = dispatcher.dispatch_verified_request_with_deadline(
+            &identity,
+            ClientRequestEnvelope::new("after-stale-envelope", ClientRequest::Get { ns, key }),
+            Some(Instant::now() + WRITE_WAIT),
+        );
+        assert_eq!(
+            drive(&mut cluster, &mut messages, std::pin::pin!(read))
+                .await
+                .result,
+            Ok(ClientResponse::Value {
+                value: Some(b"new".to_vec())
+            })
+        );
+        let next = dispatcher.dispatch_verified_request_with_deadline(
+            &identity,
+            ClientRequestEnvelope::new("next-after-stale-envelope", put(b"next")),
+            Some(Instant::now() + WRITE_WAIT),
+        );
+        assert_eq!(
+            drive(&mut cluster, &mut messages, std::pin::pin!(next))
+                .await
+                .result,
+            Ok(ClientResponse::Stored)
+        );
+        let prefix = raft.partition_snapshot().unwrap().value_prefixes[&fixture.partition];
+        assert_eq!(prefix.previous, current.digest);
+        assert_eq!(
+            fixture.owner.assert_put_history(prefix, &[b"new", b"next"]),
+            fixture.transport.replicas[0].assert_put_history(prefix, &[b"new", b"next"])
+        );
+    }
+}
+
+async fn leave_unrelated_member(
+    cluster: &mut RuntimeRaftCluster,
+    owner: &ValueReplica,
+    partition: PartitionId,
+) {
+    use hydracache::ClusterControlPlane;
+
+    let leader_id = cluster.leader_id().unwrap();
+    let leader = cluster.node(leader_id);
+    let before = leader.partition_snapshot().unwrap();
+    let placement = owner.placement(&before, partition).unwrap();
+    let leaving = before
+        .members
+        .iter()
+        .find(|member| {
+            member.node_id != placement.primary.node
+                && placement
+                    .backups
+                    .iter()
+                    .all(|backup| backup.node != member.node_id)
+        })
+        .unwrap();
+    let mut leave = std::pin::pin!(leader.leave(&leaving.node_id, leaving.generation));
+    assert!(futures_util::poll!(leave.as_mut()).is_pending());
+    cluster.drain_until_idle(leader.take_outbound_messages());
+    cluster.tick_node(leader_id);
+    leave.await.unwrap();
+    assert_eq!(cluster.leader_id(), Some(leader_id));
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_installed_leave_then_leadership_transfer() {
+    installed_leadership_transfer(InstalledSchedule::InterruptedRead).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_installed_transfer_retains_with_both_backups() {
+    installed_leadership_transfer(InstalledSchedule::BothBackups).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_installed_transfer_waits_for_current_term_until_original_deadline() {
+    installed_leadership_transfer(InstalledSchedule::Uncommitted).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_installed_transfer_before_reinstall_read() {
+    installed_leadership_transfer(InstalledSchedule::BeforeRead).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_installed_transfer_after_reinstall_ack_retains_new_image() {
+    installed_leadership_transfer(InstalledSchedule::AfterReinstall).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_installed_second_transfer_retires_the_first_leaders_read() {
+    installed_leadership_transfer(InstalledSchedule::TwoTransfers).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_installed_new_read_without_quorum_keeps_original_deadline() {
+    installed_leadership_transfer(InstalledSchedule::NoQuorum).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InstalledSchedule {
+    InterruptedRead,
+    BeforeRead,
+    AfterReinstall,
+    BothBackups,
+    TwoTransfers,
+    NoQuorum,
+    Uncommitted,
+}
+
+async fn installed_leadership_transfer(schedule: InstalledSchedule) {
+    use InstalledSchedule::*;
+
+    let leave = matches!(schedule, InterruptedRead | BeforeRead | AfterReinstall);
+    let backups = 1 + usize::from(schedule == BothBackups);
+    let hold_commit = schedule == Uncommitted;
+    let Group {
+        mut cluster,
+        fixture,
+        backend,
+        mut messages,
+        ..
+    } = Group::with_backup_count(backups, |member, replication| {
+        replica(member, replication, scope)
+    })
+    .await;
+    assert_eq!(cluster.leader_id(), Some(1));
+    let before = backend.raft.partition_snapshot().unwrap();
+    fixture.transport.hold_ack.store(true, Ordering::Release);
+    let profile = deadline_profile();
+    let identity = ClientIdentity::new(profile.principal(), &profile.tenant).unwrap();
+    let raft = backend.raft.clone();
+    let dispatcher = ClientSurfaceDispatcher::from_backend(
+        Default::default(),
+        Arc::new(RoutedValueBackend::new(Arc::new(backend), profile, 1024)),
+    )
+    .unwrap();
+    let deadline = Instant::now() + WRITE_WAIT;
+    let op = dispatcher.dispatch_verified_request_with_deadline(
+        &identity,
+        ClientRequestEnvelope::new("leave-then-transfer", put(b"new")),
+        Some(deadline),
+    );
+    #[cfg(feature = "od7-read-trace")]
+    let (capture, mut paths) = tokio::sync::mpsc::unbounded_channel();
+    #[cfg(feature = "od7-read-trace")]
+    let (capture_read, mut reads) = tokio::sync::mpsc::unbounded_channel();
+    #[cfg(feature = "od7-read-trace")]
+    let op = put_path::CAPTURE.scope(
+        capture,
+        crate::imap_owner_read::m3_read_trace::CAPTURE.scope(capture_read, op),
+    );
+    use pending::journal_cost::{Cost, COST};
+    let op = COST.scope(std::cell::Cell::new(Cost::default()), async {
+        let reply = op.await.result;
+        (reply, COST.with(std::cell::Cell::get))
+    });
+    let mut op = std::pin::pin!(op);
+    for slot in 0..backups {
+        if slot != 0 {
+            fixture.transport.release.add_permits(1);
+        }
+        drive(
+            &mut cluster,
+            &mut messages,
+            std::pin::pin!(async {
+                tokio::select! {
+                    reply = &mut op => panic!("completed before original ACK {slot}: {reply:?}"),
+                    permit = fixture.transport.entered.acquire() => permit.unwrap().forget(),
+                }
+            }),
+        )
+        .await;
+    }
+    assert_eq!(fixture.owner.owner_applies(), 1);
+    assert_eq!(fixture.transport.replicas[0].replica_applies(), 1);
+    if leave {
+        use hydracache::ClusterControlPlane;
+        let placement = fixture.owner.placement(&before, fixture.partition).unwrap();
+        let leaving = before
+            .members
+            .iter()
+            .find(|member| {
+                member.node_id != placement.primary.node
+                    && placement
+                        .backups
+                        .iter()
+                        .all(|backup| backup.node != member.node_id)
+            })
+            .unwrap();
+        // The fixture uses sequential voter IDs and assigns voter 1 to the
+        // remaining member outside the writer's owner/backup pair.
+        let leader = cluster.node(1);
+        let mut leave = std::pin::pin!(leader.leave(&leaving.node_id, leaving.generation));
+        assert!(futures_util::poll!(leave.as_mut()).is_pending());
+        cluster.drain_until_idle(leader.take_outbound_messages());
+        cluster.tick_node(1);
+        leave.await.unwrap();
+        assert_eq!(cluster.leader_id(), Some(1));
+    }
+    let left = raft.partition_snapshot().unwrap();
+    assert_eq!(left.epoch.value(), before.epoch.value() + u64::from(leave));
+    assert_eq!(left.term, before.term);
+    fixture.transport.hold_ack.store(false, Ordering::Release);
+    let late =
+        if matches!(schedule, InterruptedRead | AfterReinstall) {
+            fixture.transport.release.add_permits(1);
+            let interrupted = tokio::select! {
+                reply = &mut op => panic!("completed before the new epoch ReadIndex: {reply:?}"),
+                packet = messages.recv() => packet.unwrap(),
+            };
+            assert_eq!(
+                interrupted.decode().unwrap().get_msg_type(),
+                MessageType::MsgReadIndex
+            );
+            if schedule == InterruptedRead {
+                cluster.filters().add_filter(
+                    RaftPacketFilter::new()
+                        .from(1)
+                        .to(2)
+                        .message_type(MessageType::MsgReadIndexResp)
+                        .action(RaftFilterAction::Hold),
+                );
+                cluster.drain_until_idle([interrupted]);
+                let [late]: [_; 1] = cluster.filters().release_held().try_into().unwrap();
+                cluster.filters().recover();
+                Some(late)
+            } else {
+                fixture.transport.hold_ack.store(true, Ordering::Release);
+                cluster.drain_until_idle([interrupted]);
+                drive(&mut cluster, &mut messages, std::pin::pin!(async {
+                tokio::select! {
+                    reply = &mut op => panic!("completed before replacement ACK: {reply:?}"),
+                    permit = fixture.transport.entered.acquire() => permit.unwrap().forget(),
+                }
+            })).await;
+                fixture.transport.hold_ack.store(false, Ordering::Release);
+                None
+            }
+        } else {
+            None
+        };
+    if hold_commit {
+        cluster.filters().add_filter(
+            RaftPacketFilter::new()
+                .to(2)
+                .message_type(MessageType::MsgAppendResponse)
+                .action(RaftFilterAction::Hold),
+        );
+    }
+    let transfer = cluster.node(1).transfer_leadership(2).unwrap();
+    assert!(transfer.iter().any(|message| {
+        let message = message.decode().unwrap();
+        message.to == 2 && message.get_msg_type() == MessageType::MsgTimeoutNow
+    }));
+    cluster.drain_until_idle(transfer);
+    cluster.tick_node(2);
+    assert_eq!(cluster.leader_id(), Some(2));
+    assert!(raft.partition_snapshot().unwrap().term > left.term);
+    cluster.drain_until_idle(late);
+    if schedule != InterruptedRead {
+        fixture.transport.release.add_permits(1);
+    }
+    assert_eq!(
+        fixture.owner.owner_applies(),
+        1 + u64::from(schedule == AfterReinstall)
+    );
+    assert!(!raft
+        .partition_snapshot()
+        .unwrap()
+        .value_prefixes
+        .contains_key(&fixture.partition));
+
+    if hold_commit {
+        for delay in [0, 5, 10, 20] {
+            tokio::time::advance(Duration::from_millis(delay)).await;
+            assert!(futures_util::poll!(op.as_mut()).is_pending());
+            assert!(
+                messages.try_recv().is_err(),
+                "ReadIndex before current-term commit"
+            );
+            assert_eq!(fixture.transport.probe_calls.load(Ordering::Relaxed), 0);
+        }
+        let (reply, cost) = drive(&mut cluster, &mut messages, op.as_mut()).await;
+        assert_eq!(reply, Err(ambiguous()));
+        assert_eq!((cost.decisions, cost.installs), (1, 1));
+        assert_eq!(Instant::now(), deadline);
+        assert!(!raft
+            .partition_snapshot()
+            .unwrap()
+            .value_prefixes
+            .contains_key(&fixture.partition));
+        #[cfg(feature = "od7-read-trace")]
+        assert_eq!(
+            std::iter::from_fn(|| reads.try_recv().ok())
+                .filter(|row| row["stage"] == "issued")
+                .count(),
+            1
+        );
+        return;
+    }
+    if matches!(schedule, TwoTransfers | NoQuorum) {
+        let first = tokio::select! {
+            result = &mut op => panic!("completed before the new leader's ReadIndex: {result:?}"),
+            packet = messages.recv() => packet.unwrap(),
+        };
+        assert_eq!(
+            first.decode().unwrap().get_msg_type(),
+            MessageType::MsgHeartbeat
+        );
+        if schedule == NoQuorum {
+            let (reply, cost) = op.await;
+            assert_eq!(reply, Err(ambiguous()));
+            assert_eq!((cost.decisions, cost.installs), (1, 1));
+            assert_eq!(Instant::now(), deadline);
+            assert!(!raft
+                .partition_snapshot()
+                .unwrap()
+                .value_prefixes
+                .contains_key(&fixture.partition));
+            return;
+        }
+        cluster.request_leadership_transfer(2, 3).unwrap();
+        cluster.tick_node(3);
+        assert_eq!(cluster.leader_id(), Some(3));
+        cluster.drain_until_idle([first]);
+    }
+    let (reply, cost) = drive(&mut cluster, &mut messages, op.as_mut()).await;
+    assert_eq!(reply, Ok(ClientResponse::Stored));
+    let installs = 1 + usize::from(leave);
+    assert_eq!((cost.decisions, cost.installs), (1, installs));
+    let prefix = raft.partition_snapshot().unwrap().value_prefixes[&fixture.partition];
+    assert_eq!(prefix.epoch, left.epoch);
+    assert_eq!(fixture.owner.owner_applies(), installs as u64);
+    let acks = fixture.transport.acks.lock().unwrap();
+    let copies = 2 + usize::from(schedule == AfterReinstall);
+    assert_eq!(acks.len(), copies * backups);
+    let image = fixture.owner.assert_put_history(prefix, &[b"new"]);
+    for (slot, backup) in fixture.transport.replicas.iter().enumerate() {
+        assert_eq!(backup.replica_applies(), copies as u64);
+        assert_eq!(acks[slot].prefix.epoch, before.epoch);
+        for ack in acks[slot + backups..].iter().step_by(backups) {
+            assert_eq!(ack.prefix, prefix);
+            assert_eq!(ack.replica, backup.local);
+        }
+        assert_eq!(backup.assert_put_history(prefix, &[b"new"]), image);
+    }
+    assert_single_prefix_proposal(&cluster, prefix);
+    for voter in 1..=3 {
+        assert_eq!(cluster.node(voter).command_envelopes().iter().filter(|entry| {
+            matches!(entry.command, hydracache::RaftMetadataCommand::CommitValuePrefix(value)
+                if value.partition == fixture.partition)
+        }).count(), 1);
+    }
+    #[cfg(feature = "od7-read-trace")]
+    {
+        let path = paths.try_recv().unwrap();
+        let rows: Vec<_> = std::iter::from_fn(|| reads.try_recv().ok()).collect();
+        assert_eq!(
+            rows.iter().filter(|row| row["stage"] == "issued").count(),
+            2 + usize::from(matches!(
+                schedule,
+                InterruptedRead | AfterReinstall | TwoTransfers
+            ))
+        );
+        eprintln!(
+            "PLAN027_INSTALLED_M3 {}",
+            serde_json::json!({"case": match schedule {
+                InterruptedRead => "InstalledLeaveThenTransfer",
+                BeforeRead => "InstalledTransferBeforeRead",
+                AfterReinstall => "InstalledTransferAfterReinstall",
+                BothBackups => "InstalledRetainBothBackups",
+                TwoTransfers => "InstalledTwoTransfers",
+                NoQuorum | Uncommitted => unreachable!(),
+            }, "path":path, "reads": rows})
+        );
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Cut {
@@ -1358,7 +2079,7 @@ async fn plan027_reinstall_keeps_the_original_decision_deadline() {
             prefix
         );
         let decision_at =
-            (deadline - Duration::from_millis(1)) + Duration::from_millis((offset + 1) as u64);
+            (deadline - Duration::from_nanos(1)) + Duration::from_nanos((offset + 1) as u64);
         tokio::time::advance(decision_at - Instant::now()).await;
         release.send(()).unwrap();
         assert_eq!(
@@ -1368,7 +2089,7 @@ async fn plan027_reinstall_keeps_the_original_decision_deadline() {
             } else {
                 Err(ambiguous())
             },
-            "D{offset:+}ms"
+            "D{offset:+}ns"
         );
         assert_single_prefix_proposal(&cluster, prefix);
         assert!(fixture

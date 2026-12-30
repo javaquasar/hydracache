@@ -325,12 +325,11 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
         let scope = self.event_scope();
         let refresh_epoch = |view: &hydracache_cluster_raft::RaftPartitionSnapshot,
                              proof_leader: Option<u64>| {
-            // A replacement request and its prepare fence use the original route's leader.
+            // Initial refresh uses the original authority. Installed continuation
+            // and confirmation provide their own Raft fences and recheck this route.
             if proof_leader.is_some_and(|leader| leader != route_leader) {
                 return None;
             }
-            // Confirmation has its own Raft proof. Recheck the route and
-            // principal at that cut without comparing to the initial term.
             let required_term = proof_leader.map_or(view.term, |_| term);
             self.direct_put_refresh_epoch(call, backups, required_term, scope, view)
         };

@@ -116,10 +116,14 @@ impl<'a> Attempt<'a> {
         if let Some(record) = self.context.as_deref_mut() {
             *record = Some(context.clone());
         }
-        self.emit(json!({
+        let mut row = json!({
             "stage":"issued", "context":context,
             "authority":authority(snapshot.issued),
-        }));
+        });
+        if let Some(binding) = snapshot.installed_put {
+            row["installed_put"] = json!(binding);
+        }
+        self.emit(row);
         self.observation = Some(observation);
     }
 
@@ -166,14 +170,18 @@ impl<'a> Attempt<'a> {
                 "epoch":changes.epoch, "eligible":changes.eligible,
             })
         });
-        self.emit(json!({
+        let mut row = json!({
             "stage":"finished", "outcome":outcome,
             "context":observed.map(|snapshot| context_hex(snapshot.context)),
             "caller":caller, "retirement":retirement,
             "index":retired.and_then(|retired| retired.read_state_index).map(|index| index.get()),
             "authority_changes":changes,
             "retired_authority":retired.map(|retired| authority(retired.authority)),
-        }));
+        });
+        if observed.is_some_and(|snapshot| snapshot.installed_put.is_some()) {
+            row["put_generation"] = json!(retired.and_then(|retired| retired.put_generation));
+        }
+        self.emit(row);
     }
 
     fn emit(&self, record: Value) {

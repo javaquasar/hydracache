@@ -2626,6 +2626,8 @@ struct MemberOptions {
     chrony_fixture: bool,
     artifact_root: Option<PathBuf>,
     lane_matrix: bool,
+    #[cfg(feature = "od7-read-trace")]
+    authority_control: bool,
 }
 
 impl MemberClusterSpec {
@@ -2905,6 +2907,10 @@ impl MemberCluster {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(",");
+        #[cfg(feature = "od7-read-trace")]
+        let authority_control = options.authority_control;
+        #[cfg(not(feature = "od7-read-trace"))]
+        let authority_control = false;
         let spec = MemberClusterSpec {
             #[cfg(all(target_os = "linux", feature = "od7-read-trace", feature = "od7-r9"))]
             grid189: None,
@@ -2922,7 +2928,7 @@ impl MemberCluster {
                         .then(|| root.join(&names[2]).join("event-fault.json")),
                 ]
             },
-            lane_matrix: options.lane_matrix,
+            lane_matrix: options.lane_matrix || authority_control,
             drain_timeout_ms: options.drain_timeout_ms,
             raft_compaction: options.raft_compaction,
             chrony_feed,

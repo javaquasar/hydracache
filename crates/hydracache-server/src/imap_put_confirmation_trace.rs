@@ -102,6 +102,22 @@ pub(crate) struct ContinuationAttempt {
     pub(crate) local_image_exact: bool,
     pub(crate) prepared: Option<Decision>,
     pub(crate) durable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) authority: Option<InstalledAuthority>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InstalledAuthority {
+    pub(crate) watch: u64,
+    pub(crate) generation: u64,
+    pub(crate) term: u64,
+    pub(crate) leader: u64,
+    pub(crate) commit_term: u64,
+    pub(crate) previous_context: String,
+    pub(crate) polls: u64,
+    pub(crate) waited_ns: u64,
+    pub(crate) remaining_ns: u64,
 }
 
 /// The owner's pending image after the fresh proof. A failed read proves nothing
