@@ -1133,7 +1133,7 @@ exact durable acknowledgements from every required backup and observed its first
 predecessor-to-certificate transition.
 
 The partition remains eligible from its first trusted owner route through confirmation. Its owner,
-ordered backup identities and generations, scope, Raft term and eligible leader stay the same.
+ordered backup identities and generations, and scope stay the same.
 An unfinished transfer of the partition, reassignment or intervening certificate change rejects
 confirmation. The runtime verifies each applied configuration change and invalidates earlier
 attempts. Confirmation waits for an applied stable voting configuration. Every required backup
@@ -1143,6 +1143,18 @@ read indices, retains the candidate's authority and has applied equal to commit.
 exclusion and the Raft apply lock the owner verifies the original local image, certificate,
 placement, scope, admission and continuity. The owner and forwarding ingress each decide
 strictly before their original deadlines.
+
+With unchanged epoch and configuration, the exact applied certificate gives the ordinary
+`Stored` reply even if the term or leader changes before or after application. Registration,
+extra probes and another ReadIndex are unnecessary for this reply.
+
+PLAN-027.5b2b preserves eligibility for confirmation after an epoch or configuration change
+across elections if the registration already observed the effect. An applied configuration that
+verifiably removes the old leader preserves that effect while the owner keeps its vote and the
+partition stays continuous. Confirmation waits for an eligible leader with an applied commit in
+its term and no local transfer in progress, then collects fresh probes and a Safe ReadIndex within
+the original deadline. The reply carries the original version and installation epoch. A term
+change before the observed effect revokes eligibility for confirmation and continuation.
 
 Proof collection may repeat within that deadline. Use one attempt's evidence for the accepted
 image and return its version and installation epoch. In PLAN-027.5b1 a direct PUT with a fresh

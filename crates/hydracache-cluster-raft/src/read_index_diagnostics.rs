@@ -74,6 +74,11 @@ pub(in crate::read_index) struct PutWatchCut {
 }
 
 impl PutWatchCut {
+    pub(in crate::read_index) fn with_leader(mut self, leader: u64) -> Self {
+        self.leader = leader;
+        self
+    }
+
     pub(in crate::read_index) fn capture<S: RaftLogStore>(
         state: &RaftRuntimeState<S>,
         index: Option<u64>,

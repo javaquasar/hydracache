@@ -329,7 +329,10 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
             if proof_leader.is_some_and(|leader| leader != route_leader) {
                 return None;
             }
-            self.direct_put_refresh_epoch(call, backups, term, scope, view)
+            // Confirmation has its own Raft proof. Recheck the route and
+            // principal at that cut without comparing to the initial term.
+            let required_term = proof_leader.map_or(view.term, |_| term);
+            self.direct_put_refresh_epoch(call, backups, required_term, scope, view)
         };
         self.owner
             .write_at_direct_route(

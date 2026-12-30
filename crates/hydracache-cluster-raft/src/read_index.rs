@@ -42,6 +42,7 @@ pub(super) mod put_epoch_probe;
 pub(super) mod put_progress;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "od7-read-trace", derive(Debug, serde::Serialize))]
 struct Authority {
     term: u64,
     leader: u64,

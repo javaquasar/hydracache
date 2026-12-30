@@ -47,8 +47,8 @@ invocation. That transition is the effect. The reply decision and later client r
 separate events.
 
 The partition stays continuously eligible. Its owner, ordered backup identities and generations,
-scope, Raft term and eligible leader remain the same. An unfinished transfer affecting the
-partition or an intervening certificate change disqualifies confirmation. The owner observes
+and scope remain the same. An unfinished transfer affecting the partition or an intervening
+certificate change disqualifies confirmation. The owner observes
 every applied configuration transition, and a verified transition can preserve the watch.
 Each transition invalidates earlier attempts and authority proofs. An unfinished joint
 configuration cannot authorize confirmation.
@@ -60,6 +60,19 @@ candidate and configuration indices. Under storage exclusion and the Raft apply 
 checks the exact installed image, current certificate, roles, scope, admission and continuity.
 The final cut still has the candidate's authority and covers the read index with applied equal
 to commit.
+
+With the same epoch and configuration, the exact applied certificate gives the ordinary
+successful reply, including when a leader or term changes before or after application. This
+reply requires neither a registration nor additional probes or ReadIndex.
+
+PLAN-027.5b2b preserves eligibility for confirmation after an epoch or configuration change
+across elections when the live registration already observed the effect. A verified configuration
+that removes the former leader preserves the eligible effect while the owner remains a voter.
+Raft keeps observing the partition and invalidates earlier proofs. Confirmation waits for an
+eligible leader, an applied commit in its term and the end of any local leadership transfer.
+Each attempt probes every original backup and obtains a fresh Safe ReadIndex within the original
+deadline. A different leader in the same term or a term change before the observed effect
+revokes eligibility for confirmation and continuation.
 
 The owner decides strictly before its original deadline. For a forwarded PUT, the ingress
 also decides strictly before its original deadline. The response carries the version and

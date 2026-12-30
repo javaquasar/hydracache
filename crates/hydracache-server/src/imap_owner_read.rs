@@ -672,6 +672,14 @@ pub(crate) async fn request_put_confirmation<'a, S: RaftLogStore>(
                 &mut attempt.context,
             );
             attempt.read_index_entered = read.is_some();
+            if let Some(authority) = &mut attempt.authority {
+                authority.read_remaining_ns = read.as_ref().map(|_| {
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_nanos()
+                        .min(u64::MAX as u128) as u64
+                });
+            }
             read
         });
         observed_read_index_attempt(

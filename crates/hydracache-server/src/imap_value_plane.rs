@@ -2162,9 +2162,11 @@ impl<S: RaftLogStore> ValueBackend<S> {
             if let Some(trace) = trace.as_deref_mut() {
                 trace.refuse_candidate("revoked");
             }
+            // Without a registered attempt this is an ordinary PUT under the same fence.
             watch = None;
         }
         let continuation_allowed = direct && watch.is_some();
+        let observed_direct = refresh.is_some() && continuation_allowed;
         let wire_version = mutation.wire_version();
         #[cfg(feature = "od7-read-trace")]
         let stage = move |name| {
@@ -2425,7 +2427,12 @@ impl<S: RaftLogStore> ValueBackend<S> {
                         watch.as_mut().filter(|_| continuation_allowed)
                     {
                         use hydracache_cluster_raft::RaftReadIndexError;
-                        match fence.propose_observed_put(&mut watch.guard, prefix, prior, ready) {
+                        let proposal = if observed_direct {
+                            fence.propose_direct_put(&mut watch.guard, prefix, prior, ready)
+                        } else {
+                            fence.propose_observed_put(&mut watch.guard, prefix, prior, ready)
+                        };
+                        match proposal {
                             RaftPutProposal::Submitted => Ok(()),
                             RaftPutProposal::BeforeProposal(reason) => {
                                 retry = reason.permits_put_continuation();
@@ -2523,84 +2530,14 @@ impl<S: RaftLogStore> ValueBackend<S> {
                         put_path!(trace, "certificate", "snapshot_unavailable");
                         ambiguous()
                     })?;
-                    #[cfg(feature = "od7-read-trace")]
-                    if let Some(trace) = trace.as_deref_mut() {
-                        trace.observe_reply_term(put_path::stamp(&snapshot));
-                    }
                     #[cfg(all(test, feature = "od7-read-trace"))]
                     tests::epoch_reply::probe::polling::sample(&snapshot, prefix);
                     let exact = snapshot.value_prefixes.get(&prefix.partition) == Some(&prefix);
-                    // Without a watch the write keeps its ordinary reply in the same epoch.
-                    if snapshot.epoch != prefix.epoch
-                        || (configuration_changed && exact && watch.is_some())
-                    {
-                        put_path!(
-                            trace,
-                            "certificate",
-                            if snapshot.epoch == prefix.epoch {
-                                "configuration_changed_exact"
-                            } else if exact {
-                                "epoch_changed_exact"
-                            } else {
-                                "epoch_changed_without_exact"
-                            },
-                            Some(put_path::stamp(&snapshot))
-                        );
-                        #[cfg(all(test, feature = "od7-read-trace"))]
-                        if let Some(probe) = probe {
-                            tests::epoch_reply::probe::observe(self, probe, &mutation, deadline)
-                                .await;
-                        }
-                        if !exact
-                            && continuation_allowed
-                            && watch
-                                .as_ref()
-                                .and_then(|watch| watch.guard.expired_proposal())
-                                .is_some_and(|(expired, _, _)| expired == prefix)
-                        {
-                            continue 'attempt;
-                        }
-                        #[cfg(feature = "od7-read-trace")]
-                        if let Some(trace) = trace.as_deref_mut() {
-                            if snapshot.epoch < prefix.epoch || !exact {
-                                trace.refuse_candidate("effect_mismatch");
-                            } else if watch.is_none() {
-                                trace.refuse_candidate("missing_watch");
-                            }
-                        }
-                        let watch = watch.as_mut().ok_or_else(ambiguous)?;
-                        if snapshot.epoch < prefix.epoch || !exact {
-                            return Err(ambiguous());
-                        }
-                        self.confirm_after_authority_change(
-                            lane,
-                            &mutation,
-                            prefix,
-                            watch,
-                            deadline,
-                            #[cfg(feature = "od7-read-trace")]
-                            trace.as_deref_mut().map(|trace| (trace, prior)),
-                        )
-                        .await?;
-                        #[cfg(feature = "od7-read-trace")]
-                        if let Some(trace) = trace.as_deref_mut() {
-                            trace.confirmation_succeeded();
-                        }
-                        return Ok(outcome);
-                    }
-                    if exact {
-                        #[cfg(feature = "od7-read-trace")]
-                        if continued {
-                            if let Some(trace) = trace.as_deref_mut() {
-                                trace.track_image(&mutation, prefix);
-                            }
-                        }
-                        put_path!(
-                            trace,
-                            "certificate",
-                            "observed",
-                            Some(put_path::stamp(&snapshot))
-                        );
+                    let has_watch = watch.is_some();
+                    let ordinary = |epoch, configuration_changed| {
+                        epoch == prefix.epoch && !(configuration_changed && has_watch)
+                    };
+                    if exact && ordinary(snapshot.epoch, configuration_changed) {
                         #[cfg(feature = "od7-read-trace")]
                         {
                             stage("value_prefix_certified");
@@ -2624,29 +2561,115 @@ impl<S: RaftLogStore> ValueBackend<S> {
                                 },
                             )?;
                         }
-                        if continued {
-                            let (latest, changed) = self
-                                .raft
-                                .put_reply_snapshot(proposal_configuration)
-                                .ok_or_else(ambiguous)?;
-                            if !watch.as_ref().is_some_and(|watch| watch.guard.intact())
-                                || latest.value_prefixes.get(&prefix.partition) != Some(&prefix)
-                            {
-                                put_path!(trace, "certificate", "validation_refused");
-                                return Err(ambiguous());
-                            }
-                            if latest.epoch != prefix.epoch || changed {
-                                continue;
-                            }
-                        }
-                        if strict_reply && {
-                            let now = Instant::now();
+                    }
+                    let (_term, epoch, configuration_changed, strict_decision) =
+                        if strict_reply && exact {
+                            let continued_watch = if continued {
+                                Some(&watch.as_ref().ok_or_else(ambiguous)?.guard)
+                            } else {
+                                None
+                            };
+                            self.raft
+                                .with_put_reply_cut(prefix.partition, continued_watch, |cut| {
+                                    let changed = cut.configuration_index != proposal_configuration;
+                                    let ordinary = ordinary(cut.epoch, changed);
+                                    if cut.prefix != Some(prefix) {
+                                        return None;
+                                    }
+                                    #[cfg(feature = "od7-read-trace")]
+                                    if let Some(trace) = trace.as_deref_mut() {
+                                        trace.observe_reply_term((cut.term, cut.epoch.value()));
+                                    }
+                                    let now = Instant::now();
+                                    #[cfg(feature = "od7-read-trace")]
+                                    if let Some(trace) = trace.as_deref_mut() {
+                                        if continued {
+                                            trace.track_image(&mutation, prefix);
+                                        }
+                                        trace.exact_certificate(
+                                            &cut,
+                                            prefix,
+                                            has_watch,
+                                            ordinary.then_some(now),
+                                        );
+                                    }
+                                    Some((cut.term, cut.epoch, changed, ordinary.then_some(now)))
+                                })
+                                .flatten()
+                                .ok_or_else(|| {
+                                    put_path!(trace, "certificate", "validation_refused");
+                                    ambiguous()
+                                })?
+                        } else {
                             #[cfg(feature = "od7-read-trace")]
                             if let Some(trace) = trace.as_deref_mut() {
-                                trace.strict_decision(now);
+                                trace.observe_reply_term(put_path::stamp(&snapshot));
                             }
-                            now >= deadline
-                        } {
+                            (snapshot.term, snapshot.epoch, configuration_changed, None)
+                        };
+                    #[cfg(feature = "od7-read-trace")]
+                    let certificate_stamp = (_term, epoch.value());
+                    // Without a watch the write keeps its ordinary reply in the same epoch.
+                    if epoch != prefix.epoch || (configuration_changed && exact && has_watch) {
+                        put_path!(
+                            trace,
+                            "certificate",
+                            if epoch == prefix.epoch {
+                                "configuration_changed_exact"
+                            } else if exact {
+                                "epoch_changed_exact"
+                            } else {
+                                "epoch_changed_without_exact"
+                            },
+                            Some(certificate_stamp)
+                        );
+                        #[cfg(all(test, feature = "od7-read-trace"))]
+                        if let Some(probe) = probe {
+                            tests::epoch_reply::probe::observe(self, probe, &mutation, deadline)
+                                .await;
+                        }
+                        if !exact
+                            && continuation_allowed
+                            && watch
+                                .as_ref()
+                                .and_then(|watch| watch.guard.expired_proposal())
+                                .is_some_and(|(expired, _, _)| expired == prefix)
+                        {
+                            continue 'attempt;
+                        }
+                        #[cfg(feature = "od7-read-trace")]
+                        if let Some(trace) = trace.as_deref_mut() {
+                            if epoch < prefix.epoch || !exact {
+                                trace.refuse_candidate("effect_mismatch");
+                            } else if watch.is_none() {
+                                trace.refuse_candidate("missing_watch");
+                            }
+                        }
+                        let watch = watch.as_mut().ok_or_else(ambiguous)?;
+                        if epoch < prefix.epoch || !exact {
+                            return Err(ambiguous());
+                        }
+                        self.confirm_after_authority_change(
+                            lane,
+                            &mutation,
+                            prefix,
+                            (watch, refresh),
+                            deadline,
+                            #[cfg(feature = "od7-read-trace")]
+                            trace.as_deref_mut().map(|trace| (trace, prior)),
+                        )
+                        .await?;
+                        #[cfg(feature = "od7-read-trace")]
+                        if let Some(trace) = trace.as_deref_mut() {
+                            trace.confirmation_succeeded();
+                        }
+                        return Ok(outcome);
+                    }
+                    if exact {
+                        if !strict_reply {
+                            put_path!(trace, "certificate", "observed", Some(certificate_stamp));
+                        }
+                        if strict_decision.is_some_and(|now| now >= deadline) {
                             put_path!(trace, "certificate", "deadline_expired");
                             return Err(ambiguous());
                         }

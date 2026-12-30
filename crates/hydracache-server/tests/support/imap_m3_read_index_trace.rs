@@ -74,6 +74,8 @@ struct PutPath {
     watch_revoked_remaining_ns: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     decision_remaining_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    certificate_cut: Option<confirmation::CertificateCut>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     replica_acks: Vec<confirmation::Ack>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1025,7 +1027,10 @@ fn valid_put_transition(previous: PutStep<'_>, next: PutStep<'_>) -> bool {
                 ("proposal", "admitted"),
                 ("certificate", "waiting") | ("proposal", "gate_refused")
             )
-            | (("certificate", "waiting"), ("certificate", "term_changed"))
+            | (
+                ("certificate", "waiting" | "observed"),
+                ("certificate", "term_changed")
+            )
             | (
                 ("certificate", "waiting" | "term_changed"),
                 (
@@ -1036,6 +1041,8 @@ fn valid_put_transition(previous: PutStep<'_>, next: PutStep<'_>) -> bool {
                         | "configuration_changed_exact"
                         | "epoch_changed_without_exact"
                         | "progress_closed"
+                        | "gate_refused"
+                        | "validation_refused"
                 )
             )
             | (
@@ -1048,6 +1055,13 @@ fn valid_put_transition(previous: PutStep<'_>, next: PutStep<'_>) -> bool {
             | (
                 ("certificate", "configuration_changed_exact"),
                 ("certificate", "confirmed_after_configuration_change")
+            )
+            | (
+                (
+                    "certificate",
+                    "epoch_changed_exact" | "configuration_changed_exact"
+                ),
+                ("certificate", "confirmed_after_authority_change")
             )
             | (
                 ("certificate", "observed"),
@@ -1104,6 +1118,7 @@ fn valid_put_decision(last: PutStep<'_>, decision: &str) -> bool {
                 "observed"
                     | "confirmed_after_epoch_change"
                     | "confirmed_after_configuration_change"
+                    | "confirmed_after_authority_change"
             ),
             "success"
         ) | (
@@ -1204,6 +1219,9 @@ fn valid_put_observation(event: &PutEvent, start: Option<(u64, u64)>) -> bool {
         ("certificate", "confirmed_after_configuration_change") => {
             observed.is_some() && observed == start
         }
+        ("certificate", "confirmed_after_authority_change") => observed
+            .zip(start)
+            .is_some_and(|(observed, start)| observed.0 >= start.0 && observed.1 >= start.1),
         ("certificate", "observed" | "configuration_changed_exact") => observed
             .zip(start)
             .is_some_and(|(observed, start)| observed.1 == start.1),
@@ -1432,11 +1450,24 @@ fn validate_put_path(
     if completed.is_none() && path.start_term.is_some() {
         return Err("read_index_put_path_mismatch");
     }
-    if let Some((start_term, start_epoch)) = start {
+    if let Some((mut start_term, mut start_epoch)) = start {
         let mut changed_term = None;
+        let mut prepared = path
+            .continuations
+            .iter()
+            .filter_map(|attempt| attempt.prepared.as_ref());
         for (index, event) in steps.iter().enumerate() {
             match event.step() {
+                ("continuation", "ready" | "fenced") => {
+                    // The certificate belongs to the last installed attempt.
+                    let cut = prepared.next().ok_or("invalid_put_path_observation")?;
+                    (start_term, start_epoch) = (cut.term, cut.epoch);
+                    changed_term = None;
+                }
                 ("certificate", "term_changed") => {
+                    if index > 0 && steps[index - 1].step() == ("certificate", "observed") {
+                        return Err("unexplained_certificate_term");
+                    }
                     if event.epoch != Some(start_epoch)
                         && !steps.get(index + 1).is_some_and(|next| {
                             matches!(
@@ -2662,6 +2693,35 @@ fn validate_put_success(
             || matches!(watch["phase"].as_str(), Some("applied" | "consumed"))
             || watch["revocation"]["phase"] == "applied"
     });
+    if watch.is_some_and(|watch| {
+        watch["phase"] == "revoked"
+            && match watch["revocation"]["phase"].as_str() {
+                Some("watching") => false,
+                Some("proposed" | "proposal_expired" | "applied") => watch["proposal"].is_null(),
+                _ => true,
+            }
+    }) {
+        return Err("invalid_watch_revocation");
+    }
+    let revoked_phase = watch.and_then(|watch| watch["revocation"]["phase"].as_str());
+    let direct = path.direct_route_epoch.is_some();
+    // Classify the registration before checking any evidence that belongs to it.
+    // Other origins may submit without a registration that they have lost.
+    let late_effect = !registered_effect
+        && (matches!(revoked_phase, Some("proposed" | "proposal_expired"))
+            || (direct && watch.is_some_and(|watch| !watch["proposal"].is_null())));
+    // An election can revoke a registration before its proposal. A direct PUT then
+    // continues as an ordinary one and has no registered effect to show.
+    let discarded = direct
+        && !registered_effect
+        && !late_effect
+        && revoked_phase == Some("watching")
+        && confirmation.is_none()
+        && path.continuations.is_empty()
+        && path
+            .replica_applies
+            .iter()
+            .all(|apply| apply.recovery.is_none());
     let (prefix, prior, roles, read, lower_bound) = if let Some(last) = path.continuations.last() {
         let cut = last
             .prepared
@@ -2675,10 +2735,17 @@ fn validate_put_success(
     } else {
         let (prefix, prior, roles) = if let Some(cut) = &path.replication {
             (cut.prefix, cut.prior, &cut.roles)
-        } else if let Some(first) = confirmation.filter(|_| path.first_read_context.is_none()) {
+        } else if let Some(first) = confirmation
+            .filter(|_| path.first_read_context.is_none() && path.certificate_cut.is_none())
+        {
             // The older records use the confirmation itself for the original roles.
             (first.prefix, first.prior, &first.original_roles)
-        } else if requires_effect || registered_effect {
+        } else if requires_effect
+            || registered_effect
+            || late_effect
+            || discarded
+            || path.certificate_cut.is_some()
+        {
             return Err("missing_replication_cut");
         } else {
             return Ok(());
@@ -2688,9 +2755,10 @@ fn validate_put_success(
         (prefix, prior, roles, read, index)
     };
 
-    if requires_effect
-        && (!exact_continuation_acks(&path.replica_acks, &roles.backups, prefix)
-            || path.decision_remaining_ns.is_none_or(|remaining| {
+    // A certificate cut belongs to a decision that checked the original deadline.
+    if (requires_effect && !exact_continuation_acks(&path.replica_acks, &roles.backups, prefix))
+        || ((requires_effect || path.certificate_cut.is_some())
+            && path.decision_remaining_ns.is_none_or(|remaining| {
                 remaining == 0
                     || remaining / 1000 > decision.remaining_us
                     || remaining / 1000 > previous.remaining_us
@@ -2699,7 +2767,51 @@ fn validate_put_success(
         return Err("invalid_continuation_ack_or_deadline");
     }
 
-    if requires_effect || registered_effect {
+    let used = read.issued.ok_or("invalid_continuation_effect")?;
+    if confirmation.is_none() {
+        if let Some(cut) = &path.certificate_cut {
+            let history = confirmation_history(path, prefix, used)?;
+            validate_certificate_cut(cut, previous, prefix, used, history.as_ref())?;
+            if cut.epoch != prefix.epoch
+                || cut.applied <= lower_bound
+                || (cut.generation.is_some() && cut.configuration_index != used.configuration_index)
+                || (cut.generation.is_none()
+                    && watch.is_some_and(|watch| watch["proposal"]["prefix"] == json!(prefix)))
+                || history
+                    .as_ref()
+                    .is_some_and(|history| cut.generation != Some(history.changes.len() as u64))
+            {
+                return Err("invalid_ordinary_put_cut");
+            }
+            if (late_effect
+                && (cut.generation != Some(0)
+                    || !watch.is_some_and(|watch| late_effect_was_revoked(watch, used, cut))))
+                || (discarded
+                    && (cut.generation.is_some()
+                        || !watch.is_some_and(|watch| {
+                            registration_was_lost(
+                                watch,
+                                prior,
+                                path.first_read_context.is_some(),
+                                read,
+                                cut,
+                            )
+                        })))
+                || (cut.generation.is_some() && watch.is_none())
+            {
+                return Err("invalid_continuation_effect");
+            }
+        } else if late_effect
+            || discarded
+            || watch.is_some_and(|watch| {
+                !watch["effect_cut"].is_null() || !watch["authority_changes"].is_null()
+            })
+        {
+            return Err("missing_certificate_cut");
+        }
+    }
+
+    if (requires_effect && !discarded) || registered_effect || late_effect {
         let watch = watch.ok_or("missing_continuation_effect")?;
         let lower_bound = if path.first_read_context.is_some() && path.predecessor_read.is_some() {
             let registered = watch["registration"]["cut"]["applied"]
@@ -2709,7 +2821,7 @@ fn validate_put_success(
         } else {
             lower_bound
         };
-        validate_proposal_effect(path, watch, prefix, prior, read, lower_bound)?;
+        validate_proposal_effect(path, watch, prefix, prior, read, lower_bound, late_effect)?;
         if let Some(first) = confirmation {
             if first.prefix != prefix
                 || first.prior != prior
@@ -2723,6 +2835,106 @@ fn validate_put_success(
     Ok(())
 }
 
+/// Read the revocation cut only if it is complete and orders after `earlier`
+/// and before the decision.
+fn ordered_revocation(
+    watch: &Value,
+    phase: &str,
+    earlier: &Value,
+    decision: &confirmation::CertificateCut,
+) -> Option<ConfirmationWatchCut> {
+    let revocation = &watch["revocation"];
+    let cut: ConfirmationWatchCut = serde_json::from_value(revocation["cut"].clone()).ok()?;
+    (watch["phase"] == "revoked"
+        && revocation["phase"] == phase
+        && cut.index == cut.applied
+        && cut.applied <= cut.commit
+        && earlier["index"] == earlier["applied"]
+        && earlier["applied"]
+            .as_u64()
+            .is_some_and(|earlier| earlier <= cut.applied)
+        && earlier["commit"]
+            .as_u64()
+            .is_some_and(|earlier| earlier <= cut.commit)
+        && cut.applied < decision.applied
+        && cut.commit <= decision.commit)
+        .then_some(cut)
+}
+
+fn revoked_by_election(watch: &Value) -> bool {
+    matches!(
+        watch["revocation"]["reason"].as_str(),
+        Some("term_changed" | "leader_lost" | "leader_changed")
+    )
+}
+
+/// The proposal lost its registration in an election and was applied later.
+fn late_effect_was_revoked(
+    watch: &Value,
+    used: Authority,
+    decision: &confirmation::CertificateCut,
+) -> bool {
+    ordered_revocation(watch, "proposed", &watch["proposal"]["cut"], decision).is_some_and(|cut| {
+        revoked_by_election(watch)
+            && cut.node == used.node
+            && cut.epoch == decision.epoch
+            && cut.configuration_index == used.configuration_index
+            && decision.configuration_index == used.configuration_index
+            && (used.term..=decision.term).contains(&cut.term)
+    })
+}
+
+/// The registration was lost before any proposal. A later configuration keeps
+/// the ordinary reply because no registration observes it.
+fn registration_was_lost(
+    watch: &Value,
+    prior: Option<confirmation::Prefix>,
+    refreshed: bool,
+    read: &OwnerAttempt<'_>,
+    decision: &confirmation::CertificateCut,
+) -> bool {
+    let (Some(used), Some(index)) = (read.issued, read.index) else {
+        return false;
+    };
+    let registered = &watch["registration"]["cut"];
+    ordered_revocation(watch, "watching", registered, decision).is_some_and(|cut| {
+        let unchanged =
+            cut.epoch == used.epoch && cut.configuration_index == used.configuration_index;
+        cut.node == used.node
+            && used.epoch == decision.epoch
+            && cut.term <= decision.term
+            && (
+                // The PUT held a proof when an election revoked the registration.
+                (unchanged && cut.term >= used.term && revoked_by_election(watch))
+                    // Before the first proof another entry can also revoke it. A
+                    // refreshed proof is issued only for a live registration.
+                    || (!refreshed
+                        && cut.applied <= index
+                        && cut.term <= used.term
+                        && cut.epoch <= used.epoch
+                        && cut.configuration_index <= used.configuration_index
+                        && match watch["revocation"]["reason"].as_str() {
+                            Some("different_effect") => {
+                                prior.is_some() && watch["registration"]["prior"] != json!(prior)
+                            }
+                            // A restored state can keep the epoch and configuration.
+                            Some(
+                                "metadata_snapshot_published"
+                                | "partition_view_fenced"
+                                | "committed_state_restored",
+                            ) => true,
+                            Some(_) => {
+                                // Any other reason belongs to an entry that moved the cut.
+                                registered["epoch"] != cut.epoch
+                                    || registered["configuration_index"] != cut.configuration_index
+                                    || revoked_by_election(watch)
+                            }
+                            None => false,
+                        })
+            )
+    })
+}
+
 fn validate_proposal_effect(
     path: &PutPath,
     watch: &Value,
@@ -2730,6 +2942,7 @@ fn validate_proposal_effect(
     prior: Option<confirmation::Prefix>,
     read: &OwnerAttempt<'_>,
     applied: u64,
+    late_effect: bool,
 ) -> Result<(), &'static str> {
     let authority = read.issued.ok_or("invalid_continuation_effect")?;
     let proposal = &watch["proposal"];
@@ -2755,11 +2968,20 @@ fn validate_proposal_effect(
         && effect
             .zip(revocation["cut"]["applied"].as_u64())
             .is_some_and(|(effect, applied)| effect <= applied);
-    if !(matches!(watch["phase"].as_str(), Some("applied" | "consumed")) || revoked_after_effect)
+    if !(late_effect
+        || matches!(watch["phase"].as_str(), Some("applied" | "consumed"))
+        || revoked_after_effect)
         || (watch["phase"] == "consumed" && path.confirmations.is_empty())
-        || cut["applied"]
-            .as_u64()
-            .is_none_or(|current| current < applied || effect.is_none_or(|index| index <= current))
+        || cut["applied"].as_u64().is_none_or(|current| {
+            current < applied
+                || if late_effect {
+                    path.certificate_cut
+                        .as_ref()
+                        .is_none_or(|cut| cut.applied <= current)
+                } else {
+                    effect.is_none_or(|index| index <= current)
+                }
+        })
         || proposal["entered"] != true
         || proposal["result"] != "submitted"
         || cut["configuration_index"] != authority.configuration_index
@@ -2811,6 +3033,195 @@ fn valid_replica_roles(
             })
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfirmationWatchCut {
+    node: u64,
+    term: u64,
+    leader: u64,
+    epoch: u64,
+    configuration_index: u64,
+    applied: u64,
+    commit: u64,
+    index: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfirmationPreviousCut {
+    term: u64,
+    leader: u64,
+    epoch: u64,
+    configuration_index: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfirmationAuthorityChange {
+    watch: u64,
+    partition: u32,
+    generation: u64,
+    reason: String,
+    phase: String,
+    previous: ConfirmationPreviousCut,
+    cut: ConfirmationWatchCut,
+    role: String,
+}
+
+struct ConfirmationHistory {
+    watch: u64,
+    effect: ConfirmationWatchCut,
+    changes: Vec<ConfirmationAuthorityChange>,
+}
+
+fn confirmation_history(
+    path: &PutPath,
+    prefix: confirmation::Prefix,
+    used: Authority,
+) -> Result<Option<ConfirmationHistory>, &'static str> {
+    let invalid = "invalid_confirmation_authority_history";
+    let diagnostic = path.continuity.as_ref().unwrap_or(&Value::Null);
+    if diagnostic["effect_cut"].is_null() && diagnostic["authority_changes"].is_null() {
+        return Ok(None);
+    }
+    let watch = diagnostic["registration"]["watch"]
+        .as_u64()
+        .ok_or(invalid)?;
+    let effect: ConfirmationWatchCut =
+        serde_json::from_value(diagnostic["effect_cut"].clone()).map_err(|_| invalid)?;
+    let proposal = &diagnostic["proposal"]["cut"];
+    if watch == 0
+        || diagnostic["registration"]["partition"] != prefix.partition
+        || diagnostic["effect_index"] != effect.index
+        || effect.node != used.node
+        || effect.term != used.term
+        || Some(effect.leader) != used.leader
+        || effect.epoch != prefix.epoch
+        || effect.configuration_index < used.configuration_index
+        || effect.applied != effect.index
+        || effect.index > effect.commit
+        || proposal["applied"]
+            .as_u64()
+            .is_none_or(|index| index >= effect.applied)
+        || proposal["commit"]
+            .as_u64()
+            .is_none_or(|commit| commit > effect.commit)
+    {
+        return Err(invalid);
+    }
+    let changes: Vec<ConfirmationAuthorityChange> = diagnostic
+        .get("authority_changes")
+        .map(|changes| serde_json::from_value(changes.clone()).map_err(|_| invalid))
+        .transpose()?
+        .unwrap_or_default();
+    let mut previous = effect;
+    let mut term_leader = effect.leader;
+    for (number, change) in changes.iter().enumerate() {
+        let old = &change.previous;
+        let cut = change.cut;
+        let leader_removed = cut.configuration_index > old.configuration_index
+            && cut.term == old.term
+            && old.leader != 0
+            && cut.leader == 0;
+        let expected_reason = if leader_removed {
+            "leader_removed"
+        } else if cut.term > old.term {
+            "term_changed"
+        } else if old.leader != 0 && cut.leader == 0 {
+            "leader_lost"
+        } else if old.leader == 0 && cut.leader != 0 {
+            "leader_restored"
+        } else {
+            return Err(invalid);
+        };
+        if change.watch != watch
+            || change.partition != prefix.partition
+            || change.generation != number as u64 + 1
+            || change.phase != "applied"
+            || change.reason != expected_reason
+            || cut.node != used.node
+            || old.term != previous.term
+            || old.leader != previous.leader
+            || old.epoch < previous.epoch
+            || old.configuration_index < previous.configuration_index
+            || cut.term < old.term
+            || cut.epoch != old.epoch
+            || (!leader_removed && cut.configuration_index != old.configuration_index)
+            || cut.applied < previous.applied.max(effect.index)
+            || cut.index != cut.applied
+            || cut.applied > cut.commit
+            || cut.commit < previous.commit
+            || cut.configuration_index > cut.commit
+            || (cut.term == old.term
+                && cut.leader != 0
+                && term_leader != 0
+                && cut.leader != term_leader)
+            || match change.role.as_str() {
+                "follower" => false,
+                "leader" => cut.leader != cut.node,
+                "candidate" | "pre_candidate" => cut.leader != 0,
+                _ => true,
+            }
+        {
+            return Err(invalid);
+        }
+        if cut.term > old.term || cut.leader != 0 {
+            term_leader = cut.leader;
+        }
+        previous = cut;
+    }
+    Ok(Some(ConfirmationHistory {
+        watch,
+        effect,
+        changes,
+    }))
+}
+
+fn validate_certificate_cut(
+    cut: &confirmation::CertificateCut,
+    event: &PutEvent,
+    prefix: confirmation::Prefix,
+    used: Authority,
+    history: Option<&ConfirmationHistory>,
+) -> Result<(), &'static str> {
+    let invalid = "invalid_certificate_cut";
+    if event.authority() != Some((cut.term, cut.epoch))
+        || cut.prefix != prefix
+        || cut.term < used.term
+        || cut.epoch < used.epoch
+        || !(used.configuration_index..=cut.applied).contains(&cut.configuration_index)
+        || cut.applied > cut.commit
+    {
+        return Err(invalid);
+    }
+    if let Some(history) = history {
+        let generation = cut
+            .generation
+            .and_then(|number| usize::try_from(number).ok())
+            .ok_or(invalid)?;
+        let (before, after) = history
+            .changes
+            .split_at_checked(generation)
+            .ok_or(invalid)?;
+        let lower = before.last().map_or(history.effect, |change| change.cut);
+        if (cut.term, cut.leader) != (lower.term, lower.leader)
+            || cut.epoch < lower.epoch
+            || cut.configuration_index < lower.configuration_index
+            || cut.applied < lower.applied
+            || cut.commit < lower.commit
+            || after.first().is_some_and(|next| {
+                next.previous.epoch < cut.epoch
+                    || next.previous.configuration_index < cut.configuration_index
+                    || next.cut.applied < cut.applied
+                    || next.cut.commit < cut.commit
+            })
+        {
+            return Err(invalid);
+        }
+    }
+    Ok(())
+}
+
 fn validate_confirmation_replicas(
     attempt: &ConfirmationAttempt,
     backups: usize,
@@ -2833,14 +3244,35 @@ fn validate_confirmation_replicas(
         return Err("invalid_confirmation_echo");
     }
     let mut exact = true;
+    let mut remaining = attempt
+        .authority
+        .as_ref()
+        .map(|cut| cut.started_remaining_ns);
     for (slot, (probe, role)) in attempt.probes.iter().zip(&roles.backups).enumerate() {
         if probe.slot != slot
-            || probe.request.is_some()
             || matches!(
                 probe.response,
                 Some(ProbeResponse::Call | ProbeResponse::Decode | ProbeResponse::Mismatch { .. })
             )
             || (!exact && probe.response.is_some())
+            || match (&probe.request, remaining) {
+                (Some(request), Some(before)) => {
+                    !exact
+                        || request.target != *role
+                        || request.epoch != attempt.epoch
+                        || request.partition != attempt.partition
+                        || request.required != Some(attempt.prefix)
+                        || request.wave.is_some()
+                        || request.started_remaining_ns == 0
+                        || request.started_remaining_ns > before
+                        || request.finished_remaining_ns.is_some() != probe.response.is_some()
+                        || request
+                            .finished_remaining_ns
+                            .is_some_and(|after| after > request.started_remaining_ns)
+                }
+                (None, _) => attempt.authority.is_some() && probe.response.is_some(),
+                (Some(_), None) => true,
+            }
         {
             return Err("invalid_confirmation_echo");
         }
@@ -2848,8 +3280,18 @@ fn validate_confirmation_replicas(
             .response
             .as_ref()
             .is_some_and(|response| exact_echo(attempt, role, response));
+        if let Some(request) = &probe.request {
+            remaining = request.finished_remaining_ns;
+        }
     }
-    if !exact && (attempt.read_index_entered || attempt.outcome == ConfirmationOutcome::Confirmed) {
+    if (!exact && (attempt.read_index_entered || attempt.outcome == ConfirmationOutcome::Confirmed))
+        || attempt.authority.as_ref().is_some_and(|cut| {
+            attempt.read_index_entered != cut.read_remaining_ns.is_some()
+                || cut
+                    .read_remaining_ns
+                    .is_some_and(|read| read == 0 || remaining.is_none_or(|last| read > last))
+        })
+    {
         return Err("invalid_confirmation_echo");
     }
     Ok(())
@@ -2860,6 +3302,7 @@ fn validate_confirmation_read<'a>(
     attempt: &ConfirmationAttempt,
     initial_context: Option<&str>,
     authority: Authority,
+    later_authority_changes: &[ConfirmationAuthorityChange],
 ) -> Result<Option<OwnerAttempt<'a>>, &'static str> {
     if !attempt.read_index_entered {
         if attempt.context.is_some()
@@ -2923,8 +3366,22 @@ fn validate_confirmation_read<'a>(
                         ..issued
                     }
         });
+    let election_retry = revoked
+        && attempt.outcome == ConfirmationOutcome::Retry
+        && read.outcome == Outcome::Unavailable
+        && read.retired.is_some_and(|retired| {
+            later_authority_changes.iter().any(|change| {
+                let cut = change.cut;
+                retired.term == cut.term
+                    && retired.leader.unwrap_or(0) == cut.leader
+                    && retired.eligible == (cut.leader != 0)
+                    && retired.epoch >= cut.epoch
+                    && retired.configuration_index >= cut.configuration_index
+            })
+        });
     if (read.outcome == Outcome::Timeout && attempt.outcome != ConfirmationOutcome::Expired)
         || (revoked
+            && !election_retry
             && matches!(
                 attempt.outcome,
                 ConfirmationOutcome::Retry | ConfirmationOutcome::Confirmed
@@ -2966,11 +3423,15 @@ fn validate_confirmation<'a>(
         return Err("missing_put_decision");
     };
     let terminal = &steps[steps.len() - 1];
+    let confirmed_after_election =
+        terminal.step() == ("certificate", "confirmed_after_authority_change");
     let confirmed = matches!(
         terminal.step(),
         (
             "certificate",
-            "confirmed_after_epoch_change" | "confirmed_after_configuration_change"
+            "confirmed_after_epoch_change"
+                | "confirmed_after_configuration_change"
+                | "confirmed_after_authority_change"
         )
     );
     validate_backup_count(path, backups)?;
@@ -2998,6 +3459,12 @@ fn validate_confirmation<'a>(
         .or_else(|| initial_reads.last())
         .ok_or("missing_confirmation_initial_proof")?;
     let used = initial.issued.ok_or("missing_confirmation_initial_proof")?;
+    let history = confirmation_history(path, first.prefix, used)?;
+    if let Some(cut) = &path.certificate_cut {
+        validate_certificate_cut(cut, observed, first.prefix, used, history.as_ref())?;
+    } else if history.is_some() {
+        return Err("missing_certificate_cut");
+    }
     let successor_epoch = if let Some(predecessor) = &path.predecessor_read {
         let registration =
             &path.continuity.as_ref().ok_or("missing_successor_watch")?["registration"];
@@ -3020,6 +3487,7 @@ fn validate_confirmation<'a>(
     };
     let configuration_observed = observed.step() == ("certificate", "configuration_changed_exact");
     if confirmed
+        && !confirmed_after_election
         && (observed.term != Some(used.term)
             || steps
                 .iter()
@@ -3036,6 +3504,8 @@ fn validate_confirmation<'a>(
     let mut retried_by_raft = false;
     let (mut seen_epoch, mut seen_index) = (observation_epoch, first.effect_index);
     let mut seen_configuration = used.configuration_index;
+    let mut previous_generation = 0;
+    let mut previous_remaining_ns = None;
     for (index, attempt) in path.confirmations.iter().enumerate() {
         let last = index + 1 == path.confirmations.len();
         if attempt.attempt != index as u64 + 1
@@ -3071,6 +3541,98 @@ fn validate_confirmation<'a>(
         let configuration = attempt
             .configuration_index
             .unwrap_or(used.configuration_index);
+        let mut candidate_authority = Authority {
+            epoch: attempt.epoch,
+            configuration_index: configuration,
+            ..used
+        };
+        let mut later_changes = &[][..];
+        let generation = match (&history, &attempt.authority) {
+            (None, None) if !confirmed_after_election => 0,
+            (Some(history), Some(authority)) => {
+                let position = usize::try_from(authority.generation)
+                    .map_err(|_| "invalid_confirmation_authority_history")?;
+                let (changes, later) = history
+                    .changes
+                    .split_at_checked(position)
+                    .ok_or("invalid_confirmation_authority_history")?;
+                later_changes = later;
+                let latest = changes.last().map_or(history.effect, |change| change.cut);
+                let term = latest.term;
+                let leader = Some(latest.leader);
+                let min_wait = match authority.authority_polls {
+                    0 => 0,
+                    1 => CONFIRMATION_PAUSE_NS,
+                    count => (count - 2)
+                        .saturating_mul(4 * CONFIRMATION_PAUSE_NS)
+                        .saturating_add(3 * CONFIRMATION_PAUSE_NS),
+                };
+                let before_wait = previous_remaining_ns.map_or_else(
+                    || {
+                        observed
+                            .remaining_us
+                            .saturating_mul(1000)
+                            .saturating_add(999)
+                    },
+                    |earlier: u64| earlier.saturating_sub(CONFIRMATION_PAUSE_NS),
+                );
+                let bad_budget = authority.started_remaining_ns == 0
+                    || authority.authority_wait_ns < min_wait
+                    || (authority.authority_polls == 0 && authority.authority_wait_ns != 0)
+                    || authority
+                        .started_remaining_ns
+                        .saturating_add(authority.authority_wait_ns)
+                        > before_wait;
+                if authority.watch != history.watch
+                    || authority.term != term
+                    || leader != Some(authority.leader)
+                    || authority.leader == 0
+                    || authority.commit_term != Some(term)
+                    || authority.generation < previous_generation
+                    || history.effect.index != attempt.effect_index
+                    || latest.epoch > attempt.epoch
+                    || latest.configuration_index > configuration
+                    || latest.commit > attempt.candidate_index
+                    || later.first().is_some_and(|next| {
+                        next.previous.epoch < attempt.epoch
+                            || next.previous.configuration_index < configuration
+                            || next.cut.applied < attempt.candidate_index
+                            || next.cut.commit < attempt.candidate_index
+                    })
+                    || (attempt.outcome == Confirmed
+                        && (!later.is_empty()
+                            || confirmed_after_election != (position != 0)
+                            || terminal.term != Some(term)))
+                {
+                    return Err("invalid_confirmation_authority_history");
+                }
+                if bad_budget {
+                    return Err("invalid_confirmation_deadline");
+                }
+                candidate_authority.term = term;
+                candidate_authority.leader = leader;
+                previous_remaining_ns = Some(
+                    authority
+                        .read_remaining_ns
+                        .unwrap_or(authority.started_remaining_ns),
+                );
+                authority.generation
+            }
+            _ => return Err("invalid_confirmation_authority_history"),
+        };
+        let generation_advanced = generation > previous_generation;
+        if observed
+            .term
+            .is_some_and(|term| term > candidate_authority.term)
+            || path.certificate_cut.as_ref().is_some_and(|cut| {
+                cut.generation.is_none_or(|observed| observed > generation)
+                    || cut.configuration_index > configuration
+                    || cut.commit > attempt.candidate_index
+            })
+        {
+            return Err("invalid_confirmation_authority_history");
+        }
+        previous_generation = generation;
         if configuration < seen_configuration
             || configuration > attempt.candidate_index
             || (configuration_observed && configuration <= used.configuration_index)
@@ -3121,7 +3683,9 @@ fn validate_confirmation<'a>(
                 unchanged.map_or(
                     attempt.last_transition_index > attempt.effect_index,
                     |last| attempt.last_transition_index != last,
-                ) || (retried_by_raft && attempt.candidate_index == seen_index)
+                ) || (retried_by_raft
+                    && !generation_advanced
+                    && attempt.candidate_index == seen_index)
             } else {
                 attempt
                     .last_transition_index
@@ -3131,7 +3695,7 @@ fn validate_confirmation<'a>(
         {
             return Err("invalid_confirmation_indices");
         }
-        if since == 0 && !configuration_advanced && !retry_explained {
+        if since == 0 && !configuration_advanced && !generation_advanced && !retry_explained {
             return Err("unexplained_confirmation_retry");
         }
         previous = Some(attempt);
@@ -3146,11 +3710,8 @@ fn validate_confirmation<'a>(
             &mut rows,
             attempt,
             path.proof_context.as_deref(),
-            Authority {
-                epoch: attempt.epoch,
-                configuration_index: configuration,
-                ..used
-            },
+            candidate_authority,
+            later_changes,
         )?;
         if let Some(read) = &read {
             contexts.extend(read.context);
@@ -3196,8 +3757,18 @@ fn validate_confirmation<'a>(
         if attempt.outcome == Cancelled && !waiting {
             return Err("invalid_confirmation_outcome");
         }
-        retried_by_raft = attempt.local_image.is_some();
+        let transfer = attempt.retry_reason.is_some();
+        if transfer
+            && (attempt.authority.is_none()
+                || candidate_authority.leader != Some(used.node)
+                || !matches!(attempt.outcome, Retry | Expired)
+                || attempt.decision.is_some())
+        {
+            return Err("invalid_confirmation_retry_reason");
+        }
+        retried_by_raft = attempt.local_image.is_some() && !transfer;
         retry_explained = wrong_echo
+            || transfer
             || attempt.local_image.is_some()
             || read
                 .as_ref()
@@ -3228,8 +3799,8 @@ fn validate_confirmation<'a>(
             if final_cut.epoch != attempt.epoch {
                 return Err("invalid_confirmation_epoch");
             }
-            if final_cut.term != used.term
-                || Some(final_cut.leader) != used.leader
+            if final_cut.term != candidate_authority.term
+                || Some(final_cut.leader) != candidate_authority.leader
                 || final_cut.configuration_index != configuration
             {
                 return Err("confirmation_authority_mismatch");
@@ -3246,6 +3817,10 @@ fn validate_confirmation<'a>(
                     return Err("invalid_confirmation_epoch");
                 }
                 if final_cut.remaining_ns == 0
+                    || attempt.authority.as_ref().is_some_and(|cut| {
+                        cut.read_remaining_ns
+                            .is_none_or(|read| final_cut.remaining_ns > read)
+                    })
                     || too_early(final_cut.remaining_ns)
                     || !(terminal.remaining_us..=observed.remaining_us)
                         .contains(&(final_cut.remaining_ns / 1000))
@@ -4247,21 +4822,50 @@ mod tests {
     fn captured_path(row: &Value) -> Result<PutPath, &'static str> {
         let mut path: PutPath = serde_json::from_value(row["path"].clone()).unwrap();
         let reported_node = captured_owner_node(&path);
+        let raw_owner = row["reads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|event| event["authority"]["node"].as_u64());
+        if let (Some(reported), Some(raw), Some(node)) = (
+            reported_node,
+            raw_owner,
+            path.continuity
+                .as_mut()
+                .and_then(|watch| watch.pointer_mut("/revocation/cut/node")),
+        ) {
+            if node.as_u64() == Some(raw) {
+                *node = json!(reported);
+            }
+        }
         if let (Some(node), Some(cut)) = (
             reported_node,
             path.continuity
                 .as_mut()
                 .and_then(|watch| watch.pointer_mut("/proposal/cut")),
         ) {
-            let raw_owner = row["reads"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find_map(|event| event["authority"]["node"].as_u64());
             if raw_owner.is_none() || cut["node"].as_u64() != raw_owner {
                 return Err("invalid_continuation_effect");
             }
             cut["node"] = json!(node);
+            let watch = path.continuity.as_mut().unwrap();
+            if let Some(effect) = watch.get_mut("effect_cut") {
+                if effect["node"].as_u64() != raw_owner {
+                    return Err("invalid_confirmation_authority_history");
+                }
+                effect["node"] = json!(node);
+            }
+            if let Some(changes) = watch
+                .get_mut("authority_changes")
+                .and_then(Value::as_array_mut)
+            {
+                for change in changes {
+                    if change["cut"]["node"].as_u64() != raw_owner {
+                        return Err("invalid_confirmation_authority_history");
+                    }
+                    change["cut"]["node"] = json!(node);
+                }
+            }
         }
         Ok(path)
     }
@@ -4358,6 +4962,492 @@ mod tests {
 
     fn replay_initial_server_row(row: &Value) -> Result<(), &'static str> {
         replay_initial_server_decision(row, "applied")
+    }
+
+    fn election_server_row(case: &str) -> Value {
+        let mut row = include_str!("../fixtures/imap_put_election_rows.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|row| row["case"] == case)
+            .unwrap_or_else(|| panic!("missing {case}"));
+        let owner = row["reads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|event| event["authority"]["node"].as_u64())
+            .unwrap();
+        let reported = row["path"]["replication"]["roles"]["owner"]["node"]
+            .as_u64()
+            .unwrap();
+        translate_captured_leader(&mut row, owner, reported);
+        row
+    }
+
+    fn translate_captured_leader(value: &mut Value, owner: u64, reported: u64) {
+        match value {
+            Value::Object(fields) => {
+                if let Some(leader) = fields
+                    .get_mut("leader")
+                    .filter(|leader| leader.as_u64() == Some(owner))
+                {
+                    *leader = json!(reported);
+                }
+                for value in fields.values_mut() {
+                    translate_captured_leader(value, owner, reported);
+                }
+            }
+            Value::Array(values) => {
+                for value in values {
+                    translate_captured_leader(value, owner, reported);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn plan027_m3_replays_applied_leader_changes() {
+        for (case, backups) in [
+            ("AppliedLeaderLeave", 2),
+            ("AppliedLeaderRemoved", 1),
+            ("AppliedTermOnly", 1),
+            ("AppliedUncommittedTerm", 1),
+            ("BeforeEffectAfterRefresh", 1),
+            ("BeforeEffectTermOnly", 1),
+            ("CancelledTransferAfterProof", 1),
+            ("CancelledTransferDuringProbe", 1),
+            ("ContinuationConfiguration", 1),
+            ("ContinuationTermOnly", 1),
+            ("LeaderGapAfterRefresh", 1),
+            ("LeaderGapBeforeProposal", 1),
+            ("LeaderGapThenConfiguration", 1),
+            ("LeaderGapThenConfigurationAfterRefresh", 1),
+            ("LeaderGapThenConfigurationBeforeRead", 1),
+            ("LeaderRemovedBeforeRead", 1),
+            ("OtherPutBeforeRead", 1),
+            ("UnregisteredTermOnly", 1),
+        ] {
+            let row = election_server_row(case);
+            for outcome in ["applied", "local_timeout"] {
+                let result = if case.ends_with("AfterRefresh") {
+                    replay_initial_server_decision(&row, outcome)
+                } else {
+                    replay_successful_server_decision(&row, backups, outcome)
+                };
+                assert_eq!(result, Ok(()), "{case} {outcome}");
+            }
+        }
+    }
+
+    #[test]
+    fn plan027_m3_refuses_regressing_authority_cuts() {
+        for (case, outcome) in [
+            ("AppliedTermOnly", "observed"),
+            ("AppliedUncommittedTerm", "epoch_changed_exact"),
+        ] {
+            let mut row = election_server_row(case);
+            let event = row["path"]["events"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|event| event["outcome"] == outcome)
+                .unwrap();
+            event["term"] = json!(3);
+            assert!(replay_successful_server_row(&row, 1).is_err());
+            row["path"]["certificate_cut"]["term"] = json!(3);
+            if outcome == "epoch_changed_exact" {
+                let earlier = row["path"]["events"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|event| event["outcome"] == "term_changed")
+                    .unwrap();
+                earlier["term"] = json!(3);
+            }
+            assert_eq!(
+                replay_successful_server_row(&row, 1),
+                Err("invalid_certificate_cut")
+            );
+        }
+    }
+
+    #[test]
+    fn plan027_m3_refuses_unordered_proposed_revocation() {
+        for (case, field, value) in [
+            ("BeforeEffectTermOnly", "revocation/cut/commit", 100),
+            ("BeforeEffectTermOnly", "revocation/cut/index", 100),
+            ("BeforeEffectTermOnly", "revocation/cut/node", 9),
+            ("BeforeEffectTermOnly", "proposal/prefix/digest/0", 0),
+            ("BeforeEffectTermOnly", "proposal/cut/commit", 6),
+            ("BeforeEffectAfterRefresh", "revocation/cut/commit", 5),
+            ("LeaderGapAfterRefresh", "revocation/cut/commit", 100),
+            ("LeaderGapAfterRefresh", "revocation/cut/index", 100),
+        ] {
+            let mut row = election_server_row(case);
+            let field = row["path"]["continuity"]
+                .pointer_mut(&format!("/{field}"))
+                .unwrap();
+            assert_ne!(*field, json!(value), "{case}");
+            *field = json!(value);
+            let result = if case.ends_with("AfterRefresh") {
+                replay_initial_server_row(&row)
+            } else {
+                replay_successful_server_row(&row, 1)
+            };
+            assert_eq!(result, Err("invalid_continuation_effect"), "{case} {value}");
+        }
+    }
+
+    #[test]
+    fn plan027_m3_discarded_watch_cannot_hide_a_proposal() {
+        for (case, source) in [
+            ("LeaderGapBeforeProposal", "BeforeEffectTermOnly"),
+            ("LeaderGapThenConfiguration", "BeforeEffectTermOnly"),
+            ("LeaderGapAfterRefresh", "BeforeEffectAfterRefresh"),
+            (
+                "LeaderGapThenConfigurationAfterRefresh",
+                "BeforeEffectAfterRefresh",
+            ),
+        ] {
+            let proposed = election_server_row(source);
+            for (field, value) in [
+                (
+                    "/continuity/proposal",
+                    proposed["path"]["continuity"]["proposal"].clone(),
+                ),
+                ("/continuity/proposal", json!({})),
+                ("/continuity/effect_index", json!(7)),
+                ("/continuity/revocation/cut/index", json!(100)),
+                ("/continuity/revocation/cut/configuration_index", json!(1)),
+                ("/continuity/revocation/reason", json!("own_task_started")),
+                ("/certificate_cut/generation", json!(0)),
+                ("/certificate_cut/epoch", json!(5)),
+                ("/certificate_cut", Value::Null),
+            ] {
+                let mut row = election_server_row(case);
+                *row["path"].pointer_mut(field).unwrap() = value;
+                let result = if case.ends_with("AfterRefresh") {
+                    replay_initial_server_row(&row)
+                } else {
+                    replay_successful_server_row(&row, 1)
+                };
+                assert!(result.is_err(), "{case} {field}");
+            }
+        }
+    }
+
+    #[test]
+    fn plan027_m3_revoked_registration_requires_each_field() {
+        fn fields(value: &Value, path: String, found: &mut Vec<String>) {
+            found.push(path.clone());
+            if let Value::Object(object) = value {
+                for (name, value) in object {
+                    fields(value, format!("{path}/{name}"), found);
+                }
+            }
+        }
+        let mut accepted = Vec::new();
+        for case in [
+            "BeforeEffectTermOnly",
+            "BeforeEffectAfterRefresh",
+            "LeaderGapBeforeProposal",
+            "LeaderGapAfterRefresh",
+            "LeaderGapThenConfiguration",
+            "LeaderGapThenConfigurationAfterRefresh",
+            "LeaderGapThenConfigurationBeforeRead",
+            "LeaderRemovedBeforeRead",
+            "OtherPutBeforeRead",
+        ] {
+            let captured = election_server_row(case);
+            let mut paths = Vec::new();
+            for root in [
+                "replication",
+                "certificate_cut",
+                "continuity/phase",
+                "continuity/revocation",
+                "continuity/proposal",
+            ] {
+                let root = format!("/path/{root}");
+                let value = captured.pointer(&root).unwrap();
+                if !value.is_null() {
+                    fields(value, root, &mut paths);
+                }
+            }
+            for field in paths {
+                let mut row = captured.clone();
+                let (parent, name) = field.rsplit_once('/').unwrap();
+                let removed = row
+                    .pointer_mut(parent)
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(name)
+                    .unwrap();
+                // Some fields are required by the row type and panic while decoding.
+                let result = std::panic::catch_unwind(|| {
+                    if case.ends_with("AfterRefresh") {
+                        replay_initial_server_row(&row)
+                    } else {
+                        replay_successful_server_row(&row, 1)
+                    }
+                });
+                if !removed.is_null() && matches!(result, Ok(Ok(()))) {
+                    accepted.push(format!("{case}{field}"));
+                }
+            }
+        }
+        assert!(accepted.is_empty(), "{accepted:#?}");
+    }
+
+    #[test]
+    fn plan027_m3_revocation_phase_matches_its_proposal() {
+        for (case, valid) in [
+            ("BeforeEffectTermOnly", "proposed"),
+            ("LeaderGapBeforeProposal", "watching"),
+            ("LeaderGapThenConfiguration", "watching"),
+            ("LeaderGapThenConfigurationBeforeRead", "watching"),
+            ("LeaderRemovedBeforeRead", "watching"),
+            ("OtherPutBeforeRead", "watching"),
+        ] {
+            for phase in [
+                "watching",
+                "proposed",
+                "proposal_expired",
+                "applied",
+                "consumed",
+                "revoked",
+                "unknown",
+            ] {
+                let mut row = election_server_row(case);
+                row["path"]["continuity"]["revocation"]["phase"] = json!(phase);
+                assert_eq!(
+                    replay_successful_server_row(&row, 1).is_ok(),
+                    phase == valid,
+                    "{case} {phase}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn plan027_m3_refresh_requires_a_live_registration() {
+        for case in [
+            "LeaderGapAfterRefresh",
+            "LeaderGapThenConfigurationAfterRefresh",
+        ] {
+            let mut row = election_server_row(case);
+            row["path"]["continuity"]["revocation"]["cut"]["epoch"] = json!(3);
+            assert_eq!(
+                replay_initial_server_row(&row),
+                Err("invalid_continuation_effect"),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan027_m3_different_effect_explains_the_prior() {
+        let mut row = election_server_row("OtherPutBeforeRead");
+        assert_eq!(
+            row["path"]["continuity"]["revocation"]["reason"],
+            "different_effect"
+        );
+        let prior = row["path"]["replication"]["prior"].clone();
+        assert!(!prior.is_null());
+        row["path"]["continuity"]["registration"]["prior"] = prior;
+        assert_eq!(
+            replay_successful_server_row(&row, 1),
+            Err("invalid_continuation_effect")
+        );
+    }
+
+    #[test]
+    fn plan027_m3_ordinary_success_needs_time_before_the_deadline() {
+        for case in [
+            "AppliedTermOnly",
+            "BeforeEffectTermOnly",
+            "LeaderGapBeforeProposal",
+            "UnregisteredTermOnly",
+        ] {
+            let mut row = election_server_row(case);
+            row["path"]["decision_remaining_ns"] = json!(0);
+            assert_eq!(
+                replay_successful_server_row(&row, 1),
+                Err("invalid_continuation_ack_or_deadline"),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan027_m3_decision_cut_requires_the_replication_cut() {
+        let mut row = election_server_row("AppliedLeaderRemoved");
+        row["path"].as_object_mut().unwrap().remove("replication");
+        assert_eq!(
+            replay_successful_server_row(&row, 1),
+            Err("missing_replication_cut")
+        );
+    }
+
+    #[test]
+    fn plan027_m3_late_effect_requires_the_decision_cut() {
+        let mut row = election_server_row("BeforeEffectTermOnly");
+        row["path"]
+            .as_object_mut()
+            .unwrap()
+            .remove("certificate_cut")
+            .unwrap();
+        assert_eq!(
+            replay_successful_server_row(&row, 1),
+            Err("missing_certificate_cut")
+        );
+    }
+
+    #[test]
+    fn plan027_m3_term_change_uses_the_installed_epoch() {
+        for case in ["ContinuationConfiguration", "ContinuationTermOnly"] {
+            let mut row = election_server_row(case);
+            let original = row["path"]["start_epoch"].clone();
+            let changed = row["path"]["events"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|event| event["outcome"] == "term_changed")
+                .unwrap();
+            assert_ne!(changed["epoch"], original);
+            changed["epoch"] = original;
+            assert_eq!(
+                replay_successful_server_row(&row, 1),
+                Err("unexplained_certificate_epoch"),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan027_m3_refuses_regressing_commit() {
+        let mut row = election_server_row("AppliedLeaderLeave");
+        row["path"]["continuity"]["effect_cut"]["commit"] = json!(100);
+        assert_eq!(
+            replay_successful_server_row(&row, 2),
+            Err("invalid_confirmation_authority_history")
+        );
+    }
+
+    #[test]
+    fn plan027_m3_refuses_ordinary_success_after_watched_configuration_change() {
+        let mut row = election_server_row("AppliedLeaderRemoved");
+        let events = row["path"]["events"].as_array_mut().unwrap();
+        let index = events.len() - 3;
+        assert_eq!(events[index]["outcome"], "configuration_changed_exact");
+        events[index]["outcome"] = json!("observed");
+        events.remove(index + 1);
+        row["path"]["confirmations"] = json!([]);
+        row["reads"].as_array_mut().unwrap().truncate(3);
+        assert_eq!(
+            replay_successful_server_row(&row, 1),
+            Err("invalid_ordinary_put_cut")
+        );
+    }
+
+    #[test]
+    fn plan027_m3_requires_transfer_reason_for_unchanged_retry() {
+        for (case, error) in [
+            (
+                "CancelledTransferAfterProof",
+                "invalid_confirmation_indices",
+            ),
+            (
+                "CancelledTransferDuringProbe",
+                "unexplained_confirmation_retry",
+            ),
+        ] {
+            let mut row = election_server_row(case);
+            let first = row["path"]["confirmations"][0].as_object_mut().unwrap();
+            assert_eq!(
+                first.remove("retry_reason"),
+                Some(json!({"reason":"leader_transfer"}))
+            );
+            assert_eq!(replay_successful_server_row(&row, 1), Err(error), "{case}");
+        }
+    }
+
+    #[test]
+    fn plan027_m3_refuses_corrupted_election_evidence() {
+        let captured = election_server_row("AppliedLeaderLeave");
+        for (field, replacement, expected) in [
+            (
+                "/path/continuity/authority_changes/0/generation",
+                json!(5),
+                "invalid_confirmation_authority_history",
+            ),
+            (
+                "/path/continuity/authority_changes/0/cut/applied",
+                json!(0),
+                "invalid_confirmation_authority_history",
+            ),
+            (
+                "/path/continuity/effect_cut/index",
+                json!(0),
+                "invalid_confirmation_authority_history",
+            ),
+            (
+                "/path/confirmations/0/attempt",
+                json!(2),
+                "invalid_confirmation_outcome",
+            ),
+            (
+                "/path/confirmations/1/authority/watch",
+                json!(0),
+                "invalid_confirmation_authority_history",
+            ),
+            (
+                "/path/confirmations/1/authority/commit_term",
+                Value::Null,
+                "invalid_confirmation_authority_history",
+            ),
+            (
+                "/path/confirmations/1/decision/term",
+                json!(1),
+                "confirmation_authority_mismatch",
+            ),
+            (
+                "/path/confirmations/1/configuration_index",
+                json!(999),
+                "confirmation_authority_mismatch",
+            ),
+            (
+                "/path/confirmations/1/authority/started_remaining_ns",
+                json!(101000000),
+                "invalid_confirmation_deadline",
+            ),
+            (
+                "/path/confirmations/1/probes/1/response",
+                Value::Null,
+                "invalid_confirmation_echo",
+            ),
+        ] {
+            let mut row = captured.clone();
+            *row.pointer_mut(field).unwrap() = replacement;
+            assert_eq!(
+                replay_successful_server_row(&row, 2),
+                Err(expected),
+                "{field}"
+            );
+        }
+        let mut row = captured.clone();
+        let old_probe = row["path"]["confirmations"][0]["probes"][0].clone();
+        row["path"]["confirmations"][1]["probes"][0] = old_probe;
+        assert_eq!(
+            replay_successful_server_row(&row, 2),
+            Err("invalid_confirmation_echo")
+        );
+        let mut waited = election_server_row("AppliedUncommittedTerm");
+        waited["path"]["confirmations"][0]["authority"]["authority_wait_ns"] = json!(0);
+        assert_eq!(
+            replay_successful_server_row(&waited, 1),
+            Err("invalid_confirmation_deadline")
+        );
     }
 
     fn replay_initial_server_decision(

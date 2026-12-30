@@ -17,6 +17,8 @@ pub(crate) struct ConfirmationAttempt {
     pub(crate) candidate_index: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) configuration_index: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) authority: Option<ConfirmationAuthority>,
     pub(crate) transitions: u64,
     pub(crate) last_transition_index: u64,
     pub(crate) original_roles: Roles,
@@ -31,7 +33,42 @@ pub(crate) struct ConfirmationAttempt {
     pub(crate) local_image: Option<LocalImage>,
     #[serde(deserialize_with = "nullable")]
     pub(crate) decision: Option<Decision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) retry_reason: Option<RetryReason>,
     pub(crate) outcome: Outcome,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(tag = "reason", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum RetryReason {
+    LeaderTransfer,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CertificateCut {
+    pub(crate) term: u64,
+    pub(crate) leader: u64,
+    pub(crate) epoch: u64,
+    pub(crate) configuration_index: u64,
+    pub(crate) applied: u64,
+    pub(crate) commit: u64,
+    pub(crate) generation: Option<u64>,
+    pub(crate) prefix: Prefix,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ConfirmationAuthority {
+    pub(crate) watch: u64,
+    pub(crate) generation: u64,
+    pub(crate) term: u64,
+    pub(crate) leader: u64,
+    pub(crate) commit_term: Option<u64>,
+    pub(crate) authority_polls: u64,
+    pub(crate) authority_wait_ns: u64,
+    pub(crate) started_remaining_ns: u64,
+    pub(crate) read_remaining_ns: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

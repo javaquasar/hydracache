@@ -948,6 +948,7 @@ struct TesterHoldSecondProbe {
     inner: Arc<PeerTransport>,
     calls: AtomicU64,
     entered: Semaphore,
+    release: Semaphore,
 }
 
 #[async_trait::async_trait]
@@ -959,7 +960,7 @@ impl ReplicaTransport for TesterHoldSecondProbe {
     async fn probe(&self, message: ReplicaPrefix) -> CacheResult<ReplicaPrefix> {
         if self.calls.fetch_add(1, Ordering::Relaxed) == 1 {
             self.entered.add_permits(1);
-            std::future::pending::<()>().await;
+            self.release.acquire().await.unwrap().forget();
         }
         self.inner.probe(message).await
     }
@@ -980,6 +981,7 @@ async fn tester_three_configuration_cuts(fence_cuts: u8, stop: TesterInitialStop
             inner: fixture.transport.clone(),
             calls: AtomicU64::new(0),
             entered: Semaphore::new(0),
+            release: Semaphore::new(0),
         });
         backend.value_transport = Some(transport.clone());
         transport
@@ -2456,7 +2458,7 @@ async fn plan027_initial_refresh_trace_completion_after_decision_deadline() {
 
 #[cfg(feature = "od7-read-trace")]
 #[tokio::test(start_paused = true)]
-async fn plan027_initial_refresh_watch_revoked_after_strict_decision() {
+async fn plan027_initial_refresh_leader_change_after_strict_decision() {
     let Group {
         mut cluster,
         fixture,
@@ -2515,30 +2517,20 @@ async fn plan027_initial_refresh_watch_revoked_after_strict_decision() {
     cluster.tick_node(3);
     assert_eq!(entry.owner.raft.leader_id(), Some(3));
     assert!(snapshot(&fixture).term > before.term);
-    let revoked = observation.snapshot();
-    let revoked_remaining_ns = deadline
-        .saturating_duration_since(revoked.revoked_at().unwrap())
-        .as_nanos() as u64;
-    let after_decision = serde_json::to_value(revoked).unwrap();
-    assert_eq!(after_decision["phase"], "revoked");
-    assert_eq!(after_decision["revocation"]["phase"], "applied");
-    assert_eq!(after_decision["revocation"]["reason"], "term_changed");
+    let after_decision = serde_json::to_value(observation.snapshot()).unwrap();
+    assert_eq!(after_decision["phase"], "applied");
+    assert!(after_decision["revocation"].is_null());
     assert_eq!(
-        after_decision["revocation"]["cut"]["epoch"],
+        after_decision["authority_changes"][0]["cut"]["epoch"],
         advanced.epoch.value()
     );
     assert_eq!(after_decision["effect_index"], at_decision["effect_index"]);
     assert!(matches!(paths.try_recv(), Err(TryRecvError::Empty)));
     resume.notify_one();
     assert_eq!(attempt.as_mut().await, Ok(ClientResponse::Stored));
-    let captured = serde_json::json!({
-        "case": "InitialLateWatchRevocation",
-        "reads": std::iter::from_fn(|| reads.try_recv().ok()).collect::<Vec<_>>(),
-        "path": paths.try_recv().unwrap(),
-        "after_decision": after_decision,
-        "after_decision_remaining_ns": revoked_remaining_ns,
-    });
-    eprintln!("PLAN027_INITIAL_M3 {captured}");
+    let path = paths.try_recv().unwrap();
+    assert!(path.confirmations.is_empty());
+    assert_eq!(std::iter::from_fn(|| reads.try_recv().ok()).count(), 6);
 }
 
 #[tokio::test(start_paused = true)]
@@ -2691,6 +2683,785 @@ async fn plan020_refresh_then_confirmation() {
             before.epoch, refreshed.epoch, current.epoch
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_confirmation_survives_leader_leave() {
+    election_during_put(ElectionCut::LeaderRemoved).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_confirmation_survives_held_read() {
+    election_during_put(ElectionCut::HeldConfirmation).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_confirmation_waits_for_current_term_commit() {
+    election_during_put(ElectionCut::UncommittedTerm).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_term_only_stores_without_confirmation() {
+    election_during_put(ElectionCut::TermOnly).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_term_only_before_effect_stores_without_confirmation() {
+    election_during_put(ElectionCut::BeforeEffect).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_term_only_before_effect_after_refresh_stores_without_confirmation() {
+    election_during_put(ElectionCut::BeforeEffectAfterRefresh).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_term_only_without_watch_stores_without_confirmation() {
+    election_during_put(ElectionCut::NoWatch).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_term_only_after_continuation_stores_without_confirmation() {
+    election_during_put(ElectionCut::Continuation).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_confirmation_survives_election_and_configuration_after_continuation() {
+    election_during_put(ElectionCut::ContinuationThenConfiguration).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_leader_gap_before_proposal_keeps_ordinary_reply() {
+    leader_gap_before_proposal(false, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_leader_gap_after_refresh_keeps_ordinary_reply() {
+    leader_gap_before_proposal(true, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_leader_gap_and_configuration_keep_ordinary_reply() {
+    for refresh in [false, true] {
+        leader_gap_before_proposal(refresh, true).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_leader_gap_and_configuration_before_read_keep_ordinary_reply() {
+    lost_registration_before_read(LostRegistration::LeaderGap).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_other_put_before_read_keeps_ordinary_reply() {
+    lost_registration_before_read(LostRegistration::OtherPut).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_leader_removed_before_read_keeps_ordinary_reply() {
+    lost_registration_before_read(LostRegistration::LeaderRemoved).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LostRegistration {
+    LeaderGap,
+    LeaderRemoved,
+    OtherPut,
+}
+
+async fn lost_registration_before_read(cut: LostRegistration) {
+    let other_put = cut == LostRegistration::OtherPut;
+    let Group {
+        mut cluster,
+        fixture,
+        backend,
+        mut messages,
+        ..
+    } = Group::new().await;
+    let entry = Entry::new(backend);
+    let placement = entry.placement(fixture.partition);
+    let (reached, resume) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let attempt = PUT_ROUTE_TEST_GATE.scope(
+        (reached.clone(), resume.clone(), false),
+        entry.dispatch(
+            Origin::Unarmed,
+            &placement,
+            ClientRequestEnvelope::new("early-leader-gap", put(b"first")),
+            Instant::now() + BUDGET,
+        ),
+    );
+    #[cfg(feature = "od7-read-trace")]
+    let (capture, mut paths) = tokio::sync::mpsc::unbounded_channel();
+    #[cfg(feature = "od7-read-trace")]
+    let (capture_reads, mut reads) = tokio::sync::mpsc::unbounded_channel();
+    #[cfg(feature = "od7-read-trace")]
+    let attempt = put_path::CAPTURE.scope(
+        capture,
+        crate::imap_owner_read::m3_read_trace::CAPTURE.scope(capture_reads, attempt),
+    );
+    let mut attempt = std::pin::pin!(attempt);
+    tokio::select! {
+        result = attempt.as_mut() => panic!("completed before the first read: {result:?}"),
+        () = reached.notified() => {}
+    }
+    assert!(messages.try_recv().is_err());
+    if other_put {
+        // The lane and the registration belong to different calls here.
+        let other = entry.dispatch(
+            Origin::Unarmed,
+            &placement,
+            ClientRequestEnvelope::new("other-put", put(b"other")),
+            Instant::now() + BUDGET,
+        );
+        let prefix = ordinary_put(&mut cluster, &fixture, &entry, &mut messages, other).await;
+        assert_eq!(prefix.version, 1);
+    } else if cut == LostRegistration::LeaderRemoved {
+        let removal = cluster.node(1).request_remove_voter(1).unwrap();
+        cluster.drain_until_idle(removal);
+        cluster.tick_node(1);
+        assert_eq!(entry.owner.raft.voter_ids().unwrap(), vec![2, 3]);
+        cluster.campaign(3);
+        cluster.tick_node(3);
+        assert_eq!(entry.owner.raft.leader_id(), Some(3));
+    } else {
+        leader_gap(&entry.owner.raft, &cluster.node(1));
+        cluster.propose_remove_voter(1, 3).unwrap();
+        cluster.tick_node(1);
+        assert_eq!(entry.owner.raft.voter_ids().unwrap(), vec![1, 2]);
+    }
+    resume.notify_one();
+    let prefix = ordinary_put(
+        &mut cluster,
+        &fixture,
+        &entry,
+        &mut messages,
+        attempt.as_mut(),
+    )
+    .await;
+    assert_eq!(prefix.version, 1 + u64::from(other_put));
+    assert_eq!(prefix.epoch, placement.epoch);
+    #[cfg(feature = "od7-read-trace")]
+    capture_initial_m3(
+        match cut {
+            LostRegistration::LeaderGap => "LeaderGapThenConfigurationBeforeRead",
+            LostRegistration::LeaderRemoved => "LeaderRemovedBeforeRead",
+            LostRegistration::OtherPut => "OtherPutBeforeRead",
+        },
+        &paths.try_recv().unwrap(),
+        &mut reads,
+    );
+}
+
+/// Finish a PUT that needs one ReadIndex and no confirmation.
+async fn ordinary_put(
+    cluster: &mut RuntimeRaftCluster,
+    fixture: &Fixture,
+    entry: &Entry,
+    messages: &mut UnboundedReceiver<RaftWireMessage>,
+    attempt: impl Future<Output = ClientBackendOutcome>,
+) -> PartitionValuePrefix {
+    let mut attempt = std::pin::pin!(attempt);
+    let (mut proposed, release) = fixture.owner.pause_put_reply();
+    let (_, replies) = hold_round(cluster, attempt.as_mut(), messages, false).await;
+    cluster.drain_until_idle(replies);
+    let prefix = tokio::select! {
+        result = attempt.as_mut() => panic!("completed before proposal: {result:?}"),
+        prefix = &mut proposed => prefix.unwrap(),
+    };
+    cluster.drain_until_idle(entry.owner.raft.take_outbound_messages());
+    cluster.tick_node(entry.owner.raft.leader_id().unwrap());
+    release.send(()).unwrap();
+    assert_eq!(attempt.as_mut().await, Ok(ClientResponse::Stored));
+    assert!(messages.try_recv().is_err());
+    prefix
+}
+
+fn leader_gap(owner: &RaftMetadataRuntime, leader: &RaftMetadataRuntime) {
+    let mut ticks = 0;
+    while owner.leader_id().is_some() {
+        // Lose the unanswered pre-vote. It does not change the term.
+        drop(owner.tick().unwrap());
+        ticks += 1;
+        assert!(ticks <= 40, "the follower kept its leader");
+    }
+    for _ in 0..3 {
+        for wire in leader.tick().unwrap() {
+            if wire.to == 2 {
+                drop(owner.step(wire).unwrap());
+            }
+        }
+    }
+    assert_eq!(owner.leader_id(), Some(1));
+}
+
+async fn leader_gap_before_proposal(refresh: bool, configuration: bool) {
+    let Group {
+        mut cluster,
+        fixture,
+        backend,
+        mut messages,
+        unrelated,
+    } = Group::new().await;
+    let entry = Entry::new(backend);
+    let placement = entry.placement(fixture.partition);
+    let before = entry.owner.raft.partition_snapshot().unwrap();
+    let leader = cluster.node(1);
+    let owner = entry.owner.raft.clone();
+    fixture.owner.journal.before_next_flush(move || {
+        leader_gap(&owner, &leader);
+        Ok(())
+    });
+    let (mut proposed, release) = fixture.owner.pause_put_reply();
+    let deadline = Instant::now() + BUDGET;
+    let attempt = entry.dispatch(
+        Origin::Unarmed,
+        &placement,
+        ClientRequestEnvelope::new("leader-gap", put(b"first")),
+        deadline,
+    );
+    #[cfg(feature = "od7-read-trace")]
+    let (capture, mut paths) = tokio::sync::mpsc::unbounded_channel();
+    #[cfg(feature = "od7-read-trace")]
+    let (capture_reads, mut reads) = tokio::sync::mpsc::unbounded_channel();
+    #[cfg(feature = "od7-read-trace")]
+    let attempt = put_path::CAPTURE.scope(
+        capture,
+        crate::imap_owner_read::m3_read_trace::CAPTURE.scope(capture_reads, attempt),
+    );
+    let mut attempt = std::pin::pin!(attempt);
+    let (_, replies) = hold_round(&mut cluster, attempt.as_mut(), &mut messages, false).await;
+    if refresh {
+        start_wave(&mut cluster, &fixture.owner, unrelated);
+        let (_, fresh) = hold_round(&mut cluster, attempt.as_mut(), &mut messages, false).await;
+        cluster.drain_until_idle(fresh);
+    }
+    cluster.drain_until_idle(replies);
+    let prefix = tokio::select! {
+        result = attempt.as_mut() => panic!("completed before proposal: {result:?}"),
+        prefix = &mut proposed => prefix.unwrap(),
+    };
+    let after = entry.owner.raft.partition_snapshot().unwrap();
+    assert_eq!(after.term, before.term);
+    assert_eq!(
+        after.epoch.value(),
+        before.epoch.value() + u64::from(refresh)
+    );
+    cluster.drain_until_idle(entry.owner.raft.take_outbound_messages());
+    cluster.tick_node(1);
+    if configuration {
+        cluster.propose_remove_voter(1, 3).unwrap();
+        cluster.tick_node(1);
+        assert_eq!(entry.owner.raft.voter_ids().unwrap(), vec![1, 2]);
+    }
+    release.send(()).unwrap();
+    tokio::select! {
+        biased;
+        message = messages.recv() => panic!("ordinary PUT requested a new ReadIndex: {message:?}"),
+        result = attempt.as_mut() => assert_eq!(result, Ok(ClientResponse::Stored)),
+    }
+    #[cfg(feature = "od7-read-trace")]
+    capture_initial_m3(
+        match (refresh, configuration) {
+            (false, false) => "LeaderGapBeforeProposal",
+            (false, true) => "LeaderGapThenConfiguration",
+            (true, false) => "LeaderGapAfterRefresh",
+            (true, true) => "LeaderGapThenConfigurationAfterRefresh",
+        },
+        &paths.try_recv().unwrap(),
+        &mut reads,
+    );
+    assert!(Instant::now() < deadline);
+    assert_eq!(fixture.transport.probe_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(fixture.owner.owner_applies(), 1);
+    for voter in 1..=if configuration { 2 } else { 3 } {
+        assert_eq!(
+            cluster
+                .node(voter)
+                .command_envelopes()
+                .iter()
+                .filter(|entry| {
+                    entry.command == hydracache::RaftMetadataCommand::CommitValuePrefix(prefix)
+                })
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_election_before_effect_stays_unknown_after_epoch_change() {
+    election_during_put(ElectionCut::BeforeEffectThenEpoch).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_confirmation_survives_multiple_elections() {
+    election_during_put(ElectionCut::ReturnToOriginalLeader).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_confirmation_wait_ends_at_original_deadline() {
+    election_during_put(ElectionCut::Deadline).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ElectionCut {
+    BeforeEffect,
+    BeforeEffectAfterRefresh,
+    BeforeEffectThenEpoch,
+    Continuation,
+    ContinuationThenConfiguration,
+    HeldConfirmation,
+    LeaderRemoved,
+    NoWatch,
+    TermOnly,
+    UncommittedTerm,
+    ReturnToOriginalLeader,
+    Deadline,
+}
+
+#[cfg(feature = "od7-read-trace")]
+#[tokio::test(start_paused = true)]
+async fn plan027_confirmation_retries_cancelled_transfer_during_probe() {
+    cancelled_confirmation_transfer(false).await;
+}
+
+#[cfg(feature = "od7-read-trace")]
+#[tokio::test(start_paused = true)]
+async fn plan027_confirmation_retries_cancelled_transfer_after_proof() {
+    cancelled_confirmation_transfer(true).await;
+}
+
+#[cfg(feature = "od7-read-trace")]
+async fn cancelled_confirmation_transfer(after_proof: bool) {
+    let Group {
+        mut cluster,
+        fixture,
+        mut backend,
+        mut messages,
+        unrelated,
+    } = Group::new().await;
+    cluster.request_leadership_transfer(1, 2).unwrap();
+    cluster.tick_node(2);
+    let gate = Arc::new(TesterHoldSecondProbe {
+        inner: fixture.transport.clone(),
+        calls: AtomicU64::new(0),
+        entered: Semaphore::new(0),
+        release: Semaphore::new(0),
+    });
+    if !after_proof {
+        backend.value_transport = Some(gate.clone());
+    }
+    let entry = Entry::new(backend);
+    let placement = entry.placement(fixture.partition);
+    let (mut proposed, release) = fixture.owner.pause_put_reply();
+    let deadline = Instant::now() + BUDGET;
+    let (capture, mut paths) = tokio::sync::mpsc::unbounded_channel();
+    let (capture_reads, mut reads) = tokio::sync::mpsc::unbounded_channel();
+    let mut attempt = std::pin::pin!(put_path::CAPTURE.scope(
+        capture,
+        crate::imap_owner_read::m3_read_trace::CAPTURE.scope(
+            capture_reads,
+            entry.dispatch(
+                Origin::Unarmed,
+                &placement,
+                ClientRequestEnvelope::new("cancelled-transfer", put(b"first")),
+                deadline,
+            ),
+        ),
+    ));
+    let (initial, replies) = hold_round(&mut cluster, attempt.as_mut(), &mut messages, true).await;
+    cluster.drain_until_idle(replies);
+    let prefix = tokio::select! {
+        result = attempt.as_mut() => panic!("completed before proposal: {result:?}"),
+        prefix = &mut proposed => prefix.unwrap(),
+    };
+    cluster.drain_until_idle(entry.owner.raft.take_outbound_messages());
+    cluster.tick_node(2);
+    assert_eq!(
+        snapshot(&fixture).value_prefixes[&fixture.partition],
+        prefix
+    );
+    start_wave(&mut cluster, &fixture.owner, unrelated);
+    gate.calls.store(1, Ordering::Relaxed);
+    release.send(()).unwrap();
+    let lane = fixture.owner.lane(fixture.partition).unwrap();
+    let (storage, previous_context) = if after_proof {
+        let (context, replies) =
+            hold_round(&mut cluster, attempt.as_mut(), &mut messages, true).await;
+        let storage = lane.storage.try_lock().unwrap();
+        cluster.drain_until_idle(replies);
+        assert!(futures_util::poll!(attempt.as_mut()).is_pending());
+        (Some(storage), Some(context))
+    } else {
+        tokio::select! {
+            outcome = attempt.as_mut() => panic!("completed during probe: {outcome:?}"),
+            entered = gate.entered.acquire() => entered.unwrap().forget(),
+        }
+        (None, None)
+    };
+    let before = snapshot(&fixture);
+    cluster.filters().add_filter(
+        RaftPacketFilter::new()
+            .message_type(MessageType::MsgTimeoutNow)
+            .action(RaftFilterAction::Hold),
+    );
+    cluster.request_leadership_transfer(2, 3).unwrap();
+    drop(storage);
+    gate.release.add_permits(1);
+    assert!(futures_util::poll!(attempt.as_mut()).is_pending());
+    assert!(messages.try_recv().is_err());
+    for _ in 0..20 {
+        cluster.tick_node(2);
+    }
+    assert!(!cluster.filters().release_held().is_empty());
+    cluster.filters().recover();
+    let after = snapshot(&fixture);
+    assert_eq!(entry.owner.raft.leader_id(), Some(2));
+    assert_eq!(
+        (
+            after.term,
+            after.epoch,
+            after.applied_index,
+            after.commit_index
+        ),
+        (
+            before.term,
+            before.epoch,
+            before.applied_index,
+            before.commit_index
+        )
+    );
+    let (fresh, replies) = hold_round(&mut cluster, attempt.as_mut(), &mut messages, true).await;
+    assert_ne!(fresh, initial);
+    assert_ne!(Some(fresh), previous_context);
+    cluster.drain_until_idle(replies);
+    assert_eq!(attempt.as_mut().await, Ok(ClientResponse::Stored));
+    let path = paths.try_recv().unwrap();
+    assert_eq!(path.confirmations.len(), 2);
+    capture_initial_m3(
+        if after_proof {
+            "CancelledTransferAfterProof"
+        } else {
+            "CancelledTransferDuringProbe"
+        },
+        &path,
+        &mut reads,
+    );
+    let path = serde_json::to_value(path).unwrap();
+    assert_eq!(
+        path["confirmations"][0]["retry_reason"]["reason"],
+        "leader_transfer"
+    );
+}
+
+async fn election_during_put(cut: ElectionCut) {
+    let refresh = cut == ElectionCut::BeforeEffectAfterRefresh;
+    let continued = matches!(
+        cut,
+        ElectionCut::Continuation | ElectionCut::ContinuationThenConfiguration
+    );
+    let effect_observed = !matches!(
+        cut,
+        ElectionCut::BeforeEffect
+            | ElectionCut::BeforeEffectAfterRefresh
+            | ElectionCut::BeforeEffectThenEpoch
+    );
+    let ordinary = matches!(
+        cut,
+        ElectionCut::TermOnly
+            | ElectionCut::BeforeEffect
+            | ElectionCut::BeforeEffectAfterRefresh
+            | ElectionCut::Continuation
+            | ElectionCut::NoWatch
+    );
+    let hold_confirmation = cut == ElectionCut::HeldConfirmation;
+    let Group {
+        mut cluster,
+        fixture,
+        backend,
+        mut messages,
+        unrelated,
+    } = if hold_confirmation {
+        Group::with_backup_count(2, |member, replication| replica(member, replication, scope)).await
+    } else {
+        Group::new().await
+    };
+    let entry = Entry::new(backend);
+    let placement = entry.placement(fixture.partition);
+    let _occupied = (cut == ElectionCut::NoWatch)
+        .then(|| entry.owner.watch_put_route(fixture.partition).unwrap().1);
+    let (mut proposed, release) = fixture.owner.pause_put_reply();
+    let deadline = Instant::now() + BUDGET;
+    let attempt = entry.dispatch(
+        Origin::Unarmed,
+        &placement,
+        ClientRequestEnvelope::new("election-put", put(b"first")),
+        deadline,
+    );
+    #[cfg(feature = "od7-read-trace")]
+    let (capture, mut paths) = tokio::sync::mpsc::unbounded_channel();
+    #[cfg(feature = "od7-read-trace")]
+    let (capture_reads, mut reads) = tokio::sync::mpsc::unbounded_channel();
+    #[cfg(feature = "od7-read-trace")]
+    let attempt = put_path::CAPTURE.scope(
+        capture,
+        crate::imap_owner_read::m3_read_trace::CAPTURE.scope(capture_reads, attempt),
+    );
+    let mut attempt = std::pin::pin!(attempt);
+    fixture
+        .transport
+        .hold_ack
+        .store(continued, Ordering::Release);
+    let (initial, replies) = hold_round(&mut cluster, attempt.as_mut(), &mut messages, false).await;
+    let initial = if continued {
+        cluster.drain_until_idle(replies);
+        tokio::select! {
+            result = attempt.as_mut() => panic!("completed before backup ACK: {result:?}"),
+            entered = fixture.transport.entered.acquire() => entered.unwrap().forget(),
+        }
+        start_wave(&mut cluster, &fixture.owner, unrelated);
+        fixture.transport.hold_ack.store(false, Ordering::Release);
+        fixture.transport.release.add_permits(1);
+        let (renewed, fresh) =
+            hold_round(&mut cluster, attempt.as_mut(), &mut messages, false).await;
+        assert_ne!(renewed, initial);
+        cluster.drain_until_idle(fresh);
+        renewed
+    } else if refresh {
+        start_wave(&mut cluster, &fixture.owner, unrelated);
+        let (renewed, fresh) =
+            hold_round(&mut cluster, attempt.as_mut(), &mut messages, false).await;
+        assert_ne!(renewed, initial);
+        cluster.drain_until_idle(replies.into_iter().chain(fresh));
+        renewed
+    } else {
+        cluster.drain_until_idle(replies);
+        initial
+    };
+    let prefix = tokio::select! {
+        result = attempt.as_mut() => panic!("completed before proposal: {result:?}"),
+        prefix = &mut proposed => prefix.unwrap(),
+    };
+    let proposal = entry.owner.raft.take_outbound_messages();
+    let probes_before = fixture.transport.probe_calls.load(Ordering::Relaxed);
+    let backups = fixture.transport.replicas.len() as u64;
+    if effect_observed {
+        cluster.drain_until_idle(proposal.clone());
+        cluster.tick_node(1);
+    }
+    let view = || entry.owner.raft.partition_snapshot().unwrap();
+    assert_eq!(
+        view().value_prefixes.get(&fixture.partition).copied(),
+        effect_observed.then_some(prefix),
+    );
+    let mut release = Some(release);
+    let held = if hold_confirmation {
+        start_wave(&mut cluster, &fixture.owner, unrelated);
+        release.take().unwrap().send(()).unwrap();
+        let (context, replies) =
+            hold_round(&mut cluster, attempt.as_mut(), &mut messages, false).await;
+        assert_ne!(context, initial);
+        assert_eq!(
+            fixture.transport.probe_calls.load(Ordering::Relaxed),
+            probes_before + backups
+        );
+        Some((context, replies))
+    } else {
+        None
+    };
+    if matches!(
+        cut,
+        ElectionCut::UncommittedTerm | ElectionCut::ReturnToOriginalLeader | ElectionCut::Deadline
+    ) {
+        start_wave(&mut cluster, &fixture.owner, unrelated);
+    }
+    let old_term = view().term;
+    let delay_commit = matches!(cut, ElectionCut::UncommittedTerm | ElectionCut::Deadline);
+    if delay_commit {
+        cluster.filters().add_filter(
+            RaftPacketFilter::new()
+                .to(3)
+                .message_type(MessageType::MsgAppendResponse)
+                .action(RaftFilterAction::Hold),
+        );
+    }
+    if cut == ElectionCut::LeaderRemoved {
+        let removal = cluster.node(1).request_remove_voter(1).unwrap();
+        cluster.drain_until_idle(removal);
+        cluster.tick_node(1);
+        assert_eq!(entry.owner.raft.voter_ids().unwrap(), vec![2, 3]);
+        assert_eq!(entry.owner.raft.leader_id(), Some(1));
+        release.take().unwrap().send(()).unwrap();
+        assert!(futures_util::poll!(attempt.as_mut()).is_pending());
+        assert!(messages.try_recv().is_err());
+        assert_eq!(
+            fixture.transport.probe_calls.load(Ordering::Relaxed),
+            probes_before
+        );
+        let other_owner = fixture.owner.placement(&view(), unrelated).unwrap().primary;
+        assert!(entry
+            .owner
+            .raft
+            .watch_put(unrelated, &other_owner, 1)
+            .unwrap()
+            .1
+            .is_none());
+        cluster.campaign(3);
+    } else {
+        cluster.request_leadership_transfer(1, 3).unwrap();
+    }
+    cluster.tick_node(3);
+    assert_eq!(entry.owner.raft.leader_id(), Some(3));
+    assert!(view().term > old_term);
+    if cut == ElectionCut::ContinuationThenConfiguration {
+        cluster.propose_remove_voter(3, 1).unwrap();
+        cluster.tick_node(3);
+        assert_eq!(entry.owner.raft.voter_ids().unwrap(), vec![2, 3]);
+    }
+    if !effect_observed {
+        cluster.drain_until_idle(proposal);
+        cluster.tick_node(3);
+        assert_eq!(view().value_prefixes[&fixture.partition], prefix);
+        if cut == ElectionCut::BeforeEffectThenEpoch {
+            start_wave(&mut cluster, &fixture.owner, unrelated);
+        }
+    }
+    if let Some(release) = release {
+        release.send(()).unwrap();
+    }
+    if delay_commit {
+        for millis in [0, 5, 10, 20] {
+            tokio::time::advance(Duration::from_millis(millis)).await;
+            assert!(futures_util::poll!(attempt.as_mut()).is_pending());
+            assert!(
+                messages.try_recv().is_err(),
+                "issued before current-term commit"
+            );
+            assert_eq!(
+                fixture.transport.probe_calls.load(Ordering::Relaxed),
+                probes_before,
+                "probed before current-term commit"
+            );
+        }
+        if cut != ElectionCut::Deadline {
+            cluster.filters().recover();
+            let held = cluster.filters().release_held();
+            assert!(!held.is_empty());
+            cluster.drain_until_idle(held);
+            cluster.tick_node(3);
+        }
+    }
+    if ordinary {
+        tokio::select! {
+            biased;
+            message = messages.recv() => panic!("ordinary PUT requested a new ReadIndex: {message:?}"),
+            result = attempt.as_mut() => assert_eq!(result, Ok(ClientResponse::Stored)),
+        }
+        assert_eq!(
+            fixture.transport.probe_calls.load(Ordering::Relaxed),
+            probes_before
+        );
+        assert_eq!(view().epoch, prefix.epoch);
+        #[cfg(feature = "od7-read-trace")]
+        capture_initial_m3(
+            match cut {
+                ElectionCut::BeforeEffect => "BeforeEffectTermOnly",
+                ElectionCut::BeforeEffectAfterRefresh => "BeforeEffectAfterRefresh",
+                ElectionCut::Continuation => "ContinuationTermOnly",
+                ElectionCut::NoWatch => "UnregisteredTermOnly",
+                _ => "AppliedTermOnly",
+            },
+            &paths.try_recv().unwrap(),
+            &mut reads,
+        );
+    } else if cut == ElectionCut::Deadline {
+        tokio::time::advance(deadline - Instant::now()).await;
+        assert_eq!(attempt.as_mut().await, Err(ambiguous()));
+        assert_eq!(Instant::now(), deadline);
+        assert_eq!(
+            fixture.transport.probe_calls.load(Ordering::Relaxed),
+            probes_before
+        );
+    } else if effect_observed {
+        let (context, replies) =
+            hold_round(&mut cluster, attempt.as_mut(), &mut messages, false).await;
+        assert_ne!(context, initial);
+        assert_eq!(
+            fixture.transport.probe_calls.load(Ordering::Relaxed),
+            probes_before + backups * if hold_confirmation { 2 } else { 1 },
+        );
+        if let Some((old_context, old_replies)) = held {
+            assert_ne!(context, old_context);
+            cluster.drain_until_idle(old_replies);
+            assert!(futures_util::poll!(attempt.as_mut()).is_pending());
+        }
+        let replies = if cut == ElectionCut::ReturnToOriginalLeader {
+            let term = view().term;
+            cluster.request_leadership_transfer(3, 1).unwrap();
+            cluster.tick_node(1);
+            assert_eq!(entry.owner.raft.leader_id(), Some(1));
+            assert!(view().term > term);
+            let (new_context, fresh) =
+                hold_round(&mut cluster, attempt.as_mut(), &mut messages, false).await;
+            assert_ne!(new_context, initial);
+            assert_ne!(new_context, context);
+            cluster.drain_until_idle(replies);
+            assert!(futures_util::poll!(attempt.as_mut()).is_pending());
+            assert_eq!(
+                fixture.transport.probe_calls.load(Ordering::Relaxed),
+                probes_before + 2 * backups
+            );
+            fresh
+        } else {
+            replies
+        };
+        cluster.drain_until_idle(replies);
+        assert_eq!(attempt.as_mut().await, Ok(ClientResponse::Stored));
+        #[cfg(feature = "od7-read-trace")]
+        if matches!(
+            cut,
+            ElectionCut::ContinuationThenConfiguration
+                | ElectionCut::HeldConfirmation
+                | ElectionCut::LeaderRemoved
+                | ElectionCut::UncommittedTerm
+        ) {
+            capture_initial_m3(
+                match cut {
+                    ElectionCut::ContinuationThenConfiguration => "ContinuationConfiguration",
+                    ElectionCut::HeldConfirmation => "AppliedLeaderLeave",
+                    ElectionCut::LeaderRemoved => "AppliedLeaderRemoved",
+                    _ => "AppliedUncommittedTerm",
+                },
+                &paths.try_recv().unwrap(),
+                &mut reads,
+            );
+        }
+    } else {
+        tokio::select! {
+            biased;
+            message = messages.recv() => panic!("late effect requested new proof: {message:?}"),
+            result = attempt.as_mut() => assert_eq!(result, Err(ambiguous())),
+        }
+    }
+    if cut != ElectionCut::Deadline {
+        assert!(Instant::now() < deadline);
+    }
+    assert!(messages.try_recv().is_err());
+    assert_eq!(view().value_prefixes[&fixture.partition], prefix);
+    assert_eq!(prefix.version, 1);
+    assert_eq!(
+        prefix.epoch.value(),
+        placement.epoch.value() + u64::from(refresh || continued)
+    );
+    let history = fixture.owner.assert_put_history(prefix, &[b"first"]);
+    for replica in &fixture.transport.replicas {
+        assert_eq!(replica.assert_put_history(prefix, &[b"first"]), history);
+        assert_eq!(replica.replica_applies(), 1 + u64::from(continued));
+    }
+    assert_eq!(fixture.owner.owner_applies(), 1 + u64::from(continued));
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

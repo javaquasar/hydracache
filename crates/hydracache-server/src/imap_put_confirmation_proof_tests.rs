@@ -381,20 +381,27 @@ pub(in crate::imap_value_plane::tests) async fn capture_confirmation_trace(
     let (proposed, release) = fixture.owner.pause_put_reply();
     let input = ClientRequestEnvelope::new("confirmation-trace", put(b"first"));
     let deadline = Instant::now() + Duration::from_millis(40);
-    let mut operation = Box::pin(put_path::CAPTURE.scope(
-        paths,
-        m3_read_trace::CAPTURE.scope(
-            reads,
-            backend.write_at_direct_route("tenant", &input, 1024, deadline, route, |view, _| {
-                (view.epoch.value() == before.epoch.value() + 1
-                    && fixture
-                        .owner
-                        .placement(view, fixture.partition)
-                        .is_some_and(|roles| roles.primary == fixture.owner.local))
-                .then_some(view.epoch)
-            }),
-        ),
-    ));
+    let write = async {
+        if case == "refused" {
+            // Forwarded PUTs still revoke their watch on a leadership change.
+            backend
+                .write_at_forwarded_put("tenant", &input, 1024, deadline, route.epoch, route.watch)
+                .await
+        } else {
+            backend
+                .write_at_direct_route("tenant", &input, 1024, deadline, route, |view, _| {
+                    (view.epoch.value() == before.epoch.value() + 1
+                        && fixture
+                            .owner
+                            .placement(view, fixture.partition)
+                            .is_some_and(|roles| roles.primary == fixture.owner.local))
+                    .then_some(view.epoch)
+                })
+                .await
+        }
+    };
+    let mut operation =
+        Box::pin(put_path::CAPTURE.scope(paths, m3_read_trace::CAPTURE.scope(reads, write)));
     let initial = next_quorum(operation.as_mut(), &mut messages).await;
     let active = if case == "refresh-retry" {
         start_wave(&mut cluster, &fixture.owner, unrelated);

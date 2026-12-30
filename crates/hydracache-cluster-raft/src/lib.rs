@@ -130,7 +130,8 @@ pub use read_index::put_progress::RaftPutProgress;
 pub use read_index::RaftFenceTrace;
 
 pub use read_index::put_continuity::{
-    RaftPutCandidate, RaftPutCheck, RaftPutContinuation, RaftPutProposal, RaftPutWatch,
+    RaftPutCandidate, RaftPutCandidateRefusal, RaftPutCheck, RaftPutContinuation, RaftPutProposal,
+    RaftPutReplyCut, RaftPutWatch,
 };
 pub use read_index::{
     RaftFenceRefusal, RaftPrimaryCancelProposal, RaftReadIndexError, RaftReadIndexProof,

@@ -103,6 +103,8 @@ pub(super) struct Path {
     #[serde(skip_serializing_if = "Option::is_none")]
     watch_revoked_remaining_ns: Option<u64>,
     pub(super) decision_remaining_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    certificate_cut: Option<super::confirmation_trace::CertificateCut>,
 }
 
 #[derive(Debug, Serialize)]
@@ -471,6 +473,7 @@ impl Trace {
         prefix: PartitionValuePrefix,
         prior: Option<PartitionValuePrefix>,
         route_epoch: u64,
+        (authority_polls, authority_wait_ns): (u64, u64),
     ) -> (&str, &mut ConfirmationAttempt) {
         let path = self.path.as_mut().expect("active PUT path");
         let attempts = &mut path.confirmations;
@@ -485,6 +488,21 @@ impl Trace {
             effect_index: candidate.effect_index(),
             candidate_index: candidate.index(),
             configuration_index: Some(candidate.configuration_index()),
+            authority: candidate
+                .trace_authority()
+                .map(|(watch, generation, term, leader)| {
+                    super::confirmation_trace::ConfirmationAuthority {
+                        watch,
+                        generation,
+                        term,
+                        leader,
+                        commit_term: Some(term),
+                        authority_polls,
+                        authority_wait_ns,
+                        started_remaining_ns: remaining_ns(self.deadline, Instant::now()),
+                        read_remaining_ns: None,
+                    }
+                }),
             transitions: candidate.transitions(),
             last_transition_index: candidate.last_transition_index(),
             original_roles: roles(&mutation.owner, &mutation.backups),
@@ -500,6 +518,7 @@ impl Trace {
             context: None,
             proof_index: None,
             local_image: None,
+            retry_reason: None,
             decision: None,
             outcome: Outcome::Cancelled,
         });
@@ -531,7 +550,13 @@ impl Trace {
         path.decision_remaining_ns = Some(decision.remaining_ns);
         path.events.push(Event {
             stage: "certificate",
-            outcome: if attempt.epoch == attempt.install_epoch {
+            outcome: if attempt
+                .authority
+                .as_ref()
+                .is_some_and(|authority| authority.generation != 0)
+            {
+                "confirmed_after_authority_change"
+            } else if attempt.epoch == attempt.install_epoch {
                 "confirmed_after_configuration_change"
             } else {
                 "confirmed_after_epoch_change"
@@ -542,18 +567,43 @@ impl Trace {
         });
     }
 
-    pub(super) fn strict_decision(&mut self, now: Instant) {
+    pub(super) fn exact_certificate(
+        &mut self,
+        cut: &hydracache_cluster_raft::RaftPutReplyCut,
+        prefix: hydracache::PartitionValuePrefix,
+        has_watch: bool,
+        ordinary_decision: Option<Instant>,
+    ) {
+        let stamp = (cut.term, cut.epoch.value());
+        let watch = self.watch.as_ref().map(RaftPutObservation::snapshot);
         let path = self.path.as_mut().expect("active PUT path");
+        path.certificate_cut = Some(super::confirmation_trace::CertificateCut {
+            term: cut.term,
+            leader: cut.leader,
+            epoch: stamp.1,
+            configuration_index: cut.configuration_index,
+            applied: cut.applied,
+            commit: cut.commit,
+            generation: has_watch.then(|| {
+                watch
+                    .as_ref()
+                    .map_or(0, RaftPutDiagnostic::authority_generation)
+            }),
+            prefix: prefix.into(),
+        });
+        let Some(now) = ordinary_decision else {
+            return;
+        };
         path.decision_remaining_ns = Some(remaining_ns(self.deadline, now));
-        path.continuity.watch = self.watch.as_ref().map(RaftPutObservation::snapshot);
-        // A Raft update can win the observation lock after the decision clock was read.
-        path.watch_revoked_remaining_ns = path
-            .continuity
-            .watch
-            .as_ref()
-            .and_then(RaftPutDiagnostic::revoked_at)
-            .filter(|&revoked| revoked > now)
-            .map(|revoked| remaining_ns(self.deadline, revoked));
+        path.events.push(Event {
+            stage: "certificate",
+            outcome: "observed",
+            remaining_us: path.decision_remaining_ns.unwrap() / 1000,
+            term: Some(stamp.0),
+            epoch: Some(stamp.1),
+        });
+        // Raft cannot revoke the registration between this snapshot and the decision.
+        path.continuity.watch = watch;
     }
 
     pub(super) fn observe_reply_term(&mut self, authority: (u64, u64)) {
