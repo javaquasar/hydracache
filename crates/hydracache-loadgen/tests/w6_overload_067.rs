@@ -5,6 +5,8 @@ pub use hydracache_loadgen::{
 #[path = "../src/overload.rs"]
 #[allow(dead_code)]
 mod overload;
+#[path = "../src/process.rs"]
+mod process;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

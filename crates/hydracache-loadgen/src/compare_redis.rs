@@ -18,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::process::process_is_alive;
 use crate::profile::{PerformanceProfile, RunnerFingerprint};
 use crate::report::{
     BuildIdentity, EvidenceRunMode, PerfReport, RespEndpointCapability, SourceIdentity,
@@ -783,33 +784,6 @@ fn file_sha_matches(path: &Path, expected_sha256: &str) -> bool {
     canonical == path
         && fs::metadata(&canonical).is_ok_and(|metadata| metadata.is_file())
         && fs::read(canonical).is_ok_and(|bytes| sha256(&bytes) == expected_sha256)
-}
-
-#[cfg(target_os = "linux")]
-fn process_is_alive(pid: u32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
-}
-
-#[cfg(target_os = "windows")]
-fn process_is_alive(pid: u32) -> bool {
-    std::process::Command::new("powershell.exe")
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &format!(
-                "if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 0 }} else {{ exit 1 }}"
-            ),
-        ])
-        .status()
-        .is_ok_and(|status| status.success())
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
-fn process_is_alive(_pid: u32) -> bool {
-    // Unknown process semantics cannot prove an archived PID is gone.
-    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

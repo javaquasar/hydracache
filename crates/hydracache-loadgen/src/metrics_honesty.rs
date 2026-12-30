@@ -22,6 +22,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time;
 
+use crate::process::process_is_alive;
 use crate::report::{
     BuildIdentity, EvidenceRunMode, PerfReport, RespEndpointCapability, SourceIdentity,
     SurfaceIdentity,
@@ -2723,33 +2724,6 @@ fn same_parent(artifacts: &[ArchivedArtifactReceipt]) -> bool {
     artifacts
         .iter()
         .all(|artifact| artifact.canonical_path.parent() == Some(parent))
-}
-
-#[cfg(target_os = "linux")]
-fn process_is_alive(pid: u32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
-}
-
-#[cfg(target_os = "windows")]
-fn process_is_alive(pid: u32) -> bool {
-    std::process::Command::new("powershell.exe")
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &format!(
-                "if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 0 }} else {{ exit 1 }}"
-            ),
-        ])
-        .status()
-        .is_ok_and(|status| status.success())
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
-fn process_is_alive(_pid: u32) -> bool {
-    // Unknown process semantics cannot prove an archived PID is gone.
-    true
 }
 
 fn valid_metric_name(name: &str) -> bool {
