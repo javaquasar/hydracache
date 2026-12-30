@@ -65,7 +65,6 @@ use hydracache_cluster_raft::{
     RaftMetadataRuntimeConfig, RaftRuntimeRole, RaftWireMessage,
 };
 use raft::eraftpb::{Message as RaftMessage, MessageType, Snapshot};
-use raft::Storage;
 
 /// Delivery direction used by packet filters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1071,10 +1070,10 @@ impl GossipLivenessScript {
 }
 
 /// Deterministic in-process raft runtime cluster used by PR-tier tests.
-pub struct RuntimeRaftCluster {
-    nodes: BTreeMap<u64, Arc<RaftMetadataRuntime>>,
+pub struct RuntimeRaftCluster<S: RaftLogStore = InMemoryRaftLogStore> {
+    nodes: BTreeMap<u64, Arc<RaftMetadataRuntime<S>>>,
     configs: BTreeMap<u64, RaftMetadataRuntimeConfig>,
-    stores: BTreeMap<u64, InMemoryRaftLogStore>,
+    stores: BTreeMap<u64, S>,
     filters: RaftFilterSet,
     delivered: Vec<RaftWireMessage>,
 }
@@ -1104,6 +1103,26 @@ impl RuntimeRaftCluster {
     }
 
     fn with_voters_and_prevote(voters: Vec<u64>, overrides: BTreeMap<u64, bool>) -> Self {
+        Self::build(voters, overrides, |_, voters| {
+            InMemoryRaftLogStore::new_with_conf_state((voters.to_vec(), vec![]))
+        })
+    }
+}
+
+impl<S: RaftLogStore> RuntimeRaftCluster<S> {
+    /// Create a cluster on caller-supplied log stores initialized with the voter configuration.
+    pub fn with_log_stores(
+        voters: impl IntoIterator<Item = u64>,
+        store: impl FnMut(u64, &[u64]) -> S,
+    ) -> Self {
+        Self::build(voters.into_iter().collect(), BTreeMap::new(), store)
+    }
+
+    fn build(
+        voters: Vec<u64>,
+        overrides: BTreeMap<u64, bool>,
+        mut store: impl FnMut(u64, &[u64]) -> S,
+    ) -> Self {
         let mut nodes = BTreeMap::new();
         let mut configs = BTreeMap::new();
         let mut stores = BTreeMap::new();
@@ -1112,7 +1131,7 @@ impl RuntimeRaftCluster {
             let config = RaftMetadataRuntimeConfig::multi_voter("orders", id, voters.clone())
                 .pre_vote(pre_vote)
                 .ticks(5, 1);
-            let store = InMemoryRaftLogStore::new_with_conf_state((voters.clone(), vec![]));
+            let store = store(id, &voters);
             let runtime = RaftMetadataRuntime::with_storage(config.clone(), store.clone()).unwrap();
             nodes.insert(id, Arc::new(runtime));
             configs.insert(id, config);
@@ -1127,7 +1146,7 @@ impl RuntimeRaftCluster {
         }
     }
 
-    /// Restart one runtime over its existing in-memory raft log store.
+    /// Restart one runtime over its existing raft log store.
     pub fn restart_node(&mut self, node_id: u64) -> CacheResult<()> {
         let config = self
             .configs
@@ -1139,6 +1158,27 @@ impl RuntimeRaftCluster {
                 CacheError::Backend(format!("missing raft store for node {node_id}"))
             })?;
         let runtime = RaftMetadataRuntime::with_storage(config, store)?;
+        self.nodes.insert(node_id, Arc::new(runtime));
+        Ok(())
+    }
+
+    /// Drop the runtime and its stored handle before reopening the backing store.
+    /// The caller must drop any additional handles before calling this method.
+    pub fn reopen_node_store(
+        &mut self,
+        node_id: u64,
+        open: impl FnOnce() -> CacheResult<S>,
+    ) -> CacheResult<()> {
+        let config = self
+            .configs
+            .get(&node_id)
+            .cloned()
+            .ok_or_else(|| CacheError::Backend(format!("unknown raft node {node_id}")))?;
+        self.nodes.remove(&node_id);
+        self.stores.remove(&node_id);
+        let store = open()?;
+        let runtime = RaftMetadataRuntime::with_storage(config, store.clone())?;
+        self.stores.insert(node_id, store);
         self.nodes.insert(node_id, Arc::new(runtime));
         Ok(())
     }
@@ -1225,7 +1265,7 @@ impl RuntimeRaftCluster {
     }
 
     /// Return one runtime.
-    pub fn node(&self, node_id: u64) -> Arc<RaftMetadataRuntime> {
+    pub fn node(&self, node_id: u64) -> Arc<RaftMetadataRuntime<S>> {
         self.nodes.get(&node_id).expect("known raft node").clone()
     }
 

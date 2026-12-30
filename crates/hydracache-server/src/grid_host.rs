@@ -4860,6 +4860,101 @@ impl<S: RaftLogStore> ClusterMessageHandler for RaftClusterMessageHandler<S> {
 }
 
 #[cfg(test)]
+pub(crate) struct RaftHttpTestPeer {
+    id: u64,
+    names: BTreeMap<u64, ClusterNodeId>,
+    peers: SharedRaftPeers,
+    routes: axum::Router,
+}
+
+#[cfg(test)]
+impl RaftHttpTestPeer {
+    pub(crate) fn new<S: RaftLogStore>(
+        id: u64,
+        raft: Arc<RaftMetadataRuntime<S>>,
+        names: BTreeMap<u64, ClusterNodeId>,
+        sink: Arc<dyn RaftMessageSink>,
+    ) -> (Self, mpsc::Receiver<Vec<RaftWireMessage>>) {
+        let peers = Arc::new(RwLock::new(
+            names
+                .iter()
+                .map(|(&id, node_id)| {
+                    (
+                        id,
+                        RaftPeer {
+                            node_id: node_id.clone(),
+                            endpoint: String::new(),
+                        },
+                    )
+                })
+                .collect(),
+        ));
+        let node_id = names[&id].clone();
+        let (handler, _, read_transport) =
+            test_raft_handler(node_id.clone(), id, raft, peers.clone(), sink);
+        let auth = ClusterRouteAuth::missing_provider().acknowledge_insecure_trust_boundary(true);
+        let routes = AxumClusterMessageService::new(node_id, Arc::new(handler), auth).routes();
+        (
+            Self {
+                id,
+                names,
+                peers,
+                routes,
+            },
+            read_transport,
+        )
+    }
+
+    pub(crate) fn drain_transfer_target(&self, voters: &[u64]) -> Option<u64> {
+        drain_leadership_transfer_target(voters, self.id, &self.peers.read().unwrap())
+    }
+
+    pub(crate) async fn exchange(&self, wire: RaftWireMessage) -> axum::response::Response {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        assert_eq!(wire.to, self.id);
+        let message = ClusterOpaqueMessage::new(
+            self.names[&wire.from].as_str(),
+            self.names[&wire.to].as_str(),
+            wire.term,
+            wire.payload,
+        );
+        self.routes
+            .clone()
+            .oneshot(
+                Request::post(DEFAULT_RAFT_APPEND_PATH)
+                    .header("content-type", "application/json")
+                    .body(Body::from(message.encode_json().unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    pub(crate) fn send_result(&self, status: axum::http::StatusCode) -> CacheResult<()> {
+        // Match HttpRaftMessageSink::send_http, which only reads the status.
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(CacheError::Backend(format!(
+                "raft peer {} rejected message with {status}",
+                self.names[&self.id]
+            )))
+        }
+    }
+}
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl RaftMessageSink for RaftHttpTestPeer {
+    async fn send(&self, wire: RaftWireMessage) -> CacheResult<()> {
+        let response = self.exchange(wire).await;
+        self.send_result(response.status())
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn plan026_raft_handler<S: RaftLogStore>(
     node_id: ClusterNodeId,
     raft: Arc<RaftMetadataRuntime<S>>,
@@ -4870,15 +4965,11 @@ pub(crate) fn plan026_raft_handler<S: RaftLogStore>(
     Arc<GridDriveDiagnostics>,
     mpsc::Receiver<Vec<RaftWireMessage>>,
 ) {
-    let diagnostics = Arc::new(GridDriveDiagnostics::default());
-    let (read_transport, receiver) = mpsc::channel(1);
-    let handler = RaftClusterMessageHandler {
-        raft_node_id: raft_node_id(&node_id),
-        node_id,
+    test_raft_handler(
+        node_id.clone(),
+        raft_node_id(&node_id),
         raft,
-        message_sink: sink,
-        read_transport,
-        raft_peers: Arc::new(RwLock::new(
+        Arc::new(RwLock::new(
             peers
                 .into_iter()
                 .map(|node_id| {
@@ -4892,6 +4983,31 @@ pub(crate) fn plan026_raft_handler<S: RaftLogStore>(
                 })
                 .collect(),
         )),
+        sink,
+    )
+}
+
+#[cfg(test)]
+fn test_raft_handler<S: RaftLogStore>(
+    node_id: ClusterNodeId,
+    raft_node_id: u64,
+    raft: Arc<RaftMetadataRuntime<S>>,
+    raft_peers: SharedRaftPeers,
+    sink: Arc<dyn RaftMessageSink>,
+) -> (
+    RaftClusterMessageHandler<S>,
+    Arc<GridDriveDiagnostics>,
+    mpsc::Receiver<Vec<RaftWireMessage>>,
+) {
+    let diagnostics = Arc::new(GridDriveDiagnostics::default());
+    let (read_transport, receiver) = mpsc::channel(1);
+    let handler = RaftClusterMessageHandler {
+        raft_node_id,
+        node_id,
+        raft,
+        message_sink: sink,
+        read_transport,
+        raft_peers,
         drive_diagnostics: diagnostics.clone(),
         test_snapshot_handler_delay: None,
         value_replica: Arc::new(OnceLock::new()),
@@ -4928,6 +5044,10 @@ impl<S: RaftLogStore> RaftClusterMessageHandler<S> {
 #[cfg(test)]
 #[path = "grid_raft_clock_tests.rs"]
 mod raft_clock_tests;
+
+#[cfg(test)]
+#[path = "grid_drain_handoff_tests.rs"]
+mod drain_handoff_tests;
 
 #[cfg(test)]
 mod tests {

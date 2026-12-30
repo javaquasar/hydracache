@@ -1,11 +1,261 @@
 use super::super::route_tests::hold_round;
 use super::*;
+use crate::grid_host::RaftHttpTestPeer;
+use axum::http::StatusCode;
 #[cfg(feature = "od7-read-trace")]
-use hydracache::{ClusterControlPlane, ClusterNodeId};
+use hydracache::ClusterControlPlane;
+use hydracache::ClusterNodeId;
+use hydracache_cluster_raft::InMemoryRaftMessageSink;
 use hydracache_cluster_testkit::{RaftFilterAction, RaftPacketFilter};
+use tokio::sync::{mpsc, oneshot};
 
 #[path = "imap_put_catchup_tests.rs"]
 mod catchup;
+
+struct HeldPutProposal {
+    other: Arc<dyn RaftMessageSink>,
+    peer: Arc<RaftHttpTestPeer>,
+    started: mpsc::UnboundedSender<(RaftWireMessage, oneshot::Sender<()>)>,
+    rejected: mpsc::UnboundedSender<(StatusCode, serde_json::Value, String)>,
+}
+
+#[async_trait::async_trait]
+impl RaftMessageSink for HeldPutProposal {
+    async fn send(&self, wire: RaftWireMessage) -> CacheResult<()> {
+        if wire.decode()?.get_msg_type() != MessageType::MsgPropose {
+            return self.other.send(wire).await;
+        }
+        let (resume, wait) = oneshot::channel();
+        self.started.send((wire.clone(), resume)).unwrap();
+        wait.await.unwrap();
+        let response = self.peer.exchange(wire).await;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let result = self.peer.send_result(status);
+        self.rejected
+            .send((
+                status,
+                serde_json::from_slice(&body).unwrap(),
+                result.as_ref().unwrap_err().to_string(),
+            ))
+            .unwrap();
+        result
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_drain_proposal_dropped_after_leave() {
+    let Group {
+        mut cluster,
+        fixture,
+        mut backend,
+        mut messages,
+        ..
+    } = Group::new().await;
+    let a = cluster.node(1);
+    let b = backend.raft.clone();
+    let partition = fixture.partition;
+    // The value fixture runs the surviving owner and backup on voters 2 and 3.
+    // Voter 1 is the member outside their partition's replica set.
+    let before_leave = a.partition_snapshot().unwrap();
+    leave_unrelated_member(&mut cluster, &fixture.owner, partition).await;
+    let after_leave = a.partition_snapshot().unwrap();
+    let epoch = after_leave.epoch;
+    assert_eq!(epoch.value(), before_leave.epoch.value() + 1);
+    assert_eq!(after_leave.applied_index, before_leave.applied_index + 1);
+    assert!(matches!(
+        a.snapshot().last_command,
+        Some(hydracache::RaftMetadataCommand::NodeLeft { .. })
+    ));
+    assert_eq!(b.partition_snapshot().unwrap().epoch, epoch);
+    assert_eq!(a.voter_ids().unwrap(), [1, 2, 3]);
+    let names = [(1, "a"), (2, "b"), (3, "c")]
+        .map(|(id, name)| (id, ClusterNodeId::from(name)))
+        .into();
+    let (peer, mut read_transport) = RaftHttpTestPeer::new(
+        1,
+        a.clone(),
+        names,
+        Arc::new(InMemoryRaftMessageSink::default()),
+    );
+    let peer = Arc::new(peer);
+    let (started_send, mut sending) = mpsc::unbounded_channel();
+    let (rejected, mut rejection) = mpsc::unbounded_channel();
+    backend.raft_transport = Arc::new(HeldPutProposal {
+        other: backend.raft_transport.clone(),
+        peer: peer.clone(),
+        started: started_send,
+        rejected,
+    });
+
+    let profile = deadline_profile();
+    let identity = ClientIdentity::new(profile.principal(), &profile.tenant).unwrap();
+    let dispatcher = ClientSurfaceDispatcher::from_backend(
+        Default::default(),
+        Arc::new(RoutedValueBackend::new(Arc::new(backend), profile, 1024)),
+    )
+    .unwrap();
+    let (mut proposed, release_reply) = fixture.owner.pause_put_reply();
+    let started = Instant::now();
+    let deadline = started + WRITE_WAIT;
+    let attempt = async {
+        dispatcher
+            .dispatch_verified_request_with_deadline(
+                &identity,
+                ClientRequestEnvelope::new("plan027-drain-dropped", put(b"uncertified")),
+                Some(deadline),
+            )
+            .await
+            .result
+    };
+    #[cfg(feature = "od7-read-trace")]
+    let (capture, mut paths) = tokio::sync::mpsc::unbounded_channel();
+    #[cfg(feature = "od7-read-trace")]
+    let attempt = put_path::CAPTURE.scope(capture, attempt);
+    let mut attempt = std::pin::pin!(attempt);
+    let (_, replies) = hold_round(&mut cluster, attempt.as_mut(), &mut messages, false).await;
+    cluster.drain_until_idle(replies);
+    let prefix = tokio::select! {
+        result = attempt.as_mut() => panic!("completed before the proposal checkpoint: {result:?}"),
+        prefix = &mut proposed => prefix.unwrap(),
+    };
+    assert_eq!(prefix.epoch, epoch);
+    assert_eq!(prefix.version, 1);
+    release_reply.send(()).unwrap();
+    let (proposal, deliver) = tokio::select! {
+        result = attempt.as_mut() => panic!("completed before sending the proposal: {result:?}"),
+        send = sending.recv() => send.unwrap(),
+    };
+    let message = proposal.decode().unwrap();
+    assert_eq!(
+        (message.from, message.to, message.get_msg_type()),
+        (2, 1, MessageType::MsgPropose)
+    );
+    let [entry] = message.entries.as_slice() else {
+        panic!("expected exactly one PUT certificate proposal");
+    };
+    assert_eq!(
+        entry.get_entry_type(),
+        raft::eraftpb::EntryType::EntryNormal
+    );
+    assert!(!entry.data.is_empty());
+
+    let target = peer.drain_transfer_target(&a.voter_ids().unwrap()).unwrap();
+    assert_eq!(target, 2);
+    let filters = cluster.filters();
+    filters.add_filter(
+        RaftPacketFilter::new()
+            .from(1)
+            .to(target)
+            .message_type(MessageType::MsgTimeoutNow)
+            .action(RaftFilterAction::Hold),
+    );
+    cluster.request_leadership_transfer(1, target).unwrap();
+    let [timeout]: [RaftWireMessage; 1] = filters.release_held().try_into().unwrap();
+    assert_eq!(
+        timeout.decode().unwrap().get_msg_type(),
+        MessageType::MsgTimeoutNow
+    );
+    assert_eq!((timeout.from, timeout.to), (1, target));
+    let at_drop = a.snapshot();
+    assert_eq!(cluster.leader_id(), Some(1));
+    assert_eq!(at_drop.term, after_leave.term);
+    deliver.send(()).unwrap();
+    let (status, body, sender_error) = tokio::select! {
+        result = attempt.as_mut() => panic!("completed before the proposal response: {result:?}"),
+        reply = rejection.recv() => reply.unwrap(),
+    };
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(body["code"], "handler-error");
+    assert_eq!(
+        body["message"],
+        CacheError::Backend("raft metadata runtime failed: raft: proposal dropped".into())
+            .to_string()
+    );
+    assert_eq!(
+        sender_error,
+        CacheError::Backend("raft peer a rejected message with 500 Internal Server Error".into())
+            .to_string()
+    );
+    assert_eq!(a.snapshot().last_log_index, at_drop.last_log_index);
+    assert_eq!(a.snapshot().commit_index, at_drop.commit_index);
+    assert_eq!(a.snapshot().applied_index, at_drop.applied_index);
+
+    // The PUT's transport error has no per-message outcome. Send a separate
+    // control proposal with and without a ReadIndex in the same peer batch.
+    let mut control = message;
+    control.entries.clear();
+    control.entries.push(raft::eraftpb::Entry::default());
+    let control = RaftWireMessage::encode(&control).unwrap();
+    let sink: Arc<dyn RaftMessageSink> = peer;
+    let single = send_raft_messages_with_diagnostics(&sink, vec![control.clone()], None)
+        .await
+        .unwrap_err()
+        .to_string();
+    let (pending_read, reads) = b.begin_read_index().unwrap();
+    let [read]: [_; 1] = reads.try_into().unwrap();
+    let partial = send_raft_messages_with_diagnostics(&sink, vec![control, read], None)
+        .await
+        .unwrap_err()
+        .to_string();
+    let heartbeats = read_transport.try_recv().unwrap();
+    assert!(!heartbeats.is_empty());
+    assert!(heartbeats.iter().all(|wire| {
+        let msg = wire.decode().unwrap();
+        msg.get_msg_type() == MessageType::MsgHeartbeat && !msg.context.is_empty()
+    }));
+    drop(pending_read);
+    assert_eq!(single, partial);
+    assert_eq!(
+        single,
+        CacheError::Backend(format!("one or more raft messages failed: {sender_error}"))
+            .to_string()
+    );
+
+    // The eligible replacement leader in the same epoch does not make the
+    // already forwarded anonymous PUT eligible for another submission.
+    filters.recover();
+    cluster.drain_until_idle([timeout]);
+    cluster.tick_node(target);
+    assert_eq!(cluster.leader_id(), Some(target));
+    assert_eq!(b.leader_id(), Some(target));
+    let new_cut = b.partition_snapshot().unwrap();
+    assert_eq!(new_cut.term, at_drop.term + 1);
+    assert_eq!(new_cut.epoch, epoch);
+    assert!(new_cut.applied_index > at_drop.applied_index);
+    tokio::select! {
+        biased;
+        send = sending.recv() => panic!("unexpected retry of PUT proposal: {send:?}"),
+        wire = messages.recv() => panic!("unexpected retry traffic: {wire:?}"),
+        result = attempt.as_mut() => assert_eq!(result, Err(ambiguous())),
+    }
+    assert_eq!(Instant::now(), deadline);
+    assert_eq!(fixture.owner.owner_applies(), 1);
+    assert_eq!(fixture.transport.replicas[0].replica_applies(), 1);
+    for id in 1..=3 {
+        let raft = cluster.node(id);
+        assert!(
+            raft.take_outbound_messages().is_empty(),
+            "unexpected reproposal on voter {id}"
+        );
+        let cut = raft.partition_snapshot().unwrap();
+        assert_eq!(cut.epoch, epoch);
+        assert_eq!(cut.applied_index, new_cut.applied_index);
+        assert!(!cut.value_prefixes.contains_key(&partition));
+    }
+    #[cfg(feature = "od7-read-trace")]
+    {
+        let path = serde_json::to_value(paths.try_recv().unwrap()).unwrap();
+        assert_eq!(path["continuity"]["proposals"].as_array().unwrap().len(), 1);
+    }
+    eprintln!(
+        "NodeLeft applied at epoch {}; transferred to {target}; owner saw {sender_error}; same batch error with or without a handled ReadIndex; outcome_unknown at {} ms",
+        epoch.value(),
+        (Instant::now() - started).as_millis()
+    );
+}
 
 #[tokio::test(start_paused = true)]
 async fn plan027_proposed_leave_then_transfer_retires_read() {
