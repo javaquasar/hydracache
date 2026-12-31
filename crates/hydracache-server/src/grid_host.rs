@@ -58,6 +58,10 @@ use crate::management_aggregation::{
 };
 use crate::value_plane_subscription::{EventPage, EventPoll};
 
+#[path = "grid_raft_outbox.rs"]
+mod raft_outbox;
+use raft_outbox::{GridRaftOutbox, OutboxMetrics};
+
 const DEFAULT_CLUSTER_NAME: &str = "hydracache";
 const GRID_INPROC_ENV: &str = "HYDRACACHE_GRID_INPROC";
 const GRID_DRIVE_INTERVAL: Duration = Duration::from_millis(50);
@@ -367,7 +371,7 @@ async fn networked_member_stack(config: &ServerConfig) -> CacheResult<NetworkedM
     };
     #[cfg(all(feature = "od7-r9", target_os = "linux"))]
     let (report_grid, wait_grid) = s2.as_ref().map(|_| tokio::sync::oneshot::channel()).unzip();
-    spawn_grid_drive(
+    let grid_drive_worker = spawn_grid_drive(
         #[cfg(all(feature = "od7-r9", target_os = "linux"))]
         wait_tick,
         #[cfg(all(feature = "od7-r9", target_os = "linux"))]
@@ -375,6 +379,7 @@ async fn networked_member_stack(config: &ServerConfig) -> CacheResult<NetworkedM
         GridDriveHandles {
             raft: raft.clone(),
             message_sink: message_sink.clone(),
+            network_sink: network_sink.clone(),
             raft_peers: raft_peers.clone(),
             diagnostics: drive_diagnostics.clone(),
             last_voters,
@@ -518,6 +523,7 @@ async fn networked_member_stack(config: &ServerConfig) -> CacheResult<NetworkedM
         raft_compaction_enabled: config.raft_compaction_enabled,
         management_transport,
         shutdown,
+        grid_drive_worker,
         read_transport_worker,
     })
 }
@@ -1094,6 +1100,7 @@ async fn announce_join_candidate(
 struct GridDriveHandles {
     raft: Arc<NetworkedRaftRuntime>,
     message_sink: Arc<dyn RaftMessageSink>,
+    network_sink: Option<Arc<HttpRaftMessageSink>>,
     raft_peers: SharedRaftPeers,
     diagnostics: Arc<GridDriveDiagnostics>,
     last_voters: SharedRaftVoterSet,
@@ -1118,7 +1125,6 @@ use hydracache_cluster_raft::od7_raft_timing;
 #[cfg(feature = "od7-read-trace")]
 struct GridDriveTiming {
     deadline: Instant,
-    send_wait: std::cell::Cell<Duration>,
 }
 
 #[cfg(feature = "od7-read-trace")]
@@ -1162,8 +1168,9 @@ fn spawn_grid_drive(
     handles: GridDriveHandles,
     discovery: Arc<ChitchatDiscovery>,
     mut shutdown: watch::Receiver<bool>,
-) {
-    tokio::spawn(async move {
+) -> GridDriveWorker {
+    let (completed, drained) = std::sync::mpsc::sync_channel(1);
+    let task = tokio::spawn(async move {
         #[cfg(all(feature = "od7-r9", target_os = "linux"))]
         if let Some((gate, report)) = report_grid {
             let result = gate.publish_grid();
@@ -1174,8 +1181,13 @@ fn spawn_grid_drive(
         }
         #[cfg(all(feature = "od7-r9", target_os = "linux"))]
         if let Some(wait_tick) = wait_tick {
-            if wait_tick.await.is_err() {
-                return;
+            tokio::select! {
+                result = wait_tick => {
+                    if result.is_err() {
+                        return;
+                    }
+                }
+                _ = wait_for_shutdown(&mut shutdown) => return,
             }
         }
         #[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
@@ -1184,38 +1196,33 @@ fn spawn_grid_drive(
         let _timing_shutdown =
             od7_raft_timing::enabled().then(|| GridTickTimingShutdown(&handles.raft));
         let mut interval = grid_drive_interval();
+        let mut outbox = GridRaftOutbox::new(&handles);
         loop {
             tokio::select! {
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        break;
-                    }
-                }
+                biased;
+                _ = wait_for_shutdown(&mut shutdown) => break,
                 _deadline = interval.tick() => {
                     let candidates = discovery.candidates();
-                    let drive = drive_grid_once(&handles, &candidates);
                     #[cfg(feature = "od7-read-trace")]
                     let result = if od7_raft_timing::enabled() {
                         let started = Instant::now();
                         GRID_DRIVE_TIMING.scope(
                             GridDriveTiming {
                                 deadline: _deadline.into_std(),
-                                send_wait: std::cell::Cell::new(Duration::ZERO),
                             },
                             async {
-                                let result = drive.await;
-                                let send_wait = GRID_DRIVE_TIMING.with(|timing| timing.send_wait.get());
+                                let result = drive_grid_once(&handles, &candidates, &mut outbox);
                                 od7_raft_timing::record_drive(
-                                    handles.local_raft_node_id, started, send_wait, result.is_ok(),
+                                    handles.local_raft_node_id, started, Duration::ZERO, result.is_ok(),
                                 );
                                 result
                             },
                         ).await
                     } else {
-                        drive.await
+                        drive_grid_once(&handles, &candidates, &mut outbox)
                     };
                     #[cfg(not(feature = "od7-read-trace"))]
-                    let result = drive.await;
+                    let result = drive_grid_once(&handles, &candidates, &mut outbox);
                     if let Err(_error) = result {
                         handles.diagnostics.record_drive_error(_error.to_string());
                         continue;
@@ -1227,7 +1234,10 @@ fn spawn_grid_drive(
                 }
             }
         }
+        outbox.shutdown().await;
+        let _ = completed.send(());
     });
+    GridDriveWorker { task, drained }
 }
 
 fn spawn_admission_drive(bridge: ClusterAdmissionBridge, mut shutdown: watch::Receiver<bool>) {
@@ -1248,9 +1258,10 @@ fn spawn_admission_drive(bridge: ClusterAdmissionBridge, mut shutdown: watch::Re
     });
 }
 
-async fn drive_grid_once(
+fn drive_grid_once(
     handles: &GridDriveHandles,
     candidates: &[ClusterCandidate],
+    outbox: &mut GridRaftOutbox,
 ) -> CacheResult<()> {
     handles.diagnostics.record_tick();
     #[cfg(feature = "od7-read-trace")]
@@ -1262,12 +1273,7 @@ async fn drive_grid_once(
     };
     #[cfg(not(feature = "od7-read-trace"))]
     let messages = handles.raft.tick()?;
-    let _ = send_raft_messages_with_diagnostics(
-        &handles.message_sink,
-        messages,
-        Some(handles.diagnostics.as_ref()),
-    )
-    .await;
+    let voters = handles.raft.voter_ids()?;
     refresh_raft_peers(
         &handles.raft_peers,
         &handles.local_node_id,
@@ -1279,100 +1285,42 @@ async fn drive_grid_once(
     refresh_suppressed_raft_promotions(
         &handles.last_voters,
         &handles.suppressed_raft_promotions,
-        &handles.raft.voter_ids()?,
+        &voters,
         &handles.raft.members(),
     );
     refresh_pending_voter_removals(
         &handles.last_materialized_member_voters,
         &handles.pending_voter_removals,
-        &handles.raft.voter_ids()?,
+        &voters,
         &handles.raft.members(),
     );
-    retry_local_voter_removal_for_drain(handles).await?;
-    sync_raft_voters(
+    outbox.reconcile_peers(&voters, &handles.raft_peers);
+    outbox.submit(messages);
+    outbox.retry_local_removal(handles)?;
+    let membership_outbound = sync_raft_voters(
         &handles.raft,
-        &handles.message_sink,
         &handles.raft_peers,
-        handles.diagnostics.as_ref(),
         &handles.suppressed_raft_promotions,
         &handles.pending_voter_removals,
-    )
-    .await?;
-    let _ = send_raft_messages_with_diagnostics(
-        &handles.message_sink,
-        handles.raft.take_outbound_messages(),
-        Some(handles.diagnostics.as_ref()),
-    )
-    .await;
-    let _ = send_raft_messages_with_diagnostics(
-        &handles.message_sink,
-        handles.raft.drain_ready()?,
-        Some(handles.diagnostics.as_ref()),
-    )
-    .await;
+    )?;
+    if !membership_outbound.is_empty() {
+        outbox.reconcile_peers(&handles.raft.voter_ids()?, &handles.raft_peers);
+        outbox.submit(membership_outbound);
+    }
+    let outbound = handles.raft.take_outbound_messages();
+    #[cfg(test)]
+    let outbound = raft_outbox_tests::with_fixture_outbound(outbound);
+    outbox.submit(outbound);
+    outbox.submit(handles.raft.drain_ready()?);
     Ok(())
 }
 
-async fn retry_local_voter_removal_for_drain(handles: &GridDriveHandles) -> CacheResult<()> {
-    if !handles.draining.load(Ordering::SeqCst)
-        || handles.drain_remove_proposed.load(Ordering::SeqCst)
-    {
-        return Ok(());
-    }
-    let voters = handles.raft.voter_ids()?;
-    if voters.len() <= 1 || !voters.contains(&handles.local_raft_node_id) {
-        handles.drain_remove_proposed.store(true, Ordering::SeqCst);
-        return Ok(());
-    }
-    if handles.raft.leader_id() == Some(handles.local_raft_node_id) {
-        let transferee = {
-            let peers = handles.raft_peers.read().expect("raft peer map poisoned");
-            drain_leadership_transfer_target(&voters, handles.local_raft_node_id, &peers)
-        };
-        let Some(transferee) = transferee else {
-            return Ok(());
-        };
-        let messages = handles.raft.transfer_leadership(transferee)?;
-        send_raft_messages_with_diagnostics(
-            &handles.message_sink,
-            messages,
-            Some(handles.diagnostics.as_ref()),
-        )
-        .await?;
-        return Ok(());
-    }
-    if handles.raft.leader_id().is_none() {
-        return Ok(());
-    }
-    if handles
-        .drain_remove_proposed
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Ok(());
-    }
-
-    let messages = match handles
-        .raft
-        .request_remove_voter(handles.local_raft_node_id)
-    {
-        Ok(messages) => messages,
-        Err(error) => {
-            handles.drain_remove_proposed.store(false, Ordering::SeqCst);
-            return Err(error);
-        }
-    };
-    if let Err(error) = send_raft_messages_with_diagnostics(
-        &handles.message_sink,
-        messages,
-        Some(handles.diagnostics.as_ref()),
-    )
-    .await
-    {
-        handles.drain_remove_proposed.store(false, Ordering::SeqCst);
-        return Err(error);
-    }
-    Ok(())
+#[cfg(test)]
+async fn drive_once_and_deliver(handles: &GridDriveHandles) -> CacheResult<()> {
+    let mut outbox = GridRaftOutbox::new(handles);
+    let result = drive_grid_once(handles, &[], &mut outbox);
+    outbox.wait_idle().await;
+    result
 }
 
 fn refresh_raft_peers(
@@ -1458,17 +1406,15 @@ fn refresh_suppressed_raft_promotions(
     *last_voters = current_voters;
 }
 
-async fn sync_raft_voters(
+fn sync_raft_voters(
     raft: &Arc<NetworkedRaftRuntime>,
-    message_sink: &Arc<dyn RaftMessageSink>,
     raft_peers: &SharedRaftPeers,
-    diagnostics: &GridDriveDiagnostics,
     suppressed_raft_promotions: &SharedRaftVoterSet,
     pending_voter_removals: &SharedRaftVoterSet,
-) -> CacheResult<()> {
+) -> CacheResult<Vec<RaftWireMessage>> {
     let snapshot = raft.snapshot();
-    if raft.leader_id() != Some(snapshot.raft_node_id) {
-        return Ok(());
+    if raft.leader_id() != Some(snapshot.raft_node_id) || raft.voter_change_pending() {
+        return Ok(Vec::new());
     }
     let current_voters = raft.voter_ids()?;
     let pending_removal = pending_voter_removals
@@ -1478,9 +1424,7 @@ async fn sync_raft_voters(
         .copied()
         .find(|raft_id| *raft_id != snapshot.raft_node_id && current_voters.contains(raft_id));
     if let Some(raft_id) = pending_removal {
-        let outbound = raft.propose_remove_voter(raft_id)?;
-        send_raft_messages_with_diagnostics(message_sink, outbound, Some(diagnostics)).await?;
-        return Ok(());
+        return raft.propose_remove_voter(raft_id);
     }
     let suppressed = suppressed_raft_promotions
         .read()
@@ -1504,11 +1448,9 @@ async fn sync_raft_voters(
         {
             continue;
         }
-        let outbound = raft.propose_add_voter(raft_id)?;
-        send_raft_messages_with_diagnostics(message_sink, outbound, Some(diagnostics)).await?;
-        break;
+        return raft.propose_add_voter(raft_id);
     }
-    Ok(())
+    Ok(Vec::new())
 }
 
 fn refresh_pending_voter_removals(
@@ -1573,8 +1515,6 @@ pub(crate) async fn send_raft_messages_with_diagnostics(
         });
     }
 
-    #[cfg(feature = "od7-read-trace")]
-    let send_wait_started = GRID_DRIVE_TIMING.try_with(|_| Instant::now()).ok();
     let mut last_error = None;
     while let Some(result) = sends.join_next().await {
         match result {
@@ -1595,15 +1535,6 @@ pub(crate) async fn send_raft_messages_with_diagnostics(
             }
         }
     }
-    #[cfg(feature = "od7-read-trace")]
-    if let Some(started) = send_wait_started {
-        GRID_DRIVE_TIMING.with(|timing| {
-            timing
-                .send_wait
-                .set(timing.send_wait.get() + started.elapsed());
-        });
-    }
-
     if let Some(error) = last_error {
         return Err(CacheError::Backend(format!(
             "one or more raft messages failed: {error}"
@@ -1615,6 +1546,31 @@ pub(crate) async fn send_raft_messages_with_diagnostics(
 struct ReadTransportWorker {
     task: tokio::task::JoinHandle<()>,
     drained: std::sync::mpsc::Receiver<()>,
+}
+
+struct GridDriveWorker {
+    task: tokio::task::JoinHandle<()>,
+    drained: std::sync::mpsc::Receiver<()>,
+}
+
+impl GridDriveWorker {
+    fn finish(&self, deadline: Instant, diagnostics: &GridDriveDiagnostics) {
+        if self
+            .drained
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .is_err()
+            && !self.task.is_finished()
+        {
+            diagnostics.record_send_failure("Raft outbox shutdown drain timed out".into());
+            self.task.abort();
+        }
+    }
+}
+
+impl Drop for GridDriveWorker {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 impl ReadTransportWorker {
@@ -1749,6 +1705,7 @@ pub(crate) struct GridDriveDiagnostics {
     last_raft_inbound: Mutex<Option<(Instant, u64)>>,
     pub(crate) orphan_source: OrphanSourceActivity,
     last_error: Mutex<Option<String>>,
+    outbox: OutboxMetrics,
 }
 
 impl GridDriveDiagnostics {
@@ -1888,7 +1845,7 @@ fn confirmed_raft_authority_term(
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct RaftPeer {
     node_id: ClusterNodeId,
     endpoint: String,
@@ -2476,22 +2433,33 @@ impl HttpRaftMessageSink {
         Ok(headers)
     }
 
-    async fn send_http(&self, message: RaftWireMessage, is_snapshot: bool) -> CacheResult<()> {
+    async fn send_http(
+        &self,
+        message: RaftWireMessage,
+        is_snapshot: bool,
+        endpoint: Option<&RaftPeer>,
+    ) -> CacheResult<()> {
         #[cfg(feature = "od7-read-trace")]
         let observed =
             hydracache_cluster_raft::od7_read_trace::h6::TransportMessage::from_wire(&message);
-        let peer = self
-            .peers
-            .read()
-            .expect("raft peer map poisoned")
-            .get(&message.to)
-            .cloned()
-            .ok_or_else(|| {
-                CacheError::Backend(format!(
-                    "no HTTP raft peer endpoint for raft node {}",
-                    message.to
-                ))
-            })?;
+        let resolved;
+        let peer = if let Some(peer) = endpoint {
+            peer
+        } else {
+            resolved = self
+                .peers
+                .read()
+                .expect("raft peer map poisoned")
+                .get(&message.to)
+                .cloned()
+                .ok_or_else(|| {
+                    CacheError::Backend(format!(
+                        "no HTTP raft peer endpoint for raft node {}",
+                        message.to
+                    ))
+                })?;
+            &resolved
+        };
         if let Some(faults) = &self.test_outbound_faults {
             #[cfg(feature = "plan026-process-test")]
             if faults.path.with_file_name("plan026-hold-entries").is_file()
@@ -2513,6 +2481,14 @@ impl HttpRaftMessageSink {
                 ));
             }
             faults.apply(&peer.node_id, is_snapshot).await?;
+        }
+        // Base64 alone would exceed the wire limit. Reject before allocating
+        // a Base64 string and JSON body that could never fit.
+        if message.payload.len() > (MAX_CLUSTER_MESSAGE_HTTP_BODY_BYTES / 4) * 3 {
+            return Err(CacheError::Backend(format!(
+                "raft HTTP protobuf for peer {} is {} bytes, exceeding transport body limit {} bytes after encoding",
+                peer.node_id, message.payload.len(), MAX_CLUSTER_MESSAGE_HTTP_BODY_BYTES
+            )));
         }
         let request = ClusterOpaqueMessage::new(
             self.node_id_for(message.from),
@@ -2703,37 +2679,53 @@ impl RaftMessageSink for HttpRaftMessageSink {
         if message.to == self.local_raft_node_id {
             return Ok(());
         }
-        let is_snapshot = if self.snapshot_feedback.is_some() {
-            message.is_snapshot()?
-        } else {
-            false
-        };
-        let snapshot_peer = if is_snapshot { Some(message.to) } else { None };
-        if let (Some(peer_id), Some(feedback)) = (snapshot_peer, &self.snapshot_feedback) {
-            let expected_term = message.term;
-            let reservation = feedback.try_reserve(peer_id)?;
-            let result = tokio::select! {
-                biased;
-                reason = wait_for_snapshot_authority_loss(feedback.clone(), expected_term) => {
-                    Err(CacheError::Backend(reason))
-                }
-                result = self.send_http(message, true) => result,
-            };
-            let delivered = result.is_ok();
-            reservation.finish(delivered);
-            return result;
+        if let Some(feedback) = &self.snapshot_feedback {
+            if message.is_snapshot()? {
+                let reservation = feedback.try_reserve(message.to)?;
+                return self
+                    .send_reserved_snapshot(message, reservation, None)
+                    .await;
+            }
         }
+        self.send_ordinary(message, None).await
+    }
+}
+
+impl HttpRaftMessageSink {
+    async fn send_reserved_snapshot(
+        &self,
+        message: RaftWireMessage,
+        reservation: SnapshotSendReservation,
+        peer: Option<&RaftPeer>,
+    ) -> CacheResult<()> {
+        let expected_term = message.term;
+        let result = tokio::select! {
+            biased;
+            reason = wait_for_snapshot_authority_loss(reservation.feedback.clone(), expected_term) => {
+                Err(CacheError::Backend(reason))
+            }
+            result = self.send_http(message, true, peer) => result,
+        };
+        reservation.finish(result.is_ok());
+        result
+    }
+
+    async fn send_ordinary(
+        &self,
+        message: RaftWireMessage,
+        peer: Option<&RaftPeer>,
+    ) -> CacheResult<()> {
         #[cfg(feature = "od7-read-trace")]
         {
             let observation = hydracache_cluster_raft::od7_read_trace::Outbound::begin(&message);
-            let result = self.send_http(message, false).await;
+            let result = self.send_http(message, false, peer).await;
             if let Some(observation) = observation {
                 observation.finish(result.is_ok());
             }
             result
         }
         #[cfg(not(feature = "od7-read-trace"))]
-        self.send_http(message, false).await
+        self.send_http(message, false, peer).await
     }
 }
 
@@ -3195,6 +3187,7 @@ struct NetworkedMemberStack {
     raft_compaction_enabled: bool,
     management_transport: Arc<dyn ManagementPeerTransport>,
     shutdown: watch::Sender<bool>,
+    grid_drive_worker: GridDriveWorker,
     read_transport_worker: ReadTransportWorker,
 }
 
@@ -3216,6 +3209,7 @@ struct NetworkedGridHandle {
     raft_compaction_enabled: bool,
     management_transport: Arc<dyn ManagementPeerTransport>,
     shutdown: watch::Sender<bool>,
+    grid_drive_worker: Mutex<GridDriveWorker>,
     read_transport_worker: Mutex<ReadTransportWorker>,
     _runtime: Option<DedicatedGridRuntime>,
 }
@@ -4000,6 +3994,7 @@ impl NetworkedGridHandle {
             raft_compaction_enabled: stack.raft_compaction_enabled,
             management_transport: stack.management_transport,
             shutdown: stack.shutdown,
+            grid_drive_worker: Mutex::new(stack.grid_drive_worker),
             read_transport_worker: Mutex::new(stack.read_transport_worker),
             _runtime: runtime,
         }
@@ -4079,12 +4074,32 @@ impl Drop for DedicatedGridRuntime {
 
 impl Drop for NetworkedGridHandle {
     fn drop(&mut self) {
-        let _ = self.shutdown.send(true);
-        self.read_transport_worker
-            .get_mut()
-            .expect("read reply worker lock not used until shutdown")
-            .finish(GRID_RUNTIME_SHUTDOWN_TIMEOUT, &self.drive_diagnostics);
+        finish_grid_workers(
+            &self.shutdown,
+            self.grid_drive_worker
+                .get_mut()
+                .expect("grid drive worker lock not used until shutdown"),
+            self.read_transport_worker
+                .get_mut()
+                .expect("read reply worker lock not used until shutdown"),
+            &self.drive_diagnostics,
+        );
     }
+}
+
+fn finish_grid_workers(
+    shutdown: &watch::Sender<bool>,
+    drive: &GridDriveWorker,
+    reads: &ReadTransportWorker,
+    diagnostics: &GridDriveDiagnostics,
+) {
+    let deadline = Instant::now() + GRID_RUNTIME_SHUTDOWN_TIMEOUT;
+    let _ = shutdown.send(true);
+    drive.finish(deadline, diagnostics);
+    reads.finish(
+        deadline.saturating_duration_since(Instant::now()),
+        diagnostics,
+    );
 }
 
 impl fmt::Debug for NetworkedGridHandle {
@@ -5046,6 +5061,18 @@ impl<S: RaftLogStore> RaftClusterMessageHandler<S> {
 mod raft_clock_tests;
 
 #[cfg(test)]
+#[path = "grid_raft_outbox_tests.rs"]
+mod raft_outbox_tests;
+
+#[cfg(test)]
+#[path = "grid_raft_outbox_recovery_tests.rs"]
+mod raft_outbox_recovery_tests;
+
+#[cfg(test)]
+#[path = "grid_raft_outbox_service_tests.rs"]
+mod raft_outbox_service_tests;
+
+#[cfg(test)]
 #[path = "grid_drain_handoff_tests.rs"]
 mod drain_handoff_tests;
 
@@ -5349,6 +5376,7 @@ mod tests {
         let handles = GridDriveHandles {
             raft: raft.clone(),
             message_sink: message_sink.clone(),
+            network_sink: None,
             raft_peers: raft_peers.clone(),
             diagnostics: Arc::new(diagnostics),
             last_voters: Arc::new(RwLock::new(BTreeSet::new())),
@@ -5362,7 +5390,7 @@ mod tests {
             draining: Arc::new(AtomicBool::new(false)),
             drain_remove_proposed: Arc::new(AtomicBool::new(false)),
         };
-        drive_grid_once(&handles, &[]).await.unwrap();
+        drive_once_and_deliver(&handles).await.unwrap();
 
         assert!(raft
             .members()
@@ -5675,7 +5703,6 @@ mod tests {
     #[tokio::test]
     async fn sync_raft_voters_adds_admitted_member_with_known_peer() {
         let raft = test_raft_runtime();
-        let message_sink: Arc<dyn RaftMessageSink> = Arc::new(InMemoryRaftMessageSink::default());
         let member_node = ClusterNodeId::from("member-a");
         let member_raft_id = raft_node_id(&member_node);
         let raft_peers = Arc::new(RwLock::new(BTreeMap::from([(
@@ -5693,18 +5720,14 @@ mod tests {
         )
         .await
         .unwrap();
-        let diagnostics = GridDriveDiagnostics::default();
         let suppressed_raft_promotions = Arc::new(RwLock::new(BTreeSet::new()));
         let pending_voter_removals = Arc::new(RwLock::new(BTreeSet::new()));
         sync_raft_voters(
             &raft,
-            &message_sink,
             &raft_peers,
-            &diagnostics,
             &suppressed_raft_promotions,
             &pending_voter_removals,
         )
-        .await
         .unwrap();
 
         assert!(raft.voter_ids().unwrap().contains(&member_raft_id));
@@ -5713,8 +5736,6 @@ mod tests {
     #[tokio::test]
     async fn sync_raft_voters_does_not_resurrect_recently_removed_member() {
         let raft = test_raft_runtime();
-        let sink = Arc::new(InMemoryRaftMessageSink::default());
-        let message_sink: Arc<dyn RaftMessageSink> = sink.clone();
         let member_node = ClusterNodeId::from("member-draining");
         let member_raft_id = raft_node_id(&member_node);
         let raft_peers = Arc::new(RwLock::new(BTreeMap::from([(
@@ -5735,20 +5756,17 @@ mod tests {
         let suppressed_raft_promotions = Arc::new(RwLock::new(BTreeSet::from([member_raft_id])));
         let pending_voter_removals = Arc::new(RwLock::new(BTreeSet::new()));
 
-        sync_raft_voters(
+        let outbound = sync_raft_voters(
             &raft,
-            &message_sink,
             &raft_peers,
-            &GridDriveDiagnostics::default(),
             &suppressed_raft_promotions,
             &pending_voter_removals,
         )
-        .await
         .unwrap();
 
         assert!(!raft.voter_ids().unwrap().contains(&member_raft_id));
         assert!(
-            sink.messages().is_empty(),
+            outbound.is_empty(),
             "recently removed voter must not receive a resurrecting AddNode"
         );
     }

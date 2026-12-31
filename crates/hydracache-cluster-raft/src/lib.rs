@@ -595,6 +595,38 @@ impl RaftWireMessage {
     }
 }
 
+/// Make Raft's own commit broadcast usable for a voter that it removed.
+///
+/// The broadcast refers to the last entry sent to the peer. If an entry after
+/// the removal is still on its way, the peer rejects the broadcast, and the
+/// leader no longer accepts its reply. Such an Append is rewritten to refer to
+/// the removal entry. No message is added: they go out one after another inside
+/// an inbound handler, which would then wait longer for a slow peer.
+fn refer_to_removal(outbound: &mut Vec<RaftMessage>, removal: RemovalCommit) {
+    let mut rewritten = false;
+    outbound.retain_mut(|message| {
+        if message.to != removal.peer
+            || message.get_msg_type() != MessageType::MsgAppend
+            || message.index <= removal.index
+            || message.commit < removal.index
+        {
+            return true;
+        }
+        message.index = removal.index;
+        message.log_term = removal.term;
+        message.commit = removal.index;
+        message.entries.clear();
+        !std::mem::replace(&mut rewritten, true)
+    });
+}
+
+#[derive(Clone, Copy)]
+struct RemovalCommit {
+    peer: u64,
+    term: u64,
+    index: u64,
+}
+
 fn outbound_read_control(message: &RaftMessage) -> Option<(MessageType, [u8; 16])> {
     let (outbound, context) = match message.get_msg_type() {
         MessageType::MsgReadIndex => (
@@ -910,6 +942,7 @@ where
     applied_command_ids: BTreeSet<String>,
     results: Vec<RaftCommandResult>,
     outbound_messages: Vec<RaftWireMessage>,
+    removal_commits: Vec<RemovalCommit>,
     applied_index: u64,
     partition_view_fenced: bool,
     cached_partition_snapshot: Option<Arc<RaftPartitionSnapshot>>,
@@ -1203,6 +1236,7 @@ where
             applied_command_ids: BTreeSet::new(),
             results: Vec::new(),
             outbound_messages: Vec::new(),
+            removal_commits: Vec::new(),
             applied_index: 0,
             partition_view_fenced: false,
             cached_partition_snapshot: None,
@@ -1791,6 +1825,19 @@ where
             .map_err(to_cache_error)?
             .conf_state
             .voters)
+    }
+
+    /// Return whether a proposed voter change may still be waiting for apply.
+    ///
+    /// Raft replaces another voter change proposed in this state with an empty
+    /// entry. The answer covers changes forwarded by other members.
+    pub fn voter_change_pending(&self) -> bool {
+        self.raft
+            .lock()
+            .expect("raft metadata state poisoned")
+            .raw_node
+            .raft
+            .has_pending_conf()
     }
 
     /// Return whether a metadata command id has been applied locally.
@@ -2926,6 +2973,8 @@ where
 
     fn apply_ready(&mut self) -> CacheResult<Vec<RaftMessage>> {
         let mut outbound = Vec::new();
+        // Drop what an earlier failed pass left behind.
+        self.removal_commits.clear();
         while self.raw_node.has_ready() {
             let store = self.raw_node.raft.raft_log.store.clone();
             let mut ready = self.raw_node.ready();
@@ -3050,6 +3099,9 @@ where
                 .map_err(to_cache_error)?;
             self.raw_node.advance_apply();
             self.check_put_authority();
+            for removal in self.removal_commits.drain(..) {
+                refer_to_removal(&mut outbound, removal);
+            }
         }
         Ok(outbound)
     }
@@ -3167,6 +3219,13 @@ where
                     self.apply_configuration(entry.index, |state| {
                         state.raw_node.apply_conf_change(&change)
                     })?;
+                    if change.get_change_type() == ConfChangeType::RemoveNode {
+                        self.removal_commits.push(RemovalCommit {
+                            peer: change.node_id,
+                            term: entry.term,
+                            index: entry.index,
+                        });
+                    }
                 }
                 EntryType::EntryConfChangeV2 => {
                     let change = ConfChangeV2::decode(entry.data.as_ref()).map_err(|error| {
@@ -3624,6 +3683,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn removal_commit_only_rewrites_what_raft_already_sends_to_the_removed_peer() {
+        let append = |to, index, commit, entries: usize| {
+            let mut message = RaftMessage {
+                to,
+                index,
+                commit,
+                log_term: 9,
+                term: 9,
+                entries: vec![Entry::default(); entries],
+                ..RaftMessage::default()
+            };
+            message.set_msg_type(MessageType::MsgAppend);
+            message
+        };
+        let removal = RemovalCommit {
+            peer: 2,
+            term: 4,
+            index: 7,
+        };
+        let mut none = Vec::new();
+        refer_to_removal(&mut none, removal);
+        assert!(none.is_empty(), "a message was added");
+
+        let kept = [append(3, 8, 7, 0), append(2, 7, 7, 1), append(2, 8, 6, 0)];
+        let mut outbound = kept.to_vec();
+        outbound.push(append(2, 8, 7, 1));
+        outbound.push(append(2, 9, 7, 0));
+        refer_to_removal(&mut outbound, removal);
+        assert_eq!(outbound[..3], kept);
+        assert_eq!(outbound.len(), 4, "one commit is enough");
+        let commit = &outbound[3];
+        assert_eq!(
+            (commit.index, commit.log_term, commit.commit, commit.term),
+            (7, 4, 7, 9)
+        );
+        assert!(commit.entries.is_empty());
     }
 
     #[tokio::test]

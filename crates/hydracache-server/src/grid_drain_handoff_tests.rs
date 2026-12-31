@@ -4,18 +4,22 @@ use hydracache_cluster_raft::InMemoryRaftMessageSink;
 use hydracache_cluster_testkit::{RaftFilterAction, RaftPacketFilter, RuntimeRaftCluster};
 use raft::eraftpb::{ConfState, Entry, EntryType, MessageType};
 
-struct DrainCluster {
-    raft: RuntimeRaftCluster<SledRaftLogStore>,
-    stores: BTreeMap<u64, SledRaftLogStore>,
-    names: BTreeMap<u64, ClusterNodeId>,
-    a: u64,
-    b: u64,
-    c: u64,
+pub(super) struct DrainCluster {
+    pub(super) raft: RuntimeRaftCluster<SledRaftLogStore>,
+    pub(super) stores: BTreeMap<u64, SledRaftLogStore>,
+    pub(super) names: BTreeMap<u64, ClusterNodeId>,
+    pub(super) a: u64,
+    pub(super) b: u64,
+    pub(super) c: u64,
     log_dir: tempfile::TempDir,
 }
 
 impl DrainCluster {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
+        Self::with_voters(3).await
+    }
+
+    pub(super) async fn with_voters(count: usize) -> Self {
         let names = ["drain-a", "drain-b", "drain-c"]
             .map(ClusterNodeId::from)
             .into_iter()
@@ -29,7 +33,8 @@ impl DrainCluster {
             .unwrap();
         let mut stores = BTreeMap::new();
         let log_dir = tempfile::tempdir().unwrap();
-        let mut raft = RuntimeRaftCluster::with_log_stores([a, b, c], |id, voters| {
+        let voters = &[a, b, c][..count];
+        let mut raft = RuntimeRaftCluster::with_log_stores(voters.iter().copied(), |id, voters| {
             let store = SledRaftLogStore::open(log_dir.path().join(id.to_string())).unwrap();
             let mut conf = ConfState::default();
             conf.set_voters(voters.to_vec());
@@ -38,14 +43,14 @@ impl DrainCluster {
             store
         });
         raft.campaign(a);
-        for name in names.values() {
-            raft.join_member(a, name.as_str()).await.unwrap();
+        for id in voters {
+            raft.join_member(a, names[id].as_str()).await.unwrap();
         }
         raft.tick_node(a);
         assert_eq!(raft.leader_id(), Some(a));
-        for id in [a, b, c] {
-            assert_eq!(raft.node(id).members().len(), 3);
-            assert_voters(&raft.node(id), [a, b, c]);
+        for &id in voters {
+            assert_eq!(raft.node(id).members().len(), count);
+            assert_eq!(raft.node(id).voter_ids().unwrap(), voters);
         }
         Self {
             raft,
@@ -58,7 +63,7 @@ impl DrainCluster {
         }
     }
 
-    fn grid(&self, id: u64) -> (GridDriveHandles, Arc<InMemoryRaftMessageSink>) {
+    pub(super) fn grid(&self, id: u64) -> (GridDriveHandles, Arc<InMemoryRaftMessageSink>) {
         let raft = self.raft.node(id);
         let sink = Arc::new(InMemoryRaftMessageSink::default());
         let handles = GridDriveHandles {
@@ -72,6 +77,7 @@ impl DrainCluster {
             )),
             raft,
             message_sink: sink.clone(),
+            network_sink: None,
             raft_peers: Arc::new(RwLock::new(
                 self.names
                     .iter()
@@ -159,6 +165,13 @@ impl DrainCluster {
     }
 }
 
+fn drain_outbox(grid: &GridDriveHandles) -> GridRaftOutbox {
+    let mut outbox = GridRaftOutbox::new(grid);
+    outbox.reconcile_peers(&grid.raft.voter_ids().unwrap(), &grid.raft_peers);
+    outbox.retry_local_removal(grid).unwrap();
+    outbox
+}
+
 fn refresh_removals(grid: &GridDriveHandles) {
     refresh_pending_voter_removals(
         &grid.last_materialized_member_voters,
@@ -214,9 +227,7 @@ async fn plan027_drain_lagging_first_voter() {
         Some(b)
     );
 
-    retry_local_voter_removal_for_drain(&outgoing)
-        .await
-        .unwrap();
+    drain_outbox(&outgoing).wait_idle().await;
     let sent = sink.messages();
     assert!(sent
         .iter()
@@ -299,9 +310,7 @@ async fn plan027_drain_timeout_now_lost() {
             .message_type(MessageType::MsgTimeoutNow)
             .action(RaftFilterAction::Drop),
     );
-    retry_local_voter_removal_for_drain(&outgoing)
-        .await
-        .unwrap();
+    drain_outbox(&outgoing).wait_idle().await;
     group.raft.drain_until_idle(sink.messages());
     let dropped = filters.dropped();
     let [timeout] = dropped.as_slice() else {
@@ -454,12 +463,13 @@ async fn check_removal_interruption(interruption: RemovalInterruption) {
         wire: Mutex::new(None),
     });
     outgoing.message_sink = request_sink.clone();
-    let mut request = std::pin::pin!(retry_local_voter_removal_for_drain(&outgoing));
+    let mut outbox = drain_outbox(&outgoing);
+    let mut request = outbox.removal_task().expect("own-voter removal task");
     let (first_append, reply) = tokio::select! {
-        result = request.as_mut() => panic!("handler replied before replication: {result:?}"),
+        result = &mut request => panic!("handler replied before replication: {result:?}"),
         send = replication.recv() => send.unwrap(),
     };
-    assert!(futures_util::poll!(request.as_mut()).is_pending());
+    assert!(futures_util::poll!(&mut request).is_pending());
     assert!(outgoing.drain_remove_proposed.load(Ordering::SeqCst));
     let sent = request_sink.wire.lock().unwrap().take().unwrap();
     assert_eq!((sent.from, sent.to), (a, b));
@@ -515,7 +525,7 @@ async fn check_removal_interruption(interruption: RemovalInterruption) {
     finish_send(&mut group, first_append, reply);
     let result = loop {
         tokio::select! {
-            result = request.as_mut() => break result,
+            result = &mut request => break result.unwrap(),
             send = replication.recv() => {
                 let (wire, reply) = send.unwrap();
                 finish_send(&mut group, wire, reply);
@@ -586,7 +596,7 @@ async fn check_removal_interruption(interruption: RemovalInterruption) {
     assert_voters(&survivor.raft, [a, b, c]);
     assert!(pending_removals(&survivor).is_empty());
     let before_retry = survivor.raft.snapshot().last_log_index;
-    drive_grid_once(&survivor, &[]).await.unwrap();
+    drive_once_and_deliver(&survivor).await.unwrap();
     assert_eq!(pending_removals(&survivor), BTreeSet::from([a]));
     let retried = group.entry(leader, before_retry + 1);
     assert_eq!(retried.get_entry_type(), EntryType::EntryConfChange);
@@ -646,7 +656,7 @@ async fn plan027_drain_restart_between_leave_and_remove() {
             .into_iter()
             .zip(&mut offsets)
         {
-            drive_grid_once(grid, &[]).await.unwrap();
+            drive_once_and_deliver(grid).await.unwrap();
             let sent = sink.messages();
             group.raft.drain_until_idle(sent[*offset..].iter().cloned());
             *offset = sent.len();
@@ -680,7 +690,7 @@ async fn plan027_drain_restart_between_leave_and_remove() {
         .iter()
         .any(|member| member.node_id == newcomer));
     let index = leader.raft.snapshot().last_log_index;
-    drive_grid_once(&leader, &[]).await.unwrap();
+    drive_once_and_deliver(&leader).await.unwrap();
     joining.raft.drain_until_idle(sink.messages());
     assert!(pending_removals(&leader).is_empty());
     assert_eq!(leader.raft.snapshot().last_log_index, index);
@@ -700,7 +710,7 @@ async fn plan027_drain_restart_between_leave_and_remove() {
 impl DrainCluster {
     async fn drive_removals(&mut self, grid: &GridDriveHandles, sink: &InMemoryRaftMessageSink) {
         let offset = sink.messages().len();
-        drive_grid_once(grid, &[]).await.unwrap();
+        drive_once_and_deliver(grid).await.unwrap();
         self.raft
             .drain_until_idle(sink.messages().into_iter().skip(offset));
     }
@@ -810,7 +820,7 @@ async fn plan027_drain_delayed_node_left_removes_new_generation() {
     let delayed_leave = deliver_delayed_proposal(&mut group, wire).await;
     // The red oracle expected g+1 to survive the old, generationless proposal.
     assert_eq!(generation_a(&group, b), None);
-    drive_grid_once(&grid, &[]).await.unwrap();
+    drive_once_and_deliver(&grid).await.unwrap();
     group.raft.drain_until_idle(sink.messages());
     group.raft.tick_node(b);
     group.drive_removals(&grid, &sink).await;
