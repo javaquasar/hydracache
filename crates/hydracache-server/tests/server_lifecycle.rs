@@ -636,14 +636,25 @@ fn redis_api_addr_conflicting_with_client_or_admin_is_rejected_loud() {
 fn hc2_is_off_by_default_requires_mtls_and_rejects_every_port_conflict() {
     assert!(!ServerConfig::default().hc2_client_plane.enabled);
 
-    let mut plaintext = member_config();
+    let mut member = member_config();
+    member.hc2_client_plane.enabled = true;
+    assert!(matches!(
+        member.validate(),
+        Err(ServerConfigError::InvalidDistributedHc2(_))
+    ));
+
+    let local_config = || ServerConfig {
+        role: ServerRole::Local,
+        ..member_config()
+    };
+    let mut plaintext = local_config();
     plaintext.hc2_client_plane.enabled = true;
     assert!(matches!(
         plaintext.validate(),
         Err(ServerConfigError::Hc2RequiresMutualTls)
     ));
 
-    let mut enabled = member_config();
+    let mut enabled = local_config();
     enabled.tls = TlsConfig {
         enabled: true,
         cert_path: Some("server.pem".into()),
