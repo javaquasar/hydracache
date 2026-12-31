@@ -100,18 +100,22 @@ impl DrainCluster {
     }
 
     async fn leave_a(&mut self) -> u64 {
-        let leader = self.raft.node(self.a);
+        self.leave_a_at(self.a).await
+    }
+
+    async fn leave_a_at(&mut self, id: u64) -> u64 {
+        let leader = self.raft.node(id);
         let mut leave =
             std::pin::pin!(leader.leave(&self.names[&self.a], ClusterGeneration::new(1)));
         assert!(futures_util::poll!(leave.as_mut()).is_pending());
         self.raft.drain_until_idle(leader.take_outbound_messages());
-        self.raft.tick_node(self.a);
+        self.raft.tick_node(id);
         assert!(matches!(
             leave.await.unwrap(),
             Some(ClusterMembershipEvent::NodeLeft { .. })
         ));
         let index = leader.snapshot().applied_index;
-        self.assert_leave_applied(self.a, index);
+        self.assert_leave_applied(id, index);
         index
     }
 
@@ -691,4 +695,215 @@ async fn plan027_drain_restart_between_leave_and_remove() {
         .iter()
         .any(|member| member.node_id == newcomer));
     assert!(leader.raft.voter_ids().unwrap().contains(&id));
+}
+
+impl DrainCluster {
+    async fn drive_removals(&mut self, grid: &GridDriveHandles, sink: &InMemoryRaftMessageSink) {
+        let offset = sink.messages().len();
+        drive_grid_once(grid, &[]).await.unwrap();
+        self.raft
+            .drain_until_idle(sink.messages().into_iter().skip(offset));
+    }
+}
+
+async fn readmit_a(group: &mut DrainCluster, leader: u64) {
+    let node = group.raft.node(leader);
+    let mut join = std::pin::pin!(node.join_member(
+        ClusterCandidate::member(group.names[&group.a].clone())
+            .generation(ClusterGeneration::new(2)),
+    ));
+    assert!(futures_util::poll!(join.as_mut()).is_pending());
+    group.raft.drain_until_idle(node.take_outbound_messages());
+    group.raft.tick_node(leader);
+    assert_eq!(join.await.unwrap().generation, ClusterGeneration::new(2));
+}
+
+fn generation_a(group: &DrainCluster, id: u64) -> Option<ClusterGeneration> {
+    group
+        .raft
+        .node(id)
+        .members()
+        .into_iter()
+        .find(|member| member.node_id == group.names[&group.a])
+        .map(|member| member.generation)
+}
+
+async fn deliver_delayed_proposal(group: &mut DrainCluster, wire: RaftWireMessage) -> u64 {
+    let leader = group.raft.node(group.b);
+    let index = leader.snapshot().last_log_index + 1;
+    let data = wire.decode().unwrap().entries[0].data.clone();
+    let sink = Arc::new(InMemoryRaftMessageSink::default());
+    let (peer, _read_transport) =
+        RaftHttpTestPeer::new(group.b, leader.clone(), group.names.clone(), sink.clone());
+    peer.send(wire).await.unwrap();
+    group.raft.drain_until_idle(sink.messages());
+    group.raft.tick_node(group.b);
+    assert!(leader.snapshot().applied_index >= index);
+    assert_eq!(group.entry(group.b, index).data, data);
+    eprintln!("delayed proposal committed and applied at index {index}");
+    index
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_drain_delayed_remove_after_rejoin() {
+    let mut group = DrainCluster::new().await;
+    let (a, b, c) = (group.a, group.b, group.c);
+    group.leave_a().await;
+    group.raft.request_leadership_transfer(a, b).unwrap();
+    group.raft.tick_node(b);
+    let wire = group
+        .raft
+        .node(a)
+        .request_remove_voter(a)
+        .unwrap()
+        .into_iter()
+        .find(|wire| is_kind(wire, MessageType::MsgPropose))
+        .unwrap();
+    assert_eq!((wire.from, wire.to), (a, b));
+    assert_eq!(
+        wire.decode().unwrap().entries[0].get_entry_type(),
+        EntryType::EntryConfChange
+    );
+    readmit_a(&mut group, b).await;
+    assert_eq!(generation_a(&group, b), Some(ClusterGeneration::new(2)));
+    assert_voters(&group.raft.node(b), [a, b, c]);
+
+    let removal = deliver_delayed_proposal(&mut group, wire).await;
+    // The red oracle expected the new generation to retain its vote.
+    for id in [b, c] {
+        assert_eq!(generation_a(&group, id), Some(ClusterGeneration::new(2)));
+        assert_voters(&group.raft.node(id), [b, c]);
+        assert_eq!(
+            group.entry(id, removal).get_entry_type(),
+            EntryType::EntryConfChange
+        );
+        group.reopen(id);
+        assert_eq!(generation_a(&group, id), Some(ClusterGeneration::new(2)));
+        assert_voters(&group.raft.node(id), [b, c]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_drain_delayed_node_left_removes_new_generation() {
+    let mut group = DrainCluster::new().await;
+    let (a, b, c) = (group.a, group.b, group.c);
+    group.raft.request_leadership_transfer(a, b).unwrap();
+    group.raft.tick_node(b);
+    let (grid, sink) = group.grid(b);
+    let outgoing = group.raft.node(a);
+    let name = group.names[&a].clone();
+    let mut leave = std::pin::pin!(outgoing.leave(&name, ClusterGeneration::new(1)));
+    assert!(futures_util::poll!(leave.as_mut()).is_pending());
+    let wire = outgoing
+        .take_outbound_messages()
+        .into_iter()
+        .find(|wire| is_kind(wire, MessageType::MsgPropose))
+        .unwrap();
+    assert_eq!((wire.from, wire.to), (a, b));
+    let entry = wire.decode().unwrap().entries.remove(0);
+    assert_eq!(entry.get_entry_type(), EntryType::EntryNormal);
+    assert!(std::str::from_utf8(&entry.data).unwrap().contains("|left|"));
+    readmit_a(&mut group, b).await;
+    assert_eq!(generation_a(&group, b), Some(ClusterGeneration::new(2)));
+    assert_voters(&grid.raft, [a, b, c]);
+
+    let delayed_leave = deliver_delayed_proposal(&mut group, wire).await;
+    // The red oracle expected g+1 to survive the old, generationless proposal.
+    assert_eq!(generation_a(&group, b), None);
+    drive_grid_once(&grid, &[]).await.unwrap();
+    group.raft.drain_until_idle(sink.messages());
+    group.raft.tick_node(b);
+    group.drive_removals(&grid, &sink).await;
+    drop(grid);
+    for id in [b, c] {
+        assert_eq!(
+            group.entry(id, delayed_leave + 1).get_entry_type(),
+            EntryType::EntryConfChange
+        );
+        assert_eq!(generation_a(&group, id), None);
+        assert_voters(&group.raft.node(id), [b, c]);
+        group.reopen(id);
+        assert_eq!(generation_a(&group, id), None);
+        assert_voters(&group.raft.node(id), [b, c]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_drain_live_removal_with_put_tail() {
+    let mut group = DrainCluster::new().await;
+    let (a, b, c) = (group.a, group.b, group.c);
+    let (grid, sink) = group.grid(b);
+    group.raft.request_leadership_transfer(a, b).unwrap();
+    let leave = group.leave_a_at(b).await;
+    group.stop_a();
+    let filters = group.raft.filters();
+    filters.add_filter(
+        RaftPacketFilter::new()
+            .from(c)
+            .to(b)
+            .message_type(MessageType::MsgAppendResponse)
+            .action(RaftFilterAction::Hold),
+    );
+    let partition = hydracache::PartitionId::new(0);
+    let epoch = grid.raft.metadata_snapshot().epoch;
+    for version in 1..=5 {
+        grid.raft
+            .propose_value_prefix(hydracache::PartitionValuePrefix {
+                partition,
+                epoch,
+                version,
+                previous: [(version - 1) as u8; 32],
+                digest: [version as u8; 32],
+            })
+            .unwrap();
+    }
+    group
+        .raft
+        .drain_until_idle(grid.raft.take_outbound_messages());
+    let put_tail = grid.raft.snapshot().last_log_index;
+    assert_eq!(put_tail, leave + 5);
+    assert_eq!(grid.raft.snapshot().applied_index, leave);
+    group.drive_removals(&grid, &sink).await;
+    assert_eq!(grid.raft.snapshot().last_log_index, put_tail + 1);
+    assert_eq!(
+        group.entry(b, put_tail + 1).get_entry_type(),
+        EntryType::EntryConfChange
+    );
+    let acks = filters.release_held();
+    filters.recover();
+    group.stop_a();
+    group.raft.drain_until_idle(acks);
+    group.raft.tick_node(b);
+    assert_voters(&grid.raft, [b, c]);
+    assert_eq!(grid.raft.snapshot().applied_index, put_tail + 1);
+    assert_eq!(
+        grid.raft.partition_snapshot().unwrap().value_prefixes[&partition].version,
+        5
+    );
+}
+
+/// A member that left can still be needed for the quorum while it returns.
+/// Removing its vote right after the restart would strand the group.
+#[tokio::test(start_paused = true)]
+async fn plan027_drain_returning_voter_keeps_quorum_after_restart() {
+    let mut group = DrainCluster::new().await;
+    let (a, b, c) = (group.a, group.b, group.c);
+    group.leave_a().await;
+    group.raft.filters().isolate(c, [a, b]);
+    for id in [a, b] {
+        group.reopen(id);
+    }
+    group.raft.campaign(b);
+    let (grid, sink) = group.grid(b);
+    assert_eq!(grid.raft.leader_id(), Some(b));
+    for _ in 0..3 {
+        group.drive_removals(&grid, &sink).await;
+        group.raft.tick_node(b);
+    }
+    assert_voters(&grid.raft, [a, b, c]);
+    readmit_a(&mut group, b).await;
+    for id in [a, b] {
+        assert_eq!(generation_a(&group, id), Some(ClusterGeneration::new(2)));
+        assert_voters(&group.raft.node(id), [a, b, c]);
+    }
 }
