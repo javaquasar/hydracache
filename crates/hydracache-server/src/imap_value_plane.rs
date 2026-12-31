@@ -92,9 +92,12 @@ const WRITE_WAIT: Duration = Duration::from_secs(2);
 const PUT_REDELIVERY_INTERVAL: Duration = Duration::from_millis(10);
 const PUT_REDELIVERY_INITIAL_READ_WAIT: Duration = Duration::from_millis(50);
 
-#[cfg(all(test, feature = "od7-read-trace"))]
+#[cfg(test)]
 tokio::task_local! {
     pub(crate) static CAPTURE_PUT_DEADLINE: Arc<std::sync::OnceLock<Instant>>;
+}
+#[cfg(all(test, feature = "od7-read-trace"))]
+tokio::task_local! {
     static REFUSE_INSTALLED_PUT_FOR_TEST: ();
 }
 const EXPIRY_TICK: Duration = Duration::from_millis(75);
@@ -126,12 +129,17 @@ pub(crate) struct CheckedPutRoute<'a, S: RaftLogStore> {
 enum PutRoute<'a, S: RaftLogStore> {
     Unobserved,
     Observed(Option<PutRouteWatch<'a, S>>),
+    Forwarded {
+        watch: Option<PutRouteWatch<'a, S>>,
+        check: RefreshRoute<'a>,
+    },
 }
 
 #[cfg(test)]
 tokio::task_local! {
     static PUT_ROUTE_TEST_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>, bool);
     static PUT_INSTALL_TEST_GATE: Box<dyn Fn() + Send>;
+    static SKIP_INSTALL_REGISTRATION_FOR_TEST: ();
     static PUT_READINESS_TEST_GATE: std::cell::RefCell<Option<(
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
@@ -1581,17 +1589,28 @@ impl<S: RaftLogStore> ValueBackend<S> {
         envelope: &'a ClientRequestEnvelope,
         max_value_bytes: usize,
         deadline: Instant,
-        epoch: ClusterEpoch,
-        watch: Option<PutRouteWatch<'a, S>>,
+        route: CheckedPutRoute<'a, S>,
+        check: impl Fn(&RaftPartitionSnapshot, Option<u64>) -> Option<ClusterEpoch> + Send + Sync,
     ) -> Result<AppliedOutcome, ClientErrorEnvelope> {
-        let (input, deadline) =
-            self.write_input(tenant, envelope, max_value_bytes, Some(epoch), deadline)?;
+        let (input, deadline) = self.write_input(
+            tenant,
+            envelope,
+            max_value_bytes,
+            Some(route.epoch),
+            deadline,
+        )?;
+        if input.identity.is_some() || !matches!(input.operation, WriteOp::Put(_, None)) {
+            return Err(before_apply());
+        }
         self.write_to(
             input,
             deadline,
             WriteReplyDeadline::StrictForAnonymousPut,
             None,
-            PutRoute::Observed(watch),
+            PutRoute::Forwarded {
+                watch: route.watch,
+                check: &check,
+            },
         )
         .await
     }
@@ -1728,9 +1747,20 @@ impl<S: RaftLogStore> ValueBackend<S> {
     ) -> Result<AppliedOutcome, ClientErrorEnvelope> {
         put_path!(trace, "owner", "entered");
         #[cfg(feature = "od7-read-trace")]
-        if let (Some(trace), PutRoute::Observed(Some(watch))) = (trace.as_deref_mut(), &route) {
+        if let (
+            Some(trace),
+            PutRoute::Observed(Some(watch))
+            | PutRoute::Forwarded {
+                watch: Some(watch), ..
+            },
+        ) = (trace.as_deref_mut(), &route)
+        {
             trace.track_watch(watch.guard.observation());
         }
+        let forwarded_check = match &route {
+            PutRoute::Forwarded { check, .. } => Some(*check),
+            _ => None,
+        };
         #[cfg(feature = "od7-read-trace")]
         crate::imap_od7_lane_probe::deadline("h2_write_effective_deadline", deadline);
         #[cfg(test)]
@@ -1758,7 +1788,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
         let direct = refresh.is_some()
             || (input.routed_epoch.is_none() && matches!(route, PutRoute::Unobserved));
         let mut watch = match route {
-            PutRoute::Observed(watch) if strict_reply => watch,
+            PutRoute::Observed(watch) | PutRoute::Forwarded { watch, .. } if strict_reply => watch,
             PutRoute::Unobserved if strict_reply => {
                 let watch = self
                     .watch_put_route(input.partition)
@@ -1931,7 +1961,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
                         put_path!(trace, "prepare", "gate_refused");
                         before_apply()
                     })?;
-                #[cfg(all(test, feature = "od7-read-trace"))]
+                #[cfg(test)]
                 let _ = CAPTURE_PUT_DEADLINE.try_with(|seen| {
                     assert!(strict_reply);
                     assert_eq!(*seen.get_or_init(|| deadline), deadline);
@@ -1984,6 +2014,13 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     );
                     return Err(before_apply());
                 }
+                if forwarded_check.is_some_and(|check| {
+                    input.routed_epoch != Some(snapshot.epoch)
+                        || check(&snapshot, None) != Some(snapshot.epoch)
+                }) {
+                    put_path!(trace, "prepare", "forwarded_route_refused");
+                    return Err(before_apply());
+                }
                 let update_route = can_update_route && checked_route == Some(snapshot.epoch);
                 if Instant::now() >= deadline {
                     put_path!(trace, "prepare", "deadline_expired");
@@ -2024,17 +2061,27 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     trace.as_deref_mut(),
                 )
             };
-            let installed_watch = refresh.is_some().then_some(watch.as_ref()).flatten();
+            let installed_watch = watch
+                .as_ref()
+                .filter(|_| refresh.is_some() || forwarded_check.is_some());
             let prepared = if completed.is_none() || installed_watch.is_some() {
                 proof
                     .with_initial_put_install(
                         installed_watch.map(|watch| &watch.guard),
                         install,
-                        |prepared| match prepared {
-                            Ok(PreparedWrite::Write(installed, _)) if !installed.reused_pending => {
-                                Some(installed.prefix)
+                        |prepared| {
+                            #[cfg(test)]
+                            if SKIP_INSTALL_REGISTRATION_FOR_TEST.try_with(|_| ()).is_ok() {
+                                return None;
                             }
-                            _ => None,
+                            match prepared {
+                                Ok(PreparedWrite::Write(installed, _))
+                                    if !installed.reused_pending =>
+                                {
+                                    Some(installed.prefix)
+                                }
+                                _ => None,
+                            }
                         },
                     )
                     .map_err(|(_, permit)| permit)
@@ -2209,7 +2256,8 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 if REFUSE_INSTALLED_PUT_FOR_TEST.try_with(|_| ()).is_ok() {
                     return false;
                 }
-                self.allows_installed(snapshot, &mutation, prior, cut.as_ref(), deadline)
+                forwarded_check.is_none_or(|check| check(snapshot, None) == Some(prefix.epoch))
+                    && self.allows_installed(snapshot, &mutation, prior, cut.as_ref(), deadline)
             });
             put_path!(
                 trace,
@@ -2283,8 +2331,12 @@ impl<S: RaftLogStore> ValueBackend<S> {
             // Legacy callers may use the original fence.
             watch = None;
         }
-        let continuation_allowed = direct && watch.is_some();
-        let observed_direct = refresh.is_some() && continuation_allowed;
+        // The forwarded route can only use the watch of its own fresh installation.
+        let forwarded_installed = forwarded_check.is_some() && watching_install && watch.is_some();
+        let continuation_allowed = (direct && watch.is_some()) || forwarded_installed;
+        let observed_install =
+            (refresh.is_some() && direct && watch.is_some()) || forwarded_installed;
+        let installed_check = refresh.or(forwarded_check);
         let wire_version = mutation.wire_version();
         #[cfg(feature = "od7-read-trace")]
         let stage = move |name| {
@@ -2318,7 +2370,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
                                 prior,
                                 configuration,
                             },
-                            refresh,
+                            installed_check,
                             deadline,
                             #[cfg(feature = "od7-read-trace")]
                             trace.as_deref_mut(),
@@ -2336,7 +2388,15 @@ impl<S: RaftLogStore> ValueBackend<S> {
                         outcome.1 = Some(prefix.into());
                     }
                     authority = next_fence.check_for_put(|snapshot| {
-                        self.allows_installed(snapshot, &mutation, prior, cut.as_ref(), deadline)
+                        forwarded_check
+                            .is_none_or(|check| check(snapshot, None) == Some(prefix.epoch))
+                            && self.allows_installed(
+                                snapshot,
+                                &mutation,
+                                prior,
+                                cut.as_ref(),
+                                deadline,
+                            )
                     });
                     put_path!(
                         trace,
@@ -2350,7 +2410,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 let mut redelivery_retry = None;
                 configuration = proposal_configuration;
                 let retry_installed = |watch: &Option<PutRouteWatch<'_, S>>| {
-                    observed_direct
+                    observed_install
                         && watch.as_ref().is_some_and(|watch| {
                             fence.installed_authority_changed(&watch.guard, prefix, prior)
                         })
@@ -2441,7 +2501,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
                         };
                         let ready = |snapshot: &RaftPartitionSnapshot| {
                             watch.scope == self.event_scope()
-                                && refresh.is_none_or(|check| {
+                                && installed_check.is_none_or(|check| {
                                     let leader = (fence.authority_generation() == 0)
                                         .then_some(fence.leader_id());
                                     check(snapshot, leader) == Some(prefix.epoch)
@@ -2473,7 +2533,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
                             if reason.permits_put_continuation()
                                 || (!reason.precondition
                                     && !reason.behind
-                                    && observed_direct
+                                    && observed_install
                                     && fence.installed_authority_changed(
                                         &watch.guard,
                                         prefix,
@@ -2555,8 +2615,8 @@ impl<S: RaftLogStore> ValueBackend<S> {
                         if trace_active {
                             observed = Some(put_path::stamp(snapshot));
                         }
-                        (!continued
-                            || refresh
+                        (!(continued || forwarded_check.is_some())
+                            || installed_check
                                 .is_none_or(|check| check(snapshot, leader) == Some(prefix.epoch)))
                             && self.allows_installed(
                                 snapshot,
@@ -2574,7 +2634,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
                         watch.as_mut().filter(|_| continuation_allowed)
                     {
                         use hydracache_cluster_raft::RaftReadIndexError;
-                        let proposal = if observed_direct {
+                        let proposal = if observed_install {
                             fence.propose_direct_put_before(
                                 &mut watch.guard,
                                 prefix,
@@ -2591,14 +2651,14 @@ impl<S: RaftLogStore> ValueBackend<S> {
                                 retry = reason.permits_put_continuation()
                                     || (!reason.precondition
                                         && !reason.behind
-                                        && observed_direct
+                                        && observed_install
                                         && watch.guard.installed_authority_changed(
                                             prefix, prior, generation,
                                         ));
                                 Err(RaftReadIndexError::Unavailable)
                             }
                             RaftPutProposal::PossiblySubmitted(error) => {
-                                observe_uncertain = observed_direct && watch.guard.intact();
+                                observe_uncertain = observed_install && watch.guard.intact();
                                 #[cfg(feature = "od7-read-trace")]
                                 {
                                     possibly_submitted = true;
@@ -2835,7 +2895,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
                             lane,
                             &mutation,
                             prefix,
-                            (watch, refresh),
+                            (watch, installed_check, forwarded_check.is_some()),
                             deadline,
                             #[cfg(feature = "od7-read-trace")]
                             trace.as_deref_mut().map(|trace| (trace, prior)),
@@ -2869,7 +2929,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
                         return Ok(outcome);
                     }
                     if watching_install && snapshot.term > submission_term {
-                        if let Some((watch, refresh)) = watch.as_mut().zip(refresh) {
+                        if let Some((watch, check)) = watch.as_mut().zip(installed_check) {
                             let now = Instant::now();
                             let candidate = redelivery_retry
                                 .is_none_or(|(term, retry, _)| {
@@ -2934,7 +2994,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
                                 let result = prepared.map(|(proof, _storage)| {
                                     watch.guard.submit_redelivery(permit, proof, |view| {
                                         watch.scope == self.event_scope()
-                                            && refresh(view, None) == Some(prefix.epoch)
+                                            && check(view, None) == Some(prefix.epoch)
                                             && self.allows_installed(
                                                 view,
                                                 &mutation,

@@ -64,21 +64,45 @@ impl ReplicaTransport for HeldOwnerReply {
 
 #[tokio::test(start_paused = true)]
 async fn plan020_forwarded_reply_preserves_ingress_deadline() {
-    for changed in [false, true] {
+    for cut in [IngressCut::Ordinary, IngressCut::AfterProposal] {
         for offset in [-1, 0, 1] {
-            ingress_reply(offset, changed, false, false, HeldReplyFault::None).await;
+            ingress_reply(offset, cut, false, false, HeldReplyFault::None).await;
         }
     }
-    ingress_reply(1, false, true, false, HeldReplyFault::None).await;
-    ingress_reply(1, false, false, true, HeldReplyFault::None).await;
+    ingress_reply(1, IngressCut::Ordinary, true, false, HeldReplyFault::None).await;
+    ingress_reply(1, IngressCut::Ordinary, false, true, HeldReplyFault::None).await;
     for fault in [HeldReplyFault::Fingerprint, HeldReplyFault::Transport] {
-        ingress_reply(-1, false, false, false, fault).await;
+        ingress_reply(-1, IngressCut::Ordinary, false, false, fault).await;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum IngressCut {
+    Ordinary,
+    AfterProposal,
+    Reinstall,
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_ingress_checks_final_reply_after_reinstall() {
+    for offset in [-1, 0, 1] {
+        ingress_reply(
+            offset,
+            IngressCut::Reinstall,
+            false,
+            false,
+            HeldReplyFault::None,
+        )
+        .await;
+    }
+    for fault in [HeldReplyFault::Fingerprint, HeldReplyFault::Transport] {
+        ingress_reply(-1, IngressCut::Reinstall, false, false, fault).await;
     }
 }
 
 async fn ingress_reply(
     offset: i64,
-    changed: bool,
+    cut: IngressCut,
     identified: bool,
     denied: bool,
     fault: HeldReplyFault,
@@ -122,19 +146,36 @@ async fn ingress_reply(
     let started = Instant::now();
     let deadline = started + WRITE_WAIT;
     let placement = entry.placement(fixture.partition);
-    let checkpoint = changed.then(|| fixture.owner.pause_put_reply());
+    let checkpoint = (cut == IngressCut::AfterProposal).then(|| fixture.owner.pause_put_reply());
+    let reinstalled = cut == IngressCut::Reinstall;
+    fixture
+        .transport
+        .hold_ack
+        .store(reinstalled, Ordering::Release);
     let mut envelope = ClientRequestEnvelope::new("held-success", put(b"held"));
     if identified {
         envelope = envelope.with_idempotency_key("original");
     }
     let mut attempt =
         std::pin::pin!(entry.dispatch(Origin::Unarmed, &placement, envelope, deadline,));
-    if let Some((mut proposed, release)) = checkpoint {
-        let installed = tokio::select! {
+    let resume_proposal = if let Some((mut proposed, release)) = checkpoint {
+        let proposed = tokio::select! {
             result = &mut attempt => panic!("completed before proposal: {result:?}"),
             prefix = &mut proposed => prefix.unwrap(),
         };
-        assert_eq!(installed.epoch, placement.epoch);
+        assert_eq!(proposed.epoch, placement.epoch);
+        Some(release)
+    } else {
+        None
+    };
+    if reinstalled {
+        tokio::select! {
+            result = &mut attempt => panic!("completed before ACK: {result:?}"),
+            permit = fixture.transport.entered.acquire() => permit.unwrap().forget(),
+        }
+        assert_eq!(fixture.owner.owner_applies(), 1);
+    }
+    if cut != IngressCut::Ordinary {
         fixture
             .backend
             .raft
@@ -146,8 +187,14 @@ async fn ingress_reply(
             (new.primary, new.backups),
             (placement.primary.clone(), placement.backups.clone())
         );
-        assert!(new.epoch > placement.epoch);
+        assert_eq!(new.epoch.value(), placement.epoch.value() + 1);
+    }
+    if let Some(release) = resume_proposal {
         release.send(()).unwrap();
+    }
+    if reinstalled {
+        fixture.transport.hold_ack.store(false, Ordering::Release);
+        fixture.transport.release.add_permits(1);
     }
     tokio::select! {
         result = &mut attempt => panic!("ingress returned before the owner result: {result:?}"),
@@ -168,9 +215,10 @@ async fn ingress_reply(
         .checked_add_signed(offset)
         .unwrap();
     let elapsed = Duration::from_millis(resume_ms);
-    tokio::time::advance(elapsed).await;
+    tokio::time::advance(started + elapsed - Instant::now()).await;
     bridge.release.add_permits(1);
     let reply = attempt.await;
+    assert_eq!(bridge.calls.load(Ordering::Relaxed), 1);
     assert_eq!(Instant::now() - started, elapsed);
     let expected = if fault != HeldReplyFault::None || (!identified && !denied && offset >= 0) {
         Err(ClientErrorEnvelope::new(
@@ -188,15 +236,17 @@ async fn ingress_reply(
         return;
     }
     let prefix = snapshot(&fixture).value_prefixes[&fixture.partition];
-    assert_eq!((prefix.epoch, prefix.version), (placement.epoch, 1));
+    let expected_epoch = placement.epoch.value() + u64::from(reinstalled);
+    assert_eq!((prefix.epoch.value(), prefix.version), (expected_epoch, 1));
     if !identified {
         let owner_image = fixture.owner.assert_put_history(prefix, &[b"held"]);
         let backup_image = backup.assert_put_history(prefix, &[b"held"]);
         assert_eq!(owner_image, backup_image);
     }
+    let physical = 1 + u64::from(reinstalled);
     assert_eq!(
         (fixture.owner.owner_applies(), backup.replica_applies()),
-        (1, 1)
+        (physical, physical)
     );
     assert_eq!(
         fixture.get().await,
@@ -204,7 +254,7 @@ async fn ingress_reply(
             value: Some(b"held".to_vec())
         })
     );
-    eprintln!("ingress offset_ms={offset} changed={changed} identified={identified} fault={fault:?} P={prefix:?} reply={reply:?}");
+    eprintln!("ingress offset_ms={offset} cut={cut:?} identified={identified} fault={fault:?} P={prefix:?} reply={reply:?}");
 }
 
 #[tokio::test(start_paused = true)]

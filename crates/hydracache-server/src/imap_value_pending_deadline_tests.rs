@@ -1085,7 +1085,17 @@ async fn plan027_only_direct_completion_rearms_put_watch() {
             let attempt = async {
                 if forwarded {
                     backend
-                        .write_at_forwarded_put("tenant", &b, 1024, deadline, p.epoch, watch)
+                        .write_at_forwarded_put(
+                            "tenant",
+                            &b,
+                            1024,
+                            deadline,
+                            CheckedPutRoute {
+                                epoch: p.epoch,
+                                watch,
+                            },
+                            |view, _| Some(view.epoch),
+                        )
                         .await
                 } else {
                     backend

@@ -66,6 +66,7 @@ struct PeerTransport {
     release: Semaphore,
     last: Mutex<Option<ReplicaApply>>,
     acks: Mutex<Vec<ReplicaApplyAck>>,
+    apply_calls: AtomicU64,
     probe_calls: AtomicU64,
 }
 
@@ -92,6 +93,7 @@ impl PeerTransport {
 #[async_trait::async_trait]
 impl ReplicaTransport for PeerTransport {
     async fn apply(&self, message: ReplicaApply) -> CacheResult<ReplicaApplyAck> {
+        self.apply_calls.fetch_add(1, Ordering::Relaxed);
         if self.hold.load(Ordering::Acquire) {
             self.entered.add_permits(1);
             self.release.acquire().await.unwrap().forget();
@@ -388,6 +390,7 @@ impl Fixture {
             release: Semaphore::new(0),
             last: Mutex::new(None),
             acks: Mutex::new(Vec::new()),
+            apply_calls: AtomicU64::new(0),
             probe_calls: AtomicU64::new(0),
         });
         let raft_transport = Arc::new(InMemoryRaftMessageSink::default());

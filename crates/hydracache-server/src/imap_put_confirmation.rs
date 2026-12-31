@@ -12,7 +12,7 @@ type Trace<'a> = (&'a mut put_path::Trace, Option<PartitionValuePrefix>);
 
 pub(super) const RETRY_DELAY: Duration = Duration::from_millis(5);
 
-type Route<'a, 'r, S> = (&'a mut PutRouteWatch<'r, S>, Option<RefreshRoute<'a>>);
+type Route<'a, 'r, S> = (&'a mut PutRouteWatch<'r, S>, Option<RefreshRoute<'a>>, bool);
 
 impl<S: RaftLogStore> ValueBackend<S> {
     pub(super) async fn confirm_after_authority_change(
@@ -20,7 +20,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
         lane: &Lane,
         mutation: &Mutation,
         prefix: PartitionValuePrefix,
-        (watch, refresh): Route<'_, '_, S>,
+        (watch, check, forwarded): Route<'_, '_, S>,
         deadline: Instant,
         #[cfg(feature = "od7-read-trace")] mut trace: Option<Trace<'_>>,
     ) -> Result<Instant, ClientErrorEnvelope> {
@@ -39,7 +39,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 .confirm_put_once(
                     lane,
                     (mutation, prefix),
-                    (watch, refresh),
+                    (watch, check, forwarded),
                     candidate,
                     deadline,
                     #[cfg(feature = "od7-read-trace")]
@@ -79,13 +79,13 @@ impl<S: RaftLogStore> ValueBackend<S> {
         &self,
         lane: &Lane,
         (mutation, prefix): (&Mutation, PartitionValuePrefix),
-        (watch, refresh): Route<'_, '_, S>,
+        (watch, check, forwarded): Route<'_, '_, S>,
         mut candidate: RaftPutCandidate,
         deadline: Instant,
         #[cfg(feature = "od7-read-trace")] trace: Option<(Trace<'_>, (u64, u64))>,
     ) -> Result<Option<Instant>, ClientErrorEnvelope> {
         let epoch = candidate.epoch();
-        let reauthorize_route = candidate.reacquired_leader();
+        let reauthorize_route = forwarded || candidate.reacquired_leader();
         #[cfg(feature = "od7-read-trace")]
         let mut trace = trace.map(|((trace, prior), authority_wait)| {
             trace.confirmation(
@@ -229,7 +229,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     || !admitted(view, &mutation.owner)
                     || !mutation.backups.iter().all(|role| admitted(view, role))
                     || (reauthorize_route
-                        && refresh.is_none_or(|check| check(view, None) != Some(epoch)))
+                        && check.is_none_or(|check| check(view, None) != Some(epoch)))
                 {
                     return false;
                 }

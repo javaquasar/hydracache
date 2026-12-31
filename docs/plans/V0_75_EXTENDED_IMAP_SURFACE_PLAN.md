@@ -1153,7 +1153,7 @@ across elections if the registration already observed the effect. An applied con
 verifiably removes the old leader preserves that effect while the owner keeps its vote and the
 partition stays continuous. Confirmation waits for an eligible leader with an applied commit in
 its term and no local transfer in progress, then collects fresh probes and a Safe ReadIndex within
-the original deadline. The reply carries the original version and installation epoch.
+the original deadline. The owner's `AppliedOutcome` carries the original version and installation epoch.
 
 PLAN-027.5b2d keeps observing a fresh direct PUT through elections, including after confirmed
 or possible submission. An unrelated applied epoch
@@ -1173,7 +1173,7 @@ after redelivery, with fresh confirmation after an epoch or configuration change
 [ADR-0026](../adr/0026-imap-put-confirmation-after-epoch-change.md)
 
 Proof collection may repeat within that deadline. Use one attempt's evidence for the accepted
-image and return its version and installation epoch. In PLAN-027.5b1 a direct PUT with a fresh
+image and record its version and installation epoch. In PLAN-027.5b1 a direct PUT with a fresh
 pending image can wait after a failed Apply call. Each retry sends the identical mutation to
 that backup only after a fresh exact `ReplicaPrefix(F,R₀)` for the current epoch F and predecessor
 R₀ following that failure, with the local image, authority, pre-proposal phase and original
@@ -1189,6 +1189,16 @@ preserve the partition, exact predecessor and replica identities. Every replacem
 observed epoch, configuration index or authority generation. The owner reauthorizes the route
 and repeats readiness with the fresh proof within the original deadline. The first callback entry
 ends this permission, including when it starts PLAN-022 predecessor handling.
+
+PLAN-027.5b3.1 gives a verified forwarded anonymous unconditional point PUT without TTL the
+same continuation rights after its own registered and flushed installation. The ingress uses
+one `OwnerCall` v1 with the original routing epoch. Under the applied Raft fences the owner
+checks the source node, generation and admission epoch, scope and ordered placement. Every
+final authority-change confirmation checks the source, including members outside the placement.
+The owner's original deadline and the ingress's original deadline bound their decisions
+independently. `OwnerReply` v1 carries the fingerprint and client outcome. The initial route
+renewal and the successor watch after PLAN-022 remain direct PUT permissions. The live M3
+forwarded-writer profile is a separate stage.
 
 Missing evidence after installation
 means `outcome_unknown`. Internal confirmation gives the client no permission to retry the

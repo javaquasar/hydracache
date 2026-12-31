@@ -109,7 +109,7 @@ fn open_for(
     open_wave(cluster, owner, vec![task]);
 }
 
-async fn membership(
+pub(super) async fn membership(
     cluster: &mut RuntimeRaftCluster,
     node: &ClusterNodeId,
     generation: u64,
@@ -816,10 +816,10 @@ async fn plan020_capture_without_replace_preserves_confirmation() {
     }
 }
 
-struct ForwardTo {
+pub(super) struct ForwardTo {
     owner: Arc<RoutedValueBackend<hydracache_cluster_raft::InMemoryRaftLogStore>>,
     source: PartitionMember,
-    calls: AtomicU64,
+    pub(super) calls: AtomicU64,
 }
 
 #[async_trait::async_trait]
@@ -842,7 +842,7 @@ impl ReplicaTransport for ForwardTo {
     }
 }
 
-fn forwarder(
+pub(super) fn forwarder(
     raft: Arc<RaftMetadataRuntime>,
     backup: Arc<ValueReplica>,
     owner: Arc<RoutedValueBackend<hydracache_cluster_raft::InMemoryRaftLogStore>>,
@@ -877,7 +877,7 @@ fn forwarder(
     )
 }
 
-async fn assert_read(
+pub(super) async fn assert_read(
     cluster: &mut RuntimeRaftCluster,
     backend: &ValueBackend<hydracache_cluster_raft::InMemoryRaftLogStore>,
     messages: &mut tokio::sync::mpsc::UnboundedReceiver<RaftWireMessage>,

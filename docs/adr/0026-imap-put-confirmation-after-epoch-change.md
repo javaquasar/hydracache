@@ -67,6 +67,10 @@ and configuration gives a successful reply even across a leader or term change. 
 reply directly from the applied certificate. A PUT that enters redelivery uses the live
 registration and effect checks described below.
 
+A PUT whose registration was unavailable from the start also keeps the ordinary reply when only
+the configuration index changed and the exact certificate is applied in the same epoch. It
+reports success without another Safe ReadIndex. This rule predates PLAN-027.
+
 PLAN-027.5b2b preserves eligibility for confirmation after an epoch or configuration change
 across elections when the live registration already observed the effect. A verified configuration
 that removes the former leader preserves the eligible effect while the owner remains a voter.
@@ -131,10 +135,12 @@ A changed epoch or configuration requires
 confirmation of the exact effect through the live registration.
 
 The owner decides strictly before its original deadline. For a forwarded PUT, the ingress
-also decides strictly before its original deadline. The response carries the version and
-installation epoch of the original effect. Proof collection may repeat within the same deadline.
+also decides strictly before its original deadline and verifies the fingerprint of its sole
+`OwnerCall`. The owner's `AppliedOutcome` carries the version and installation epoch of the
+effective certificate. `OwnerReply` v1 carries the call fingerprint and client outcome.
+Proof collection may repeat within the same owner deadline.
 Each attempt collects its own backup evidence and barrier. For the accepted image the owner
-renews confirmation evidence. A direct PUT can continue after a proposal refusal attributable to
+renews confirmation evidence. An eligible PUT can continue after a proposal refusal attributable to
 a verified authority change before submission, or after an unrelated epoch advance that Raft
 observed before the old proposal could take effect. The owner obtains a fresh Safe ReadIndex for
 the observed attempt. Every original backup proves coverage of the exact predecessor at the
@@ -144,8 +150,7 @@ image by changing its epoch alone. A configuration-only change retains the image
 proof that submission was never possible. In either case the owner collects a complete new set of
 durable acknowledgements before proposing. At the same epoch a possibly submitted proposal
 remains under observation and may use the redelivery rule in a newer term.
-The response names the epoch and version of the certificate that took effect.
-For a direct PUT with a fresh installed image, an Apply call failure on the current cut can
+For an eligible PUT with a fresh installed image, an Apply call failure on the current cut can
 start a wait for that backup. After each failed call the owner must obtain a fresh exact
 `ReplicaPrefix(F,R₀)` from that backup for the current placement epoch F and predecessor R₀.
 The owner may send the same Apply only while the installed image is exact, the live watch and
@@ -180,9 +185,20 @@ has an unknown outcome. If the certificate already took effect before the succes
 the successor needs a new version. The M3 trace validator accepts a later watch
 revocation only when the recorded effect precedes it.
 
-Forwarded PUTs currently retain only the applied-certificate confirmation path. PLAN-027.5b
-extends continuation to them. Missing evidence after
-installation means `outcome_unknown`.
+PLAN-027.5b3.1 applies installed continuation, backup catch-up, election-safe
+confirmation and redelivery to a verified `OwnerCall` v1 for a live unconditional anonymous
+point PUT without TTL. The original owner must register a fresh installation and complete
+its flush. The owner checks the original source node, generation and admission epoch,
+authorization, scope, partition, and ordered replica roles against the applied snapshot.
+These checks apply under the relevant Raft fences, including before the first installation,
+before submission and during every final confirmation attempt after an epoch or configuration
+change. The source check also covers members outside the partition placement.
+
+The incoming route uses its original epoch through the first installation. Waiting for
+eligible initial authority, renewing the initial proof and rearming the route after completing
+a predecessor remain direct PUT permissions. A call whose original registration was unavailable
+can take the ordinary path. The ingress makes one owner call and reports an unknown outcome
+after a lost reply. Missing evidence after installation means `outcome_unknown`.
 The internal confirmation gives the client no permission to resubmit the anonymous operation.
 Reused pending mutations, restarted invocations, identified, conditional, expiring and bulk
 writes are outside this rule. ADR-0024 governs authoritative reads.
@@ -197,7 +213,9 @@ CancelV2 are deferred beyond 0.75.
 ## Consequences
 
 The normal path retains its existing RPCs. The live watch adds local registration, configuration
-and placement transition checks, and cleanup. Each confirmation attempt can add one probe per
+and placement transition checks, and cleanup. For an eligible forwarded PUT the installed
+path also checks the registration locally after installation and before each required backup.
+Each confirmation attempt can add one probe per
 synchronous backup and one Safe ReadIndex. Each continuation attempt can add the same quorum
 round and predecessor probes, a full durable replica round, and one owner install and flush when
 the epoch advances. A lagging backup may add predecessor probes and Apply attempts for its slot.

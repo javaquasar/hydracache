@@ -11,7 +11,7 @@ use hydracache_client_protocol::{
 use hydracache_client_transport_axum::{
     ClientBackendFuture, ClientBackendOutcome, ClientDataBackend, VerifiedClientRequest,
 };
-use hydracache_cluster_raft::RaftLogStore;
+use hydracache_cluster_raft::{RaftLogStore, RaftPartitionSnapshot};
 use serde::{Deserialize, Serialize};
 use tokio::time::{timeout_at, Instant};
 
@@ -60,6 +60,13 @@ pub(crate) struct OwnerCall {
 pub(crate) struct OwnerReply {
     fingerprint: [u8; 32],
     pub(crate) outcome: ClientBackendOutcome,
+}
+
+struct ForwardedPutOrigin<'a> {
+    peer: &'a str,
+    source_epoch: ClusterEpoch,
+    backups: &'a [PartitionMember],
+    scope: [u8; 32],
 }
 
 pub(crate) struct RoutedValueBackend<S: RaftLogStore> {
@@ -356,7 +363,8 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
         &'a self,
         call: &'a OwnerCall,
         deadline: Instant,
-        watch: Option<PutRouteWatch<'a, S>>,
+        route: CheckedPutRoute<'a, S>,
+        origin: ForwardedPutOrigin<'_>,
     ) -> ClientBackendOutcome {
         let _admission = self.admit_owner()?;
         self.owner
@@ -365,8 +373,8 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
                 &call.envelope,
                 self.max_value_bytes,
                 deadline,
-                call.epoch,
-                watch,
+                route,
+                |view, _| self.forwarded_put_epoch(call, &origin, view),
             )
             .await
             .map(|(response, _)| response)
@@ -378,7 +386,42 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
         backups: &[PartitionMember],
         term: u64,
         scope: [u8; 32],
-        view: &hydracache_cluster_raft::RaftPartitionSnapshot,
+        view: &RaftPartitionSnapshot,
+    ) -> Option<ClusterEpoch> {
+        if call.source != *self.local_member() || call.target != call.source || view.term != term {
+            return None;
+        }
+        self.checked_put_epoch(call, backups, scope, view)
+    }
+
+    fn forwarded_put_epoch(
+        &self,
+        call: &OwnerCall,
+        origin: &ForwardedPutOrigin<'_>,
+        view: &RaftPartitionSnapshot,
+    ) -> Option<ClusterEpoch> {
+        if call.version != OWNER_CALL_VERSION
+            || call.source.node.as_str() != origin.peer
+            || call.source.node == call.target.node
+            || call.target != *self.local_member()
+            || !view.members.iter().any(|member| {
+                member.node_id == call.source.node
+                    && member.generation == call.source.generation
+                    && member.epoch == origin.source_epoch
+            })
+        {
+            return None;
+        }
+        self.checked_put_epoch(call, origin.backups, origin.scope, view)
+    }
+
+    // Called with the Raft lock held. Check only the supplied view and call data.
+    fn checked_put_epoch(
+        &self,
+        call: &OwnerCall,
+        backups: &[PartitionMember],
+        scope: [u8; 32],
+        view: &RaftPartitionSnapshot,
     ) -> Option<ClusterEpoch> {
         #[cfg(all(test, feature = "od7-read-trace"))]
         if ROUTE_PROFILE
@@ -387,11 +430,8 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
         {
             return None;
         }
-        if call.source != *self.local_member()
-            || call.target != call.source
-            || self.authorize(&call.principal, &call.tenant).is_err()
+        if self.authorize(&call.principal, &call.tenant).is_err()
             || self.event_scope() != scope
-            || view.term != term
             || !self.owner.replica.roster_compatible(view)
         {
             return None;
@@ -489,28 +529,47 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
             || call.source.node.as_str() != peer
             || call.source.node == call.target.node
             || &call.target != self.owner.replica.local_member()
-            || !snapshot.members.iter().any(|member| {
-                member.node_id == call.source.node && member.generation == call.source.generation
-            })
             || call.partition != partition
-            || !self
-                .owner
-                .replica
-                .placement(snapshot, partition)
-                .is_some_and(|placement| {
-                    placement.epoch == call.epoch && placement.primary == call.target
-                })
         {
             self.observe_stale_route();
             return Err(unavailable());
         }
+        let Some((source_member, placement)) = snapshot
+            .members
+            .iter()
+            .find(|member| {
+                member.node_id == call.source.node && member.generation == call.source.generation
+            })
+            .and_then(|member| {
+                let placement = self.owner.replica.placement(snapshot, partition)?;
+                (placement.epoch == call.epoch && placement.primary == call.target)
+                    .then_some((member, placement))
+            })
+        else {
+            self.observe_stale_route();
+            return Err(unavailable());
+        };
         let remaining = call.expires_at_ms.saturating_sub(unix_time_ms());
         if remaining == 0 {
             return Err(deadline_error());
         }
         let deadline = Instant::now() + Duration::from_millis(remaining).min(OWNER_BUDGET);
         if confirmable {
-            self.execute_forwarded_put(call, deadline, watch).await
+            self.execute_forwarded_put(
+                call,
+                deadline,
+                CheckedPutRoute {
+                    epoch: call.epoch,
+                    watch,
+                },
+                ForwardedPutOrigin {
+                    peer,
+                    source_epoch: source_member.epoch,
+                    backups: &placement.backups,
+                    scope: self.event_scope(),
+                },
+            )
+            .await
         } else {
             self.execute_at_owner(call, deadline).await
         }

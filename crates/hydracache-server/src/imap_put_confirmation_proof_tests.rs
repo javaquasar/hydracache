@@ -39,9 +39,9 @@ struct Probes {
 }
 
 #[derive(Default)]
-struct AfterEcho {
-    received: tokio::sync::Notify,
-    resume: tokio::sync::Notify,
+pub(super) struct AfterEcho {
+    pub(super) received: tokio::sync::Notify,
+    pub(super) resume: tokio::sync::Notify,
 }
 
 #[async_trait::async_trait]
@@ -114,7 +114,7 @@ pub(super) fn track_probes(group: &mut Group) -> UnboundedReceiver<Probe> {
     track_probes_with_gate(group, None)
 }
 
-fn track_probes_with_gate(
+pub(super) fn track_probes_with_gate(
     group: &mut Group,
     after_echo: Option<Arc<AfterEcho>>,
 ) -> UnboundedReceiver<Probe> {
@@ -383,9 +383,10 @@ pub(in crate::imap_value_plane::tests) async fn capture_confirmation_trace(
     let deadline = Instant::now() + Duration::from_millis(40);
     let write = async {
         if case == "refused" {
-            // Forwarded PUTs still revoke their watch on a leadership change.
             backend
-                .write_at_forwarded_put("tenant", &input, 1024, deadline, route.epoch, route.watch)
+                .write_at_forwarded_put("tenant", &input, 1024, deadline, route, |view, _| {
+                    Some(view.epoch)
+                })
                 .await
         } else {
             backend
@@ -440,10 +441,10 @@ pub(in crate::imap_value_plane::tests) async fn capture_confirmation_trace(
         let probe = next_probe(operation.as_mut(), &mut probes, replica, prefix, first).await;
         match case {
             "refused" => {
-                cluster.request_leadership_transfer(1, 2).unwrap();
-                cluster.tick_node(2);
+                start_wave(&mut cluster, &fixture.owner, prefix.partition);
                 probe.answer.send(ProbeAnswer::Lost).unwrap();
                 assert_eq!(operation.await, Err(ambiguous()));
+                assert!(Instant::now() < deadline);
             }
             "expired" => {
                 tokio::time::advance(Duration::from_millis(40)).await;

@@ -1,4 +1,4 @@
-//! Continue the installed image of a direct anonymous PUT after lost authority.
+//! Continue the installed image of an eligible anonymous PUT after lost authority.
 
 use super::*;
 use crate::imap_owner_read::{request_put_continuation, PutAuthorityWait};

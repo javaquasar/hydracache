@@ -2156,7 +2156,7 @@ async fn plan027_b1_audit_wait_isolates_partition_and_hides_pending() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn plan027_b1_audit_excluded_writes_never_wait_for_a_backup() {
+async fn plan027_b1_audit_only_eligible_writes_wait_for_a_backup() {
     for kind in [
         "plain",
         "forwarded",
@@ -2242,8 +2242,11 @@ async fn plan027_b1_audit_excluded_writes_never_wait_for_a_backup() {
                 &input,
                 1024,
                 deadline,
-                route.epoch,
-                watch,
+                CheckedPutRoute {
+                    epoch: route.epoch,
+                    watch,
+                },
+                |view, _| Some(view.epoch),
             );
             drive(&mut cluster, &mut messages, std::pin::pin!(op))
                 .await
@@ -2256,8 +2259,8 @@ async fn plan027_b1_audit_excluded_writes_never_wait_for_a_backup() {
         };
         assert_eq!(result, Err(ambiguous()), "{kind}");
         let calls = transport.calls.lock().unwrap();
-        if kind == "plain" {
-            // Control: the same schedule makes an ordinary PUT wait.
+        if matches!(kind, "plain" | "forwarded") {
+            // Both watched PUTs hold the original deadline while probing the stale replica.
             assert!(calls.len() > 3, "{calls:?}");
             assert_eq!(Instant::now(), deadline);
         } else {

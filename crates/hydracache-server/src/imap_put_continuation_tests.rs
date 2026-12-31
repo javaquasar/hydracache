@@ -1,4 +1,5 @@
 use super::super::route_tests::{hold_response, hold_round};
+use super::transitions::forwarder;
 use super::*;
 use crate::grid_host::RaftHttpTestPeer;
 use axum::http::StatusCode;
@@ -18,6 +19,33 @@ fn assert_unknown(outcome: ClientBackendOutcome) {
 
 #[path = "imap_put_catchup_tests.rs"]
 mod catchup;
+
+#[path = "imap_put_forwarded_tests.rs"]
+mod forwarded;
+
+fn dispatcher_for_put(
+    backend: ValueBackend<hydracache_cluster_raft::InMemoryRaftLogStore>,
+    ingress: Option<(Arc<RaftMetadataRuntime>, Arc<ValueReplica>)>,
+) -> (
+    ClientSurfaceDispatcher,
+    Option<Arc<super::transitions::ForwardTo>>,
+) {
+    let owner = Arc::new(RoutedValueBackend::new(
+        Arc::new(backend),
+        deadline_profile(),
+        1024,
+    ));
+    let (routed, bridge) = if let Some((raft, source)) = ingress {
+        let (routed, bridge) = forwarder(raft, source, owner);
+        (routed, Some(bridge))
+    } else {
+        (owner, None)
+    };
+    (
+        ClientSurfaceDispatcher::from_backend(Default::default(), routed).unwrap(),
+        bridge,
+    )
+}
 
 struct HeldPutProposal {
     other: Arc<dyn RaftMessageSink>,
@@ -75,6 +103,10 @@ impl RaftMessageSink for HeldRedelivery {
 
 #[tokio::test(start_paused = true)]
 async fn plan027_drain_proposal_dropped_after_leave() {
+    drain_proposal_dropped(false).await;
+}
+
+async fn drain_proposal_dropped(forwarded: bool) {
     let Group {
         mut cluster,
         fixture,
@@ -120,11 +152,8 @@ async fn plan027_drain_proposal_dropped_after_leave() {
 
     let profile = deadline_profile();
     let identity = ClientIdentity::new(profile.principal(), &profile.tenant).unwrap();
-    let dispatcher = ClientSurfaceDispatcher::from_backend(
-        Default::default(),
-        Arc::new(RoutedValueBackend::new(Arc::new(backend), profile, 1024)),
-    )
-    .unwrap();
+    let ingress = forwarded.then(|| (cluster.node(3), fixture.transport.replicas[0].clone()));
+    let (dispatcher, bridge) = dispatcher_for_put(backend, ingress);
     let (mut proposed, release_reply) = fixture.owner.pause_put_reply();
     let started = Instant::now();
     let deadline = started + WRITE_WAIT;
@@ -267,6 +296,9 @@ async fn plan027_drain_proposal_dropped_after_leave() {
         Ok(ClientResponse::Stored)
     );
     assert!(Instant::now() < deadline);
+    if let Some(bridge) = bridge {
+        assert_eq!(bridge.calls.load(Ordering::Relaxed), 1);
+    }
     assert_eq!(fixture.owner.owner_applies(), 1);
     assert_eq!(fixture.transport.replicas[0].replica_applies(), 1);
     for id in 1..=3 {
@@ -456,6 +488,10 @@ enum ProposedSchedule {
 }
 
 async fn proposed_leadership_transfer(schedule: ProposedSchedule) {
+    proposed_leadership_transfer_via(schedule, false).await;
+}
+
+async fn proposed_leadership_transfer_via(schedule: ProposedSchedule, forwarded: bool) {
     use pending::journal_cost::{Cost, COST};
     use std::cell::Cell;
     use ProposedSchedule::*;
@@ -481,26 +517,29 @@ async fn proposed_leadership_transfer(schedule: ProposedSchedule) {
     let raft = backend.raft.clone();
     let profile = deadline_profile();
     let identity = ClientIdentity::new(profile.principal(), &profile.tenant).unwrap();
-    let dispatcher = ClientSurfaceDispatcher::from_backend(
-        Default::default(),
-        Arc::new(RoutedValueBackend::new(Arc::new(backend), profile, 1024)),
-    )
-    .unwrap();
+    let ingress = forwarded.then(|| (cluster.node(3), fixture.transport.replicas[0].clone()));
+    let (dispatcher, bridge) = dispatcher_for_put(backend, ingress);
     let (mut proposed, release) = fixture.owner.pause_put_reply();
     fixture
         .transport
         .hold_ack
         .store(schedule == RetainThenExpire, Ordering::Release);
-    let deadline = Instant::now() + WRITE_WAIT;
+    let ingress_deadline = Instant::now() + WRITE_WAIT;
     let attempt = dispatcher.dispatch_verified_request_with_deadline(
         &identity,
         ClientRequestEnvelope::new("proposed-leave-then-transfer", put(b"new")),
-        Some(deadline),
+        Some(ingress_deadline),
     );
+    let owner_deadline = Arc::new(std::sync::OnceLock::new());
+    let attempt = CAPTURE_PUT_DEADLINE.scope(owner_deadline.clone(), attempt);
     let write_cost = Cell::new(Cost::default());
     let attempt = COST.scope(Cell::new(Cost::default()), async {
         let response = attempt.await.result;
         write_cost.set(COST.with(Cell::get));
+        if let Some(bridge) = &bridge {
+            assert_eq!(bridge.calls.load(Ordering::Relaxed), 1);
+            assert_eq!(write_cost.get().decisions, 1);
+        }
         response
     });
     #[cfg(feature = "od7-read-trace")]
@@ -531,6 +570,12 @@ async fn proposed_leadership_transfer(schedule: ProposedSchedule) {
         result = attempt.as_mut() => panic!("completed before submission: {result:?}"),
         prefix = &mut proposed => prefix.unwrap(),
     };
+    let deadline = *owner_deadline.get().expect("owner budget was captured");
+    if forwarded {
+        assert!(deadline <= ingress_deadline);
+    } else {
+        assert_eq!(deadline, ingress_deadline);
+    }
     let mut late = raft.take_outbound_messages();
     assert!(!late.is_empty());
     let transfer = |cluster: &mut RuntimeRaftCluster| {
@@ -673,10 +718,12 @@ async fn proposed_leadership_transfer(schedule: ProposedSchedule) {
             hold_round(&mut cluster, attempt.as_mut(), &mut messages, false).await;
         assert_ne!(fresh, initial);
         if let RedeliveryThenReinstall { lost } = schedule {
+            let mut delayed = vec![original];
             if !lost {
                 cluster.drain_until_idle(replies);
                 let repeated = next_proposal(attempt.as_mut(), &mut messages).await;
                 assert_eq!(repeated.decode().unwrap().entries, old_message.entries);
+                delayed.push(repeated);
             }
             leave_unrelated_member(&mut cluster, &fixture.owner, old.partition).await;
             assert_eq!(
@@ -686,6 +733,19 @@ async fn proposed_leadership_transfer(schedule: ProposedSchedule) {
             let current = raft.partition_snapshot().unwrap().value_prefixes[&old.partition];
             assert!(current.epoch > old.epoch);
             assert_eq!(current.version, old.version);
+            if forwarded {
+                cluster.drain_until_idle(delayed);
+                cluster.tick_node(3);
+                for id in 1..=3 {
+                    let cut = cluster.node(id).partition_snapshot().unwrap();
+                    assert_eq!(cut.value_prefixes[&old.partition], current);
+                }
+                let expected = &[b"new".as_slice()];
+                assert_eq!(
+                    fixture.owner.assert_put_history(current, expected),
+                    fixture.transport.replicas[0].assert_put_history(current, expected)
+                );
+            }
             assert_single_prefix_proposal(&cluster, current);
             assert_eq!(fixture.owner.owner_applies(), 2);
             #[cfg(feature = "od7-read-trace")]
@@ -1240,6 +1300,10 @@ enum InstalledSchedule {
 }
 
 async fn installed_leadership_transfer(schedule: InstalledSchedule) {
+    installed_leadership_transfer_via(schedule, false).await;
+}
+
+async fn installed_leadership_transfer_via(schedule: InstalledSchedule, forwarded: bool) {
     use InstalledSchedule::*;
 
     let leave = matches!(schedule, InterruptedRead | BeforeRead | AfterReinstall);
@@ -1261,17 +1325,16 @@ async fn installed_leadership_transfer(schedule: InstalledSchedule) {
     let profile = deadline_profile();
     let identity = ClientIdentity::new(profile.principal(), &profile.tenant).unwrap();
     let raft = backend.raft.clone();
-    let dispatcher = ClientSurfaceDispatcher::from_backend(
-        Default::default(),
-        Arc::new(RoutedValueBackend::new(Arc::new(backend), profile, 1024)),
-    )
-    .unwrap();
+    let ingress = forwarded.then(|| (cluster.node(3), fixture.transport.replicas[0].clone()));
+    let (dispatcher, bridge) = dispatcher_for_put(backend, ingress);
     let deadline = Instant::now() + WRITE_WAIT;
     let op = dispatcher.dispatch_verified_request_with_deadline(
         &identity,
         ClientRequestEnvelope::new("leave-then-transfer", put(b"new")),
         Some(deadline),
     );
+    let owner_deadline = Arc::new(std::sync::OnceLock::new());
+    let op = CAPTURE_PUT_DEADLINE.scope(owner_deadline.clone(), op);
     #[cfg(feature = "od7-read-trace")]
     let (capture, mut paths) = tokio::sync::mpsc::unbounded_channel();
     #[cfg(feature = "od7-read-trace")]
@@ -1415,7 +1478,13 @@ async fn installed_leadership_transfer(schedule: InstalledSchedule) {
         let (reply, cost) = drive(&mut cluster, &mut messages, op.as_mut()).await;
         assert_eq!(reply, Err(ambiguous()));
         assert_eq!((cost.decisions, cost.installs), (1, 1));
-        assert_eq!(Instant::now(), deadline);
+        let captured = *owner_deadline.get().expect("owner budget was captured");
+        if forwarded {
+            assert!(captured <= deadline);
+        } else {
+            assert_eq!(captured, deadline);
+        }
+        assert_eq!(Instant::now(), captured);
         assert!(!raft
             .partition_snapshot()
             .unwrap()
@@ -1458,6 +1527,10 @@ async fn installed_leadership_transfer(schedule: InstalledSchedule) {
     }
     let (reply, cost) = drive(&mut cluster, &mut messages, op.as_mut()).await;
     assert_eq!(reply, Ok(ClientResponse::Stored));
+    if let Some(bridge) = bridge {
+        assert_eq!(bridge.calls.load(Ordering::Relaxed), 1);
+        assert!(Instant::now() < deadline);
+    }
     let installs = 1 + usize::from(leave);
     assert_eq!((cost.decisions, cost.installs), (1, installs));
     let prefix = raft.partition_snapshot().unwrap().value_prefixes[&fixture.partition];
@@ -2373,8 +2446,11 @@ async fn plan027_trace_keeps_routed_watch_on_early_refusal() {
                 &request,
                 1024,
                 Instant::now() + WRITE_WAIT,
-                route.epoch,
-                watch,
+                CheckedPutRoute {
+                    epoch: route.epoch,
+                    watch,
+                },
+                |view, _| Some(view.epoch),
             ),
         )
         .await;
