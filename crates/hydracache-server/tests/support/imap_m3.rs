@@ -15,10 +15,34 @@ mod clean_audit;
 mod clean;
 
 #[cfg(feature = "od7-read-trace")]
+#[path = "imap_m3_read_index_trace.rs"]
+mod read_index_trace;
+
+#[cfg(feature = "od7-read-trace")]
 #[path = "imap_m3_epoch_store.rs"]
 mod epoch_store;
 
 const DRAIN_MS: u64 = 30_000;
+#[cfg(target_os = "linux")]
+const PORTS: [u16; 12] = [
+    32610, 32929, 32502, 32613, 32614, 32615, 32616, 32617, 32618, 32619, 32620, 32621,
+];
+#[cfg(any(target_os = "linux", feature = "od7-read-trace"))]
+const MAX_ATTEMPTS: u64 = 8_192;
+
+#[cfg(any(target_os = "linux", feature = "od7-read-trace"))]
+fn writer_generation(slot: u8) -> u64 {
+    75100 + u64::from(slot)
+}
+
+#[cfg(any(target_os = "linux", feature = "od7-read-trace"))]
+fn writer_ingress(slot: u8, forward: bool) -> u8 {
+    if forward {
+        3 - slot
+    } else {
+        slot
+    }
+}
 const BLOCKED_CHUNK: u32 = 1;
 const LOG_PREFIXES: &[&str] = &[
     "HYDRACACHE_IMAP_SNAPSHOT ",
@@ -438,6 +462,11 @@ async fn imap_m3_drain_diagnostic() {
         #[cfg(not(target_os = "linux"))]
         panic!("the clean M3 fixture with {writers} writers requires Linux fixed owners");
     }
+    assert_ne!(
+        std::env::var("HYDRACACHE_M3_FORWARD_WRITERS").as_deref(),
+        Ok("1"),
+        "HYDRACACHE_M3_FORWARD_WRITERS requires clean M3"
+    );
     let mut evidence = Evidence::new(root);
     evidence.record("registration", json!({
         "history": history, "extra_keys": extra_keys, "drain_ms": DRAIN_MS,

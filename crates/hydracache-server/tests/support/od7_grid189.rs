@@ -285,6 +285,7 @@ fn prepare_grid(
         toml::to_string(&profile).unwrap(),
     );
     let spec = MemberClusterSpec {
+        m3_epoch_trace: None,
         ax42_read_trace: trace_root,
         root: storage,
         addresses,

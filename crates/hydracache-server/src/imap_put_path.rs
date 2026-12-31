@@ -140,7 +140,7 @@ struct InstalledImage {
 }
 
 pub(super) struct Trace {
-    invocation: Option<(u64, u64)>,
+    invocation: Option<crate::hc2::m3_reply::OwnerTraceId>,
     deadline: Instant,
     path: Option<Path>,
     reply_term_changed: bool,
@@ -158,15 +158,20 @@ tokio::task_local! {
 }
 
 impl Trace {
-    pub(super) fn start(deadline: Instant) -> Option<Self> {
-        let invocation = crate::hc2::m3_writer_invocation();
+    pub(super) fn start(
+        deadline: Instant,
+        routed_epoch: Option<hydracache::ClusterEpoch>,
+    ) -> Option<Self> {
+        use crate::hc2::m3_reply::OwnerTraceId;
+
+        let invocation = crate::hc2::m3_reply::owner_trace_id();
         #[cfg(test)]
         let capture = CAPTURE.try_with(Clone::clone).ok();
         #[cfg(test)]
         let enabled = invocation.is_some() || capture.is_some();
         #[cfg(not(test))]
         let enabled = invocation.is_some();
-        enabled.then(|| Self {
+        let trace = enabled.then(|| Self {
             invocation,
             deadline,
             path: Some(Path {
@@ -180,7 +185,16 @@ impl Trace {
             image: 1,
             #[cfg(test)]
             capture,
-        })
+        });
+        if let (Some(OwnerTraceId::Forwarded(id)), Some(epoch)) = (
+            trace.as_ref().and_then(|trace| trace.invocation.as_ref()),
+            routed_epoch,
+        ) {
+            id.record(serde_json::json!({
+                "stage": "put_entered", "call_epoch": epoch.value(), "local_epoch": epoch.value(),
+            }));
+        }
+        trace
     }
 
     pub(super) fn read_index_refreshed<S: hydracache_cluster_raft::RaftLogStore>(
@@ -784,12 +798,12 @@ impl Trace {
                 .or(watch.candidate_refusal());
             path.continuity.watch = Some(watch);
         }
-        if let Some((generation, correlation)) = self.invocation {
+        if let Some(invocation) = &self.invocation {
             if let Ok(line) = serde_json::to_string(&path) {
                 // The fixture treats a missing line as a diagnostic failure.
                 let _ = writeln!(
                     std::io::stderr().lock(),
-                    "HYDRACACHE_M3_PUT_PATH {generation} {correlation} {line}"
+                    "HYDRACACHE_M3_PUT_PATH {invocation} {line}"
                 );
             }
         }

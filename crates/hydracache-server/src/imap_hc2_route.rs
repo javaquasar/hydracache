@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 use tokio::time::{timeout_at, Instant};
 
 use crate::config::DistributedHc2Config;
+#[cfg(feature = "od7-read-trace")]
+use crate::hc2::m3_reply::{self, OwnerFingerprint, ACCEPTED_OWNER_CALL};
 use crate::hc2::unix_time_ms;
 use crate::imap_ops::{Denial, IMapOps};
 use crate::imap_owner_read::unavailable;
@@ -53,6 +55,27 @@ pub(crate) struct OwnerCall {
     tenant: String,
     expires_at_ms: u64,
     envelope: ClientRequestEnvelope,
+}
+
+#[cfg(feature = "od7-read-trace")]
+impl OwnerCall {
+    fn traced_put_value(&self) -> Option<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        let enabled = m3_reply::forward_writers();
+        #[cfg(test)]
+        let enabled = enabled || m3_reply::OWNER_CALL_ROWS.try_with(|_| ()).is_ok();
+        if !enabled || self.envelope.idempotency_key.is_some() {
+            return None;
+        }
+        match &self.envelope.request {
+            ClientRequest::Put {
+                value,
+                ttl_ms: None,
+                ..
+            } => Some(Sha256::digest(value).into()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -366,7 +389,17 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
         route: CheckedPutRoute<'a, S>,
         origin: ForwardedPutOrigin<'_>,
     ) -> ClientBackendOutcome {
-        let _admission = self.admit_owner()?;
+        let admission = self.admit_owner();
+        #[cfg(feature = "od7-read-trace")]
+        let admission = admission.inspect_err(|error| {
+            let reason = if error.code == ClientErrorCode::RateLimited {
+                "owner_saturated"
+            } else {
+                "owner_draining"
+            };
+            m3_reply::record_admission_refusal(call.epoch, reason);
+        });
+        let _admission = admission?;
         self.owner
             .write_at_forwarded_put(
                 &call.tenant,
@@ -489,6 +522,24 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
         call: OwnerCall,
     ) -> OwnerReply {
         let fingerprint = hash(&call);
+        #[cfg(feature = "od7-read-trace")]
+        if let Some(value_sha256) = call.traced_put_value() {
+            let id = OwnerFingerprint(fingerprint);
+            id.record(serde_json::json!({
+                "stage": "received", "partition": call.partition.value(), "epoch": call.epoch.value(),
+                "value_sha256": value_sha256,
+            }));
+            let outcome = ACCEPTED_OWNER_CALL
+                .scope(id, self.receive_checked(peer, outer_epoch, &call))
+                .await;
+            id.record(serde_json::json!({
+                "stage": "owner_reply", "kind": m3_reply::owner_reply_kind(&outcome),
+            }));
+            return OwnerReply {
+                fingerprint,
+                outcome,
+            };
+        }
         let outcome = self.receive_checked(peer, outer_epoch, &call).await;
         OwnerReply {
             fingerprint,
@@ -502,17 +553,45 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
         outer_epoch: u64,
         call: &OwnerCall,
     ) -> ClientBackendOutcome {
-        self.authorize(&call.principal, &call.tenant)?;
-        call.envelope.validate_protocol()?;
+        #[cfg(feature = "od7-read-trace")]
+        let record_refusal = |reason, local_epoch: Option<ClusterEpoch>| {
+            let _ = ACCEPTED_OWNER_CALL.try_with(|id| {
+                id.record(serde_json::json!({
+                    "stage": "route_refused", "reason": reason, "call_epoch": call.epoch.value(),
+                    "outer_epoch": outer_epoch, "local_epoch": local_epoch.map(ClusterEpoch::value),
+                }));
+            });
+        };
+        macro_rules! checked {
+            ($result:expr, $reason:expr, $local_epoch:expr) => {{
+                let result = $result;
+                #[cfg(feature = "od7-read-trace")]
+                let result = result.inspect_err(|_| record_refusal($reason, $local_epoch));
+                result?
+            }};
+        }
+        checked!(
+            self.authorize(&call.principal, &call.tenant),
+            "unauthorized",
+            None
+        );
+        checked!(call.envelope.validate_protocol(), "invalid_protocol", None);
         let confirmable = confirmable_put(&call.envelope);
         let watched;
         let ordinary;
         let (snapshot, partition, watch) = if confirmable {
-            let partition = self.route_partition(&call.tenant, &call.envelope.request)?;
-            let (snapshot, watch) = self
-                .owner
-                .watch_put_route(partition)
-                .ok_or_else(unavailable)?;
+            let partition = checked!(
+                self.route_partition(&call.tenant, &call.envelope.request),
+                "partition_unroutable",
+                None
+            );
+            let (snapshot, watch) = checked!(
+                self.owner
+                    .watch_put_route(partition)
+                    .ok_or_else(unavailable),
+                "snapshot_missing",
+                None
+            );
             watched = snapshot;
             (watched.as_ref(), partition, watch)
         } else {
@@ -524,33 +603,68 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
             let partition = self.route_partition(&call.tenant, &call.envelope.request)?;
             (&ordinary, partition, None)
         };
-        if call.version != OWNER_CALL_VERSION
-            || outer_epoch != call.epoch.value()
-            || call.source.node.as_str() != peer
-            || call.source.node == call.target.node
-            || &call.target != self.owner.replica.local_member()
-            || call.partition != partition
-        {
-            self.observe_stale_route();
-            return Err(unavailable());
+        macro_rules! stale {
+            ($reason:expr, $local_epoch:expr) => {{
+                self.observe_stale_route();
+                #[cfg(feature = "od7-read-trace")]
+                record_refusal($reason, Some($local_epoch));
+                return Err(unavailable());
+            }};
         }
-        let Some((source_member, placement)) = snapshot
-            .members
-            .iter()
-            .find(|member| {
-                member.node_id == call.source.node && member.generation == call.source.generation
-            })
-            .and_then(|member| {
-                let placement = self.owner.replica.placement(snapshot, partition)?;
-                (placement.epoch == call.epoch && placement.primary == call.target)
-                    .then_some((member, placement))
-            })
-        else {
-            self.observe_stale_route();
-            return Err(unavailable());
+        if call.version != OWNER_CALL_VERSION {
+            stale!("owner_call_version", snapshot.epoch);
+        }
+        if outer_epoch != call.epoch.value() {
+            stale!("outer_epoch_mismatch", snapshot.epoch);
+        }
+        if call.source.node.as_str() != peer {
+            stale!("source_peer_mismatch", snapshot.epoch);
+        }
+        if call.source.node == call.target.node {
+            stale!("source_is_target", snapshot.epoch);
+        }
+        if &call.target != self.owner.replica.local_member() {
+            stale!("target_mismatch", snapshot.epoch);
+        }
+        if call.partition != partition {
+            stale!("partition_mismatch", snapshot.epoch);
+        }
+        let Some(source_member) = snapshot.members.iter().find(|member| {
+            member.node_id == call.source.node && member.generation == call.source.generation
+        }) else {
+            stale!(
+                if snapshot
+                    .members
+                    .iter()
+                    .any(|member| member.node_id == call.source.node)
+                {
+                    "source_generation_mismatch"
+                } else {
+                    "source_missing"
+                },
+                snapshot.epoch
+            );
         };
+        let Some(placement) = self.owner.replica.placement(snapshot, partition) else {
+            stale!("placement_missing", snapshot.epoch);
+        };
+        if placement.epoch != call.epoch {
+            stale!(
+                if call.epoch < placement.epoch {
+                    "call_epoch_behind"
+                } else {
+                    "call_epoch_ahead"
+                },
+                placement.epoch
+            );
+        }
+        if placement.primary != call.target {
+            stale!("placement_owner_mismatch", placement.epoch);
+        }
         let remaining = call.expires_at_ms.saturating_sub(unix_time_ms());
         if remaining == 0 {
+            #[cfg(feature = "od7-read-trace")]
+            record_refusal("expired", Some(placement.epoch));
             return Err(deadline_error());
         }
         let deadline = Instant::now() + Duration::from_millis(remaining).min(OWNER_BUDGET);
@@ -663,6 +777,19 @@ impl<S: RaftLogStore + 'static> ClientDataBackend for RoutedValueBackend<S> {
                 .value_transport
                 .as_ref()
                 .ok_or_else(unavailable)?;
+            #[cfg(feature = "od7-read-trace")]
+            let forward_trace = m3_reply::m3_writer_invocation().and_then(|id| {
+                call.traced_put_value()
+                    .map(|value_sha256| (id, value_sha256))
+            });
+            #[cfg(feature = "od7-read-trace")]
+            if let Some(((generation, correlation), value_sha256)) = forward_trace {
+                OwnerFingerprint(fingerprint).record(serde_json::json!({
+                    "stage": "sent", "generation": generation, "correlation": correlation,
+                    "partition": call.partition.value(), "epoch": call.epoch.value(),
+                    "value_sha256": value_sha256,
+                }));
+            }
             let reply = timeout_at(deadline, transport.call_owner(&call))
                 .await
                 .map_err(|_| outcome_unknown())?
@@ -670,7 +797,16 @@ impl<S: RaftLogStore + 'static> ClientDataBackend for RoutedValueBackend<S> {
             if reply.fingerprint != fingerprint {
                 return Err(outcome_unknown());
             }
-            if confirmable && reply.outcome.is_ok() && Instant::now() >= deadline {
+            let reply_expired = confirmable && reply.outcome.is_ok() && Instant::now() >= deadline;
+            #[cfg(feature = "od7-read-trace")]
+            if let Some(((generation, correlation), _)) = forward_trace {
+                OwnerFingerprint(reply.fingerprint).record(serde_json::json!({
+                    "stage": "ingress_reply", "generation": generation, "correlation": correlation,
+                    "kind": m3_reply::owner_reply_kind(&reply.outcome),
+                    "reply_expired": reply_expired,
+                }));
+            }
+            if reply_expired {
                 return Err(outcome_unknown());
             }
             reply.outcome

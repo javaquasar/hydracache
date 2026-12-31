@@ -50,9 +50,7 @@ mod bulk;
 
 #[cfg(feature = "od7-read-trace")]
 #[path = "hc2_m3_reply.rs"]
-mod m3_reply;
-#[cfg(feature = "od7-read-trace")]
-pub(crate) use m3_reply::m3_writer_invocation;
+pub(crate) mod m3_reply;
 
 #[cfg(any(test, feature = "od7-p3"))]
 #[path = "hc2_p3.rs"]

@@ -1606,14 +1606,26 @@ impl<S: RaftLogStore> ValueBackend<S> {
         route: CheckedPutRoute<'a, S>,
         check: impl Fn(&RaftPartitionSnapshot, Option<u64>) -> Option<ClusterEpoch> + Send + Sync,
     ) -> Result<AppliedOutcome, ClientErrorEnvelope> {
-        let (input, deadline) = self.write_input(
+        let input = self.write_input(
             tenant,
             envelope,
             max_value_bytes,
             Some(route.epoch),
             deadline,
-        )?;
+        );
+        #[cfg(feature = "od7-read-trace")]
+        let input = input.inspect_err(|error| {
+            let reason = if error.code == ClientErrorCode::TooLarge {
+                "write_input_too_large"
+            } else {
+                "write_input_invalid"
+            };
+            crate::hc2::m3_reply::record_admission_refusal(route.epoch, reason);
+        });
+        let (input, deadline) = input?;
         if input.identity.is_some() || !matches!(input.operation, WriteOp::Put(_, None)) {
+            #[cfg(feature = "od7-read-trace")]
+            crate::hc2::m3_reply::record_admission_refusal(route.epoch, "write_input_invalid");
             return Err(before_apply());
         }
         self.write_to(
@@ -1723,7 +1735,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
     ) -> Result<AppliedOutcome, ClientErrorEnvelope> {
         let mut trace =
             if input.identity.is_none() && matches!(input.operation, WriteOp::Put(_, None)) {
-                put_path::Trace::start(deadline)
+                put_path::Trace::start(deadline, input.routed_epoch)
             } else {
                 None
             };

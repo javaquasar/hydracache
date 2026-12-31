@@ -83,6 +83,234 @@ enum IngressCut {
     Reinstall,
 }
 
+#[cfg(feature = "od7-read-trace")]
+#[tokio::test(start_paused = true)]
+async fn plan027_b32_fix1_receive_checks_both_epoch_directions() {
+    use crate::hc2::m3_reply::OWNER_CALL_ROWS;
+    use crate::imap_owner_read::m3_read_trace;
+    use crate::imap_value_journal::hash;
+    use serde_json::json;
+
+    let fixture = Fixture::new(1).await;
+    let profile = deadline_profile();
+    let principal = profile.principal();
+    let tenant = profile.tenant.clone();
+    let owner = RoutedValueBackend::new(fixture.backend.clone(), profile, 1024);
+    let view = snapshot(&fixture);
+    let placement = fixture.owner.placement(&view, fixture.partition).unwrap();
+    let epoch = placement.epoch.value();
+    let source = &placement.backups[0];
+    let original = journal_images(&fixture);
+    for (call_epoch, reason) in [
+        (epoch - 1, Some("call_epoch_behind")),
+        (epoch + 1, Some("call_epoch_ahead")),
+        (epoch, Some("expired")),
+        (epoch, None),
+    ] {
+        let call: OwnerCall = serde_json::from_value(json!({
+            "version": 1,
+            "target": placement.primary,
+            "epoch": call_epoch,
+            "source": source,
+            "partition": placement.partition,
+            "principal": principal,
+            "tenant": tenant,
+            "expires_at_ms": if reason == Some("expired") { 0 } else { u64::MAX },
+            "envelope": ClientRequestEnvelope::new("route-check", put(b"value")),
+        }))
+        .unwrap();
+        let fingerprint = hash(&call);
+        let (put_capture, mut paths) = tokio::sync::mpsc::unbounded_channel();
+        let (read_capture, mut reads) = tokio::sync::mpsc::unbounded_channel();
+        let receive = owner.receive(source.node.as_str(), call_epoch, call);
+        let receive = put_path::CAPTURE.scope(
+            put_capture,
+            m3_read_trace::CAPTURE.scope(read_capture, receive),
+        );
+        let (reply, rows) = OWNER_CALL_ROWS
+            .scope(Default::default(), async {
+                let reply = receive.await;
+                (reply, OWNER_CALL_ROWS.with(|rows| rows.take()))
+            })
+            .await;
+        let [(accepted, received), (checked, decision), (returned, response)] = rows.as_slice()
+        else {
+            panic!("expected receive, decision and reply: {rows:?}");
+        };
+        assert_eq!([*accepted, *checked, *returned], [fingerprint; 3]);
+        assert_eq!(received["stage"], "received");
+        assert_eq!(received["epoch"], call_epoch);
+        if let Some(reason) = reason {
+            let expected = if reason == "expired" {
+                ClientErrorCode::DeadlineExceeded
+            } else {
+                ClientErrorCode::BackendUnavailable
+            };
+            assert_eq!(reply.outcome.unwrap_err().code, expected);
+            assert_eq!(
+                decision,
+                &json!({"stage":"route_refused", "reason":reason, "call_epoch":call_epoch, "outer_epoch":call_epoch, "local_epoch":epoch})
+            );
+            assert_eq!(response, &json!({"stage":"owner_reply", "kind":"refused"}));
+            assert!(matches!(paths.try_recv(), Err(TryRecvError::Disconnected)));
+            assert!(matches!(reads.try_recv(), Err(TryRecvError::Disconnected)));
+            assert_untouched(&fixture, &original);
+        } else {
+            assert_eq!(reply.outcome, Ok(ClientResponse::Stored));
+            assert_eq!(
+                decision,
+                &json!({"stage":"put_entered", "call_epoch":epoch, "local_epoch":epoch})
+            );
+            assert_eq!(response, &json!({"stage":"owner_reply", "kind":"stored"}));
+            assert!(paths.try_recv().is_ok());
+            assert_eq!(reads.try_recv().unwrap()["stage"], "entered");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_b32_fix2_ingress_deadline_with_diagnostic_delay() {
+    for offset in [-1, 0, 1] {
+        let run = ingress_reply(
+            offset,
+            IngressCut::Ordinary,
+            false,
+            false,
+            HeldReplyFault::None,
+        );
+        #[cfg(feature = "od7-read-trace")]
+        {
+            use crate::hc2::m3_reply::{INGRESS_REPLY_DELAY, OWNER_CALL_ROWS};
+            OWNER_CALL_ROWS
+                .scope(Default::default(), async {
+                    INGRESS_REPLY_DELAY
+                        .scope(Duration::from_millis(3), run)
+                        .await;
+                    let rows = OWNER_CALL_ROWS.with(|rows| rows.take());
+                    assert_eq!(
+                        rows.iter()
+                            .filter(|(_, row)| row["stage"] == "ingress_reply")
+                            .count(),
+                        1
+                    );
+                    let (_, returned) = rows
+                        .iter()
+                        .find(|(_, row)| row["stage"] == "ingress_reply")
+                        .unwrap();
+                    assert_eq!(returned["kind"], "stored", "{offset} ms");
+                    assert_eq!(returned["reply_expired"], offset >= 0, "{offset} ms");
+                })
+                .await;
+        }
+        #[cfg(not(feature = "od7-read-trace"))]
+        run.await;
+    }
+}
+
+#[cfg(feature = "od7-read-trace")]
+#[tokio::test(start_paused = true)]
+async fn plan027_b32_fix2_receive_reports_admission_refusal() {
+    use crate::config::IMapOperationalConfig;
+    use crate::hc2::m3_reply::OWNER_CALL_ROWS;
+    use crate::imap_ops::IMapOps;
+    use crate::imap_value_journal::hash;
+    use serde_json::json;
+
+    let fixture = Fixture::new(1).await;
+    let profile = deadline_profile();
+    let view = snapshot(&fixture);
+    let placement = fixture.owner.placement(&view, fixture.partition).unwrap();
+    let source = &placement.backups[0];
+    let epoch = placement.epoch.value();
+    let original = journal_images(&fixture);
+    let call = json!({
+        "version": 1, "target": placement.primary, "epoch": epoch, "source": source,
+        "partition": placement.partition, "principal": profile.principal(), "tenant": profile.tenant,
+        "expires_at_ms": u64::MAX, "envelope": ClientRequestEnvelope::new("admit-check", put(b"value")),
+    });
+    for (reason, code) in [
+        ("owner_draining", ClientErrorCode::BackendUnavailable),
+        ("owner_saturated", ClientErrorCode::RateLimited),
+        ("write_input_too_large", ClientErrorCode::TooLarge),
+    ] {
+        let ops = Arc::new(IMapOps::new(IMapOperationalConfig {
+            max_inflight: 1,
+            ..Default::default()
+        }));
+        let _busy = (reason == "owner_saturated").then(|| ops.enter(true).ok().unwrap());
+        if reason == "owner_draining" {
+            ops.begin_drain();
+        }
+        let max_value_bytes = if reason == "write_input_too_large" {
+            1
+        } else {
+            1024
+        };
+        let replica = Arc::new(
+            ValueReplica::with_journal(
+                ValueJournal::temporary(),
+                fixture.owner.local.clone(),
+                scope(),
+                fixture.owner.replication,
+            )
+            .unwrap()
+            .with_operations(Some(ops.clone())),
+        );
+        let backend = Arc::new(ValueBackend {
+            raft: fixture.backend.raft.clone(),
+            raft_transport: fixture.backend.raft_transport.clone(),
+            value_transport: fixture.backend.value_transport.clone(),
+            read: RaftOwnerReadBackend::new(
+                fixture.backend.raft.clone(),
+                fixture.backend.raft_transport.clone(),
+                replica.clone(),
+                fixture.owner.local.clone(),
+                D2_PARTITION_COUNT,
+                fixture.owner.replication,
+            ),
+            replica,
+        });
+        let owner = RoutedValueBackend::new(backend, profile.clone(), max_value_bytes);
+        let call: OwnerCall = serde_json::from_value(call.clone()).unwrap();
+        let fingerprint = hash(&call);
+        let (paths, mut observed_paths) = tokio::sync::mpsc::unbounded_channel();
+        let (reads, mut observed_reads) = tokio::sync::mpsc::unbounded_channel();
+        let (reply, rows) = OWNER_CALL_ROWS
+            .scope(Default::default(), async {
+                let reply = put_path::CAPTURE
+                    .scope(
+                        paths,
+                        crate::imap_owner_read::m3_read_trace::CAPTURE
+                            .scope(reads, owner.receive(source.node.as_str(), epoch, call)),
+                    )
+                    .await;
+                (reply, OWNER_CALL_ROWS.with(|rows| rows.take()))
+            })
+            .await;
+        assert_eq!(reply.outcome.unwrap_err().code, code);
+        let [(accepted, received), (checked, decision), (returned, response)] = rows.as_slice()
+        else {
+            panic!("expected receive, decision and reply: {rows:?}");
+        };
+        assert_eq!([*accepted, *checked, *returned], [fingerprint; 3]);
+        assert_eq!(received["stage"], "received");
+        assert_eq!(
+            *decision,
+            json!({"stage":"admission_refused", "reason":reason, "call_epoch":epoch})
+        );
+        assert_eq!(*response, json!({"stage":"owner_reply", "kind":"refused"}));
+        assert!(matches!(
+            observed_paths.try_recv(),
+            Err(TryRecvError::Disconnected)
+        ));
+        assert!(matches!(
+            observed_reads.try_recv(),
+            Err(TryRecvError::Disconnected)
+        ));
+        assert_untouched(&fixture, &original);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn plan027_forwarded_ingress_checks_final_reply_after_reinstall() {
     for offset in [-1, 0, 1] {
@@ -219,6 +447,11 @@ async fn ingress_reply(
     bridge.release.add_permits(1);
     let reply = attempt.await;
     assert_eq!(bridge.calls.load(Ordering::Relaxed), 1);
+    #[cfg(feature = "od7-read-trace")]
+    let elapsed = elapsed
+        + crate::hc2::m3_reply::INGRESS_REPLY_DELAY
+            .try_with(|delay| *delay)
+            .unwrap_or_default();
     assert_eq!(Instant::now() - started, elapsed);
     let expected = if fault != HeldReplyFault::None || (!identified && !denied && offset >= 0) {
         Err(ClientErrorEnvelope::new(

@@ -9,7 +9,16 @@ use hydracache_cluster_raft::RaftFenceRefusal;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{writer_generation, Evidence, WriterResult, WriterSeed, MAX_ATTEMPTS, PORTS};
+#[cfg(target_os = "linux")]
+use super::{
+    clean::{WriterResult, WriterSeed},
+    Evidence, PORTS,
+};
+use super::{writer_generation, writer_ingress, MAX_ATTEMPTS};
+
+#[path = "imap_m3_forward_trace.rs"]
+mod forward;
+use forward::{ForwardHop, ForwardTraces, RouteRefusal};
 
 #[path = "../../src/imap_put_confirmation_trace.rs"]
 mod confirmation;
@@ -33,6 +42,8 @@ struct InvocationRows {
     redelivery: Vec<OwnerRow>,
     put_path: Vec<ServerRow<PutPath>>,
     reply: Vec<ServerRow<Reply>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    forwarded: Option<ForwardHop>,
 }
 
 #[derive(Serialize)]
@@ -56,6 +67,9 @@ struct PutPath {
     refreshed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     direct_route_epoch: Option<u64>,
+    // Filled only by the fingerprint join, never by deserializing a PUT path.
+    #[serde(skip)]
+    forwarded_epoch: Option<u64>,
     #[serde(deserialize_with = "required_nullable")]
     proof_context: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -336,27 +350,14 @@ fn add_log_row(
 ) -> Result<(), &'static str> {
     if let Some(record) = text.strip_prefix(PREFIX) {
         let (id, event) = parse_record(record).ok_or("malformed_owner_row")?;
-        let rows = records.entry(id).or_default();
-        let target = if matches!(
-            event,
-            Event::Entered {
-                redelivery_of: Some(_),
-                ..
-            }
-        ) || rows
-            .redelivery
-            .last()
-            .is_some_and(|row| !matches!(row.event, Event::Finished { .. }))
-        {
-            &mut rows.redelivery
-        } else {
-            &mut rows.owner
-        };
-        target.push(OwnerRow {
-            member_slot,
-            line,
-            event,
-        });
+        add_read_row(
+            records.entry(id).or_default(),
+            OwnerRow {
+                member_slot,
+                line,
+                event,
+            },
+        );
     } else if let Some(record) = text.strip_prefix(PUT_PATH_PREFIX) {
         let (id, record) = parse_record(record).ok_or("malformed_put_path_row")?;
         records.entry(id).or_default().put_path.push(ServerRow {
@@ -375,77 +376,269 @@ fn add_log_row(
     Ok(())
 }
 
+fn add_read_row(rows: &mut InvocationRows, row: OwnerRow) {
+    let target = if matches!(
+        row.event,
+        Event::Entered {
+            redelivery_of: Some(_),
+            ..
+        }
+    ) || rows
+        .redelivery
+        .last()
+        .is_some_and(|row| !matches!(row.event, Event::Finished { .. }))
+    {
+        &mut rows.redelivery
+    } else {
+        &mut rows.owner
+    };
+    target.push(row);
+}
+
+#[cfg(test)]
 fn owner_records(process_root: &Path) -> io::Result<(OwnerRecords, Vec<Value>)> {
+    owner_records_with_seeds(process_root, &[], None, None)
+}
+
+fn owner_records_with_seeds(
+    process_root: &Path,
+    seeds: &[confirmation::Prefix],
+    expected_nodes: Option<&[u64; 3]>,
+    expected_run: Option<&str>,
+) -> io::Result<(OwnerRecords, Vec<Value>)> {
     let mut records = OwnerRecords::new();
+    let mut forwards = ForwardTraces::default();
     let mut errors = Vec::new();
-    let mut epoch_rows = Vec::<Value>::new();
-    let mut effect_rows = Vec::<Value>::new();
+    let mut epoch_rows = Vec::new();
+    let mut effect_rows = Vec::new();
     for member_slot in 0..3 {
         let file = File::open(process_root.join(format!("member-{member_slot}.log")))?;
+        let expected_node = expected_nodes.map(|nodes| nodes[usize::from(member_slot)]);
+        let mut process_run = expected_run.map(str::to_owned);
         for (line_number, line) in BufReader::new(file).lines().enumerate() {
             let line = line?;
-            if let Some(record) = line.strip_prefix("HYDRACACHE_M3_EPOCH ") {
-                if let Ok(row) = serde_json::from_str::<Value>(record) {
-                    if row["event"] == "apply" && row["kind"] == "prefix" {
+            let line_number = line_number + 1;
+            let raft_row = line
+                .strip_prefix("HYDRACACHE_M3_EPOCH ")
+                .map(|payload| (true, payload))
+                .or_else(|| {
+                    line.strip_prefix("HYDRACACHE_M3_PUT_RAFT ")
+                        .map(|payload| (false, payload))
+                });
+            if let Some((epoch, payload)) = raft_row {
+                let parsed = serde_json::from_str::<Value>(payload);
+                let Ok(record) = parsed else {
+                    errors.push(json!({"error":"malformed_raft_trace_row", "member_slot":member_slot, "line":line_number}));
+                    continue;
+                };
+                let apply = if epoch {
+                    record["event"] == "apply"
+                } else {
+                    record["event"] == "effect"
+                };
+                let row = ServerRow {
+                    member_slot,
+                    line: line_number,
+                    record,
+                };
+                if let Err(error) =
+                    validate_raft_origin(&row, epoch, expected_node, &mut process_run)
+                {
+                    errors.push(error);
+                } else if apply {
+                    if epoch {
                         epoch_rows.push(row);
-                    }
-                }
-            }
-            if let Some(record) = line.strip_prefix("HYDRACACHE_M3_PUT_RAFT ") {
-                if let Ok(row) = serde_json::from_str::<Value>(record) {
-                    if row["event"] == "effect" {
+                    } else {
                         effect_rows.push(row);
                     }
                 }
+                continue;
             }
-            if let Err(error) = add_log_row(&mut records, member_slot, line_number + 1, &line) {
-                errors.push(
-                    json!({"error":error, "member_slot":member_slot, "line":line_number + 1}),
-                );
+            let parsed = forwards
+                .parse(member_slot, line_number, &line)
+                .and_then(|parsed| {
+                    if parsed {
+                        Ok(())
+                    } else {
+                        add_log_row(&mut records, member_slot, line_number, &line)
+                    }
+                });
+            if let Err(error) = parsed {
+                errors.push(json!({"error":error, "member_slot":member_slot, "line":line_number}));
             }
         }
     }
+    forwards.bind(&mut records, &mut errors);
     errors.extend(cluster_redelivery_errors(
         &records,
         &epoch_rows,
         &effect_rows,
+        seeds,
     ));
     Ok((records, errors))
 }
 
+fn validate_raft_origin(
+    row: &ServerRow<Value>,
+    epoch: bool,
+    expected_node: Option<u64>,
+    process_run: &mut Option<String>,
+) -> Result<(), Value> {
+    let record = &row.record;
+    let run = record["run"].as_str().filter(|run| !run.is_empty());
+    if run.is_none()
+        || process_run
+            .as_deref()
+            .is_some_and(|expected| run != Some(expected))
+    {
+        return Err(
+            json!({"error":"raft_trace_run_mismatch", "member_slot":row.member_slot,
+            "line":row.line, "run":run, "expected_run":process_run}),
+        );
+    }
+    if process_run.is_none() {
+        *process_run = run.map(str::to_owned);
+    }
+    // Other PUT_RAFT events describe watches and proposals with different payloads.
+    if epoch || matches!(record["event"].as_str(), Some("effect" | "configuration")) {
+        let node = if epoch {
+            &record["node"]
+        } else {
+            &record["data"]["node"]
+        };
+        if expected_node.is_some() && node.as_u64() != expected_node {
+            return Err(
+                json!({"error":"raft_node_slot_mismatch", "member_slot":row.member_slot,
+                "line":row.line, "raft_node":node, "expected_raft_node":expected_node}),
+            );
+        }
+    }
+    Ok(())
+}
+
+type AppliedEntry<'a> = (&'a str, u64, u64, &'a str);
+
+fn applied_entry<'a>(
+    row: &'a Value,
+    data: &'a Value,
+    hash_field: &str,
+) -> Option<AppliedEntry<'a>> {
+    Some((
+        row["run"].as_str()?,
+        data["index"].as_u64()?,
+        data["entry_term"].as_u64()?,
+        data[hash_field].as_str()?,
+    ))
+}
+
+fn effect_entry(row: &ServerRow<Value>) -> Option<AppliedEntry<'_>> {
+    applied_entry(&row.record, &row.record["data"], "entry_sha256")
+}
+
 fn cluster_redelivery_errors(
     records: &OwnerRecords,
-    epoch_rows: &[Value],
-    effect_rows: &[Value],
+    epoch_rows: &[ServerRow<Value>],
+    effect_rows: &[ServerRow<Value>],
+    seeds: &[confirmation::Prefix],
 ) -> Vec<Value> {
     let mut errors = Vec::new();
-    let epochs: BTreeMap<_, _> = epoch_rows
+    let epoch_entries = epoch_rows
         .iter()
-        .filter_map(|row| {
-            Some((
-                (
-                    row["run"].as_str()?,
-                    row["node"].as_u64()?,
-                    row["index"].as_u64()?,
-                    row["entry_term"].as_u64()?,
-                    row["hash"].as_str()?,
-                ),
-                &row["result"],
-            ))
-        })
-        .collect();
-    for (&(generation, correlation), invocation) in records {
+        .filter_map(|row| Some((applied_entry(&row.record, &row.record, "hash")?, row)));
+    let mut applied_entries = BTreeMap::new();
+    for (run, index, term, hash) in epoch_entries
+        .clone()
+        .map(|(entry, _)| entry)
+        .chain(effect_rows.iter().filter_map(effect_entry))
+    {
+        let first = applied_entries.entry((run, index)).or_insert((term, hash));
+        if *first != (term, hash) {
+            errors.push(json!({"error":"conflicting_applied_raft_entry", "run":run,
+                "index":index, "first_term":first.0, "first_hash":first.1,
+                "entry_term":term, "entry_sha256":hash}));
+        }
+    }
+    let mut epochs = BTreeMap::new();
+    let mut epoch_lines = BTreeMap::new();
+    for (entry @ (run, index, term, hash), row) in
+        epoch_entries.filter(|(_, row)| row.record.get("kind").is_none_or(|kind| kind == "prefix"))
+    {
+        epoch_lines
+            .entry((entry, row.member_slot))
+            .or_insert(row.line);
+        if let Some(node) = row.record["node"].as_u64() {
+            let result = &row.record["result"];
+            let first = epochs
+                .entry((run, node, index, term, hash))
+                .or_insert(result);
+            if *first != result {
+                errors.push(json!({"error":"conflicting_epoch_apply_result", "run":run,
+                    "node":node, "index":index, "first_result":first, "result":result}));
+            }
+        }
+    }
+    let mut effects = BTreeMap::new();
+    for row in effect_rows {
+        let data = &row.record["data"];
+        let Some(((run, index, term, hash), node)) = effect_entry(row).zip(data["node"].as_u64())
+        else {
+            continue;
+        };
+        let first = effects
+            .entry((run, node, index, term, hash))
+            .or_insert(data);
+        if ["proposal", "before", "after", "result"]
+            .into_iter()
+            .any(|field| first.get(field) != data.get(field))
+        {
+            errors.push(json!({"error":"conflicting_put_raft_effect", "run":run,
+                "node":node, "index":index, "first_effect":first, "effect":data}));
+        }
+    }
+    let mut writer_partitions: BTreeSet<_> = seeds.iter().map(|seed| seed.partition).collect();
+    let mut refused_partitions = BTreeSet::new();
+    for rows in records.values() {
+        if let Some(hop) = &rows.forwarded {
+            if let Some(partition) = hop.partition() {
+                writer_partitions.insert(partition);
+                if hop.route_was_refused() {
+                    refused_partitions.insert(partition);
+                }
+            }
+        }
+        writer_partitions.extend(rows.put_path.iter().filter_map(|path| {
+            path.record
+                .replication
+                .as_ref()
+                .map(|cut| cut.prefix.partition)
+        }));
+    }
+    // A failed call can leave a traceable effect. Only successful calls claim
+    // exclusive credit for the effect, keyed independently of the observer.
+    let mut claimed_effects = BTreeMap::<_, Option<Invocation>>::new();
+    for (&id, invocation) in records {
+        let (generation, correlation) = id;
+        let received = invocation
+            .forwarded
+            .as_ref()
+            .and_then(ForwardHop::received_at);
         for path in &invocation.put_path {
-            let Some(watch) = path.record.continuity.as_ref() else {
-                continue;
-            };
+            let forwarded = invocation.forwarded.is_some();
+            let success = path
+                .record
+                .events
+                .last()
+                .is_some_and(|event| event.step() == ("decision", "success"));
+            let watch = path.record.continuity.as_ref().unwrap_or(&Value::Null);
             let Ok(deliveries) = physical_redeliveries(watch) else {
                 continue;
             };
-            if deliveries.is_empty() && !path.record.events.iter().any(is_redelivery_start) {
+            let redelivered =
+                !deliveries.is_empty() || path.record.events.iter().any(is_redelivery_start);
+            if !forwarded && !redelivered && path.record.replication.is_none() {
                 continue;
             }
-            if epoch_rows.is_empty() && effect_rows.is_empty() {
+            if !forwarded && redelivered && epochs.is_empty() && effect_rows.is_empty() {
                 errors.push(json!({"error":"invalid_cluster_redelivery_effect",
                     "generation":generation, "correlation":correlation}));
                 continue;
@@ -462,6 +655,31 @@ fn cluster_redelivery_errors(
                     )
                 })
                 .collect();
+            if forwarded || path.record.replication.is_some() {
+                let prefixes = path
+                    .record
+                    .replication
+                    .iter()
+                    .map(|cut| (cut.prefix, cut.prior))
+                    .chain(path.record.continuations.iter().filter_map(|attempt| {
+                        attempt
+                            .prepared
+                            .as_ref()
+                            .map(|cut| (cut.prefix, attempt.prior))
+                    }));
+                for (prefix, prior) in prefixes {
+                    if !certificates
+                        .iter()
+                        .any(|(known, _, _)| *known == json!(prefix))
+                    {
+                        certificates.push((
+                            json!(prefix),
+                            json!(prior),
+                            redelivery_hashes(prefix).1,
+                        ));
+                    }
+                }
+            }
             let observed = watch["effects"].as_array().map_or(&[][..], Vec::as_slice);
             // The owner excluded these certificates before it moved on, so no
             // node may ever show one of them as effective.
@@ -486,11 +704,12 @@ fn cluster_redelivery_errors(
                 };
                 certificates.push((after.clone(), before.clone(), redelivery_hashes(prefix).1));
             }
+            let mut invocation_effects = Vec::new();
             for (prefix, prior, expected_hash) in certificates {
                 let mut effective = BTreeSet::new();
                 let mut valid = true;
                 for row in effect_rows {
-                    let data = &row["data"];
+                    let data = &row.record["data"];
                     // One applied entry fills all of these fields, so a row that
                     // names this certificate anywhere must name it everywhere.
                     let names_prefix = data["proposal"] == prefix;
@@ -501,13 +720,9 @@ fn cluster_redelivery_errors(
                         continue;
                     }
                     valid &= names_prefix;
-                    let key = row["run"]
-                        .as_str()
-                        .zip(data["node"].as_u64())
-                        .zip(data["index"].as_u64().zip(data["entry_term"].as_u64()))
-                        .zip(data["entry_sha256"].as_str())
-                        .map(|(((run, node), (index, term)), hash)| (run, node, index, term, hash));
-                    let Some((run, node, index, term, hash)) = key else {
+                    let Some((entry @ (run, index, term, hash), node)) =
+                        effect_entry(row).zip(data["node"].as_u64())
+                    else {
                         valid = false;
                         continue;
                     };
@@ -525,29 +740,167 @@ fn cluster_redelivery_errors(
                         };
                     if effect {
                         valid &= epoch.is_some_and(|result| *result == "unchanged");
-                        effective.insert((index, term, hash));
+                        let first_observation = effective.insert(entry);
+                        if let Some((owner_slot, received_line)) = received {
+                            let early = [
+                                (
+                                    "PUT_RAFT",
+                                    (row.member_slot == owner_slot).then_some(row.line),
+                                ),
+                                (
+                                    "EPOCH",
+                                    epoch_lines
+                                        .get(&(entry, owner_slot))
+                                        .copied()
+                                        .filter(|_| first_observation),
+                                ),
+                            ];
+                            for (source, line) in early {
+                                if let Some(line) = line.filter(|&line| line < received_line) {
+                                    errors.push(json!({"error":"raft_apply_before_owner_receive",
+                                        "source":source, "member_slot":owner_slot, "line":line,
+                                        "received_line":received_line, "generation":generation,
+                                        "correlation":correlation, "index":index}));
+                                }
+                            }
+                        }
                     }
                 }
                 let observed = observed.iter().find(|effect| effect["after"] == prefix);
+                let future_term_in_direct_cut = !forwarded
+                    && path.record.certificate_cut.as_ref().is_some_and(|cut| {
+                        json!(cut.prefix) == prefix
+                            && effective.iter().any(|(_, _, term, _)| *term > cut.term)
+                    });
                 if !valid
                     || effective.len() > 1
+                    || future_term_in_direct_cut
                     || (!effective.is_empty()
                         && excluded.clone().any(|(excluded, _)| *excluded == prefix))
                     || observed.is_some_and(|effect| {
                         effective
                             .first()
-                            .is_none_or(|(index, _, _)| effect["cut"]["index"] != *index)
+                            .is_none_or(|(_, index, _, _)| effect["cut"]["index"] != *index)
                     })
                 {
                     errors.push(json!({"error":"invalid_cluster_redelivery_effect",
                         "generation":generation, "correlation":correlation, "prefix":prefix}));
                 }
+                if valid {
+                    for &entry in &effective {
+                        let claimant = claimed_effects.entry(entry).or_default();
+                        if success {
+                            let first = *claimant.get_or_insert(id);
+                            if first != id {
+                                errors.push(json!({"error":"raft_effect_claimed_by_multiple_successful_calls",
+                                    "run":entry.0, "index":entry.1, "first_call":first,
+                                    "generation":generation, "correlation":correlation}));
+                            }
+                        }
+                    }
+                }
+                if forwarded {
+                    invocation_effects.extend(
+                        effective
+                            .into_iter()
+                            .map(|(_, index, term, _)| (prefix.clone(), index, term)),
+                    );
+                }
+            }
+            if forwarded {
+                let valid = match invocation_effects.as_slice() {
+                    [] => !success,
+                    [(prefix, index, entry_term)] => {
+                        let initial_proof = path.record.proof_context.as_deref();
+                        let read_index = invocation.owner.iter().find_map(|row| match &row.event {
+                            Event::Finished {
+                                context,
+                                index,
+                                outcome: Outcome::Completed,
+                                ..
+                            } if context.as_deref() == initial_proof => *index,
+                            _ => None,
+                        });
+                        read_index.is_some_and(|read_index| read_index < *index)
+                            && watch["effect_index"]
+                                .as_u64()
+                                .is_none_or(|recorded| recorded == *index)
+                            && path.record.certificate_cut.as_ref().is_none_or(|cut| {
+                                json!(cut.prefix) != *prefix || *entry_term <= cut.term
+                            })
+                            && (!success
+                                || path.record.certificate_cut.as_ref().is_some_and(|cut| {
+                                    json!(cut.prefix) == *prefix && *index <= cut.applied
+                                }))
+                    }
+                    _ => false,
+                };
+                if !valid {
+                    let effects: Vec<_> = invocation_effects
+                        .iter()
+                        .map(|(prefix, index, _)| (prefix, index))
+                        .collect();
+                    errors.push(json!({"error":"invalid_forward_effect",
+                        "generation": generation, "correlation": correlation, "effects":effects}));
+                }
+            }
+        }
+    }
+    // The Raft log carries the proposed prefix, without the OwnerCall fingerprint.
+    // Every writer partition's effects must belong to a seed or a traced PUT.
+    if !writer_partitions.is_empty() {
+        let seeds: Vec<_> = seeds
+            .iter()
+            .map(|seed| (json!(seed), redelivery_hashes(*seed).1))
+            .collect();
+        let mut seed_indexes = BTreeMap::new();
+        for row in effect_rows {
+            let data = &row.record["data"];
+            if data["result"] != "effective" && data["before"] == data["after"] {
+                continue;
+            }
+            let partitions = [&data["proposal"], &data["after"]]
+                .into_iter()
+                .filter_map(|prefix| u32::try_from(prefix["partition"].as_u64()?).ok());
+            if let Some(entry @ (run, index, _, hash)) = effect_entry(row) {
+                if let Some(seed) = seeds.iter().position(|(seed, expected_hash)| {
+                    data["proposal"] == *seed
+                        && data["after"] == *seed
+                        && data.get("before") == Some(&Value::Null)
+                        && data["result"] == "effective"
+                        && hash == expected_hash
+                }) {
+                    let first_index = seed_indexes.entry((run, seed)).or_insert(index);
+                    if *first_index != index {
+                        errors.push(json!({"error":"repeated_effective_seed", "run":run,
+                            "first_index":first_index, "index":index, "effect":data}));
+                    }
+                    continue;
+                }
+                if claimed_effects.contains_key(&entry) {
+                    continue;
+                }
+            }
+            if partitions
+                .clone()
+                .any(|partition| writer_partitions.contains(&partition))
+            {
+                let error = if partitions
+                    .clone()
+                    .any(|partition| refused_partitions.contains(&partition))
+                {
+                    "unclaimed_effect_on_refused_partition"
+                } else {
+                    "unclaimed_effect_on_writer_partition"
+                };
+                errors.push(json!({"error":error, "effect":data}));
             }
         }
     }
     errors
 }
 
+#[cfg(target_os = "linux")]
 fn fixture_member_nodes(process_root: &Path) -> io::Result<[u64; 3]> {
     #[derive(Deserialize)]
     struct Identity {
@@ -2017,6 +2370,14 @@ fn has_no_installed_put(path: &PutPath) -> bool {
 }
 
 fn valid_put_decision(last: PutStep<'_>, decision: &PutEvent, path: &PutPath) -> bool {
+    if last == ("prepare", "forwarded_route_refused") {
+        return decision.outcome == "before_apply"
+            && path
+                .forwarded_epoch
+                .zip(path.start_epoch)
+                .is_some_and(|(routed, read)| routed <= read)
+            && has_no_installed_put(path);
+    }
     if matches!(last, ("prepare" | "local_install", "started"))
         && decision.outcome == "before_apply"
     {
@@ -2250,6 +2611,14 @@ fn validate_put_path(
     if steps.first().map(|event| event.step()) != Some(("owner", "entered"))
         || !steps.windows(2).all(|pair| {
             let (previous, next) = (pair[0].step(), pair[1].step());
+            if (previous, next)
+                == (
+                    ("authority", "accepted"),
+                    ("prepare", "forwarded_route_refused"),
+                )
+            {
+                return path.forwarded_epoch.is_some();
+            }
             if (previous, next) == (("backup", "failed"), ("deadline", "expired")) {
                 return path.replication.is_some()
                     && path
@@ -2483,17 +2852,12 @@ fn validate_put_path(
     Ok((&decision.outcome, last))
 }
 
-fn validate_reply(
-    decision: &str,
+fn put_reply_error(
     last: PutStep<'_>,
     read_outcome: Option<Outcome>,
     predecessor_expired: bool,
-    reply: &Reply,
-    row: &RequestStages,
-    attempt: WriterAttempt<'_>,
-) -> Result<(), &'static str> {
-    let never = Some(RetryDirective::Never as i32);
-    let (peer_error, sdk_error_code) = match (read_outcome, last, predecessor_expired) {
+) -> (StableErrorCode, &'static str) {
+    match (read_outcome, last, predecessor_expired) {
         (Some(Outcome::Timeout), _, _)
         | (_, ("read_index", "deadline_expired"), _)
         | (_, _, true) => (
@@ -2504,7 +2868,17 @@ fn validate_reply(
             (StableErrorCode::StableErrorQuotaExceeded, "QuotaExceeded")
         }
         _ => (StableErrorCode::StableErrorUnavailable, "Unavailable"),
-    };
+    }
+}
+
+fn validate_reply(
+    decision: &str,
+    (peer_error, sdk_error_code): (StableErrorCode, &str),
+    reply: &Reply,
+    row: &RequestStages,
+    attempt: WriterAttempt<'_>,
+) -> Result<(), &'static str> {
+    let never = Some(RetryDirective::Never as i32);
     let response_outcome = match (reply.kind, reply.cancelled) {
         (ReplyKind::Cancelled, true)
             if reply.error.is_none() && reply.retry.is_none() && reply.applied.is_none() =>
@@ -4337,9 +4711,10 @@ fn validate_put_success(
     }
     let revoked_phase = watch.and_then(|watch| watch["revocation"]["phase"].as_str());
     let direct = path.direct_route_epoch.is_some();
+    let checked_route = direct || path.forwarded_epoch.is_some();
     let reused_pending = watch.is_some_and(|watch| watch["candidate_refusal"] == "reused_pending");
     if reused_pending
-        && (!direct
+        && (!checked_route
             || registered_effect
             || watch.is_some_and(|watch| {
                 !watch["fresh_install"].is_null()
@@ -4369,7 +4744,7 @@ fn validate_put_success(
     // Other origins may submit without a registration that they have lost.
     let late_effect = !registered_effect
         && (matches!(revoked_phase, Some("proposed" | "proposal_expired"))
-            || (direct && watch.is_some_and(|watch| !watch["proposal"].is_null())));
+            || (checked_route && watch.is_some_and(|watch| !watch["proposal"].is_null())));
     let late_submitted = late_effect && watch.is_some_and(|watch| watch["proposals"].is_array());
     if late_effect
         && !late_submitted
@@ -4844,6 +5219,38 @@ fn valid_replica_roles(
             })
 }
 
+fn validate_writer_replica_roles(
+    path: &PutPath,
+    writer_slot: u8,
+    nodes: &[u64; 3],
+    backups: usize,
+) -> Result<(), &'static str> {
+    let owner = nodes[usize::from(writer_slot)];
+    let backup = nodes[usize::from(writer_ingress(writer_slot, true))];
+    let roles = path
+        .replication
+        .iter()
+        .map(|cut| (&cut.roles, "invalid_replication_cut"))
+        .chain(
+            path.continuations
+                .iter()
+                .map(|cut| (&cut.roles, "invalid_continuation_roles")),
+        )
+        .chain(
+            path.confirmations
+                .iter()
+                .map(|cut| (&cut.original_roles, "invalid_confirmation_roles")),
+        );
+    for (roles, error) in roles {
+        if !valid_replica_roles(roles, owner, backups, Some(nodes))
+            || roles.backups.iter().any(|role| role.node != backup)
+        {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct ConfirmationWatchCut {
@@ -4970,7 +5377,7 @@ fn installed_authority_history(
     let initial_context = serde_json::from_value::<[u8; 16]>(image["proof_context"].clone())
         .map(|bytes| format!("{:032x}", u128::from_be_bytes(bytes)))
         .map_err(|_| invalid)?;
-    if path.direct_route_epoch.is_none()
+    if path.direct_route_epoch.or(path.forwarded_epoch).is_none()
         || image["prepare_started"] != true
         || image["prefix"] != json!(replication.prefix)
         || image.get("prior") != Some(&json!(replication.prior))
@@ -5690,11 +6097,13 @@ fn validate_confirmation<'a>(
             || attempt.route_epoch != first.route_epoch
             || successor_epoch
                 .or(path.direct_route_epoch)
+                .or(path.forwarded_epoch)
                 .is_some_and(|epoch| attempt.route_epoch != epoch)
             || attempt.route_epoch > attempt.install_epoch
             || (attempt.route_epoch < attempt.install_epoch
                 && !path.refreshed
                 && path.direct_route_epoch.is_none()
+                && path.forwarded_epoch.is_none()
                 && successor_read.is_none()
                 && continued_read.is_none())
             || (path.refreshed
@@ -5904,26 +6313,44 @@ fn uses_observed_initial(path: &PutPath, rows: &[OwnerRow]) -> bool {
         })
 }
 
-fn validate_server<'a>(
-    attempt: WriterAttempt<'_>,
-    sdk: &RequestStages,
+#[derive(Debug, PartialEq)]
+enum ServerValidation<'a> {
+    Put(Vec<&'a str>),
+    RouteRefused(RouteRefusal),
+}
+
+fn required_put_path<'a>(
     rows: &'a InvocationRows,
-    fixture_nodes: Option<&[u64; 3]>,
-    backups: usize,
-) -> Result<Vec<&'a str>, &'static str> {
+    attempt: WriterAttempt<'_>,
+) -> Result<&'a ServerRow<PutPath>, &'static str> {
     let path = match rows.put_path.as_slice() {
         [] => return Err("missing_put_path"),
         [path] => path,
         _ => return Err("repeated_put_path"),
     };
     validate_proposed_value_digest(&path.record, attempt.value_sha256)?;
+    Ok(path)
+}
+
+fn validate_server<'a>(
+    attempt: WriterAttempt<'_>,
+    sdk: &RequestStages,
+    rows: &'a InvocationRows,
+    fixture_nodes: Option<&[u64; 3]>,
+    backups: usize,
+) -> Result<ServerValidation<'a>, &'static str> {
+    let path = if rows.forwarded.is_none() {
+        Some(required_put_path(rows, attempt)?)
+    } else {
+        None
+    };
     let reply = match rows.reply.as_slice() {
         [] => return Err("missing_hc2_reply"),
         [reply] => reply,
         _ => return Err("repeated_hc2_reply"),
     };
-    if path.member_slot != attempt.writer_slot
-        || reply.member_slot != attempt.writer_slot
+    let forwarded = rows.forwarded.is_some();
+    if path.is_some_and(|path| path.member_slot != attempt.writer_slot)
         || rows
             .owner
             .iter()
@@ -5932,6 +6359,48 @@ fn validate_server<'a>(
     {
         return Err("wrong_owner");
     }
+    if reply.member_slot != writer_ingress(attempt.writer_slot, forwarded) {
+        return Err(if forwarded {
+            "wrong_forward_ingress"
+        } else {
+            "wrong_owner"
+        });
+    }
+    let (path, reply_expired) = if let Some(hop) = &rows.forwarded {
+        let reply_expired = match hop.validate(attempt, reply, rows)? {
+            forward::ForwardDisposition::Put { reply_expired } => reply_expired,
+            forward::ForwardDisposition::Refused(reason) => {
+                if !rows.put_path.is_empty()
+                    || !rows.owner.is_empty()
+                    || !rows.redelivery.is_empty()
+                {
+                    return Err("execution_after_forward_route_refusal");
+                }
+                let (wire_error, sdk_error) = reason.reply();
+                if reply.record.error != Some(wire_error as i32)
+                    || reply.record.retry != Some(RetryDirective::Never as i32)
+                    || reply.record.cancelled
+                {
+                    return Err("invalid_forward_route_refusal_reply");
+                }
+                if attempt.outcome != "sdk_error"
+                    || attempt.error_code != Some(sdk_error)
+                    || attempt.retry_advice != Some("Never")
+                {
+                    return Err("hc2_sdk_outcome_mismatch");
+                }
+                return Ok(ServerValidation::RouteRefused(reason));
+            }
+        };
+        let path = required_put_path(rows, attempt)?;
+        if path.member_slot != attempt.writer_slot {
+            return Err("wrong_owner");
+        }
+        forward::validate_path(&path.record)?;
+        (path, reply_expired)
+    } else {
+        (path.expect("direct path already checked"), false)
+    };
     if rows
         .owner
         .windows(2)
@@ -5944,7 +6413,7 @@ fn validate_server<'a>(
         .iter()
         .chain(&rows.redelivery)
         .any(|row| row.line >= path.line)
-        || path.line >= reply.line
+        || (!forwarded && path.line >= reply.line)
     {
         return Err("invalid_server_trace_order");
     }
@@ -6056,15 +6525,25 @@ fn validate_server<'a>(
                     .as_ref()
                     .is_some_and(|read| read.outcome == Outcome::Timeout))
     });
-    validate_reply(
-        decision,
-        last,
-        read_outcome,
-        predecessor_expired,
-        &reply.record,
-        sdk,
-        attempt,
-    )?;
+    let (reply_decision, expected_error) = if reply_expired {
+        if decision != "success" {
+            return Err("forward_reply_mismatch");
+        }
+        // The owner applied the PUT. Ingress only knows that its deadline elapsed.
+        (
+            "ambiguous",
+            (StableErrorCode::StableErrorUnavailable, "Unavailable"),
+        )
+    } else {
+        (
+            decision,
+            put_reply_error(last, read_outcome, predecessor_expired),
+        )
+    };
+    validate_reply(reply_decision, expected_error, &reply.record, sdk, attempt)?;
+    if let Some(nodes) = fixture_nodes.filter(|_| forwarded) {
+        validate_writer_replica_roles(&path.record, attempt.writer_slot, nodes, backups)?;
+    }
     let (continuations, confirmation) = validate_continuations(
         &path.record,
         predecessor.as_ref().or(read),
@@ -6084,14 +6563,20 @@ fn validate_server<'a>(
     )?;
     validate_put_success(&path.record, predecessor.as_ref().or(read), &continuations)?;
     let redelivered = validate_redelivery_reads(&path.record, &rows.redelivery)?;
-    Ok(reads
-        .into_iter()
-        .filter_map(|read| read.context)
-        .chain(predecessor.and_then(|read| read.context))
-        .chain(continuations.into_iter().filter_map(|read| read.context))
-        .chain(confirmations)
-        .chain(redelivered)
-        .collect())
+    // Keep direct trace diagnostics ahead of the fixture-specific placement check.
+    if let Some(nodes) = fixture_nodes.filter(|_| !forwarded) {
+        validate_writer_replica_roles(&path.record, attempt.writer_slot, nodes, backups)?;
+    }
+    Ok(ServerValidation::Put(
+        reads
+            .into_iter()
+            .filter_map(|read| read.context)
+            .chain(predecessor.and_then(|read| read.context))
+            .chain(continuations.into_iter().filter_map(|read| read.context))
+            .chain(confirmations)
+            .chain(redelivered)
+            .collect(),
+    ))
 }
 
 fn is_redelivery_start(event: &PutEvent) -> bool {
@@ -6395,12 +6880,16 @@ fn reconcile<'a>(
     mut errors: Vec<Value>,
     fixture_nodes: Option<[u64; 3]>,
     backups: usize,
+    forward_writers: bool,
 ) -> Value {
     let member_nodes = validate_member_nodes(&owner, fixture_nodes.as_ref());
     let mut calls = Vec::new();
     let mut sdk_ids = BTreeSet::new();
     let mut slots = BTreeSet::new();
     let mut contexts = BTreeSet::new();
+    let mut forwarded_puts = 0;
+    let mut route_refusals = BTreeMap::<RouteRefusal, usize>::new();
+    let mut all_applied = true;
     if sdk.repeated_stages != 0 {
         errors.push(json!({"error":"repeated_sdk_stage", "count":sdk.repeated_stages}));
     }
@@ -6411,6 +6900,7 @@ fn reconcile<'a>(
             outcome,
             ..
         } = attempt;
+        all_applied &= outcome == "applied";
         let slot = sdk_slot(writer_slot, seq);
         let row = sdk.rows.get(slot);
         let checked = row
@@ -6419,20 +6909,36 @@ fn reconcile<'a>(
         let (id, rows, error) = match checked {
             Ok((row, id)) if slots.insert(slot) && sdk_ids.insert(id) => {
                 let rows = owner.remove(&id).unwrap_or_default();
-                if let Err(error) = sdk_completion(row, attempt) {
+                let sdk_error = sdk_completion(row, attempt).err();
+                if let Some(error) = sdk_error {
                     errors.push(json!({"error":error, "writer_slot":writer_slot, "seq":seq}));
                 }
-                let error =
-                    match validate_server(attempt, row, &rows, fixture_nodes.as_ref(), backups) {
-                        Ok(read_contexts) => {
-                            let mut repeated = false;
-                            for context in read_contexts {
-                                repeated |= !contexts.insert(context.to_owned());
-                            }
-                            repeated.then_some("repeated_raft_context")
+                let checked = if forward_writers != rows.forwarded.is_some() {
+                    Err(if forward_writers {
+                        "missing_forward_hop"
+                    } else {
+                        "unexpected_forward_hop"
+                    })
+                } else {
+                    validate_server(attempt, row, &rows, fixture_nodes.as_ref(), backups)
+                };
+                let error = match checked {
+                    Ok(ServerValidation::Put(read_contexts)) => {
+                        forwarded_puts += usize::from(rows.forwarded.is_some());
+                        let mut repeated = false;
+                        for context in read_contexts {
+                            repeated |= !contexts.insert(context.to_owned());
                         }
-                        Err(error) => Some(error),
-                    };
+                        repeated.then_some("repeated_raft_context")
+                    }
+                    Ok(ServerValidation::RouteRefused(reason)) => {
+                        if sdk_error.is_none() {
+                            *route_refusals.entry(reason).or_default() += 1;
+                        }
+                        None
+                    }
+                    Err(error) => Some(error),
+                };
                 (Some(id), rows, error)
             }
             Ok((_, id)) => (
@@ -6445,7 +6951,7 @@ fn reconcile<'a>(
         if let Some(error) = error {
             errors.push(json!({"error":error, "writer_slot":writer_slot, "seq":seq}));
         }
-        calls.push(json!({
+        let mut call = json!({
             "writer_slot":writer_slot, "seq":seq,
             "generation":id.map(|id| id.0), "correlation":id.map(|id| id.1),
             "sdk_outcome":outcome,
@@ -6453,7 +6959,11 @@ fn reconcile<'a>(
             "sdk_peer_rejected":attempt.peer_rejected,
             "sdk":row.map(sdk_record),
             "owner":rows.owner, "redelivery":rows.redelivery, "put_path":rows.put_path, "reply":rows.reply,
-        }));
+        });
+        if let Some(hop) = rows.forwarded {
+            call["forwarded"] = json!(hop);
+        }
+        calls.push(call);
     }
     for (slot, row) in sdk.rows.iter().enumerate() {
         if row.invoke_submit_ns.is_some() && !slots.contains(&slot) {
@@ -6469,21 +6979,46 @@ fn reconcile<'a>(
         }));
     }
     errors.extend(member_nodes.err());
-    json!({"complete":errors.is_empty(), "calls":calls, "errors":errors, "member_raft_nodes":fixture_nodes})
+    if forward_writers && calls.is_empty() {
+        errors.push(json!({"error":"no_forwarded_puts"}));
+    }
+    let complete = errors.is_empty();
+    let run_passed = complete && (!forward_writers || (all_applied && forwarded_puts > 0));
+    json!({"complete":complete, "run_passed":run_passed,
+        "calls":calls, "errors":errors, "member_raft_nodes":fixture_nodes,
+        "forwarded_puts":forwarded_puts, "route_refusals":route_refusals})
 }
 
 /// The clean fixture keeps one backup of each partition.
 const CLEAN_BACKUPS: usize = 1;
 
+#[cfg(target_os = "linux")]
+pub(super) struct TraceResult {
+    pub(super) complete: bool,
+    pub(super) run_passed: bool,
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn save(
     evidence: &mut Evidence,
     process_root: &Path,
     writers: &[WriterSeed],
     results: &[WriterResult],
     sdk: Capture,
-) -> io::Result<bool> {
+    forward_writers: bool,
+    expected_run: &str,
+) -> io::Result<TraceResult> {
     let fixture_nodes = fixture_member_nodes(process_root)?;
-    let (owner, errors) = owner_records(process_root)?;
+    let seeds: Vec<_> = writers
+        .iter()
+        .map(|writer| writer.trace_prefix().into())
+        .collect();
+    let (owner, errors) = owner_records_with_seeds(
+        process_root,
+        &seeds,
+        Some(&fixture_nodes),
+        Some(expected_run),
+    )?;
     let attempts = writers.iter().zip(results).flat_map(|(writer, result)| {
         result.attempts.iter().map(|attempt| WriterAttempt {
             writer_slot: writer.slot,
@@ -6503,24 +7038,55 @@ pub(super) fn save(
         errors,
         Some(fixture_nodes),
         CLEAN_BACKUPS,
+        forward_writers,
     );
-    let complete = report["complete"] == true;
+    let result = TraceResult {
+        complete: report["complete"] == true,
+        run_passed: report["run_passed"] == true,
+    };
     std::fs::write(evidence.root.join("m3-read-index.json"), report.to_string())?;
     evidence.record(
         "m3_read_index",
         json!({
-            "complete":complete,
+            "complete":result.complete,
+            "run_passed":result.run_passed,
             "calls":report["calls"].as_array().unwrap().len(),
             "errors":report["errors"].as_array().unwrap().len(),
+            "forwarded_puts":report["forwarded_puts"],
+            "route_refusals":report["route_refusals"],
         }),
     );
-    Ok(complete)
+    Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use sha2::Digest;
+
+    fn cluster_redelivery_errors_for_payloads(
+        records: &OwnerRecords,
+        epochs: &[Value],
+        effects: &[Value],
+        seeds: &[confirmation::Prefix],
+    ) -> Vec<Value> {
+        let without_provenance = |rows: &[Value]| {
+            rows.iter()
+                .cloned()
+                .map(|record| ServerRow {
+                    member_slot: 0,
+                    line: 0,
+                    record,
+                })
+                .collect::<Vec<_>>()
+        };
+        cluster_redelivery_errors(
+            records,
+            &without_provenance(epochs),
+            &without_provenance(effects),
+            seeds,
+        )
+    }
 
     #[test]
     fn plan027_m3_ignores_raft_timing_lines_in_member_logs() {
@@ -6568,7 +7134,7 @@ mod tests {
         owner: OwnerRecords,
         errors: Vec<Value>,
     ) -> Value {
-        super::reconcile(sdk, attempts, owner, errors, None, CLEAN_BACKUPS)
+        super::reconcile(sdk, attempts, owner, errors, None, CLEAN_BACKUPS, false)
     }
 
     const CONTEXT_ONE: &str = "00000000000000000000000000000001";
@@ -6743,6 +7309,1404 @@ mod tests {
                 (id, rows)
             })
             .collect()
+    }
+
+    struct ForwardFixture {
+        logs: Vec<(u8, String)>,
+        attempts: Vec<(u8, u32, String)>,
+        sdk_refusal: Option<(&'static str, bool)>,
+    }
+
+    impl ForwardFixture {
+        fn push_call(&mut self, slot: u8, path: PutPath, reads: Vec<OwnerRow>, value: &[u8]) {
+            let ingress = writer_ingress(slot, true);
+            let generation = writer_generation(slot);
+            let fingerprint = format!("{slot:064x}");
+            let digest: [u8; 32] = sha2::Sha256::digest(value).into();
+            let replication = path.replication.as_ref().unwrap();
+            let partition = replication.prefix.partition;
+            let epoch = replication.prefix.epoch;
+            let hop = |payload: Value| format!("HYDRACACHE_M3_OWNER_CALL {fingerprint} {payload}");
+            self.attempts
+                .push((slot, partition, crate::hex_digest(&digest)));
+            self.logs.extend([
+                (ingress, hop(json!({"stage":"sent", "generation":generation, "correlation":7,
+                    "partition":partition, "epoch":epoch, "value_sha256":digest}))),
+                (slot, hop(json!({"stage":"received", "partition":partition, "epoch":epoch, "value_sha256":digest}))),
+                (slot, hop(json!({"stage":"put_entered", "call_epoch":epoch, "local_epoch":epoch}))),
+            ]);
+            self.logs.extend(reads.into_iter().map(|row| {
+                (
+                    slot,
+                    format!("{PREFIX}owner_call {fingerprint} {}", json!(row.event)),
+                )
+            }));
+            self.logs.extend([
+                (slot, format!("{PUT_PATH_PREFIX}owner_call {fingerprint} {}", json!(path))),
+                (slot, hop(json!({"stage":"owner_reply", "kind":"stored"}))),
+                (ingress, hop(json!({"stage":"ingress_reply", "generation":generation, "correlation":7, "kind":"stored"}))),
+                (ingress, format!("{REPLY_PREFIX}{generation} 7 {}",
+                    json!(reply(ReplyKind::Mutation, Some(0), Some(true))))),
+            ]);
+            let cut = path.certificate_cut.as_ref().unwrap();
+            let index = path
+                .continuity
+                .as_ref()
+                .and_then(|watch| watch["effect_index"].as_u64())
+                .unwrap_or(cut.applied);
+            let prior = replication.prior;
+            // Both processes can observe the same Raft entry at different local lines.
+            for (member_slot, node) in [
+                (slot, replication.roles.owner.node),
+                (ingress, replication.roles.backups[0].node),
+            ] {
+                self.logs.extend(effect_log(
+                    member_slot,
+                    node,
+                    index,
+                    cut.term,
+                    cut.prefix,
+                    prior,
+                ));
+            }
+        }
+
+        fn records(&self, seeds: &[confirmation::Prefix]) -> (OwnerRecords, Vec<Value>) {
+            self.records_with_identity(seeds, None, Some("synthetic"))
+        }
+
+        fn records_with_identity(
+            &self,
+            seeds: &[confirmation::Prefix],
+            nodes: Option<&[u64; 3]>,
+            run: Option<&str>,
+        ) -> (OwnerRecords, Vec<Value>) {
+            let temp = tempfile::tempdir().unwrap();
+            for slot in 0..3 {
+                let log = self
+                    .logs
+                    .iter()
+                    .filter(|(member, _)| *member == slot)
+                    .map(|(_, line)| line.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                std::fs::write(temp.path().join(format!("member-{slot}.log")), log).unwrap();
+            }
+            owner_records_with_seeds(temp.path(), seeds, nodes, run).unwrap()
+        }
+
+        fn report(&self, forward_writers: bool) -> Value {
+            self.report_with_nodes(forward_writers, None)
+        }
+
+        fn report_with_nodes(&self, forward_writers: bool, nodes: Option<[u64; 3]>) -> Value {
+            let (records, errors) =
+                self.records_with_identity(&[], nodes.as_ref(), Some("synthetic"));
+            let mut sdk = capture(0);
+            for slot in [1, 2] {
+                if !self.attempts.iter().any(|(writer, _, _)| *writer == slot) {
+                    sdk.rows[sdk_slot(slot, 1)] = RequestStages::default();
+                }
+            }
+            if let Some((_, decoded)) = self.sdk_refusal {
+                let row = &mut sdk.rows[sdk_slot(1, 1)];
+                row.invoke_done_ns = None;
+                if !decoded {
+                    row.grpc_decoded_response_ns = None;
+                }
+            }
+            super::reconcile(
+                sdk,
+                self.attempts.iter().map(|(slot, partition, digest)| {
+                    let writer = match (*slot, self.sdk_refusal) {
+                        (1, Some((error, _))) => WriterAttempt {
+                            error_code: Some(error),
+                            retry_advice: Some("Never"),
+                            peer_rejected: true,
+                            ..attempt(1, "sdk_error")
+                        },
+                        _ => attempt(*slot, "applied"),
+                    };
+                    WriterAttempt {
+                        partition: *partition,
+                        value_sha256: Some(digest),
+                        ..writer
+                    }
+                }),
+                records,
+                errors,
+                nodes,
+                CLEAN_BACKUPS,
+                forward_writers,
+            )
+        }
+
+        fn hop(&self, stage: &str) -> usize {
+            self.logs
+                .iter()
+                .position(|(_, line)| line.contains(&format!("\"stage\":\"{stage}\"")))
+                .unwrap()
+        }
+
+        fn reject(&self, error: &str) {
+            let report = self.report(true);
+            assert_eq!(report["complete"], false, "{report}");
+            assert!(
+                report["errors"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["error"] == error),
+                "expected {error}, got {}",
+                report["errors"]
+            );
+        }
+    }
+
+    fn effect_log(
+        slot: u8,
+        node: u64,
+        index: u64,
+        term: u64,
+        prefix: confirmation::Prefix,
+        prior: Option<confirmation::Prefix>,
+    ) -> [(u8, String); 2] {
+        let (_, hash) = redelivery_hashes(prefix);
+        let epoch = json!({"run":"synthetic", "event":"apply", "kind":"prefix",
+            "node":node, "index":index, "entry_term":term, "hash":hash, "result":"unchanged"});
+        let effect = json!({"run":"synthetic", "event":"effect", "data":{"node":node,
+            "index":index, "entry_term":term, "entry_sha256":hash, "proposal":prefix,
+            "before":prior, "after":prefix, "result":"effective"}});
+        [
+            (slot, format!("HYDRACACHE_M3_EPOCH {epoch}")),
+            (slot, format!("HYDRACACHE_M3_PUT_RAFT {effect}")),
+        ]
+    }
+
+    fn forwarded_fixture(writers: u8) -> ForwardFixture {
+        forwarded_fixture_for(1..=writers)
+    }
+
+    fn forwarded_fixture_for(slots: impl IntoIterator<Item = u8>) -> ForwardFixture {
+        let mut fixture = ForwardFixture {
+            logs: Vec::new(),
+            attempts: Vec::new(),
+            sdk_refusal: None,
+        };
+        let mut records = two_writers();
+        for slot in slots {
+            let mut rows = records.remove(&(writer_generation(slot), 7)).unwrap();
+            let mut path = rows.put_path.pop().unwrap().record;
+            let backup = writer_ingress(slot, true);
+            let prefix = json!({"partition":attempt(slot, "applied").partition, "epoch":5,
+                "version":1, "previous":vec![0; 32], "digest":vec![slot; 32]});
+            let target = json!({"node":backup, "generation":backup});
+            let ack = json!({"version":1, "replica":target, "prefix":prefix});
+            let roles = json!({"owner":{"node":slot, "generation":slot},"backups":[target]});
+            path.replication = Some(
+                serde_json::from_value(json!({
+                    "prefix":prefix,"prior":null,"roles":roles,"configuration_index":2,
+                }))
+                .unwrap(),
+            );
+            path.replica_applies = serde_json::from_value(json!([
+                {"attempt":0, "slot":0, "expected":ack, "response":ack},
+            ]))
+            .unwrap();
+            path.replica_acks = serde_json::from_value(json!([ack])).unwrap();
+            path.decision_remaining_ns = Some(100_000);
+            path.certificate_cut = Some(
+                serde_json::from_value(json!({
+                    "term":3, "leader":1, "epoch":5, "configuration_index":2, "applied":17+slot,
+                    "commit":19, "generation":null, "prefix":prefix,
+                }))
+                .unwrap(),
+            );
+            fixture.push_call(
+                slot,
+                path,
+                rows.owner,
+                format!("m3-writer-{slot}-1").as_bytes(),
+            );
+        }
+        fixture
+    }
+
+    fn tester_forwarded_trace() -> ForwardFixture {
+        let value = b"tester-payload";
+        let digest: [u8; 32] = sha2::Sha256::digest(value).into();
+        let fingerprint = "9c".repeat(32);
+        let prefix: confirmation::Prefix = serde_json::from_value(json!({
+            "partition": 149, "epoch": 5, "version": 1,
+            "previous": vec![0; 32], "digest": vec![199; 32],
+        }))
+        .unwrap();
+        let owner = json!({"node":1, "generation":17});
+        let backup = json!({"node":2, "generation":41});
+        let ack = json!({"version":1, "replica":backup,"prefix":prefix});
+        let mut path = json!(path(Some((3, 5)), success_events()));
+        path["replication"] = json!({
+            "prefix":prefix, "prior":null,
+            "roles":{"owner":owner, "backups":[backup]}, "configuration_index":2,
+        });
+        path["replica_applies"] = json!([{"attempt":0, "slot":0, "expected":ack, "response":ack}]);
+        path["replica_acks"] = json!([ack]);
+        path["decision_remaining_ns"] = json!(100_000);
+        path["certificate_cut"] = json!({
+            "term":3, "leader":1, "epoch":5, "configuration_index":2, "applied":23,
+            "commit":25, "generation":null, "prefix":prefix,
+        });
+
+        let hop = |payload: Value| format!("HYDRACACHE_M3_OWNER_CALL {fingerprint} {payload}");
+        let generation = writer_generation(1);
+        let mut logs = vec![
+            (
+                2,
+                hop(
+                    json!({"stage":"sent", "generation":generation, "correlation":7,
+                "partition":149, "epoch":5, "value_sha256":digest}),
+                ),
+            ),
+            (
+                1,
+                hop(json!({"stage":"received", "partition":149, "epoch":5, "value_sha256":digest})),
+            ),
+            (
+                1,
+                hop(json!({"stage":"put_entered", "call_epoch":5, "local_epoch":5})),
+            ),
+        ];
+        logs.extend(owner_rows(1, CONTEXT_ONE).into_iter().map(|row| {
+            (
+                1,
+                format!("{PREFIX}owner_call {fingerprint} {}", json!(row.event)),
+            )
+        }));
+        logs.extend(effect_log(1, 1, 23, 3, prefix, None));
+        logs.extend([
+            (
+                1,
+                format!("{PUT_PATH_PREFIX}owner_call {fingerprint} {path}"),
+            ),
+            (1, hop(json!({"stage":"owner_reply", "kind":"stored"}))),
+            (
+                2,
+                hop(json!({"stage":"ingress_reply", "generation":generation,
+                "correlation":7, "kind":"stored"})),
+            ),
+            (
+                2,
+                format!(
+                    "{REPLY_PREFIX}{generation} 7 {}",
+                    json!(reply(ReplyKind::Mutation, Some(0), Some(true)))
+                ),
+            ),
+        ]);
+        ForwardFixture {
+            logs,
+            attempts: vec![(1, 149, crate::hex_digest(&digest))],
+            sdk_refusal: None,
+        }
+    }
+
+    #[test]
+    fn plan027_b32_fix4_rejects_raft_node_from_another_member() {
+        for forged in [2, 999] {
+            let mut fixture = tester_forwarded_trace();
+            let nodes = Some([101, 1, 2]);
+            assert_eq!(fixture.report_with_nodes(true, nodes)["run_passed"], true);
+            for (_, line) in &mut fixture.logs {
+                if line.starts_with("HYDRACACHE_M3_EPOCH ")
+                    || line.starts_with("HYDRACACHE_M3_PUT_RAFT ")
+                {
+                    *line = line.replace("\"node\":1", &format!("\"node\":{forged}"));
+                }
+            }
+            let report = fixture.report_with_nodes(true, nodes);
+            assert_eq!(report["complete"], false, "{report}");
+            let errors = report["errors"].as_array().unwrap();
+            for line in [6, 7] {
+                assert!(
+                    errors
+                        .iter()
+                        .any(|error| error["error"] == "raft_node_slot_mismatch"
+                            && error["member_slot"] == 1
+                            && error["line"] == line),
+                    "{errors:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn plan027_b32_fix4_rejects_raft_rows_from_another_run() {
+        let mut fixture = tester_forwarded_trace();
+        assert_eq!(fixture.report(true)["run_passed"], true);
+        for (_, line) in &mut fixture.logs {
+            *line = line.replace("\"run\":\"synthetic\"", "\"run\":\"foreign\"");
+        }
+        fixture.reject("raft_trace_run_mismatch");
+        assert!(fixture.records_with_identity(&[], None, None).1.is_empty());
+
+        let (_, epoch) = fixture
+            .logs
+            .iter()
+            .find(|(_, line)| line.starts_with("HYDRACACHE_M3_EPOCH "))
+            .unwrap();
+        fixture.logs.push((
+            1,
+            epoch
+                .replace("\"run\":\"foreign\"", "\"run\":\"synthetic\"")
+                .replace("\"event\":\"apply\"", "\"event\":\"append\""),
+        ));
+        let (_, errors) = fixture.records_with_identity(&[], None, None);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0]["error"], "raft_trace_run_mismatch");
+        assert_eq!(errors[0]["expected_run"], "foreign");
+    }
+
+    #[test]
+    fn plan027_b32_fix4_checks_raft_order_only_on_owner() {
+        for tag in ["HYDRACACHE_M3_EPOCH ", "HYDRACACHE_M3_PUT_RAFT "] {
+            let mut fixture = tester_forwarded_trace();
+            let index = fixture
+                .logs
+                .iter()
+                .position(|(_, line)| line.starts_with(tag))
+                .unwrap();
+            let (slot, line) = fixture.logs.remove(index);
+            fixture.logs.insert(0, (slot, line));
+            fixture.reject("raft_apply_before_owner_receive");
+        }
+
+        let mut fixture = tester_forwarded_trace();
+        let mut replica = fixture
+            .logs
+            .iter()
+            .filter(|(_, line)| {
+                line.starts_with("HYDRACACHE_M3_EPOCH ")
+                    || line.starts_with("HYDRACACHE_M3_PUT_RAFT ")
+            })
+            .map(|(_, line)| (2, line.replace("\"node\":1", "\"node\":2")))
+            .collect::<Vec<_>>();
+        // The replica's line numbers precede the receive line on the owner.
+        fixture.logs.insert(0, (1, "unrelated owner output".into()));
+        replica.append(&mut fixture.logs);
+        fixture.logs = replica;
+        assert_eq!(fixture.report(true)["run_passed"], true);
+    }
+
+    #[test]
+    fn plan027_b32_fix4_rejects_shared_effect_between_successful_calls() {
+        let mut fixture = tester_forwarded_trace();
+        assert_eq!(fixture.report(true)["run_passed"], true);
+        let mut sdk = capture(0);
+        sdk.rows[sdk_slot(2, 1)] = RequestStages::default();
+        let second_slot = sdk_slot(1, 2);
+        sdk.rows[second_slot] = RequestStages {
+            generation: writer_generation(1),
+            correlation: 8,
+            invoke_submit_ns: Some(10),
+            grpc_send_poll_ns: Some(11),
+            grpc_decoded_response_ns: Some(13),
+            invoke_done_ns: Some(14),
+        };
+        let second_call: Vec<_> = fixture
+            .logs
+            .iter()
+            .filter(|(_, line)| {
+                !line.starts_with("HYDRACACHE_M3_EPOCH ")
+                    && !line.starts_with("HYDRACACHE_M3_PUT_RAFT ")
+            })
+            .map(|(slot, line)| {
+                (
+                    *slot,
+                    line.replace(&"9c".repeat(32), &"9d".repeat(32))
+                        .replace(CONTEXT_ONE, CONTEXT_TWO)
+                        .replace("\"correlation\":7", "\"correlation\":8")
+                        .replace(
+                            &format!("{REPLY_PREFIX}75101 7 "),
+                            &format!("{REPLY_PREFIX}75101 8 "),
+                        ),
+                )
+            })
+            .collect();
+        fixture.logs.extend(second_call);
+        let (records, errors) = fixture.records(&[]);
+        let digest = &fixture.attempts[0].2;
+        let first = WriterAttempt {
+            value_sha256: Some(digest),
+            ..attempt(1, "applied")
+        };
+        let report = super::reconcile(
+            sdk,
+            [first, WriterAttempt { seq: 2, ..first }],
+            records,
+            errors,
+            None,
+            CLEAN_BACKUPS,
+            true,
+        );
+        assert_eq!(report["forwarded_puts"], 2, "{report}");
+        assert_eq!(report["complete"], false, "{report}");
+        assert!(
+            report["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|error| error["error"] == "raft_effect_claimed_by_multiple_successful_calls"),
+            "{report}"
+        );
+    }
+
+    fn refused_forward(reason: Option<(&str, u64, Option<u64>)>) -> ForwardFixture {
+        let mut fixture = tester_forwarded_trace();
+        fixture.logs.retain(|(_, line)| {
+            !line.starts_with("HYDRACACHE_M3_EPOCH ")
+                && !line.starts_with("HYDRACACHE_M3_PUT_RAFT ")
+        });
+        for stage in ["owner_reply", "ingress_reply"] {
+            let index = fixture.hop(stage);
+            fixture.logs[index].1 = fixture.logs[index].1.replace("stored", "refused");
+        }
+        let (wire, sdk) = match reason {
+            Some(("unauthorized", ..)) => {
+                (StableErrorCode::StableErrorUnauthorized, "Unauthorized")
+            }
+            Some(("invalid_protocol" | "partition_unroutable", ..)) => {
+                (StableErrorCode::StableErrorInvalidRequest, "InvalidRequest")
+            }
+            Some(("expired", ..)) => (
+                StableErrorCode::StableErrorDeadlineExceeded,
+                "DeadlineExceeded",
+            ),
+            _ => (StableErrorCode::StableErrorUnavailable, "Unavailable"),
+        };
+        fixture.sdk_refusal = Some((sdk, true));
+        let reply_line = fixture
+            .logs
+            .iter_mut()
+            .find(|(_, line)| line.starts_with(REPLY_PREFIX))
+            .unwrap();
+        reply_line.1 = format!(
+            "{REPLY_PREFIX}75101 7 {}",
+            json!(reply(ReplyKind::None, Some(wire as i32), None))
+        );
+        let fingerprint = "9c".repeat(32);
+        if let Some((reason, outer_epoch, local_epoch)) = reason {
+            fixture.logs.retain(|(_, line)| {
+                !line.starts_with(PUT_PATH_PREFIX) && !line.starts_with(PREFIX)
+            });
+            let decision = fixture.hop("put_entered");
+            let payload = json!({"stage":"route_refused", "reason":reason, "call_epoch":5, "outer_epoch":outer_epoch, "local_epoch":local_epoch});
+            fixture.logs[decision].1 = format!("HYDRACACHE_M3_OWNER_CALL {fingerprint} {payload}");
+        } else {
+            let mut events = success_events();
+            events.truncate(6);
+            events.push(event("prepare", "forwarded_route_refused", None));
+            events.push(event("decision", "before_apply", None));
+            let path_line = fixture
+                .logs
+                .iter_mut()
+                .find(|(_, line)| line.starts_with(PUT_PATH_PREFIX))
+                .unwrap();
+            path_line.1 = format!(
+                "{PUT_PATH_PREFIX}owner_call {fingerprint} {}",
+                json!(path(Some((3, 5)), events))
+            );
+        }
+        fixture
+    }
+
+    #[test]
+    fn plan027_b32_fix1_refusal_trace_completeness() {
+        let early = Some(("call_epoch_behind", 5, Some(6)));
+        for (case, reason, missing, expected) in [
+            ("late-refusal", None, None, None),
+            (
+                "late-refusal-lost-path",
+                None,
+                Some(PUT_PATH_PREFIX),
+                Some("missing_put_path"),
+            ),
+            ("early-refusal", early, None, None),
+            (
+                "early-refusal-lost-reply",
+                early,
+                Some("\"stage\":\"owner_reply\""),
+                Some("missing_forward_owner_reply"),
+            ),
+        ] {
+            let mut fixture = refused_forward(reason);
+            if let Some(missing) = missing {
+                fixture.logs.retain(|(_, line)| !line.contains(missing));
+            }
+            let report = fixture.report(true);
+            eprintln!("{case}: {}", report["errors"]);
+            assert_eq!(report["complete"], expected.is_none(), "{case}: {report}");
+            assert_eq!(report["run_passed"], false, "{case}: {report}");
+            assert_eq!(
+                report["forwarded_puts"],
+                usize::from(case == "late-refusal")
+            );
+            if let Some(error) = expected {
+                assert_eq!(report["errors"][0]["error"], error, "{case}");
+            } else {
+                assert_eq!(report["errors"], json!([]));
+            }
+        }
+
+        let mut fixture = refused_forward(early);
+        let other_writer = forwarded_fixture_for([2]);
+        fixture.logs.extend(other_writer.logs);
+        fixture.attempts.extend(other_writer.attempts);
+        let report = fixture.report(true);
+        assert_eq!(report["complete"], true, "{report}");
+        assert_eq!(report["forwarded_puts"], 1);
+        assert_eq!(report["run_passed"], false);
+    }
+
+    #[test]
+    fn plan027_b32_fix1_counts_each_route_refusal() {
+        for (reason, outer_epoch, local_epoch) in [
+            ("unauthorized", 5, None),
+            ("invalid_protocol", 5, None),
+            ("partition_unroutable", 5, None),
+            ("snapshot_missing", 5, None),
+            ("owner_call_version", 5, Some(5)),
+            ("outer_epoch_mismatch", 4, Some(5)),
+            ("source_peer_mismatch", 5, Some(5)),
+            ("source_is_target", 5, Some(5)),
+            ("target_mismatch", 5, Some(5)),
+            ("partition_mismatch", 5, Some(5)),
+            ("source_missing", 5, Some(5)),
+            ("source_generation_mismatch", 5, Some(5)),
+            ("placement_missing", 5, Some(5)),
+            ("call_epoch_behind", 5, Some(6)),
+            ("call_epoch_ahead", 5, Some(4)),
+            ("placement_owner_mismatch", 5, Some(5)),
+            ("expired", 5, Some(5)),
+        ] {
+            let report = refused_forward(Some((reason, outer_epoch, local_epoch))).report(true);
+            assert_eq!(report["complete"], true, "{reason}: {report}");
+            assert_eq!(report["run_passed"], false);
+            assert_eq!(report["forwarded_puts"], 0);
+            assert_eq!(report["route_refusals"], json!({reason: 1}));
+        }
+    }
+
+    #[test]
+    fn plan027_b32_fix1_requires_one_ordered_route_decision() {
+        let early = Some(("call_epoch_ahead", 5, Some(4)));
+        for reason in [None, early] {
+            let stage = if reason.is_some() {
+                "route_refused"
+            } else {
+                "put_entered"
+            };
+            let mut fixture = refused_forward(reason);
+            let marker = fixture.hop(stage);
+            fixture.logs.remove(marker);
+            fixture.reject("missing_forward_route_decision");
+
+            let mut fixture = refused_forward(reason);
+            let marker = fixture.hop(stage);
+            fixture
+                .logs
+                .insert(marker + 1, fixture.logs[marker].clone());
+            fixture.reject("repeated_forward_route_decision");
+            fixture.logs[marker + 1] =
+                refused_forward(if reason.is_some() { None } else { early }).logs[marker].clone();
+            fixture.reject("conflicting_forward_route_decision");
+        }
+
+        let mut fixture = refused_forward(early);
+        let marker = fixture.hop("route_refused");
+        fixture.logs[marker].1 = fixture.logs[marker]
+            .1
+            .replace("\"local_epoch\":4", "\"local_epoch\":6");
+        fixture.reject("invalid_forward_route_decision");
+        fixture.logs[marker].1 = fixture.logs[marker]
+            .1
+            .replace("\"local_epoch\":6", "\"local_epoch\":4");
+        fixture.logs[marker].0 = 2;
+        fixture.reject("wrong_forward_roles");
+        fixture.logs[marker].0 = 1;
+        let received = fixture.hop("received");
+        fixture.logs.swap(received, marker);
+        fixture.reject("invalid_forward_trace_order");
+        fixture.logs.swap(received, marker);
+        fixture.logs[marker].1 = fixture.logs[marker]
+            .1
+            .replace(&"9c".repeat(32), &"e3".repeat(32));
+        fixture.reject("unmatched_forward_fingerprint");
+    }
+
+    #[test]
+    fn plan027_b32_fix1_refusal_rejects_replies_and_execution_evidence() {
+        let early = Some(("call_epoch_behind", 5, Some(6)));
+        let mut fixture = refused_forward(early);
+        fixture.logs.remove(fixture.hop("ingress_reply"));
+        fixture.reject("missing_forward_ingress_reply");
+        let mut fixture = refused_forward(early);
+        fixture
+            .logs
+            .retain(|(_, line)| !line.starts_with(REPLY_PREFIX));
+        fixture.reject("missing_hc2_reply");
+        let mut fixture = refused_forward(early);
+        let returned = fixture.hop("ingress_reply");
+        fixture.logs[returned].1 = fixture.logs[returned].1.replace("75101", "75102");
+        fixture.reject("wrong_forward_roles");
+        let mut fixture = refused_forward(early);
+        let owner_reply = fixture.hop("owner_reply");
+        fixture.logs[owner_reply].1 = fixture.logs[owner_reply].1.replace("refused", "stored");
+        fixture.reject("forward_reply_mismatch");
+        let mut fixture = refused_forward(early);
+        fixture.sdk_refusal = Some(("DeadlineExceeded", true));
+        fixture.reject("hc2_sdk_outcome_mismatch");
+        fixture.sdk_refusal = Some(("Unavailable", false));
+        fixture.reject("missing_sdk_response");
+        let mut fixture = refused_forward(early);
+        fixture.sdk_refusal = None;
+        fixture.reject("hc2_sdk_outcome_mismatch");
+
+        for (prefix, error) in [
+            (PREFIX, "execution_after_forward_route_refusal"),
+            (PUT_PATH_PREFIX, "execution_after_forward_route_refusal"),
+            (
+                "HYDRACACHE_M3_PUT_RAFT ",
+                "unclaimed_effect_on_refused_partition",
+            ),
+        ] {
+            let mut fixture = refused_forward(early);
+            let index = fixture.hop("owner_reply");
+            let forbidden = tester_forwarded_trace()
+                .logs
+                .into_iter()
+                .find(|(_, line)| line.starts_with(prefix))
+                .unwrap();
+            fixture.logs.insert(index, forbidden);
+            fixture.reject(error);
+        }
+    }
+
+    #[test]
+    fn plan027_b32_fix1_accounts_for_seed_and_other_put_on_refused_partition() {
+        let mut fixture = refused_forward(Some(("call_epoch_behind", 5, Some(6))));
+        let prefix: confirmation::Prefix = serde_json::from_value(json!({
+            "partition":149, "epoch":4, "version":1, "previous":vec![0; 32], "digest":vec![55; 32],
+        }))
+        .unwrap();
+        let before_seed = fixture.logs.len();
+        fixture.logs.extend(effect_log(1, 1, 12, 3, prefix, None));
+        fixture.reject("unclaimed_effect_on_refused_partition");
+        assert!(fixture.records(&[prefix]).1.is_empty());
+        fixture.logs.truncate(before_seed);
+        let mut next = tester_forwarded_trace();
+        for (_, line) in &mut next.logs {
+            *line = line
+                .replace(&"9c".repeat(32), &"e3".repeat(32))
+                .replace("\"correlation\":7", "\"correlation\":8")
+                .replace(
+                    "HYDRACACHE_M3_REPLY 75101 7 ",
+                    "HYDRACACHE_M3_REPLY 75101 8 ",
+                );
+        }
+        fixture.logs.extend(next.logs);
+        let (records, errors) = fixture.records(&[]);
+        assert_eq!(records.len(), 2);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn plan027_b32_tester_cross_process_order() {
+        let mut fixture = tester_forwarded_trace();
+        let first = fixture.report(true);
+        assert_eq!(first["complete"], true, "{}", first["errors"]);
+        assert_eq!(first["forwarded_puts"], 1);
+        let path_line = &first["calls"][0]["put_path"][0]["line"];
+        assert!(path_line.as_u64().unwrap() > 3);
+
+        // Keep local event order while reversing process order and shifting the
+        // ingress log beyond all owner lines. These are unrelated local clocks.
+        fixture
+            .logs
+            .sort_by_key(|(slot, _)| std::cmp::Reverse(*slot));
+        for line in 0..24 {
+            fixture
+                .logs
+                .insert(line, (2, format!("local_ns={}", 9000 + line)));
+        }
+        fixture.logs.insert(24, (1, "local_ns=2".into()));
+        let second = fixture.report(true);
+        assert_eq!(second["complete"], true, "{}", second["errors"]);
+        assert_eq!(second["forwarded_puts"], 1);
+        assert!(
+            second["calls"][0]["put_path"][0]["line"].as_u64().unwrap()
+                < second["calls"][0]["reply"][0]["line"].as_u64().unwrap()
+        );
+    }
+
+    #[test]
+    fn plan027_b32_tester_rejects_forwarded_mutations() {
+        let baseline = tester_forwarded_trace().report(true);
+        assert_eq!(baseline["complete"], true, "{}", baseline["errors"]);
+
+        let mut fixture = tester_forwarded_trace();
+        let (slot, send) = &fixture.logs[fixture.hop("sent")];
+        fixture.logs.push((
+            *slot,
+            send.replace("\"correlation\":7", "\"correlation\":77"),
+        ));
+        fixture.reject("ambiguous_forward_fingerprint");
+
+        let mut fixture = tester_forwarded_trace();
+        fixture
+            .logs
+            .push(fixture.logs[fixture.hop("received")].clone());
+        fixture.reject("repeated_forward_hop");
+
+        let mut fixture = tester_forwarded_trace();
+        fixture.logs.remove(fixture.hop("ingress_reply"));
+        fixture.reject("missing_forward_ingress_reply");
+
+        let mut fixture = tester_forwarded_trace();
+        let row = fixture.hop("ingress_reply");
+        fixture.logs[row].1 = fixture.logs[row].1.replace("75101", "75102");
+        fixture.reject("wrong_forward_roles");
+
+        let mut fixture = tester_forwarded_trace();
+        let row = fixture.hop("received");
+        fixture.logs[row].1 = fixture.logs[row]
+            .1
+            .replace(&"9c".repeat(32), &"e3".repeat(32));
+        fixture.reject("unmatched_forward_fingerprint");
+
+        let mut fixture = tester_forwarded_trace();
+        let other_entry = fixture
+            .logs
+            .iter()
+            .filter(|(_, line)| {
+                line.starts_with("HYDRACACHE_M3_EPOCH ")
+                    || line.starts_with("HYDRACACHE_M3_PUT_RAFT ")
+            })
+            .map(|(slot, line)| (*slot, line.replace("\"index\":23", "\"index\":24")))
+            .collect::<Vec<_>>();
+        assert_eq!(other_entry.len(), 2);
+        assert!(other_entry
+            .iter()
+            .all(|(_, line)| line.contains("\"index\":24")));
+        fixture.logs.extend(other_entry);
+        fixture.reject("invalid_forward_effect");
+
+        let mut fixture = tester_forwarded_trace();
+        let row = fixture.hop("received");
+        fixture.logs[row].0 = 2;
+        fixture.reject("wrong_forward_roles");
+    }
+
+    #[test]
+    fn plan027_b32_tester_direct_and_empty_forward_mode() {
+        let mut fixture = tester_forwarded_trace();
+        fixture.logs.clear();
+        fixture.attempts.clear();
+        assert_eq!(fixture.report(false)["complete"], true);
+        fixture.reject("no_forwarded_puts");
+
+        let mut fixture = tester_forwarded_trace();
+        fixture
+            .logs
+            .retain(|(_, line)| !line.starts_with("HYDRACACHE_M3_OWNER_CALL "));
+        let id = format!("{} 7", writer_generation(1));
+        for (slot, line) in &mut fixture.logs {
+            if line.starts_with(REPLY_PREFIX) {
+                *slot = 1;
+            }
+            *line = line.replace(&format!("owner_call {}", "9c".repeat(32)), &id);
+        }
+        let direct = fixture.report(false);
+        assert_eq!(direct["complete"], true, "{}", direct["errors"]);
+        fixture.reject("missing_forward_hop");
+    }
+
+    #[test]
+    fn plan027_b32_accepts_one_and_two_forwarded_writers() {
+        for writers in [1, 2] {
+            let report = forwarded_fixture(writers).report(true);
+            assert_eq!(report["errors"], json!([]));
+            assert_eq!(report["forwarded_puts"], writers);
+            assert_eq!(report["complete"], true);
+        }
+        let report = forwarded_fixture(1).report(true);
+        assert!(
+            report["calls"][0]["put_path"][0]["line"].as_u64().unwrap()
+                > report["calls"][0]["reply"][0]["line"].as_u64().unwrap()
+        );
+    }
+
+    #[test]
+    fn plan027_b32_fix2_rejects_unclaimed_writer_effect() {
+        let mut fixture = tester_forwarded_trace();
+        let path = fixture
+            .records(&[])
+            .0
+            .remove(&(75101, 7))
+            .unwrap()
+            .put_path
+            .pop()
+            .unwrap()
+            .record;
+        let accepted = path.certificate_cut.unwrap().prefix;
+        let extra = confirmation::Prefix {
+            version: accepted.version + 1,
+            previous: accepted.digest,
+            digest: [77; 32],
+            ..accepted
+        };
+        fixture
+            .logs
+            .extend(effect_log(1, 1, 24, 3, extra, Some(accepted)));
+        fixture.reject("unclaimed_effect_on_writer_partition");
+
+        fixture
+            .logs
+            .retain(|(_, line)| !line.starts_with("HYDRACACHE_M3_OWNER_CALL "));
+        for (slot, line) in &mut fixture.logs {
+            *line = line.replace(&format!("owner_call {}", "9c".repeat(32)), "75101 7");
+            if line.starts_with(REPLY_PREFIX) {
+                *slot = 1;
+            }
+        }
+        let report = fixture.report(false);
+        assert_eq!(report["complete"], false);
+        assert_eq!(
+            report["errors"][0]["error"],
+            "unclaimed_effect_on_writer_partition"
+        );
+        fixture.logs.truncate(fixture.logs.len() - 2);
+        assert_eq!(fixture.report(false)["complete"], true);
+    }
+
+    #[test]
+    fn plan027_b32_fix2_accounts_for_seed_and_independent_direct_puts() {
+        let fixture = tester_forwarded_trace();
+        let mut invocation = fixture.records(&[]).0.remove(&(75101, 7)).unwrap();
+        invocation.forwarded = None;
+        let first = invocation.put_path[0]
+            .record
+            .replication
+            .as_ref()
+            .unwrap()
+            .prefix;
+        let seed = confirmation::Prefix {
+            epoch: first.epoch - 1,
+            digest: [11; 32],
+            ..first
+        };
+        let first = confirmation::Prefix {
+            version: seed.version + 1,
+            previous: seed.digest,
+            ..first
+        };
+        let second = confirmation::Prefix {
+            version: first.version + 1,
+            previous: first.digest,
+            digest: [22; 32],
+            ..first
+        };
+        let mut standalone = fixture.records(&[]).0.remove(&(75101, 7)).unwrap();
+        standalone.forwarded = None;
+        for (rows, prefix, prior, applied) in [
+            (&mut invocation, first, seed, 23),
+            (&mut standalone, second, first, 24),
+        ] {
+            let path = &mut rows.put_path[0].record;
+            let replication = path.replication.as_mut().unwrap();
+            replication.prefix = prefix;
+            replication.prior = Some(prior);
+            let cut = path.certificate_cut.as_mut().unwrap();
+            cut.prefix = prefix;
+            cut.applied = applied;
+        }
+        let mut records = OwnerRecords::from([((75101, 7), invocation), ((75101, 8), standalone)]);
+        let [seed_epoch, seed_effect] = effect_log(1, 1, 12, 2, seed, None);
+        let [first_epoch, first_effect] = effect_log(1, 1, 23, 3, first, Some(seed));
+        let [second_epoch, second_effect] = effect_log(1, 1, 24, 3, second, Some(first));
+        let payload = |(_, line): (u8, String)| {
+            serde_json::from_str::<Value>(line.split_once(' ').unwrap().1).unwrap()
+        };
+        let epochs = [seed_epoch, first_epoch, second_epoch].map(payload);
+        let effects = [seed_effect, first_effect, second_effect].map(payload);
+        assert!(
+            cluster_redelivery_errors_for_payloads(&records, &epochs, &effects, &[seed]).is_empty()
+        );
+        records.remove(&(75101, 8));
+        let errors = cluster_redelivery_errors_for_payloads(&records, &epochs, &effects, &[seed]);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0]["error"], "unclaimed_effect_on_writer_partition");
+        assert_eq!(errors[0]["effect"]["after"], json!(second));
+    }
+
+    #[test]
+    fn plan027_b32_fix3_rejects_second_effective_seed_index() {
+        let seed = confirmation::Prefix {
+            partition: 149,
+            epoch: 4,
+            version: 1,
+            previous: [0; 32],
+            digest: [11; 32],
+        };
+        let mut fixture = ForwardFixture {
+            logs: effect_log(1, 1, 12, 2, seed, None).into(),
+            attempts: Vec::new(),
+            sdk_refusal: None,
+        };
+        fixture.logs.extend(effect_log(2, 2, 12, 2, seed, None));
+        assert!(fixture.records(&[seed]).1.is_empty());
+
+        fixture.logs.extend(effect_log(1, 1, 25, 3, seed, None));
+        let errors = fixture.records(&[seed]).1;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0]["error"], "repeated_effective_seed");
+    }
+
+    #[test]
+    fn plan027_b32_fix3_checks_epoch_hash_against_put_raft() {
+        let mut fixture = tester_forwarded_trace();
+        let epoch_line = fixture
+            .logs
+            .iter()
+            .position(|(_, line)| line.starts_with("HYDRACACHE_M3_EPOCH "))
+            .unwrap();
+        let (_, line) = &fixture.logs[epoch_line];
+        let (tag, payload) = line.split_once(' ').unwrap();
+        let mut epoch: Value = serde_json::from_str(payload).unwrap();
+        let tag = tag.to_owned();
+        epoch["node"] = json!(2);
+        fixture.logs.push((2, format!("{tag} {epoch}")));
+        assert_eq!(fixture.report(true)["run_passed"], true);
+        fixture.logs.pop();
+
+        epoch["hash"] = json!("0".repeat(64));
+        fixture.logs.push((2, format!("{tag} {epoch}")));
+        fixture.reject("conflicting_applied_raft_entry");
+        fixture.logs.remove(epoch_line);
+        fixture.reject("conflicting_applied_raft_entry");
+    }
+
+    #[test]
+    fn plan027_b32_fix3_checks_epoch_term_without_put_raft() {
+        let mut fixture = tester_forwarded_trace();
+        let (_, line) = fixture
+            .logs
+            .iter()
+            .find(|(_, line)| line.starts_with("HYDRACACHE_M3_EPOCH "))
+            .unwrap();
+        let (tag, payload) = line.split_once(' ').unwrap();
+        let mut epoch: Value = serde_json::from_str(payload).unwrap();
+        let tag = tag.to_owned();
+        // Both replicas can log an applied prefix even when PUT_RAFT is absent.
+        epoch["index"] = json!(24);
+        fixture.logs.push((1, format!("{tag} {epoch}")));
+        epoch["node"] = json!(2);
+        epoch["entry_term"] = json!(4);
+        fixture.logs.push((2, format!("{tag} {epoch}")));
+        fixture.reject("conflicting_applied_raft_entry");
+    }
+
+    #[test]
+    fn plan027_b32_fix3_rejects_conflicting_epoch_apply_results() {
+        let mut fixture = tester_forwarded_trace();
+        let (slot, line) = fixture
+            .logs
+            .iter()
+            .find(|(_, line)| line.starts_with("HYDRACACHE_M3_EPOCH "))
+            .unwrap();
+        let conflicting = line.replace("\"unchanged\"", "\"duplicate\"");
+        fixture.logs.push((*slot, line.clone()));
+        assert_eq!(fixture.report(true)["run_passed"], true);
+        // A subsequent matching row must not hide an earlier contradiction.
+        fixture.logs.insert(0, (1, conflicting));
+        fixture.reject("conflicting_epoch_apply_result");
+    }
+
+    #[test]
+    fn plan027_b32_fix3_rejects_conflicting_put_raft_effects() {
+        let mut fixture = tester_forwarded_trace();
+        let (slot, line) = fixture
+            .logs
+            .iter()
+            .find(|(_, line)| line.starts_with("HYDRACACHE_M3_PUT_RAFT "))
+            .unwrap()
+            .clone();
+        let (tag, payload) = line.split_once(' ').unwrap();
+        let mut repeated: Value = serde_json::from_str(payload).unwrap();
+        fixture.logs.push((slot, line.clone()));
+        assert_eq!(fixture.report(true)["run_passed"], true);
+
+        let data = &mut repeated["data"];
+        data["before"] = data["after"].clone();
+        data["result"] = json!("duplicate");
+        fixture.logs.push((slot, format!("{tag} {repeated}")));
+        fixture.reject("conflicting_put_raft_effect");
+    }
+
+    #[test]
+    fn plan027_b32_fix3_reconciles_ingress_deadline() {
+        for offset_ms in [-1, 0, 1] {
+            let expired = offset_ms >= 0;
+            let mut fixture = tester_forwarded_trace();
+            let ingress = fixture.hop("ingress_reply");
+            let (header, payload) = fixture.logs[ingress].1.rsplit_once(" {").unwrap();
+            let header = header.to_owned();
+            let mut ingress_reply: Value = serde_json::from_str(&format!("{{{payload}")).unwrap();
+            if expired {
+                fixture.sdk_refusal = Some(("Unavailable", true));
+                let (_, line) = fixture
+                    .logs
+                    .iter_mut()
+                    .find(|(_, line)| line.starts_with(REPLY_PREFIX))
+                    .unwrap();
+                *line = format!(
+                    "{REPLY_PREFIX}75101 7 {}",
+                    json!(reply(
+                        ReplyKind::None,
+                        Some(StableErrorCode::StableErrorUnavailable as i32),
+                        None
+                    ))
+                );
+                fixture.reject("forward_reply_mismatch");
+            }
+            ingress_reply["reply_expired"] = json!(expired);
+            fixture.logs[ingress].1 = format!("{header} {ingress_reply}");
+            let report = fixture.report(true);
+            assert_eq!(report["complete"], true, "{offset_ms} ms: {report}");
+            assert_eq!(report["run_passed"], !expired, "{offset_ms} ms: {report}");
+            assert_eq!(report["forwarded_puts"], 1, "{offset_ms} ms: {report}");
+            ingress_reply["reply_expired"] = json!(!expired);
+            fixture.logs[ingress].1 = format!("{header} {ingress_reply}");
+            fixture.reject("forward_reply_mismatch");
+        }
+    }
+
+    #[test]
+    fn plan027_b32_fix2_rejects_conflicting_applied_hashes() {
+        let mut fixture = forwarded_fixture(2);
+        assert_eq!(fixture.report(true)["complete"], true);
+        for (_, line) in &mut fixture.logs {
+            if line.starts_with("HYDRACACHE_M3_EPOCH ")
+                || line.starts_with("HYDRACACHE_M3_PUT_RAFT ")
+            {
+                *line = line.replace("\"index\":19", "\"index\":18");
+            }
+        }
+        fixture.reject("conflicting_applied_raft_entry");
+    }
+
+    #[test]
+    fn plan027_b32_fix2_rejects_conflicting_applied_terms() {
+        let mut fixture = tester_forwarded_trace();
+        let entry = fixture
+            .logs
+            .iter()
+            .find(|(_, line)| line.starts_with("HYDRACACHE_M3_PUT_RAFT "))
+            .unwrap();
+        let (_, payload) = entry.1.split_once(' ').unwrap();
+        let mut duplicate: Value = serde_json::from_str(payload).unwrap();
+        duplicate["data"]["node"] = json!(2);
+        duplicate["data"]["result"] = json!("duplicate");
+        duplicate["data"]["before"] = duplicate["data"]["after"].clone();
+        duplicate["data"]["entry_term"] = json!(4);
+        duplicate["data"]["index"] = json!(24);
+        let epoch_line = fixture
+            .logs
+            .iter()
+            .find(|(_, line)| line.starts_with("HYDRACACHE_M3_EPOCH "))
+            .unwrap();
+        let (_, payload) = epoch_line.1.split_once(' ').unwrap();
+        let mut epoch: Value = serde_json::from_str(payload).unwrap();
+        epoch["node"] = json!(2);
+        epoch["entry_term"] = json!(4);
+        epoch["index"] = json!(24);
+        epoch["result"] = json!("duplicate");
+        let before_duplicate = fixture.logs.len();
+        fixture
+            .logs
+            .push((2, format!("HYDRACACHE_M3_PUT_RAFT {duplicate}")));
+        fixture
+            .logs
+            .push((2, format!("HYDRACACHE_M3_EPOCH {epoch}")));
+        assert_eq!(fixture.report(true)["complete"], true);
+        fixture.logs.truncate(before_duplicate);
+        duplicate["data"]["index"] = json!(23);
+        epoch["index"] = json!(23);
+        fixture
+            .logs
+            .push((2, format!("HYDRACACHE_M3_PUT_RAFT {duplicate}")));
+        fixture
+            .logs
+            .push((2, format!("HYDRACACHE_M3_EPOCH {epoch}")));
+        fixture.reject("conflicting_applied_raft_entry");
+    }
+
+    #[test]
+    fn plan027_b32_fix2_rejects_effect_from_future_term() {
+        let mut fixture = tester_forwarded_trace();
+        for (_, line) in &mut fixture.logs {
+            *line = line.replace("\"entry_term\":3", "\"entry_term\":4");
+        }
+        fixture.reject("invalid_forward_effect");
+    }
+
+    #[test]
+    fn plan027_b32_fix2_checks_ack_replica_placement() {
+        let nodes = Some([101, 1, 2]);
+        for (writer, expected_backup) in [(1, 2), (2, 1)] {
+            for forged in [None, Some(101), Some(999)] {
+                let mut fixture = forwarded_fixture_for([writer]);
+                if let Some(node) = forged {
+                    let (_, line) = fixture
+                        .logs
+                        .iter_mut()
+                        .find(|(_, line)| line.starts_with(PUT_PATH_PREFIX))
+                        .unwrap();
+                    let (header, payload) = line.split_once(" {").unwrap();
+                    let mut path: Value = serde_json::from_str(&format!("{{{payload}")).unwrap();
+                    for target in [
+                        "/replication/roles/backups/0/node",
+                        "/replica_applies/0/expected/replica/node",
+                        "/replica_applies/0/response/replica/node",
+                        "/replica_acks/0/replica/node",
+                    ] {
+                        assert_eq!(*path.pointer(target).unwrap(), expected_backup);
+                        *path.pointer_mut(target).unwrap() = json!(node);
+                    }
+                    *line = format!("{header} {path}");
+                }
+                let report = fixture.report_with_nodes(true, nodes);
+                assert_eq!(
+                    report["complete"],
+                    forged.is_none(),
+                    "writer={writer} forged={forged:?}: {}",
+                    report["errors"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn plan027_b32_fix2_admission_refusal_completeness() {
+        for (reason, wire, sdk) in [
+            (
+                "owner_draining",
+                StableErrorCode::StableErrorUnavailable,
+                "Unavailable",
+            ),
+            (
+                "owner_saturated",
+                StableErrorCode::StableErrorQuotaExceeded,
+                "QuotaExceeded",
+            ),
+            (
+                "write_input_too_large",
+                StableErrorCode::StableErrorQuotaExceeded,
+                "QuotaExceeded",
+            ),
+        ] {
+            let mut fixture = refused_forward(Some(("call_epoch_behind", 5, Some(6))));
+            let decision = fixture.hop("route_refused");
+            let payload = json!({"stage":"admission_refused", "reason":reason, "call_epoch":5});
+            fixture.logs[decision].1 =
+                format!("HYDRACACHE_M3_OWNER_CALL {} {payload}", "9c".repeat(32));
+            let reply_line = fixture
+                .logs
+                .iter_mut()
+                .find(|(_, line)| line.starts_with(REPLY_PREFIX))
+                .unwrap();
+            reply_line.1 = format!(
+                "{REPLY_PREFIX}75101 7 {}",
+                json!(reply(ReplyKind::None, Some(wire as i32), None))
+            );
+            fixture.sdk_refusal = Some((sdk, true));
+            let report = fixture.report(true);
+            assert_eq!(report["complete"], true, "{reason}: {}", report["errors"]);
+            assert_eq!(report["run_passed"], false);
+            let lost = fixture.logs.remove(decision);
+            fixture.reject("missing_forward_route_decision");
+            fixture.logs.insert(decision, lost);
+            fixture.logs.insert(
+                decision + 1,
+                refused_forward(None)
+                    .logs
+                    .into_iter()
+                    .find(|(_, line)| line.starts_with(PUT_PATH_PREFIX))
+                    .unwrap(),
+            );
+            fixture.reject("execution_after_forward_route_refusal");
+        }
+        let mut fixture = refused_forward(None);
+        fixture
+            .logs
+            .retain(|(_, line)| !line.starts_with(PUT_PATH_PREFIX));
+        fixture.reject("missing_put_path");
+    }
+
+    #[test]
+    fn plan027_b32_accepts_forwarded_effect_after_leader_removal() {
+        let row = proposed_server_row("EffectAfterLeaderRemoved");
+        let mut path = captured_path(&row).unwrap();
+        let reads = captured_owner_rows(&row, &path);
+        let roles = &path.replication.as_ref().unwrap().roles;
+        let nodes = [1, roles.owner.node, roles.backups[0].node];
+        path.direct_route_epoch = None;
+        let mut fixture = forwarded_fixture(0);
+        fixture.push_call(1, path, reads, b"first");
+        let report = fixture.report_with_nodes(true, Some(nodes));
+        assert_eq!(report["errors"], json!([]));
+        assert_eq!(report["forwarded_puts"], 1);
+    }
+
+    #[test]
+    fn plan027_b32_accepts_route_refusal_before_install() {
+        let mut events = success_events();
+        events.truncate(6);
+        events.push(event("prepare", "forwarded_route_refused", None));
+        events.push(event("decision", "before_apply", None));
+        let mut path = path(Some((3, 5)), events);
+        path.forwarded_epoch = Some(4);
+        assert_eq!(
+            validate_put_path(&path, Some(Outcome::Completed), false),
+            Ok(("before_apply", ("prepare", "forwarded_route_refused")))
+        );
+        path.events.last_mut().unwrap().outcome = "success".into();
+        assert_eq!(
+            validate_put_path(&path, Some(Outcome::Completed), false),
+            Err("unexplained_put_decision")
+        );
+        path.events.last_mut().unwrap().outcome = "before_apply".into();
+        path.forwarded_epoch = None;
+        assert_eq!(
+            validate_put_path(&path, Some(Outcome::Completed), false),
+            Err("invalid_put_path_order")
+        );
+    }
+
+    #[test]
+    fn plan027_b32_refuses_ambiguous_fingerprint_and_invocation() {
+        let mut fixture = forwarded_fixture(1);
+        let sent = fixture.logs[fixture.hop("sent")].clone();
+        fixture
+            .logs
+            .push((sent.0, sent.1.replace("75101", "75102")));
+        fixture.reject("ambiguous_forward_fingerprint");
+
+        let mut fixture = forwarded_fixture(1);
+        let (slot, sent) = &fixture.logs[fixture.hop("sent")];
+        fixture.logs.push((
+            *slot,
+            sent.replace(&format!("{:064x}", 1), &format!("{:064x}", 2)),
+        ));
+        fixture.reject("ambiguous_forward_invocation");
+    }
+
+    #[test]
+    fn plan027_b32_refuses_repeated_hops_and_unmatched_fingerprints() {
+        for stage in ["received", "owner_reply", "ingress_reply"] {
+            let mut fixture = forwarded_fixture(1);
+            fixture.logs.push(fixture.logs[fixture.hop(stage)].clone());
+            fixture.reject("repeated_forward_hop");
+        }
+        let mut fixture = forwarded_fixture(1);
+        let received = fixture.hop("received");
+        fixture.logs[received].1 = fixture.logs[received]
+            .1
+            .replace(&format!("{:064x}", 1), &format!("{:064x}", 2));
+        fixture.reject("unmatched_forward_fingerprint");
+    }
+
+    #[test]
+    fn plan027_b32_refuses_missing_or_mismatched_response() {
+        for (stage, error) in [
+            ("received", "missing_forward_receive"),
+            ("owner_reply", "missing_forward_owner_reply"),
+            ("ingress_reply", "missing_forward_ingress_reply"),
+        ] {
+            let mut fixture = forwarded_fixture(1);
+            fixture.logs.remove(fixture.hop(stage));
+            fixture.reject(error);
+        }
+        let mut fixture = forwarded_fixture(1);
+        let received = fixture.hop("ingress_reply");
+        fixture.logs[received].1 = fixture.logs[received].1.replace("stored", "refused");
+        fixture.reject("forward_reply_mismatch");
+    }
+
+    #[test]
+    fn plan027_b32_refuses_substituted_writer_or_placement() {
+        let mut fixture = forwarded_fixture(2);
+        let returned = fixture.hop("ingress_reply");
+        fixture.logs[returned].1 = fixture.logs[returned].1.replace("75101", "75102");
+        fixture.reject("wrong_forward_roles");
+
+        let mut fixture = forwarded_fixture(1);
+        let received = fixture.hop("received");
+        fixture.logs[received].0 = 0;
+        fixture.reject("wrong_forward_roles");
+        fixture.logs[received].0 = 1;
+        fixture.logs[received].1 = fixture.logs[received]
+            .1
+            .replace("\"epoch\":5", "\"epoch\":6");
+        fixture.reject("invalid_forward_route");
+
+        let mut fixture = forwarded_fixture(1);
+        fixture.attempts[0].2 = crate::hex_digest(&sha2::Sha256::digest(b"m3-writer-2-1"));
+        fixture.reject("wrong_forward_value");
+    }
+
+    #[test]
+    fn plan027_b32_refuses_out_of_order_lines_within_either_process() {
+        for (first, second) in [("sent", "ingress_reply"), ("received", "owner_reply")] {
+            let mut fixture = forwarded_fixture(1);
+            let (from, to) = (fixture.hop(first), fixture.hop(second));
+            fixture.logs.swap(from, to);
+            fixture.reject("invalid_forward_trace_order");
+        }
+    }
+
+    #[test]
+    fn plan027_b32_requires_one_raft_effect_after_read_index() {
+        let mut fixture = forwarded_fixture(1);
+        let prefix: confirmation::Prefix = serde_json::from_value(json!({
+            "partition":149, "epoch":5, "version":1, "previous":vec![0; 32], "digest":vec![1; 32],
+        }))
+        .unwrap();
+        fixture.logs.extend(effect_log(2, 2, 19, 3, prefix, None));
+        fixture.reject("invalid_forward_effect");
+        fixture.logs.retain(|(_, line)| {
+            !line.starts_with("HYDRACACHE_M3_EPOCH") && !line.starts_with("HYDRACACHE_M3_PUT_RAFT")
+        });
+        fixture.reject("invalid_forward_effect");
+        fixture.logs.extend(effect_log(1, 1, 17, 3, prefix, None));
+        fixture.reject("invalid_forward_effect");
+    }
+
+    #[test]
+    fn plan027_b32_requires_forwarding_in_forward_writer_mode() {
+        forwarded_fixture(0).reject("no_forwarded_puts");
+        let report = super::reconcile(
+            capture(0),
+            CALLS,
+            two_writers(),
+            Vec::new(),
+            None,
+            CLEAN_BACKUPS,
+            true,
+        );
+        assert_eq!(report["complete"], false);
+        assert_eq!(report["errors"][0]["error"], "missing_forward_hop");
+        let report = forwarded_fixture(1).report(false);
+        assert_eq!(report["complete"], false);
+        assert_eq!(report["errors"][0]["error"], "unexpected_forward_hop");
     }
 
     fn continued_rows(reinstall: bool) -> OwnerRecords {
@@ -7385,6 +9349,7 @@ mod tests {
             |error| reply(ReplyKind::None, Some(error as i32), None),
         );
         let rows = InvocationRows {
+            forwarded: None,
             redelivery: Vec::new(),
             put_path: vec![ServerRow {
                 member_slot: 1,
@@ -8626,6 +10591,7 @@ mod tests {
             writer.error_code = Some("Unavailable");
             writer.retry_advice = Some("Never");
             let rows = InvocationRows {
+                forwarded: None,
                 redelivery: Vec::new(),
                 owner: Vec::new(),
                 put_path: row["path"]
@@ -9812,10 +11778,11 @@ mod tests {
                     ..InvocationRows::default()
                 },
             )]);
-            assert!(cluster_redelivery_errors(
+            assert!(cluster_redelivery_errors_for_payloads(
                 &records,
                 std::slice::from_ref(&epoch),
                 std::slice::from_ref(&effect),
+                &[],
             )
             .is_empty());
             let excluded = &watch["invalidations"][0]["prefix"];
@@ -9829,10 +11796,11 @@ mod tests {
                 "entry_sha256":old_hash, "proposal":excluded,
                 "before":after, "after":after, "result":"duplicate"}});
             assert!(
-                cluster_redelivery_errors(
+                cluster_redelivery_errors_for_payloads(
                     &records,
                     &[epoch.clone(), old_epoch.clone()],
                     &[effect.clone(), late.clone()],
+                    &[],
                 )
                 .is_empty(),
                 "late excluded proposal is a duplicate"
@@ -9864,18 +11832,19 @@ mod tests {
                 ("effective excluded proposal", effective_epoch, effective),
                 ("unknown result on excluded proposal", old_epoch, unknown),
             ] {
-                let errors = cluster_redelivery_errors(
+                let errors = cluster_redelivery_errors_for_payloads(
                     &records,
                     &[epoch.clone(), epoch_row],
                     &[effect.clone(), effect_row],
+                    &[],
                 );
                 let error = errors.first().map(|row| row["error"].clone());
                 eprintln!("{} {name}: {error:?}", row["case"]);
                 cluster_results.push(error);
             }
             for errors in [
-                cluster_redelivery_errors(&records, &[epoch], &[]),
-                cluster_redelivery_errors(&records, &[], &[effect]),
+                cluster_redelivery_errors_for_payloads(&records, &[epoch], &[], &[]),
+                cluster_redelivery_errors_for_payloads(&records, &[], &[effect], &[]),
             ] {
                 assert_eq!(errors[0]["error"], "invalid_cluster_redelivery_effect");
             }
@@ -10122,13 +12091,15 @@ mod tests {
             epoch(3, 7, "unchanged"),
             epoch(3, 8, "duplicate"),
         ];
-        assert!(cluster_redelivery_errors(&records, &epochs, &effects).is_empty());
+        assert!(
+            cluster_redelivery_errors_for_payloads(&records, &epochs, &effects, &[]).is_empty()
+        );
         let mut double = effects;
         double[2] = effect(3, 8, Value::Null, "effective");
         let mut epochs = epochs;
         epochs[2] = epoch(3, 8, "unchanged");
         assert_eq!(
-            cluster_redelivery_errors(&records, &epochs, &double)[0]["error"],
+            cluster_redelivery_errors_for_payloads(&records, &epochs, &double, &[])[0]["error"],
             "invalid_cluster_redelivery_effect",
             "two distinct journal indices cannot both be effects"
         );
@@ -10207,6 +12178,7 @@ mod tests {
                 records.insert(
                     (writer_generation(slot), 7),
                     InvocationRows {
+                        forwarded: None,
                         redelivery: Vec::new(),
                         owner,
                         put_path: vec![ServerRow {
@@ -11611,7 +13583,8 @@ mod tests {
                 second_backup(records.get_mut(&(writer_generation(2), 7)).unwrap());
             }
             let count = backups.len();
-            let report = super::reconcile(capture(0), CALLS, records, Vec::new(), None, count);
+            let report =
+                super::reconcile(capture(0), CALLS, records, Vec::new(), None, count, false);
             assert_eq!(report["complete"], true, "{report}");
         }
         let report = super::reconcile(
@@ -11621,6 +13594,7 @@ mod tests {
             Vec::new(),
             Some([3, 1, 2]),
             CLEAN_BACKUPS,
+            false,
         );
         assert_eq!(report["complete"], false, "{report}");
         assert_eq!(
@@ -12239,7 +14213,7 @@ mod tests {
                     ..attempt(1, "sdk_error")
                 };
             }
-            super::reconcile(sdk, calls, records, Vec::new(), None, backups)
+            super::reconcile(sdk, calls, records, Vec::new(), None, backups, false)
         };
         for refused in [false, true] {
             for (backups, second) in [(1, false), (2, true)] {
@@ -12424,6 +14398,7 @@ mod tests {
             Vec::new(),
             Some(expected),
             CLEAN_BACKUPS,
+            false,
         );
         assert_eq!(report["complete"], true, "{report}");
 
@@ -12440,6 +14415,7 @@ mod tests {
                 Vec::new(),
                 fixture,
                 CLEAN_BACKUPS,
+                false,
             );
             assert_eq!(report["complete"], false, "{report}");
             assert_eq!(

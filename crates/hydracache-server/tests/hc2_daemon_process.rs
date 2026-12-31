@@ -2591,6 +2591,8 @@ async fn wait_w10g_mutation(
 }
 
 struct MemberClusterSpec {
+    #[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
+    m3_epoch_trace: Option<String>,
     #[cfg(all(target_os = "linux", feature = "od7-read-trace", feature = "od7-r9"))]
     grid189: Option<od7_grid189::PrivateFiles>,
     ax42_read_trace: Option<PathBuf>,
@@ -2610,6 +2612,8 @@ struct MemberClusterSpec {
 
 #[derive(Default)]
 struct MemberOptions {
+    #[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
+    m3_epoch_trace: Option<String>,
     ax42_read_trace: Option<PathBuf>,
     #[cfg(target_os = "linux")]
     fixed_owners: Option<imap_od7::fixed_owners::Roster>,
@@ -2739,6 +2743,10 @@ impl MemberClusterSpec {
         });
         if let Some(fault) = &self.outbound_faults[index] {
             command.env("HYDRACACHE_TEST_RAFT_OUTBOUND_FAULT_FILE", fault);
+        }
+        #[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
+        if let Some(run) = &self.m3_epoch_trace {
+            command.env("HYDRACACHE_M3_EPOCH", run);
         }
         if let Some(root) = &self.ax42_read_trace {
             command.env("HYDRACACHE_OD7_READ_TRACE", "1").env(
@@ -2912,6 +2920,8 @@ impl MemberCluster {
         #[cfg(not(feature = "od7-read-trace"))]
         let authority_control = false;
         let spec = MemberClusterSpec {
+            #[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
+            m3_epoch_trace: options.m3_epoch_trace,
             #[cfg(all(target_os = "linux", feature = "od7-read-trace", feature = "od7-r9"))]
             grid189: None,
             ax42_read_trace: options.ax42_read_trace,

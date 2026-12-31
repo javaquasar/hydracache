@@ -12,16 +12,8 @@ use tokio::time::{timeout, timeout_at};
 use super::clean_audit::{survivor_candidates, verified_image};
 use super::*;
 
-#[cfg(feature = "od7-read-trace")]
-#[path = "imap_m3_read_index_trace.rs"]
-mod read_index_trace;
-
-const PORTS: [u16; 12] = [
-    32610, 32929, 32502, 32613, 32614, 32615, 32616, 32617, 32618, 32619, 32620, 32621,
-];
 const ADMIN_TIMEOUT: Duration = Duration::from_secs(40);
 const PUT_TIMEOUT: Duration = Duration::from_secs(4);
-const MAX_ATTEMPTS: u64 = 8_192;
 const LOG_INTERVAL: Duration = Duration::from_millis(25);
 const RESERVE_BYTES: u64 = 64 * 1024 * 1024;
 const IMAGE_WORK_BYTES: u64 = 8 * 1024 * 1024;
@@ -34,16 +26,23 @@ const STAGES: [&str; 5] = [
     "services",
 ];
 
-struct WriterSeed {
-    slot: u8,
-    partition: u32,
+pub(super) struct WriterSeed {
+    pub(super) slot: u8,
+    pub(super) partition: u32,
     key: Bytes,
     initial_value: Bytes,
     before: ReplicaCheckpoint,
 }
 
-struct WriterResult {
-    attempts: Vec<Value>,
+#[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
+impl WriterSeed {
+    pub(super) fn trace_prefix(&self) -> hydracache::PartitionValuePrefix {
+        self.before.prefix()
+    }
+}
+
+pub(super) struct WriterResult {
+    pub(super) attempts: Vec<Value>,
     acknowledged: u64,
     last_acknowledged: Bytes,
     hit_attempt_limit: bool,
@@ -292,10 +291,6 @@ where
         tokio::task::consume_budget().await;
     }
     result
-}
-
-fn writer_generation(slot: u8) -> u64 {
-    75100 + u64::from(slot)
 }
 
 fn save_writer(
@@ -835,6 +830,11 @@ async fn select_drain_leader(http: &reqwest::Client, cluster: &MemberCluster) ->
 }
 
 pub(super) async fn run(root: PathBuf, writer_count: usize) {
+    let forward_writers = std::env::var("HYDRACACHE_M3_FORWARD_WRITERS").as_deref() == Ok("1");
+    assert!(
+        !forward_writers || cfg!(feature = "od7-read-trace"),
+        "HYDRACACHE_M3_FORWARD_WRITERS requires od7-read-trace"
+    );
     let mut evidence = Evidence::new(root);
     let expected_image_sha256 = std::env::var("HYDRACACHE_M3_IMAGE_SHA256").ok();
     let expected_image_bytes = std::env::var("HYDRACACHE_M3_IMAGE_BYTES").ok().map(|raw| {
@@ -847,9 +847,29 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
         .collect::<Vec<_>>();
     #[cfg(feature = "od7-read-trace")]
     let drain_leader = std::env::var("HYDRACACHE_M3_DRAIN_LEADER").as_deref() == Ok("1");
+    #[cfg(feature = "od7-read-trace")]
+    let raft_trace_run = match std::env::var("HYDRACACHE_M3_EPOCH") {
+        Ok(run) => run,
+        Err(std::env::VarError::NotPresent) => {
+            let mode = if forward_writers { "forward" } else { "direct" };
+            let started = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+            let runner = std::process::id();
+            format!("m3-{mode}-{runner}-{started}")
+        }
+        Err(error) => panic!("invalid HYDRACACHE_M3_EPOCH: {error}"),
+    };
+    #[cfg(feature = "od7-read-trace")]
+    assert!(
+        (1..=64).contains(&raft_trace_run.len())
+            && raft_trace_run
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')),
+        "invalid HYDRACACHE_M3_EPOCH label"
+    );
     let roster = serde_json::from_value(json!({"ports":PORTS, "identities":names})).unwrap();
     evidence.record("registration", json!({
-        "mode":"clean", "writers":writer_count, "ports":PORTS, "members":names, "drain_ms":DRAIN_MS,
+        "mode":"clean", "writers":writer_count, "forward_writers":forward_writers,
+        "ports":PORTS, "members":names, "drain_ms":DRAIN_MS,
         "clock":"driver monotonic Instant relative to POST for *_us; timeline envelope relative to evidence creation",
         "log_poll_ms":LOG_INTERVAL.as_millis(), "max_writer_attempts":MAX_ATTEMPTS,
         "put_timeout_ms":PUT_TIMEOUT.as_millis(), "admin_timeout_ms":ADMIN_TIMEOUT.as_millis(),
@@ -858,6 +878,8 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
         "runner_sha256":imap_hc2_campaign::digest_file(&std::env::current_exe().unwrap()).unwrap()
     }));
     let evidence_dir = evidence.root.clone();
+    #[cfg(feature = "od7-read-trace")]
+    evidence.record("raft_trace_run", json!({"run":raft_trace_run}));
     disk_checkpoint(&mut evidence, "pre_start_disk", &[&evidence_dir]);
     let mut cluster = timeout(
         Duration::from_secs(45),
@@ -870,6 +892,8 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
                 drain_timeout_ms: Some(DRAIN_MS),
                 #[cfg(feature = "od7-read-trace")]
                 authority_control: drain_leader,
+                #[cfg(feature = "od7-read-trace")]
+                m3_epoch_trace: Some(raft_trace_run.clone()),
                 ..Default::default()
             },
         ),
@@ -932,21 +956,29 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
 
     let mut clients = Vec::new();
     for writer in &writers[..writer_count] {
-        let address = &cluster.spec.addresses[9 + usize::from(writer.slot)];
+        let ingress = usize::from(writer_ingress(writer.slot, forward_writers));
+        let address = cluster.spec.addresses[9 + ingress];
         let mut config = ClientConfig::new(format!("m3-sdk-writer-{}", writer.slot), "w10i");
         config.connection_generation = writer_generation(writer.slot);
         config.capabilities = vec![Capability::Data];
         let connected = timeout(
             Duration::from_secs(8),
-            Hc2Client::connect(&cluster.adapters[usize::from(writer.slot)], config),
+            Hc2Client::connect(&cluster.adapters[ingress], config),
         )
         .await;
-        evidence.record("writer_connect", json!({"writer_slot":writer.slot,"ingress_port":address.port(),"result":format!("{connected:?}")}));
-        clients.push(
+        evidence.record(
+            "writer_connect",
+            json!({
+                "writer_slot":writer.slot, "ingress_slot":ingress, "ingress_port":address.port(),
+                "result":format!("{connected:?}")
+            }),
+        );
+        clients.push((
+            address,
             connected
                 .expect("SDK writer connection deadline")
                 .expect("SDK writer connection"),
-        );
+        ));
     }
     let member_dirs = cluster
         .spec
@@ -987,8 +1019,8 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
     };
     let (response, first, second, (samples, exit, observer_errors)) = tokio::join!(biased;
         post,
-        write_during_post(clients.first(), &writers[0], posted, &post_done, &writer_failure),
-        write_during_post(clients.get(1), &writers[1], posted, &post_done, &writer_failure),
+        write_during_post(clients.first().map(|(_, client)| client), &writers[0], posted, &post_done, &writer_failure),
+        write_during_post(clients.get(1).map(|(_, client)| client), &writers[1], posted, &post_done, &writer_failure),
         watch_drain(&mut cluster.daemons[0].0, tails, posted, &post_status),
     );
     #[cfg(feature = "od7-read-trace")]
@@ -1012,7 +1044,7 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
         "body":body,"error":response.error,"body_sha256":response.bytes.as_ref().map(|bytes| sha256_hex(bytes))
     }));
     let mut writers_overlapped = true;
-    for (writer, result) in writers.iter().zip(&results).take(writer_count) {
+    for ((writer, result), (_ingress, _)) in writers.iter().zip(&results).zip(&clients) {
         writers_overlapped &= save_writer(
             &mut evidence,
             writer,
@@ -1021,7 +1053,7 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
             #[cfg(feature = "od7-read-trace")]
             &sdk_trace,
             #[cfg(feature = "od7-read-trace")]
-            cluster.spec.addresses[9 + usize::from(writer.slot)],
+            *_ingress,
         );
     }
     let writer_failure = writer_failure.get();
@@ -1077,6 +1109,30 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
     let deadline_us = u128::from(DRAIN_MS) * 1_000;
     let within_deadline = response.finished_us <= deadline_us
         && exit.is_some_and(|(status, at)| status.success() && at <= deadline_us);
+    #[cfg(feature = "od7-read-trace")]
+    let process_root = cluster.spec.root.clone();
+    drop(cluster);
+    #[cfg(feature = "od7-read-trace")]
+    let (trace_complete, trace_run_passed) = match read_index_trace::save(
+        &mut evidence,
+        &process_root,
+        &writers[..writer_count],
+        &results[..writer_count],
+        sdk_trace,
+        forward_writers,
+        &raft_trace_run,
+    ) {
+        Ok(trace) => (trace.complete, trace.run_passed),
+        Err(error) => {
+            evidence.record(
+                "m3_read_index",
+                json!({"complete":false, "error":error.to_string()}),
+            );
+            (false, false)
+        }
+    };
+    #[cfg(not(feature = "od7-read-trace"))]
+    let trace_run_passed = true;
     let passed = complete
         && drain_body_ok
         && within_deadline
@@ -1084,27 +1140,20 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
         && writer_failure.is_none()
         && stages["passed"] == true
         && observer_errors.is_empty()
-        && replicas_verified;
-    evidence.record("clean_result", json!({
+        && replicas_verified
+        && trace_run_passed;
+    let clean_result = json!({
         "passed":passed,"within_deadline":within_deadline,"replicas_verified":replicas_verified,
         "drain_body_ok":drain_body_ok,"writers_overlapped":writers_overlapped,"writers_ok":writer_failure.is_none(),
         "stages_ok":stages["passed"], "role_changes":role_changes + ranking_role_changes
-    }));
+    });
     #[cfg(feature = "od7-read-trace")]
-    let process_root = cluster.spec.root.clone();
-    drop(cluster);
-    #[cfg(feature = "od7-read-trace")]
-    {
-        let complete = read_index_trace::save(
-            &mut evidence,
-            &process_root,
-            &writers[..writer_count],
-            &results[..writer_count],
-            sdk_trace,
-        )
-        .expect("preserve M3 ReadIndex trace");
-        assert!(complete, "incomplete M3 ReadIndex trace; see M3 evidence");
-    }
+    let clean_result = {
+        let mut result = clean_result;
+        result["trace_complete"] = json!(trace_complete);
+        result
+    };
+    evidence.record("clean_result", clean_result);
     assert!(
         passed,
         "clean M3 failed; evidence {}",

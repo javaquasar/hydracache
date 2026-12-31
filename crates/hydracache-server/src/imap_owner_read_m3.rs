@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use super::{RaftReadIndexError, ReadIndexAttemptError};
 
 pub(super) struct Attempt<'a> {
-    invocation: Option<(u64, u64)>,
+    invocation: Option<crate::hc2::m3_reply::OwnerTraceId>,
     observation: Option<ReadIndexObservation>,
     begin_error: Option<&'static str>,
     finished: bool,
@@ -97,7 +97,7 @@ impl<'a> Attempt<'a> {
         context: Option<&'a mut Option<String>>,
         defer: bool,
     ) -> Option<Self> {
-        let invocation = crate::hc2::m3_writer_invocation();
+        let invocation = crate::hc2::m3_reply::owner_trace_id();
         #[cfg(test)]
         let capture = CAPTURE.try_with(Clone::clone).ok();
         #[cfg(test)]
@@ -222,10 +222,10 @@ impl<'a> Attempt<'a> {
 
     fn emit(&self, record: Value) {
         // The fixture detects missing rows, including a failed diagnostic write.
-        if let Some((generation, correlation)) = self.invocation {
+        if let Some(invocation) = &self.invocation {
             let _ = writeln!(
                 std::io::stderr().lock(),
-                "HYDRACACHE_M3_READ_INDEX {generation} {correlation} {record}",
+                "HYDRACACHE_M3_READ_INDEX {invocation} {record}",
             );
         }
         #[cfg(test)]
