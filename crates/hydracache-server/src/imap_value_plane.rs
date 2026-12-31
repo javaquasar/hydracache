@@ -33,8 +33,8 @@ use crate::imap_ops::IMapOps;
 #[cfg(feature = "od7-read-trace")]
 use crate::imap_owner_read::request_owner_put_read_index;
 use crate::imap_owner_read::{
-    request_read_index, unavailable, OwnerReadLane, OwnerReadProgress, OwnerReadRoute,
-    OwnerReadValues, RaftOwnerReadBackend,
+    request_put_redelivery, request_read_index, unavailable, OwnerReadLane, OwnerReadProgress,
+    OwnerReadRoute, OwnerReadValues, RaftOwnerReadBackend,
 };
 use crate::imap_read_barrier::ReadInvocation;
 use crate::imap_replicated_read::{ReplicaReadScope, D2_PARTITION_COUNT};
@@ -89,6 +89,8 @@ const MAX_KEY_HEX_BYTES: usize = 64 * 1024;
 const MAX_ID_BYTES: usize = 128;
 const MAX_WRITES: usize = 32;
 const WRITE_WAIT: Duration = Duration::from_secs(2);
+const PUT_REDELIVERY_INTERVAL: Duration = Duration::from_millis(10);
+const PUT_REDELIVERY_INITIAL_READ_WAIT: Duration = Duration::from_millis(50);
 
 #[cfg(all(test, feature = "od7-read-trace"))]
 tokio::task_local! {
@@ -2344,6 +2346,8 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     next_fence
                 };
                 let proposal_configuration = fence.configuration_index();
+                let mut submission_term = fence.term();
+                let mut redelivery_retry = None;
                 configuration = proposal_configuration;
                 let retry_installed = |watch: &Option<PutRouteWatch<'_, S>>| {
                     observed_direct
@@ -2691,14 +2695,14 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     send_raft_messages_with_diagnostics(&self.raft_transport, outbound, None).await;
                 put_path!(trace, "certificate", "waiting");
                 loop {
-                    let cut = if strict_reply {
+                    let reply_snapshot = if strict_reply {
                         self.raft.put_reply_snapshot(proposal_configuration)
                     } else {
                         self.raft
                             .partition_snapshot()
                             .map(|snapshot| (snapshot, false))
                     };
-                    let (snapshot, configuration_changed) = cut.ok_or_else(|| {
+                    let (snapshot, configuration_changed) = reply_snapshot.ok_or_else(|| {
                         put_path!(trace, "certificate", "snapshot_unavailable");
                         ambiguous()
                     })?;
@@ -2863,6 +2867,120 @@ impl<S: RaftLogStore> ValueBackend<S> {
                             }
                         }
                         return Ok(outcome);
+                    }
+                    if watching_install && snapshot.term > submission_term {
+                        if let Some((watch, refresh)) = watch.as_mut().zip(refresh) {
+                            let now = Instant::now();
+                            let candidate = redelivery_retry
+                                .is_none_or(|(term, retry, _)| {
+                                    snapshot.term != term || now >= retry
+                                })
+                                .then(|| watch.guard.redelivery(prefix, prior))
+                                .flatten();
+                            if let Some((mut permit, mut interrupted)) = candidate {
+                                let term = permit.term();
+                                let window = redelivery_retry
+                                    .filter(|(previous, _, _)| *previous == term)
+                                    .map_or(PUT_REDELIVERY_INITIAL_READ_WAIT, |(_, _, window)| {
+                                        window
+                                    });
+                                let read_deadline =
+                                    now + window.min(deadline.saturating_duration_since(now));
+                                put_path!(
+                                    trace,
+                                    "redelivery",
+                                    "started",
+                                    Some((term, prefix.epoch.value()))
+                                );
+                                let mut timed_out = false;
+                                // Keep the redelivery-only futures out of the ordinary
+                                // PUT's async frame.
+                                let prepared = Box::pin(async {
+                                    let read = request_put_redelivery(
+                                        &watch.guard,
+                                        &mut permit,
+                                        &self.raft_transport,
+                                        read_deadline,
+                                    );
+                                    let prepare = async {
+                                        let proof = read.await.map_err(|error| {
+                                            timed_out =
+                                                error.code == ClientErrorCode::DeadlineExceeded;
+                                            "read_index_refused"
+                                        })?;
+                                        let storage = lane
+                                            .storage
+                                            .acquire(deadline)
+                                            .await
+                                            .map_err(|_| "storage_unavailable")?;
+                                        self.check_installed(&mutation)
+                                            .map_err(|_| "image_unverified")?;
+                                        Ok((proof, storage))
+                                    };
+                                    tokio::select! {
+                                        biased;
+                                        _ = &mut interrupted => Err("cut_changed"),
+                                        result = prepare => result,
+                                    }
+                                })
+                                .await;
+                                let window = if timed_out {
+                                    window.saturating_mul(2)
+                                } else {
+                                    window
+                                };
+                                redelivery_retry =
+                                    Some((term, now + PUT_REDELIVERY_INTERVAL, window));
+                                let result = prepared.map(|(proof, _storage)| {
+                                    watch.guard.submit_redelivery(permit, proof, |view| {
+                                        watch.scope == self.event_scope()
+                                            && refresh(view, None) == Some(prefix.epoch)
+                                            && self.allows_installed(
+                                                view,
+                                                &mutation,
+                                                prior,
+                                                cut.as_ref(),
+                                                deadline,
+                                            )
+                                    })
+                                });
+                                put_path!(
+                                    trace,
+                                    "redelivery",
+                                    match &result {
+                                        Ok((RaftPutProposal::Submitted, _)) => "submitted",
+                                        Ok((RaftPutProposal::PossiblySubmitted(_), _)) =>
+                                            "possibly_submitted",
+                                        Ok((RaftPutProposal::BeforeProposal(_), _)) =>
+                                            "temporarily_unavailable",
+                                        Ok(_) => "admission_refused",
+                                        Err(reason) => *reason,
+                                    }
+                                );
+                                if let Ok((
+                                    RaftPutProposal::Submitted
+                                    | RaftPutProposal::PossiblySubmitted(_),
+                                    outbound,
+                                )) = result
+                                {
+                                    submission_term = term;
+                                    if !outbound.is_empty() {
+                                        // The batch can include earlier work from another PUT.
+                                        // Its transport owns it independently of this caller.
+                                        let transport = Arc::clone(&self.raft_transport);
+                                        tokio::spawn(async move {
+                                            let _ = send_raft_messages_with_diagnostics(
+                                                &transport, outbound, None,
+                                            )
+                                            .await;
+                                        });
+                                    }
+                                }
+                                // The original may have applied while waiting for the
+                                // proof or storage. Recheck it before waiting again.
+                                continue;
+                            }
+                        }
                     }
                     #[cfg(all(test, feature = "od7-read-trace"))]
                     if let Some((true, monitor)) = &mut progress {

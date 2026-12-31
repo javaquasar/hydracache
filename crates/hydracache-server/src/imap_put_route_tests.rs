@@ -436,7 +436,10 @@ async fn next_read_index(
     message
 }
 
-fn hold_response(cluster: &mut RuntimeRaftCluster, message: RaftWireMessage) -> RaftWireMessage {
+pub(super) fn hold_response(
+    cluster: &mut RuntimeRaftCluster,
+    message: RaftWireMessage,
+) -> RaftWireMessage {
     let context = message.decode().unwrap().entries[0].data.clone();
     cluster.filters().add_filter(
         RaftPacketFilter::new()

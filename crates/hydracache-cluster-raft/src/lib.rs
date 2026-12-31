@@ -134,7 +134,7 @@ pub use read_index::RaftFenceTrace;
 
 pub use read_index::put_continuity::{
     RaftPutCandidate, RaftPutCandidateRefusal, RaftPutCheck, RaftPutContinuation,
-    RaftPutContinuationRefusal, RaftPutProposal, RaftPutReplyCut, RaftPutWatch,
+    RaftPutContinuationRefusal, RaftPutProposal, RaftPutRedelivery, RaftPutReplyCut, RaftPutWatch,
 };
 pub use read_index::{
     RaftFenceRefusal, RaftPrimaryCancelProposal, RaftReadIndexError, RaftReadIndexProof,

@@ -8,9 +8,9 @@ use hydracache::{
 use hydracache_cluster_raft::{
     RaftMetadataCommandEnvelope, RaftPartitionSnapshot, RaftPutProposal,
 };
-use hydracache_cluster_testkit::RuntimeRaftCluster;
+use hydracache_cluster_testkit::{RaftFilterAction, RaftPacketFilter, RuntimeRaftCluster};
 use raft::eraftpb::MessageType;
-use tokio::time::timeout;
+use tokio::time::{timeout, Instant};
 
 const P: PartitionId = PartitionId::new(0);
 const Q: PartitionId = PartitionId::new(1);
@@ -171,7 +171,18 @@ async fn check_real_proposal_delivery(delivery: OldDelivery) {
     };
     let configuration = fence.configuration_index();
     let result = if fresh {
-        fence.propose_direct_put(&mut watch, old, prior, |_| true)
+        if matches!(
+            delivery,
+            OldDelivery::SavedTail
+                | OldDelivery::ReplacedTail
+                | OldDelivery::SnapshotBeforeEffect
+                | OldDelivery::SnapshotAfterExpiry
+                | OldDelivery::SnapshotAfterRevocation
+        ) {
+            fence.propose_direct_put_before(&mut watch, old, prior, Instant::now() + WAIT, |_| true)
+        } else {
+            fence.propose_direct_put(&mut watch, old, prior, |_| true)
+        }
     } else {
         fence.propose_observed_put(&mut watch, old, None, |_| true)
     };
@@ -224,11 +235,14 @@ async fn check_real_proposal_delivery(delivery: OldDelivery) {
         assert_eq!(after.value_prefixes.get(&P).copied(), saved.then_some(old));
         assert!(watch.intact());
         assert!(watch.continuation(old, prior, configuration).is_none());
-        if !saved {
+        if saved {
+            assert!(watch.redelivery(old, prior).is_none());
+        } else {
             // Absence at a new barrier does not invalidate the original envelope.
-            let (read, messages) = follower.begin_read_index().unwrap();
+            let (mut permit, _interrupted) = watch.redelivery(old, prior).unwrap();
+            let (read, messages) = watch.begin_redelivery(&mut permit, false).unwrap();
             cluster.drain_until_idle(messages);
-            timeout(WAIT, read.complete()).await.unwrap().unwrap();
+            let proof = timeout(WAIT, read.complete()).await.unwrap().unwrap();
             assert!(!follower
                 .partition_snapshot()
                 .unwrap()
@@ -236,11 +250,17 @@ async fn check_real_proposal_delivery(delivery: OldDelivery) {
                 .contains_key(&P));
             assert!(watch.continuation(old, None, configuration).is_none());
             assert_eq!(leader.leader_id(), Some(3));
+            let (proposal, redelivered) = watch.submit_redelivery(permit, proof, |_| true);
+            assert!(matches!(proposal, RaftPutProposal::Submitted));
+            assert_eq!(redelivered.len(), 1);
+            assert_eq!(redelivered[0].to, 3);
+            assert_eq!(redelivered[0].decode().unwrap().entries, envelope.entries);
+            cluster.drain_until_idle(redelivered);
             cluster.drain_until_idle(held);
             cluster.tick_node(3);
         }
         assert_eq!(
-            follower.with_put_reply_cut(P, Some(&watch), |cut| cut.prefix),
+            watch.with_reply_cut(old, configuration, false, |cut| cut.prefix),
             Some(Some(old))
         );
         assert_eq!(
@@ -296,11 +316,18 @@ async fn check_real_proposal_delivery(delivery: OldDelivery) {
         assert!(!watch.intact());
         assert!(watch.expired_proposal().is_none());
         assert!(watch.continuation(old, prior, configuration).is_none());
+        assert!(watch.redelivery(old, prior).is_none());
         #[cfg(feature = "od7-read-trace")]
         if delivery == OldDelivery::SnapshotAfterRevocation {
             assert_eq!(
                 serde_json::to_value(observation.snapshot()).unwrap()["revocation"]["reason"],
                 "own_task_started"
+            );
+        } else {
+            assert_eq!(
+                serde_json::to_value(observation.snapshot()).unwrap()["revocation"]["reason"],
+                "raft_snapshot_received",
+                "the incoming snapshot revoked the still-live watch"
             );
         }
         let [owner, _] = roles(&snapshot, P);
@@ -308,6 +335,7 @@ async fn check_real_proposal_delivery(delivery: OldDelivery) {
         assert!(replacement
             .continuation(old, prior, configuration)
             .is_none());
+        assert!(replacement.redelivery(old, prior).is_none());
         cluster.drain_until_idle(held);
         cluster.tick_node(1);
         assert_eq!(
@@ -602,6 +630,379 @@ async fn check_real_proposal_delivery(delivery: OldDelivery) {
     assert!(new_watch.intact());
 }
 
+#[tokio::test(start_paused = true)]
+async fn plan027_redelivery_checks_deadline_and_last_term() {
+    #[derive(Debug)]
+    enum Cut {
+        LastTerm,
+        AtDeadline,
+        AfterDeadline,
+        OriginalApplied,
+        UnrelatedProof,
+        RevokedPlacement,
+        LeaderNotApplied,
+        LocalTransfer,
+        OriginalAfterTransferRefusal,
+        QueueHandoff,
+    }
+
+    let tick = Duration::from_nanos(1);
+    for cut in [
+        Cut::QueueHandoff,
+        Cut::LastTerm,
+        Cut::AtDeadline,
+        Cut::AfterDeadline,
+        Cut::OriginalApplied,
+        Cut::UnrelatedProof,
+        Cut::RevokedPlacement,
+        Cut::LeaderNotApplied,
+        Cut::LocalTransfer,
+        Cut::OriginalAfterTransferRefusal,
+    ] {
+        let mut cluster = RuntimeRaftCluster::with_voters([1, 2, 3]);
+        cluster.campaign(1);
+        for member in ["a", "b", "c"] {
+            cluster.join_member(1, member).await.unwrap();
+        }
+        let leader = cluster.node(1);
+        let prior = PartitionValuePrefix {
+            partition: P,
+            epoch: leader.partition_snapshot().unwrap().epoch,
+            version: 1,
+            previous: [0; 32],
+            digest: [2; 32],
+        };
+        leader.propose_value_prefix(prior).unwrap();
+        cluster.drain_until_idle(leader.take_outbound_messages());
+        cluster.tick_node(1);
+        let follower = cluster.node(2);
+        let before = follower.partition_snapshot().unwrap();
+        let [owner, _] = roles(&before, P);
+        let mut watch = follower.watch_put(P, &owner, 1).unwrap().1.unwrap();
+        let prefix = PartitionValuePrefix {
+            partition: P,
+            epoch: before.epoch,
+            version: 2,
+            previous: prior.digest,
+            digest: [1; 32],
+        };
+        let (read, outbound) = follower.begin_read_index().unwrap();
+        cluster.drain_until_idle(outbound);
+        let proof = timeout(WAIT, read.complete()).await.unwrap().unwrap();
+        let (((), true), fence) = proof
+            .with_initial_put_install(Some(&watch), |_, _| (), |_| Some(prefix))
+            .unwrap_or_else(|_| panic!("fresh installation was not recorded"))
+        else {
+            panic!("fresh installation was not recorded");
+        };
+        let deadline = Instant::now() + WAIT;
+        let original_configuration = fence.configuration_index();
+        assert!(matches!(
+            fence.propose_direct_put_before(&mut watch, prefix, Some(prior), deadline, |_| true),
+            RaftPutProposal::Submitted
+        ));
+        let original = follower.take_outbound_messages();
+        assert_eq!(original.len(), 1);
+        assert!(
+            watch.redelivery(prefix, Some(prior)).is_none(),
+            "original term"
+        );
+        let local_leader = matches!(
+            cut,
+            Cut::LeaderNotApplied | Cut::LocalTransfer | Cut::OriginalAfterTransferRefusal
+        );
+        if matches!(cut, Cut::LeaderNotApplied) {
+            cluster.filters().add_filter(
+                RaftPacketFilter::new()
+                    .to(2)
+                    .message_type(MessageType::MsgAppendResponse)
+                    .action(RaftFilterAction::Hold),
+            );
+        }
+        let next_leader = if local_leader { 2 } else { 3 };
+        cluster.request_leadership_transfer(1, next_leader).unwrap();
+        assert_eq!(follower.leader_id(), Some(next_leader));
+        if matches!(cut, Cut::LeaderNotApplied) {
+            assert_eq!(
+                follower.partition_snapshot().unwrap().applied_index,
+                before.applied_index
+            );
+            assert!(
+                watch.redelivery(prefix, Some(prior)).is_none(),
+                "leader term not applied"
+            );
+            assert!(watch.intact());
+            let held = cluster.filters().release_held();
+            assert!(!held.is_empty());
+            cluster.filters().recover();
+            cluster.drain_until_idle(held);
+        }
+        cluster.tick_node(next_leader);
+        if matches!(cut, Cut::LastTerm) {
+            cluster.propose_add_voter(3, 3).unwrap();
+            cluster.tick_node(3);
+        }
+        let (mut permit, mut interrupted) = watch
+            .redelivery(prefix, Some(prior))
+            .unwrap_or_else(|| panic!("no permit after recovery in {cut:?}"));
+        let (read, outbound) = watch.begin_redelivery(&mut permit, false).unwrap();
+        cluster.drain_until_idle(outbound);
+        let proof = timeout(WAIT, read.complete()).await.unwrap().unwrap();
+        if matches!(cut, Cut::QueueHandoff) {
+            let queued = PartitionValuePrefix {
+                partition: Q,
+                version: 1,
+                previous: [0; 32],
+                ..prefix
+            };
+            follower.propose_value_prefix(queued).unwrap();
+            let (proposal, dispatched) = watch.submit_redelivery(permit, proof, |_| true);
+            assert!(matches!(proposal, RaftPutProposal::Submitted));
+
+            // B drains the shared queue on the same runtime and loses its
+            // transport future before any of its messages reach the leader.
+            let competing = PartitionValuePrefix {
+                digest: [3; 32],
+                ..queued
+            };
+            follower.propose_value_prefix(competing).unwrap();
+            let mut consumer = Box::pin(async {
+                let intercepted = follower.take_outbound_messages();
+                assert_eq!(intercepted.len(), 1, "B must own only its newer proposal");
+                std::future::pending::<()>().await;
+                intercepted
+            });
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(std::future::Future::poll(consumer.as_mut(), &mut context).is_pending());
+            drop(consumer);
+
+            let entries = [queued, prefix].map(RaftMetadataCommand::CommitValuePrefix);
+            assert_eq!(dispatched.len(), entries.len(), "B intercepted A's batch");
+            cluster.drain_until_idle(dispatched);
+            cluster.tick_node(3);
+            let view = follower.partition_snapshot().unwrap();
+            assert_eq!(view.value_prefixes[&Q], queued);
+            assert_eq!(view.value_prefixes[&P], prefix);
+            let applied = follower.command_envelopes();
+            let indices = entries.map(|command| {
+                applied
+                    .iter()
+                    .position(|row| row.command == command)
+                    .unwrap()
+            });
+            assert!(
+                indices[0] < indices[1],
+                "the existing queue must be sent first"
+            );
+            continue;
+        }
+        if matches!(cut, Cut::LocalTransfer | Cut::OriginalAfterTransferRefusal) {
+            let same_term = permit.term();
+            let transfer = follower.transfer_leadership(3).unwrap();
+            assert!(transfer.iter().any(|wire| {
+                wire.decode().unwrap().get_msg_type() == MessageType::MsgTimeoutNow
+            }));
+            assert!(
+                matches!(
+                    watch.submit_redelivery(permit, proof, |_| panic!("transfer in progress")),
+                    (RaftPutProposal::BeforeProposal(_), outbound) if outbound.is_empty()
+                ),
+                "local transfer is a temporary refusal before entering Raft"
+            );
+            assert!(watch.intact());
+            assert!(follower.take_outbound_messages().is_empty());
+            assert!(
+                watch.redelivery(prefix, Some(prior)).is_none(),
+                "local transfer in progress"
+            );
+            cluster.tick_all(10);
+            assert_eq!(follower.partition_snapshot().unwrap().term, same_term);
+            assert_eq!(follower.leader_id(), Some(2));
+            if matches!(cut, Cut::OriginalAfterTransferRefusal) {
+                let mut original = original[0].decode().unwrap();
+                original.to = 2;
+                cluster.drain_until_idle([hydracache_cluster_raft::RaftWireMessage::encode(
+                    &original,
+                )
+                .unwrap()]);
+            } else {
+                let (mut retry, _) = watch
+                    .redelivery(prefix, Some(prior))
+                    .expect("retry in the same term after transfer abort");
+                let (read, outbound) = watch.begin_redelivery(&mut retry, false).unwrap();
+                cluster.drain_until_idle(outbound);
+                let proof = timeout(WAIT, read.complete()).await.unwrap().unwrap();
+                let (proposal, outbound) = watch.submit_redelivery(retry, proof, |_| true);
+                assert!(matches!(proposal, RaftPutProposal::Submitted));
+                cluster.drain_until_idle(outbound);
+            }
+            cluster.tick_node(2);
+            assert_eq!(
+                watch.with_reply_cut(prefix, original_configuration, false, |cut| cut.prefix),
+                Some(Some(prefix))
+            );
+            continue;
+        }
+        if matches!(cut, Cut::LeaderNotApplied) {
+            let (proposal, outbound) = watch.submit_redelivery(permit, proof, |_| true);
+            assert!(matches!(proposal, RaftPutProposal::Submitted));
+            cluster.drain_until_idle(outbound);
+            cluster.tick_node(2);
+            assert_eq!(
+                watch.with_reply_cut(prefix, original_configuration, false, |cut| cut.prefix),
+                Some(Some(prefix))
+            );
+            continue;
+        }
+        if matches!(cut, Cut::OriginalApplied) {
+            cluster.drain_until_idle(original);
+            cluster.tick_node(3);
+            assert!(matches!(
+                watch.submit_redelivery(permit, proof, |_| panic!("effect already applied")),
+                (RaftPutProposal::Fatal(_), outbound) if outbound.is_empty()
+            ));
+            assert_eq!(
+                follower.partition_snapshot().unwrap().value_prefixes[&P],
+                prefix
+            );
+            assert!(matches!(
+                interrupted.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            ));
+            continue;
+        }
+        if matches!(cut, Cut::UnrelatedProof) {
+            let (read, outbound) = follower.begin_read_index().unwrap();
+            cluster.drain_until_idle(outbound);
+            let different = timeout(WAIT, read.complete()).await.unwrap().unwrap();
+            let mut gate_checked = false;
+            let result = watch.submit_redelivery(permit, different, |_| {
+                gate_checked = true;
+                true
+            });
+            assert!(
+                !gate_checked,
+                "unbound ReadIndex reached the admission gate"
+            );
+            assert!(matches!(result, (RaftPutProposal::Fatal(_), outbound) if outbound.is_empty()));
+            assert!(follower.take_outbound_messages().is_empty());
+            continue;
+        }
+        if matches!(cut, Cut::RevokedPlacement) {
+            let leader = cluster.node(3);
+            let view = leader.partition_snapshot().unwrap();
+            let [source, target] = roles(&view, P);
+            let epoch = ClusterEpoch::new(view.epoch.value() + 1);
+            leader
+                .propose_primary_rebalance(PrimaryRebalanceCommand::Start {
+                    id: epoch,
+                    scope: [1; 32],
+                    sync_backups: 1,
+                    tasks: vec![PrimaryTransferTask {
+                        partition: P,
+                        source,
+                        target,
+                        recovery: false,
+                    }],
+                })
+                .unwrap();
+            cluster.drain_until_idle(leader.take_outbound_messages());
+            cluster.tick_node(3);
+            let revoked = follower.partition_snapshot().unwrap();
+            assert_eq!(revoked.epoch, epoch, "own transfer wave applied");
+            assert_eq!(
+                revoked
+                    .primary_rebalance
+                    .as_ref()
+                    .and_then(|wave| wave.head())
+                    .map(|task| task.partition),
+                Some(P),
+                "applied wave contains the watched partition"
+            );
+            assert!(!watch.intact(), "own transfer revoked the registration");
+            assert!(matches!(
+                interrupted.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            ));
+            assert!(matches!(
+                watch.submit_redelivery(permit, proof, |_| panic!("revoked registration")),
+                (RaftPutProposal::Fatal(_), outbound) if outbound.is_empty()
+            ));
+            assert!(watch.redelivery(prefix, Some(prior)).is_none());
+            continue;
+        }
+        if matches!(cut, Cut::LastTerm) {
+            let (proposal, repeated) = watch.submit_redelivery(permit, proof, |_| true);
+            assert!(matches!(proposal, RaftPutProposal::Submitted));
+            assert_eq!(repeated.len(), 1);
+            let new_configuration = follower.partition_snapshot().unwrap().applied_index + 1;
+            cluster.propose_add_voter(3, 3).unwrap();
+            cluster.tick_node(3);
+            assert!(matches!(
+                interrupted.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            ));
+            assert_eq!(
+                follower.partition_snapshot().unwrap().applied_index,
+                new_configuration
+            );
+            assert!(
+                watch.redelivery(prefix, Some(prior)).is_none(),
+                "last send term despite newer configuration"
+            );
+            cluster.request_leadership_transfer(3, 1).unwrap();
+            cluster.tick_node(1);
+            let (mut permit, _interrupted) = watch.redelivery(prefix, Some(prior)).unwrap();
+            let (read, outbound) = watch.begin_redelivery(&mut permit, false).unwrap();
+            cluster.drain_until_idle(outbound);
+            let proof = timeout(WAIT, read.complete()).await.unwrap().unwrap();
+            tokio::time::advance(deadline - Instant::now() - tick).await;
+            assert_eq!(Instant::now(), deadline - tick);
+            let (proposal, outbound) = watch.submit_redelivery(permit, proof, |_| true);
+            assert!(
+                matches!(proposal, RaftPutProposal::Submitted),
+                "D minus one nanosecond"
+            );
+            assert_eq!(outbound.len(), 1);
+            #[cfg(feature = "od7-read-trace")]
+            {
+                let trace = serde_json::to_value(watch.observation().snapshot()).unwrap();
+                let redelivered = trace["redeliveries"].as_array().unwrap();
+                assert_eq!(redelivered.len(), 2);
+                for delivery in redelivered {
+                    assert_eq!(delivery["original_configuration"], original_configuration);
+                    assert!(
+                        delivery["cut"]["configuration_index"].as_u64().unwrap()
+                            > original_configuration
+                    );
+                }
+            }
+        } else {
+            let offset = if matches!(cut, Cut::AtDeadline) {
+                Duration::ZERO
+            } else {
+                tick
+            };
+            tokio::time::advance(deadline - Instant::now() + offset).await;
+            assert_eq!(Instant::now(), deadline + offset);
+            let mut gate_checked = false;
+            let result = watch.submit_redelivery(permit, proof, |_| {
+                gate_checked = true;
+                true
+            });
+            assert!(
+                !gate_checked,
+                "expired redelivery reached the admission gate"
+            );
+            assert!(
+                matches!(result, (RaftPutProposal::Fatal(_), outbound) if outbound.is_empty()),
+                "D plus {offset:?}"
+            );
+            assert!(follower.take_outbound_messages().is_empty());
+        }
+    }
+}
+
 #[cfg(feature = "sled-log-store")]
 #[tokio::test]
 async fn plan027_sled_restores_full_log_and_snapshot_tail_without_live_permission() {
@@ -705,8 +1106,13 @@ async fn plan027_sled_restores_full_log_and_snapshot_tail_without_live_permissio
         runtime
             .step(RaftWireMessage::encode(&message).unwrap())
             .unwrap();
+        let committed = runtime.snapshot().commands_committed;
+        runtime
+            .step(RaftWireMessage::encode(&message).unwrap())
+            .unwrap();
+        assert_eq!(runtime.snapshot().commands_committed, committed);
         let live = runtime.partition_snapshot().unwrap();
-        assert_eq!(live.applied_index, at_f.applied_index + 2);
+        assert_eq!(live.applied_index, at_f.applied_index + 3);
         assert_eq!(live.value_prefixes[&P], next);
         assert!(runtime.command_applied("old-proposal"));
         assert!(runtime.command_applied("effective-proposal"));

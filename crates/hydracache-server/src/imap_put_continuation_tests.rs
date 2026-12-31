@@ -1,4 +1,4 @@
-use super::super::route_tests::hold_round;
+use super::super::route_tests::{hold_response, hold_round};
 use super::*;
 use crate::grid_host::RaftHttpTestPeer;
 use axum::http::StatusCode;
@@ -8,6 +8,13 @@ use hydracache::ClusterNodeId;
 use hydracache_cluster_raft::InMemoryRaftMessageSink;
 use hydracache_cluster_testkit::{RaftFilterAction, RaftPacketFilter};
 use tokio::sync::{mpsc, oneshot};
+
+fn assert_unknown(outcome: ClientBackendOutcome) {
+    let error = outcome.expect_err("the PUT must have an unknown outcome");
+    assert_eq!(error.code, ClientErrorCode::BackendUnavailable);
+    assert!(!error.retryable);
+    assert_eq!(error.message, AMBIGUOUS_DETAIL);
+}
 
 #[path = "imap_put_catchup_tests.rs"]
 mod catchup;
@@ -22,7 +29,7 @@ struct HeldPutProposal {
 #[async_trait::async_trait]
 impl RaftMessageSink for HeldPutProposal {
     async fn send(&self, wire: RaftWireMessage) -> CacheResult<()> {
-        if wire.decode()?.get_msg_type() != MessageType::MsgPropose {
+        if wire.to != 1 || wire.decode()?.get_msg_type() != MessageType::MsgPropose {
             return self.other.send(wire).await;
         }
         let (resume, wait) = oneshot::channel();
@@ -42,6 +49,27 @@ impl RaftMessageSink for HeldPutProposal {
             ))
             .unwrap();
         result
+    }
+}
+
+struct HeldRedelivery {
+    other: Arc<dyn RaftMessageSink>,
+    started: mpsc::UnboundedSender<oneshot::Sender<()>>,
+}
+
+tokio::task_local! {
+    static HELD_SHUTDOWN_DISPATCH: mpsc::UnboundedSender<oneshot::Sender<()>>;
+}
+
+#[async_trait::async_trait]
+impl RaftMessageSink for HeldRedelivery {
+    async fn send(&self, wire: RaftWireMessage) -> CacheResult<()> {
+        if wire.to == 3 && wire.decode()?.get_msg_type() == MessageType::MsgPropose {
+            let (resume, wait) = oneshot::channel();
+            self.started.send(resume).unwrap();
+            wait.await.unwrap();
+        }
+        self.other.send(wire).await
     }
 }
 
@@ -185,6 +213,7 @@ async fn plan027_drain_proposal_dropped_after_leave() {
 
     // The PUT's transport error has no per-message outcome. Send a separate
     // control proposal with and without a ReadIndex in the same peer batch.
+    let original_data = entry.data.clone();
     let mut control = message;
     control.entries.clear();
     control.entries.push(raft::eraftpb::Entry::default());
@@ -214,24 +243,30 @@ async fn plan027_drain_proposal_dropped_after_leave() {
             .to_string()
     );
 
-    // The eligible replacement leader in the same epoch does not make the
-    // already forwarded anonymous PUT eligible for another submission.
     filters.recover();
     cluster.drain_until_idle([timeout]);
     cluster.tick_node(target);
     assert_eq!(cluster.leader_id(), Some(target));
-    assert_eq!(b.leader_id(), Some(target));
+    cluster.request_leadership_transfer(target, 3).unwrap();
+    cluster.tick_node(3);
+    assert_eq!(cluster.leader_id(), Some(3));
+    assert_eq!(b.leader_id(), Some(3));
     let new_cut = b.partition_snapshot().unwrap();
-    assert_eq!(new_cut.term, at_drop.term + 1);
+    assert_eq!(new_cut.term, at_drop.term + 2);
     assert_eq!(new_cut.epoch, epoch);
     assert!(new_cut.applied_index > at_drop.applied_index);
-    tokio::select! {
-        biased;
-        send = sending.recv() => panic!("unexpected retry of PUT proposal: {send:?}"),
-        wire = messages.recv() => panic!("unexpected retry traffic: {wire:?}"),
-        result = attempt.as_mut() => assert_eq!(result, Err(ambiguous())),
-    }
-    assert_eq!(Instant::now(), deadline);
+    let (_, replies) = hold_round(&mut cluster, attempt.as_mut(), &mut messages, false).await;
+    cluster.drain_until_idle(replies);
+    let repeated = next_proposal(attempt.as_mut(), &mut messages).await;
+    assert_eq!((repeated.from, repeated.to), (2, 3));
+    assert_eq!(repeated.decode().unwrap().entries[0].data, original_data);
+    cluster.drain_until_idle([repeated]);
+    cluster.tick_node(3);
+    assert_eq!(
+        drive(&mut cluster, &mut messages, attempt.as_mut()).await,
+        Ok(ClientResponse::Stored)
+    );
+    assert!(Instant::now() < deadline);
     assert_eq!(fixture.owner.owner_applies(), 1);
     assert_eq!(fixture.transport.replicas[0].replica_applies(), 1);
     for id in 1..=3 {
@@ -242,8 +277,8 @@ async fn plan027_drain_proposal_dropped_after_leave() {
         );
         let cut = raft.partition_snapshot().unwrap();
         assert_eq!(cut.epoch, epoch);
-        assert_eq!(cut.applied_index, new_cut.applied_index);
-        assert!(!cut.value_prefixes.contains_key(&partition));
+        assert_eq!(cut.applied_index, new_cut.applied_index + 1);
+        assert_eq!(cut.value_prefixes[&partition], prefix);
     }
     #[cfg(feature = "od7-read-trace")]
     {
@@ -251,10 +286,26 @@ async fn plan027_drain_proposal_dropped_after_leave() {
         assert_eq!(path["continuity"]["proposals"].as_array().unwrap().len(), 1);
     }
     eprintln!(
-        "NodeLeft applied at epoch {}; transferred to {target}; owner saw {sender_error}; same batch error with or without a handled ReadIndex; outcome_unknown at {} ms",
+        "NodeLeft applied at epoch {}; owner saw {sender_error}; Stored after transfer to C at {} ms",
         epoch.value(),
         (Instant::now() - started).as_millis()
     );
+}
+
+async fn next_proposal(
+    operation: Pin<&mut impl Future<Output = ClientBackendOutcome>>,
+    messages: &mut mpsc::UnboundedReceiver<RaftWireMessage>,
+) -> RaftWireMessage {
+    let wire = tokio::select! {
+        biased;
+        result = operation => panic!("completed before redelivery: {result:?}"),
+        wire = messages.recv() => wire.unwrap(),
+    };
+    assert_eq!(
+        wire.decode().unwrap().get_msg_type(),
+        MessageType::MsgPropose
+    );
+    wire
 }
 
 #[tokio::test(start_paused = true)]
@@ -285,7 +336,12 @@ async fn plan027_proposed_schedule_matrix() {
         RetainThenExpire,
         TwiceExpired,
         TwoBackups,
-        NoEffect,
+        RedeliverOldFirst,
+        RedeliverNewFirst,
+        RedeliverTogether,
+        EffectWhileReading,
+        EffectWhileStorage,
+        LoseBoth,
         NoCommit,
         NoQuorum,
         BadSecondAck,
@@ -294,7 +350,79 @@ async fn plan027_proposed_schedule_matrix() {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[tokio::test(start_paused = true)]
+async fn plan027_redelivery_retries_lost_read_index() {
+    proposed_leadership_transfer(ProposedSchedule::LoseFirstRead).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_redelivery_dispatch_survives_put_completion() {
+    proposed_leadership_transfer(ProposedSchedule::EffectWhileDispatching).await;
+}
+
+#[test]
+fn plan027_redelivery_does_not_delay_runtime_shutdown() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let (held, mut resume) = mpsc::unbounded_channel();
+    runtime.block_on(HELD_SHUTDOWN_DISPATCH.scope(
+        held,
+        proposed_leadership_transfer(ProposedSchedule::EffectWhileDispatching),
+    ));
+    let resume = resume
+        .try_recv()
+        .expect("transport is still blocked at shutdown");
+    assert!(!resume.is_closed());
+    let started = std::time::Instant::now();
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(resume.is_closed(), "runtime dropped the blocked peer send");
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_redelivery_adapts_to_quorum_latency() {
+    for (delay, lose_first) in [(70, false), (150, false), (150, true)] {
+        proposed_leadership_transfer(ProposedSchedule::SlowRead {
+            delay,
+            lose_first,
+            transfer: false,
+        })
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_redelivery_resets_read_window_in_new_term() {
+    proposed_leadership_transfer(ProposedSchedule::SlowRead {
+        delay: 70,
+        lose_first: false,
+        transfer: true,
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_redelivery_linearizes_pending_successor() {
+    proposed_leadership_transfer(ProposedSchedule::SuccessorBeforeEffect).await;
+}
+
+#[cfg(feature = "od7-read-trace")]
+#[tokio::test(start_paused = true)]
+async fn plan027_redelivery_prioritizes_interruption_over_ready_storage() {
+    proposed_leadership_transfer(ProposedSchedule::StorageAndInterruptReady).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_redelivery_then_foreign_epoch_reinstalls() {
+    for lost in [false, true] {
+        proposed_leadership_transfer(ProposedSchedule::RedeliveryThenReinstall { lost }).await;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProposedSchedule {
     RetireRead,
     Reinstalled,
@@ -304,26 +432,52 @@ enum ProposedSchedule {
     RetainThenExpire,
     TwiceExpired,
     TwoBackups,
-    NoEffect,
+    RedeliverOldFirst,
+    RedeliverNewFirst,
+    RedeliverTogether,
+    EffectWhileReading,
+    EffectWhileStorage,
+    StorageAndInterruptReady,
+    EffectWhileDispatching,
+    LoseBoth,
+    LoseFirstRead,
+    SlowRead {
+        delay: u64,
+        lose_first: bool,
+        transfer: bool,
+    },
+    SuccessorBeforeEffect,
+    RedeliveryThenReinstall {
+        lost: bool,
+    },
     NoCommit,
     NoQuorum,
     BadSecondAck,
 }
 
 async fn proposed_leadership_transfer(schedule: ProposedSchedule) {
+    use pending::journal_cost::{Cost, COST};
+    use std::cell::Cell;
     use ProposedSchedule::*;
 
     let backups = 1 + usize::from(matches!(schedule, TwoBackups | BadSecondAck));
     let Group {
         mut cluster,
         fixture,
-        backend,
+        mut backend,
         mut messages,
         unrelated,
     } = Group::with_backup_count(backups, |member, replication| {
         replica(member, replication, scope)
     })
     .await;
+    let (dispatch, mut dispatched) = mpsc::unbounded_channel();
+    if schedule == EffectWhileDispatching {
+        backend.raft_transport = Arc::new(HeldRedelivery {
+            other: backend.raft_transport.clone(),
+            started: dispatch,
+        });
+    }
     let raft = backend.raft.clone();
     let profile = deadline_profile();
     let identity = ClientIdentity::new(profile.principal(), &profile.tenant).unwrap();
@@ -343,7 +497,12 @@ async fn proposed_leadership_transfer(schedule: ProposedSchedule) {
         ClientRequestEnvelope::new("proposed-leave-then-transfer", put(b"new")),
         Some(deadline),
     );
-    let attempt = async { attempt.await.result };
+    let write_cost = Cell::new(Cost::default());
+    let attempt = COST.scope(Cell::new(Cost::default()), async {
+        let response = attempt.await.result;
+        write_cost.set(COST.with(Cell::get));
+        response
+    });
     #[cfg(feature = "od7-read-trace")]
     let (capture, mut paths) = tokio::sync::mpsc::unbounded_channel();
     #[cfg(feature = "od7-read-trace")]
@@ -379,17 +538,32 @@ async fn proposed_leadership_transfer(schedule: ProposedSchedule) {
         cluster.tick_node(3);
         assert_eq!(cluster.leader_id(), Some(3));
     };
-    if matches!(schedule, TransferFirst | TwoBackups | NoEffect) {
+    let redelivery = matches!(
+        schedule,
+        RedeliverOldFirst
+            | RedeliverNewFirst
+            | RedeliverTogether
+            | EffectWhileReading
+            | EffectWhileStorage
+            | StorageAndInterruptReady
+            | EffectWhileDispatching
+            | LoseBoth
+            | LoseFirstRead
+            | SlowRead { .. }
+            | SuccessorBeforeEffect
+            | RedeliveryThenReinstall { .. }
+    );
+    if redelivery || matches!(schedule, TransferFirst | TwoBackups) {
         transfer(&mut cluster);
     }
     if backups == 2 {
         start_wave(&mut cluster, &fixture.owner, unrelated);
-    } else if schedule != NoEffect {
+    } else if !redelivery {
         leave_unrelated_member(&mut cluster, &fixture.owner, fixture.partition).await;
     }
     assert_eq!(
         raft.partition_snapshot().unwrap().epoch.value(),
-        old.epoch.value() + u64::from(schedule != NoEffect)
+        old.epoch.value() + u64::from(!redelivery)
     );
     if schedule == BeforeRead {
         transfer(&mut cluster);
@@ -412,6 +586,367 @@ async fn proposed_leadership_transfer(schedule: ProposedSchedule) {
         .hold_ack
         .store(hold_backup, Ordering::Release);
     release.send(()).unwrap();
+    if redelivery {
+        let [original]: [RaftWireMessage; 1] = late.try_into().unwrap();
+        let mut old_message = original.decode().unwrap();
+        assert_eq!(old_message.get_msg_type(), MessageType::MsgPropose);
+        old_message.to = 3;
+        let original = RaftWireMessage::encode(&old_message).unwrap();
+        if let SlowRead {
+            delay,
+            lose_first,
+            transfer,
+        } = schedule
+        {
+            let mut replies = std::collections::VecDeque::new();
+            let mut requests = 0;
+            let repeated = loop {
+                let ready_at = replies.front().map_or(deadline, |&(when, _)| when);
+                tokio::select! {
+                    biased;
+                    result = attempt.as_mut() => panic!("no redelivery at {delay} ms: {result:?}"),
+                    wire = messages.recv() => {
+                        let wire = wire.unwrap();
+                        match wire.decode().unwrap().get_msg_type() {
+                            MessageType::MsgPropose => break wire,
+                            MessageType::MsgReadIndex => {
+                                requests += 1;
+                                if transfer && requests == 2 {
+                                    assert_eq!(wire.to, 3);
+                                    cluster.request_leadership_transfer(3, 1).unwrap();
+                                    cluster.tick_node(1);
+                                    assert_eq!(cluster.leader_id(), Some(1));
+                                    continue;
+                                }
+                                if transfer && requests > 2 {
+                                    assert_eq!(wire.to, 1);
+                                }
+                                let reply = hold_response(&mut cluster, wire);
+                                if !(lose_first && requests == 1) {
+                                    replies.push_back((Instant::now() + Duration::from_millis(delay), reply));
+                                }
+                            }
+                            kind => panic!("unexpected message {kind:?}"),
+                        }
+                    }
+                    _ = tokio::time::sleep_until(ready_at), if !replies.is_empty() => {
+                        cluster.drain_until_idle([replies.pop_front().unwrap().1]);
+                    }
+                }
+            };
+            let expected = match (transfer, delay) {
+                (true, _) => 4,
+                (false, 70) => 2,
+                (false, _) => 3,
+            };
+            assert_eq!(
+                requests, expected,
+                "the window must restart in a newer term and grow only after timeouts"
+            );
+            assert_eq!(repeated.decode().unwrap().entries, old_message.entries);
+            let leader = repeated.to;
+            cluster.drain_until_idle([repeated]);
+            cluster.tick_node(leader);
+            assert_eq!(attempt.as_mut().await, Ok(ClientResponse::Stored));
+            assert!(Instant::now() < deadline);
+            assert_eq!(fixture.owner.owner_applies(), 1);
+            for id in 1..=3 {
+                let voter = cluster.node(id);
+                assert_eq!(
+                    voter
+                        .command_envelopes()
+                        .iter()
+                        .filter(|row| {
+                            row.command == hydracache::RaftMetadataCommand::CommitValuePrefix(old)
+                        })
+                        .count(),
+                    1,
+                );
+            }
+            assert!(
+                messages.try_recv().is_err(),
+                "only one repeat may be dispatched"
+            );
+            return;
+        }
+        let (mut fresh, mut replies) =
+            hold_round(&mut cluster, attempt.as_mut(), &mut messages, false).await;
+        assert_ne!(fresh, initial);
+        if let RedeliveryThenReinstall { lost } = schedule {
+            if !lost {
+                cluster.drain_until_idle(replies);
+                let repeated = next_proposal(attempt.as_mut(), &mut messages).await;
+                assert_eq!(repeated.decode().unwrap().entries, old_message.entries);
+            }
+            leave_unrelated_member(&mut cluster, &fixture.owner, old.partition).await;
+            assert_eq!(
+                drive(&mut cluster, &mut messages, attempt.as_mut()).await,
+                Ok(ClientResponse::Stored),
+            );
+            let current = raft.partition_snapshot().unwrap().value_prefixes[&old.partition];
+            assert!(current.epoch > old.epoch);
+            assert_eq!(current.version, old.version);
+            assert_single_prefix_proposal(&cluster, current);
+            assert_eq!(fixture.owner.owner_applies(), 2);
+            #[cfg(feature = "od7-read-trace")]
+            {
+                let path = serde_json::to_value(paths.try_recv().unwrap()).unwrap();
+                let reads: Vec<_> = std::iter::from_fn(|| reads.try_recv().ok()).collect();
+                assert_eq!(path["continuations"].as_array().unwrap().len(), 1);
+                eprintln!(
+                    "PLAN027_REDELIVERY_M3 {}",
+                    serde_json::json!({"case":format!("{schedule:?}"), "path":path, "reads":reads})
+                );
+            }
+            return;
+        }
+        if schedule == LoseFirstRead {
+            let first = fresh;
+            let issued = Instant::now();
+            drop(replies);
+            (fresh, replies) =
+                hold_round(&mut cluster, attempt.as_mut(), &mut messages, false).await;
+            assert_ne!(fresh, first, "replacement ReadIndex has a fresh context");
+            assert!(
+                Instant::now() >= issued + Duration::from_millis(10),
+                "replacement ReadIndex is rate limited"
+            );
+            assert_eq!(cluster.leader_id(), Some(3));
+        }
+        let mut storage =
+            matches!(schedule, EffectWhileStorage | StorageAndInterruptReady).then(|| {
+                fixture
+                    .owner
+                    .lane(old.partition)
+                    .unwrap()
+                    .storage
+                    .try_lock()
+                    .unwrap()
+            });
+        let resume_dispatch = if schedule == EffectWhileDispatching {
+            cluster.drain_until_idle(replies);
+            let resume = tokio::select! {
+                result = attempt.as_mut() => panic!("completed before outbound dispatch: {result:?}"),
+                held = dispatched.recv() => held.unwrap(),
+            };
+            cluster.drain_until_idle([original]);
+            Some(resume)
+        } else if matches!(
+            schedule,
+            EffectWhileReading | EffectWhileStorage | StorageAndInterruptReady
+        ) {
+            if storage.is_some() {
+                cluster.drain_until_idle(replies);
+                assert!(futures_util::poll!(attempt.as_mut()).is_pending());
+            }
+            if schedule == StorageAndInterruptReady {
+                tokio::time::advance(deadline - Instant::now() - Duration::from_millis(1)).await;
+            }
+            cluster.drain_until_idle([original]);
+            if schedule == StorageAndInterruptReady {
+                drop(storage.take());
+            }
+            None
+        } else {
+            cluster.drain_until_idle(replies);
+            let repeated = next_proposal(attempt.as_mut(), &mut messages).await;
+            let mut repeated_message = repeated.decode().unwrap();
+            assert_eq!(old_message.entries, repeated_message.entries);
+            match schedule {
+                RedeliverOldFirst => cluster.drain_until_idle([original, repeated]),
+                LoseFirstRead => cluster.drain_until_idle([repeated]),
+                RedeliverNewFirst => cluster.drain_until_idle([repeated, original]),
+                RedeliverTogether => {
+                    repeated_message
+                        .entries
+                        .extend_from_slice(&old_message.entries);
+                    cluster.drain_until_idle([RaftWireMessage::encode(&repeated_message).unwrap()]);
+                }
+                LoseBoth | SuccessorBeforeEffect => {
+                    let result = tokio::select! {
+                        biased;
+                        wire = messages.recv() => panic!("extra traffic in the same term: {wire:?}"),
+                        result = attempt.as_mut() => result,
+                    };
+                    assert_unknown(result);
+                    assert_eq!(Instant::now(), deadline);
+                    assert!(!raft
+                        .partition_snapshot()
+                        .unwrap()
+                        .value_prefixes
+                        .contains_key(&old.partition));
+                    if schedule == SuccessorBeforeEffect {
+                        let successor = dispatcher.dispatch_verified_request_with_deadline(
+                            &identity,
+                            ClientRequestEnvelope::new("same-bytes-pending-put", put(b"new")),
+                            Some(Instant::now() + WRITE_WAIT),
+                        );
+                        let mut successor = std::pin::pin!(async { successor.await.result });
+                        let (_, replies) =
+                            hold_round(&mut cluster, successor.as_mut(), &mut messages, false)
+                                .await;
+                        cluster.drain_until_idle(replies);
+                        let held = next_proposal(successor.as_mut(), &mut messages).await;
+                        assert_eq!(held.decode().unwrap().entries, old_message.entries);
+                        cluster.drain_until_idle([repeated]);
+                        cluster.tick_node(3);
+                        assert_eq!(successor.await, Ok(ClientResponse::Stored));
+                    } else {
+                        cluster.drain_until_idle([original, repeated]);
+                    }
+                }
+                _ => unreachable!(),
+            }
+            None
+        };
+        cluster.tick_node(3);
+        if !matches!(schedule, LoseBoth | SuccessorBeforeEffect) {
+            let result = tokio::select! {
+                biased;
+                wire = messages.recv() => panic!("traffic after the effect: {wire:?}"),
+                result = attempt.as_mut() => result,
+            };
+            assert_eq!(result, Ok(ClientResponse::Stored));
+            assert!(Instant::now() < deadline);
+        }
+        if let Some(resume) = resume_dispatch {
+            if let Ok(held) = HELD_SHUTDOWN_DISPATCH.try_with(Clone::clone) {
+                held.send(resume).unwrap();
+                return;
+            }
+            resume
+                .send(())
+                .expect("outbound owned independently of the PUT");
+            let repeated = messages.recv().await.unwrap();
+            assert_eq!(repeated.decode().unwrap().entries, old_message.entries);
+            cluster.drain_until_idle([repeated]);
+            cluster.tick_node(3);
+        }
+        drop(storage);
+        if schedule != SuccessorBeforeEffect {
+            assert_eq!(fixture.owner.owner_applies(), 1);
+            assert_eq!(fixture.transport.replicas[0].replica_applies(), 1);
+            assert_eq!(
+                fixture.transport.acks.lock().unwrap().len(),
+                1,
+                "one replica Apply"
+            );
+        }
+        assert_eq!(write_cost.get().decisions, 1, "one write decision");
+        assert_eq!(write_cost.get().installs, 1, "one installed image");
+        for id in 1..=3 {
+            let voter = cluster.node(id);
+            assert_eq!(
+                voter.partition_snapshot().unwrap().value_prefixes[&old.partition],
+                old
+            );
+            assert_eq!(
+                voter
+                    .command_envelopes()
+                    .iter()
+                    .filter(|envelope| {
+                        envelope.command == hydracache::RaftMetadataCommand::CommitValuePrefix(old)
+                    })
+                    .count(),
+                1,
+                "voter {id} applied the certificate more than once"
+            );
+        }
+        let cursor = EventCursor {
+            partition: old.partition,
+            after: 0,
+        };
+        let owner = fixture.owner.local_member().clone();
+        let event_poll = EventPoll {
+            event_schema: EVENT_SCHEMA,
+            scope: fixture.owner.repair_scope(),
+            epoch: old.epoch,
+            source: owner.clone(),
+            target: owner,
+            cursors: vec![cursor],
+            key_prefix: Vec::new(),
+            include_value: true,
+        };
+        let progress = fixture
+            .owner
+            .event_progress(cursor, old, &event_poll, 2)
+            .unwrap()
+            .unwrap();
+        assert!(!progress.gap);
+        assert_eq!(progress.through, 1);
+        assert_eq!(progress.events.len(), 1);
+        assert_eq!(progress.events[0].value.as_deref(), Some(b"new".as_slice()));
+        assert!(fixture
+            .owner
+            .event_progress(
+                EventCursor {
+                    after: progress.through,
+                    ..cursor
+                },
+                old,
+                &event_poll,
+                2
+            )
+            .unwrap()
+            .is_none());
+        #[cfg(feature = "od7-read-trace")]
+        {
+            let path = serde_json::to_value(paths.try_recv().unwrap()).unwrap();
+            let continuity = &path["continuity"];
+            assert_eq!(continuity["proposals"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                continuity["redeliveries"].as_array().map_or(0, Vec::len),
+                usize::from(!matches!(
+                    schedule,
+                    EffectWhileReading | EffectWhileStorage | StorageAndInterruptReady
+                ))
+            );
+            if schedule == StorageAndInterruptReady {
+                assert!(
+                    path["events"].as_array().unwrap().iter().any(|row| {
+                        row["stage"] == "redelivery" && row["outcome"] == "cut_changed"
+                    }),
+                    "interruption must win over the ready storage guard: {}",
+                    path["events"]
+                );
+            }
+            let reads: Vec<_> = std::iter::from_fn(|| reads.try_recv().ok()).collect();
+            if schedule == EffectWhileReading {
+                assert!(reads.iter().any(|row| row["outcome"] == "cancelled"));
+            }
+            if !matches!(schedule, SuccessorBeforeEffect | StorageAndInterruptReady) {
+                eprintln!(
+                    "PLAN027_REDELIVERY_M3 {}",
+                    serde_json::json!({"case":format!("{schedule:?}"), "path":path, "reads":reads})
+                );
+            }
+        }
+        if schedule == LoseBoth {
+            let successor = async {
+                dispatcher
+                    .dispatch_verified_request_with_deadline(
+                        &identity,
+                        ClientRequestEnvelope::new("same-bytes-new-put", put(b"new")),
+                        Some(Instant::now() + WRITE_WAIT),
+                    )
+                    .await
+                    .result
+            };
+            assert_eq!(
+                drive(&mut cluster, &mut messages, std::pin::pin!(successor)).await,
+                Ok(ClientResponse::Stored),
+            );
+            let new = raft.partition_snapshot().unwrap().value_prefixes[&old.partition];
+            assert_eq!(
+                new.version,
+                old.version + 1,
+                "the new call needs its own effect"
+            );
+            assert_eq!(new.previous, old.digest);
+            assert_ne!(new.digest, old.digest);
+        }
+        return;
+    }
     let mut late_before = Some(late.clone());
     if matches!(schedule, RetireRead | Reinstalled | TwoTransfers) {
         let (retired, replies) =
@@ -447,7 +982,7 @@ async fn proposed_leadership_transfer(schedule: ProposedSchedule) {
             }
         }
     }
-    if !matches!(schedule, NoEffect | NoCommit) {
+    if schedule != NoCommit {
         let (fresh, replies) =
             hold_round(&mut cluster, attempt.as_mut(), &mut messages, false).await;
         assert_ne!(fresh, initial);
@@ -455,7 +990,7 @@ async fn proposed_leadership_transfer(schedule: ProposedSchedule) {
             cluster.drain_until_idle(replies);
         }
     }
-    if matches!(schedule, NoEffect | NoCommit | NoQuorum | BadSecondAck) {
+    if matches!(schedule, NoCommit | NoQuorum | BadSecondAck) {
         if schedule == BadSecondAck {
             tokio::select! {
                 result = attempt.as_mut() => panic!("completed before the first replacement ACK: {result:?}"),
@@ -468,7 +1003,7 @@ async fn proposed_leadership_transfer(schedule: ProposedSchedule) {
         tokio::select! {
             biased;
             message = messages.recv() => panic!("unexpected proposal or proof: {:?}", message.unwrap().decode().unwrap().get_msg_type()),
-            result = attempt.as_mut() => assert_eq!(result, Err(ambiguous())),
+            result = attempt.as_mut() => assert_unknown(result),
         }
         if schedule != BadSecondAck {
             assert_eq!(Instant::now(), deadline);
@@ -488,14 +1023,6 @@ async fn proposed_leadership_transfer(schedule: ProposedSchedule) {
             .unwrap()
             .value_prefixes
             .contains_key(&fixture.partition));
-        if schedule == NoEffect {
-            cluster.drain_until_idle(late);
-            cluster.tick_node(3);
-            assert_eq!(
-                raft.partition_snapshot().unwrap().value_prefixes[&fixture.partition],
-                old
-            );
-        }
         #[cfg(feature = "od7-read-trace")]
         {
             let path = serde_json::to_value(paths.try_recv().unwrap()).unwrap();
@@ -593,7 +1120,11 @@ async fn proposed_leadership_transfer(schedule: ProposedSchedule) {
                 RetainThenExpire => "RetainedProposalExpires",
                 TwiceExpired => "TwoExpiredProposals",
                 TwoBackups => "ProposedTransferTwoBackups",
-                NoEffect | NoCommit | NoQuorum | BadSecondAck => unreachable!(),
+                RedeliverOldFirst | RedeliverNewFirst | RedeliverTogether | EffectWhileReading
+                | EffectWhileStorage | StorageAndInterruptReady | EffectWhileDispatching
+                | LoseBoth | LoseFirstRead
+                | SlowRead { .. } | SuccessorBeforeEffect | RedeliveryThenReinstall { .. }
+                | NoCommit | NoQuorum | BadSecondAck => unreachable!(),
             }, "path":path, "reads":rows})
         );
     }

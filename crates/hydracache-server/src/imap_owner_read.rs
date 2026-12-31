@@ -937,6 +937,36 @@ pub(crate) async fn request_put_continuation<'a, S: RaftLogStore>(
     .map_err(ClientErrorEnvelope::from)
 }
 
+pub(crate) fn request_put_redelivery<'a, 'b, S: RaftLogStore>(
+    watch: &'b hydracache_cluster_raft::RaftPutWatch<'a, S>,
+    permit: &'b mut hydracache_cluster_raft::RaftPutRedelivery,
+    transport: &'b Arc<dyn RaftMessageSink>,
+    deadline: Instant,
+) -> impl Future<Output = Result<RaftReadIndexProof<'a, S>, ClientErrorEnvelope>> + 'b {
+    #[cfg(feature = "od7-read-trace")]
+    let request = {
+        // Record entry even if the interrupt wins before the first poll.
+        let m3 = m3_read_trace::Attempt::redelivery(permit);
+        observed_read_index_attempt(
+            transport,
+            deadline,
+            move |observe| watch.begin_redelivery(permit, observe),
+            RaftReadIndexRequest::complete,
+            m3,
+            Some(false),
+        )
+    };
+    #[cfg(not(feature = "od7-read-trace"))]
+    let request = read_index_attempt(
+        transport,
+        deadline,
+        true,
+        move || watch.begin_redelivery(permit, false),
+        RaftReadIndexRequest::complete,
+    );
+    async move { request.await.map_err(ClientErrorEnvelope::from) }
+}
+
 enum ReadIndexAttemptError<E> {
     Begin,
     WaitForPutLeader,

@@ -83,6 +83,15 @@ impl<'a> Attempt<'a> {
         )
     }
 
+    pub(super) fn redelivery(permit: &hydracache_cluster_raft::RaftPutRedelivery) -> Option<Self> {
+        let (original, [_, attempt, _]) = permit.trace_binding();
+        Self::entered(
+            || json!({"stage":"entered", "redelivery_of":context_hex(original), "attempt":attempt}),
+            None,
+            false,
+        )
+    }
+
     fn entered(
         record: impl FnOnce() -> Value,
         context: Option<&'a mut Option<String>>,

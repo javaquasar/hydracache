@@ -29,6 +29,8 @@ type OwnerRecords = BTreeMap<Invocation, InvocationRows>;
 #[derive(Default, Serialize)]
 struct InvocationRows {
     owner: Vec<OwnerRow>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    redelivery: Vec<OwnerRow>,
     put_path: Vec<ServerRow<PutPath>>,
     reply: Vec<ServerRow<Reply>>,
 }
@@ -156,6 +158,8 @@ enum Event {
         confirmation_of: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         continuation_of: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        redelivery_of: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         attempt: Option<u64>,
     },
@@ -332,7 +336,23 @@ fn add_log_row(
 ) -> Result<(), &'static str> {
     if let Some(record) = text.strip_prefix(PREFIX) {
         let (id, event) = parse_record(record).ok_or("malformed_owner_row")?;
-        records.entry(id).or_default().owner.push(OwnerRow {
+        let rows = records.entry(id).or_default();
+        let target = if matches!(
+            event,
+            Event::Entered {
+                redelivery_of: Some(_),
+                ..
+            }
+        ) || rows
+            .redelivery
+            .last()
+            .is_some_and(|row| !matches!(row.event, Event::Finished { .. }))
+        {
+            &mut rows.redelivery
+        } else {
+            &mut rows.owner
+        };
+        target.push(OwnerRow {
             member_slot,
             line,
             event,
@@ -358,10 +378,26 @@ fn add_log_row(
 fn owner_records(process_root: &Path) -> io::Result<(OwnerRecords, Vec<Value>)> {
     let mut records = OwnerRecords::new();
     let mut errors = Vec::new();
+    let mut epoch_rows = Vec::<Value>::new();
+    let mut effect_rows = Vec::<Value>::new();
     for member_slot in 0..3 {
         let file = File::open(process_root.join(format!("member-{member_slot}.log")))?;
         for (line_number, line) in BufReader::new(file).lines().enumerate() {
             let line = line?;
+            if let Some(record) = line.strip_prefix("HYDRACACHE_M3_EPOCH ") {
+                if let Ok(row) = serde_json::from_str::<Value>(record) {
+                    if row["event"] == "apply" && row["kind"] == "prefix" {
+                        epoch_rows.push(row);
+                    }
+                }
+            }
+            if let Some(record) = line.strip_prefix("HYDRACACHE_M3_PUT_RAFT ") {
+                if let Ok(row) = serde_json::from_str::<Value>(record) {
+                    if row["event"] == "effect" {
+                        effect_rows.push(row);
+                    }
+                }
+            }
             if let Err(error) = add_log_row(&mut records, member_slot, line_number + 1, &line) {
                 errors.push(
                     json!({"error":error, "member_slot":member_slot, "line":line_number + 1}),
@@ -369,7 +405,147 @@ fn owner_records(process_root: &Path) -> io::Result<(OwnerRecords, Vec<Value>)> 
             }
         }
     }
+    errors.extend(cluster_redelivery_errors(
+        &records,
+        &epoch_rows,
+        &effect_rows,
+    ));
     Ok((records, errors))
+}
+
+fn cluster_redelivery_errors(
+    records: &OwnerRecords,
+    epoch_rows: &[Value],
+    effect_rows: &[Value],
+) -> Vec<Value> {
+    let mut errors = Vec::new();
+    let epochs: BTreeMap<_, _> = epoch_rows
+        .iter()
+        .filter_map(|row| {
+            Some((
+                (
+                    row["run"].as_str()?,
+                    row["node"].as_u64()?,
+                    row["index"].as_u64()?,
+                    row["entry_term"].as_u64()?,
+                    row["hash"].as_str()?,
+                ),
+                &row["result"],
+            ))
+        })
+        .collect();
+    for (&(generation, correlation), invocation) in records {
+        for path in &invocation.put_path {
+            let Some(watch) = path.record.continuity.as_ref() else {
+                continue;
+            };
+            let Ok(deliveries) = physical_redeliveries(watch) else {
+                continue;
+            };
+            if deliveries.is_empty() && !path.record.events.iter().any(is_redelivery_start) {
+                continue;
+            }
+            if epoch_rows.is_empty() && effect_rows.is_empty() {
+                errors.push(json!({"error":"invalid_cluster_redelivery_effect",
+                    "generation":generation, "correlation":correlation}));
+                continue;
+            }
+            let mut checked = BTreeSet::new();
+            let mut certificates: Vec<_> = deliveries
+                .into_iter()
+                .filter(|delivery| checked.insert(delivery.original_context))
+                .map(|delivery| {
+                    (
+                        json!(delivery.prefix),
+                        json!(delivery.prior),
+                        delivery.entry_sha256,
+                    )
+                })
+                .collect();
+            let observed = watch["effects"].as_array().map_or(&[][..], Vec::as_slice);
+            // The owner excluded these certificates before it moved on, so no
+            // node may ever show one of them as effective.
+            let excluded = watch["invalidations"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice);
+            let excluded = excluded
+                .iter()
+                .map(|entry| (&entry["prefix"], &entry["prior"]));
+            let observed_pairs = observed
+                .iter()
+                .map(|effect| (&effect["after"], &effect["before"]));
+            for (after, before) in observed_pairs.chain(excluded.clone()) {
+                // A failed redelivery can leave the original effective, and
+                // an expired certificate can be replaced in a foreign epoch.
+                // Both paths still need the cluster evidence for their effect.
+                if certificates.iter().any(|(prefix, _, _)| prefix == after) {
+                    continue;
+                }
+                let Ok(prefix) = serde_json::from_value(after.clone()) else {
+                    continue;
+                };
+                certificates.push((after.clone(), before.clone(), redelivery_hashes(prefix).1));
+            }
+            for (prefix, prior, expected_hash) in certificates {
+                let mut effective = BTreeSet::new();
+                let mut valid = true;
+                for row in effect_rows {
+                    let data = &row["data"];
+                    // One applied entry fills all of these fields, so a row that
+                    // names this certificate anywhere must name it everywhere.
+                    let names_prefix = data["proposal"] == prefix;
+                    if !names_prefix
+                        && data["entry_sha256"] != expected_hash
+                        && (data["after"] != prefix || data["before"] == data["after"])
+                    {
+                        continue;
+                    }
+                    valid &= names_prefix;
+                    let key = row["run"]
+                        .as_str()
+                        .zip(data["node"].as_u64())
+                        .zip(data["index"].as_u64().zip(data["entry_term"].as_u64()))
+                        .zip(data["entry_sha256"].as_str())
+                        .map(|(((run, node), (index, term)), hash)| (run, node, index, term, hash));
+                    let Some((run, node, index, term, hash)) = key else {
+                        valid = false;
+                        continue;
+                    };
+                    let effect = data.get("before") == Some(&prior)
+                        && data["after"] == prefix
+                        && prior != prefix;
+                    let epoch = epochs.get(&(run, node, index, term, hash));
+                    valid &= hash == expected_hash
+                        && epoch.is_some()
+                        && (data["before"] == data["after"] || effect)
+                        && match data["result"].as_str() {
+                            Some("effective") => effect,
+                            Some("duplicate" | "ineffective") => !effect,
+                            _ => false,
+                        };
+                    if effect {
+                        valid &= epoch.is_some_and(|result| *result == "unchanged");
+                        effective.insert((index, term, hash));
+                    }
+                }
+                let observed = observed.iter().find(|effect| effect["after"] == prefix);
+                if !valid
+                    || effective.len() > 1
+                    || (!effective.is_empty()
+                        && excluded.clone().any(|(excluded, _)| *excluded == prefix))
+                    || observed.is_some_and(|effect| {
+                        effective
+                            .first()
+                            .is_none_or(|(index, _, _)| effect["cut"]["index"] != *index)
+                    })
+                {
+                    errors.push(json!({"error":"invalid_cluster_redelivery_effect",
+                        "generation":generation, "correlation":correlation, "prefix":prefix}));
+                }
+            }
+        }
+    }
+    errors
 }
 
 fn fixture_member_nodes(process_root: &Path) -> io::Result<[u64; 3]> {
@@ -407,7 +583,10 @@ fn fixture_member_nodes(process_root: &Path) -> io::Result<[u64; 3]> {
 
 fn validate_member_nodes(records: &OwnerRecords, expected: Option<&[u64; 3]>) -> Result<(), Value> {
     let mut observed = BTreeMap::new();
-    for row in records.values().flat_map(|rows| &rows.owner) {
+    for row in records
+        .values()
+        .flat_map(|rows| rows.owner.iter().chain(&rows.redelivery))
+    {
         let node = match &row.event {
             Event::Issued { authority, .. }
             | Event::Finished {
@@ -466,6 +645,7 @@ fn validate_owner(
             initial_refresh: None,
             confirmation_of: None,
             continuation_of: None,
+            redelivery_of: None,
             attempt: None,
         }
     ) {
@@ -485,6 +665,7 @@ fn validate_owner(
         initial_refresh: None,
         confirmation_of: None,
         continuation_of: None,
+        redelivery_of: None,
         attempt: None,
     } = &rows[second].event
     else {
@@ -560,6 +741,7 @@ fn validate_watched_initial_reads<'a>(
             initial_refresh,
             confirmation_of: None,
             continuation_of: None,
+            redelivery_of: None,
             attempt: None,
         } = &rows[start].event
         else {
@@ -1148,6 +1330,7 @@ fn validate_observed_initial_reads<'a>(
             initial_refresh,
             confirmation_of: None,
             continuation_of: None,
+            redelivery_of: None,
             attempt: None,
         } = &rows[start].event
         else {
@@ -1382,15 +1565,18 @@ fn validate_attempt(rows: &[OwnerRow], applied: bool) -> Result<OwnerAttempt<'_>
     else {
         return Err("missing_or_repeated_owner_stage");
     };
-    let continuation = matches!(
+    let installed = matches!(
         &rows[0].event,
         Event::Entered {
             continuation_of: Some(_),
             ..
+        } | Event::Entered {
+            redelivery_of: Some(_),
+            ..
         }
     );
-    if (!continuation && installed_put.is_some())
-        || (continuation && initial_put.is_some())
+    if (!installed && installed_put.is_some())
+        || (installed && initial_put.is_some())
         || (installed_put.is_none() && initial_put.is_none() && put_generation.is_some())
     {
         return Err("unbound_installed_read");
@@ -1539,6 +1725,32 @@ impl PutEvent {
 
 // The path grammar permits another backup pair. The fixture checks its exact count.
 fn valid_put_transition(previous: PutStep<'_>, next: PutStep<'_>) -> bool {
+    let delivery_result = |step: PutStep<'_>| {
+        matches!(
+            step,
+            (
+                "redelivery",
+                "submitted"
+                    | "possibly_submitted"
+                    | "admission_refused"
+                    | "temporarily_unavailable"
+                    | "storage_unavailable"
+                    | "image_unverified"
+                    | "read_index_refused"
+                    | "cut_changed"
+            )
+        )
+    };
+    if next == ("redelivery", "started") {
+        return matches!(previous, ("certificate", "waiting" | "term_changed"))
+            || delivery_result(previous);
+    }
+    if previous == ("redelivery", "started") {
+        return delivery_result(next) || next == ("deadline", "expired");
+    }
+    if delivery_result(previous) {
+        return valid_put_transition(("certificate", "waiting"), next);
+    }
     if next.0 == "continuation" {
         return matches!(
             (previous, next.1),
@@ -1928,7 +2140,7 @@ fn valid_put_decision(last: PutStep<'_>, decision: &PutEvent, path: &PutPath) ->
                 ),
             "cancelled"
         )
-    )
+    ) || (decision.outcome == "cancelled" && last.0 == "redelivery")
 }
 
 fn valid_put_observation(event: &PutEvent, start: Option<(u64, u64)>) -> bool {
@@ -1950,6 +2162,9 @@ fn valid_put_observation(event: &PutEvent, start: Option<(u64, u64)>) -> bool {
         ("certificate", "term_changed") => observed
             .zip(start)
             .is_some_and(|(observed, start)| observed.0 > start.0),
+        ("redelivery", "started") => observed
+            .zip(start)
+            .is_some_and(|(observed, start)| observed.0 > start.0 && observed.1 == start.1),
         ("certificate", "epoch_changed_exact" | "epoch_changed_without_exact") => observed
             .zip(start)
             .is_some_and(|(observed, start)| observed.1 != start.1),
@@ -2382,7 +2597,7 @@ fn validate_predecessor_read<'a>(
         return Err("missing_predecessor_read");
     };
     if !matches!(&entered.event, Event::Entered {
-        continuation_of: Some(context), refresh_of: None, initial_refresh: None, confirmation_of: None, attempt: Some(0),
+        continuation_of: Some(context), refresh_of: None, initial_refresh: None, confirmation_of: None, redelivery_of: None, attempt: Some(0),
     } if Some(context.as_str()) == path.proof_context.as_deref())
     {
         return Err("invalid_predecessor_link");
@@ -3382,7 +3597,7 @@ fn validate_continuations<'a>(
             return Err("missing_continuation_read");
         };
         if !matches!(&entered.event, Event::Entered {
-            continuation_of: Some(context), refresh_of: None, initial_refresh: None, confirmation_of: None, attempt: Some(index),
+            continuation_of: Some(context), refresh_of: None, initial_refresh: None, confirmation_of: None, redelivery_of: None, attempt: Some(index),
         } if Some(context.as_str()) == path.proof_context.as_deref() && *index == attempt.attempt)
         {
             return Err("invalid_continuation_link");
@@ -3417,8 +3632,15 @@ fn validate_continuations<'a>(
             return Err("invalid_continuation_read");
         }
         if let Some(authority) = &attempt.authority {
+            // The path numbers only continuation records. Raft allocates
+            // from the same sequence for continuations and redelivery permits.
+            let raft_attempt = attempt.attempt
+                + events[..position]
+                    .iter()
+                    .filter(|event| is_redelivery_start(event))
+                    .count() as u64;
             if (read.context.is_some()
-                && read.installed_put != Some([authority.watch, attempt.attempt, generation]))
+                && read.installed_put != Some([authority.watch, raft_attempt, generation]))
                 || (read.outcome == Outcome::Completed && read.put_generation != Some(generation))
                 || read
                     .put_generation
@@ -3608,6 +3830,7 @@ fn validate_submitted_history(
 ) -> Result<(), &'static str> {
     let invalid = "invalid_submitted_put_history";
     let watch = path.continuity.as_ref().unwrap_or(&Value::Null);
+    let redelivered = path.events.iter().any(|event| event.stage == "redelivery");
     let Some(proposals) = watch["proposals"].as_array() else {
         let submissions = path
             .events
@@ -3623,6 +3846,8 @@ fn validate_submitted_history(
             && watch["invalidations"].is_null()
             && watch["effects"].is_null()
             && watch["proposed_images"].is_null()
+            && watch["redeliveries"].is_null()
+            && !redelivered
         {
             Ok(())
         } else {
@@ -3640,6 +3865,7 @@ fn validate_submitted_history(
         .last()
         .is_some_and(|event| event.outcome == "success");
     let late_ordinary = success
+        && !redelivered
         && effects.is_empty()
         && path.confirmations.is_empty()
         && watch["phase"] == "revoked"
@@ -3902,6 +4128,177 @@ fn validate_submitted_history(
             return Err(invalid);
         }
     }
+    validate_redelivery_history(path, watch, proposals, invalidations, effects, &changes)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PhysicalRedelivery {
+    original_context: [u8; 16],
+    prefix: confirmation::Prefix,
+    #[serde(deserialize_with = "required_nullable")]
+    prior: Option<confirmation::Prefix>,
+    command_id_sha256: String,
+    entry_sha256: String,
+    watch: u64,
+    attempt: u64,
+    generation: u64,
+    original_configuration: u64,
+    previous_term: u64,
+    previous_generation: u64,
+    proof_context: [u8; 16],
+    candidate_index: u64,
+    proof_index: u64,
+    cut: ConfirmationWatchCut,
+    remaining_ns: u64,
+    result: String,
+}
+
+fn redelivery_hashes(prefix: confirmation::Prefix) -> (String, String) {
+    use hydracache::{ClusterEpoch, PartitionId, PartitionValuePrefix, RaftMetadataCommand};
+    use hydracache_cluster_raft::RaftMetadataCommandEnvelope;
+    use sha2::{Digest, Sha256};
+
+    let envelope = RaftMetadataCommandEnvelope {
+        command_id: format!("w10c-prefix-{}-{:02x?}", prefix.partition, prefix.digest),
+        command: RaftMetadataCommand::CommitValuePrefix(PartitionValuePrefix {
+            partition: PartitionId::new(prefix.partition),
+            epoch: ClusterEpoch::new(prefix.epoch),
+            version: prefix.version,
+            previous: prefix.previous,
+            digest: prefix.digest,
+        }),
+    };
+    (
+        crate::hex_digest(&Sha256::digest(envelope.command_id.as_bytes())),
+        crate::hex_digest(&Sha256::digest(envelope.encode())),
+    )
+}
+
+fn physical_redeliveries(watch: &Value) -> Result<Vec<PhysicalRedelivery>, &'static str> {
+    watch.get("redeliveries").map_or_else(
+        || Ok(Vec::new()),
+        |rows| serde_json::from_value(rows.clone()).map_err(|_| "invalid_redelivery_record"),
+    )
+}
+
+fn validate_redelivery_history(
+    path: &PutPath,
+    watch: &Value,
+    proposals: &[Value],
+    invalidations: &[Value],
+    effects: &[Value],
+    changes: &[ConfirmationAuthorityChange],
+) -> Result<(), &'static str> {
+    let invalid = "invalid_redelivery_history";
+    let records = physical_redeliveries(watch)?;
+    let sent: Vec<_> = path
+        .events
+        .windows(2)
+        .filter_map(|pair| {
+            (pair[0].step() == ("redelivery", "started")
+                && matches!(
+                    pair[1].step(),
+                    ("redelivery", "submitted" | "possibly_submitted")
+                ))
+            .then_some((&pair[0], &pair[1]))
+        })
+        .collect();
+    if sent.len() != records.len() {
+        return Err(invalid);
+    }
+    let mut previous = None::<(usize, &PhysicalRedelivery)>;
+    let mut contexts = BTreeSet::new();
+    for (record, (started, result)) in records.iter().zip(sent) {
+        let context = json!(record.original_context);
+        let (position, proposal) = proposals
+            .iter()
+            .enumerate()
+            .find(|(_, proposal)| proposal["proof_context"] == context)
+            .ok_or(invalid)?;
+        let original: ConfirmationWatchCut =
+            serde_json::from_value(proposal["cut"].clone()).map_err(|_| invalid)?;
+        let original_generation = proposal["generation"].as_u64().ok_or(invalid)?;
+        let cut = record.cut;
+        let change = record
+            .generation
+            .checked_sub(1)
+            .and_then(|index| changes.get(index as usize))
+            .ok_or(invalid)?;
+        let (term, generation, index) = match previous {
+            Some((last_position, last)) if last_position == position => {
+                if last.attempt >= record.attempt || last.entry_sha256 != record.entry_sha256 {
+                    return Err(invalid);
+                }
+                (last.cut.term, last.generation, last.cut.applied)
+            }
+            Some((last_position, last))
+                if last_position >= position || last.attempt >= record.attempt =>
+            {
+                return Err(invalid);
+            }
+            _ => (original.term, original_generation, original.applied),
+        };
+        let (command_id_sha256, entry_sha256) = redelivery_hashes(record.prefix);
+        let revoked = watch["revocation"]["cut"]["index"].as_u64();
+        let final_index = invalidations
+            .get(position)
+            .and_then(|entry| entry["transition"]["cut"]["index"].as_u64())
+            .or_else(|| {
+                (position + 1 == proposals.len())
+                    .then(|| {
+                        effects
+                            .first()
+                            .and_then(|effect| effect["cut"]["index"].as_u64())
+                    })
+                    .flatten()
+            });
+        if record.watch == 0
+            || watch["registration"]["watch"] != record.watch
+            || record.prefix.epoch != cut.epoch
+            || proposal["prefix"] != json!(record.prefix)
+            || proposal.get("prior") != Some(&json!(record.prior))
+            || record.command_id_sha256 != command_id_sha256
+            || record.entry_sha256 != entry_sha256
+            || record.attempt == 0
+            || !contexts.insert(record.proof_context)
+            || proposals
+                .iter()
+                .any(|proposal| proposal["proof_context"] == json!(record.proof_context))
+            || record.original_configuration != original.configuration_index
+            || record.previous_term != term
+            || record.previous_generation != generation
+            || cut.term <= term
+            || record.generation <= generation
+            || cut.node != original.node
+            || cut.leader == 0
+            || change.phase != "proposed"
+            || change.cut.term != cut.term
+            || change.cut.leader != cut.leader
+            || change.cut.configuration_index > cut.configuration_index
+            || cut.configuration_index < original.configuration_index
+            || cut.configuration_index > record.candidate_index
+            || record.candidate_index < change.cut.commit
+            || record.candidate_index < index
+            || record.candidate_index > record.proof_index
+            || record.proof_index > cut.applied
+            || cut.index != cut.applied
+            || cut.applied != cut.commit
+            || final_index.is_some_and(|final_index| cut.applied >= final_index)
+            || revoked.is_some_and(|revoked| cut.applied > revoked)
+            || path
+                .watch_revoked_remaining_ns
+                .is_some_and(|revocation| record.remaining_ns < revocation)
+            || started.authority() != Some((cut.term, cut.epoch))
+            || record.result != result.outcome
+            || record.remaining_ns == 0
+            || record.remaining_ns / 1000 > started.remaining_us
+            || record.remaining_ns / 1000 < result.remaining_us
+        {
+            return Err(invalid);
+        }
+        previous = Some((position, record));
+    }
     Ok(())
 }
 
@@ -4161,6 +4558,9 @@ fn validate_installed_proposals(
         .as_array()
         .map_or(&[][..], Vec::as_slice);
     let history = watch["proposals"].as_array();
+    if history.is_none() && path.events.iter().any(|event| event.stage == "redelivery") {
+        return Err(invalid);
+    }
     if (history.is_none()
         && (count(("proposal", "admitted")) != 1 || count(("proposal", "runtime_unknown")) != 0))
         || count(("proposal", "started")) != refusals.len() + history.map_or(1, Vec::len)
@@ -4361,6 +4761,13 @@ fn validate_proposal_effect(
         .watch_revoked_remaining_ns
         .zip(path.decision_remaining_ns)
         .is_some_and(|(revoked, decision)| revoked < decision);
+    if path.events.iter().any(|event| event.stage == "redelivery")
+        && (late_effect
+            || effect.is_none()
+            || (watch["phase"] == "revoked" && !revoked_after_decision))
+    {
+        return Err("unobserved_redelivery_effect");
+    }
     let revoked_after_effect = watch["phase"] == "revoked"
         && path.continuations.is_empty()
         && path.confirmations.is_empty()
@@ -4525,6 +4932,9 @@ fn installed_authority_history(
     let invalid = "invalid_installed_authority_history";
     let watch = path.continuity.as_ref().unwrap_or(&Value::Null);
     let mut changes = watch_authority_changes(watch)?;
+    if watch.get("redeliveries").is_some() && !watch["proposals"].is_array() {
+        return Err(invalid);
+    }
     // The observed initial validator checks these changes against the registration.
     if observed_initial && has_no_installed_put(path) {
         return Ok(Vec::new());
@@ -4944,7 +5354,7 @@ fn validate_confirmation_read<'a>(
     };
     if !matches!(
         &entered.event,
-        Event::Entered { refresh_of: None, initial_refresh: None, confirmation_of: Some(context), continuation_of: None, attempt: Some(number) }
+        Event::Entered { refresh_of: None, initial_refresh: None, confirmation_of: Some(context), continuation_of: None, redelivery_of: None, attempt: Some(number) }
             if Some(context.as_str()) == initial_context && *number == attempt.attempt
     ) {
         return Err("invalid_confirmation_link");
@@ -5517,6 +5927,7 @@ fn validate_server<'a>(
         || rows
             .owner
             .iter()
+            .chain(&rows.redelivery)
             .any(|row| row.member_slot != attempt.writer_slot)
     {
         return Err("wrong_owner");
@@ -5528,9 +5939,16 @@ fn validate_server<'a>(
     {
         return Err("missing_or_repeated_owner_stage");
     }
-    if rows.owner.iter().any(|row| row.line >= path.line) || path.line >= reply.line {
+    if rows
+        .owner
+        .iter()
+        .chain(&rows.redelivery)
+        .any(|row| row.line >= path.line)
+        || path.line >= reply.line
+    {
         return Err("invalid_server_trace_order");
     }
+    validate_read_order(&path.record, &rows.owner, &rows.redelivery)?;
     let confirmation = rows
         .owner
         .iter()
@@ -5665,13 +6083,283 @@ fn validate_server<'a>(
         backups,
     )?;
     validate_put_success(&path.record, predecessor.as_ref().or(read), &continuations)?;
+    let redelivered = validate_redelivery_reads(&path.record, &rows.redelivery)?;
     Ok(reads
         .into_iter()
         .filter_map(|read| read.context)
         .chain(predecessor.and_then(|read| read.context))
         .chain(continuations.into_iter().filter_map(|read| read.context))
         .chain(confirmations)
+        .chain(redelivered)
         .collect())
+}
+
+fn is_redelivery_start(event: &PutEvent) -> bool {
+    event.step() == ("redelivery", "started")
+}
+
+fn is_continuation_start(event: &PutEvent) -> bool {
+    matches!(event.step(), ("continuation", "retain" | "reinstall"))
+}
+
+fn validate_read_order(
+    path: &PutPath,
+    owner: &[OwnerRow],
+    redelivery: &[OwnerRow],
+) -> Result<(), &'static str> {
+    if redelivery.is_empty() && !path.events.iter().any(is_redelivery_start) {
+        return Ok(());
+    }
+
+    #[derive(PartialEq, Eq)]
+    enum Followup {
+        Predecessor,
+        Redelivery,
+        Continuation,
+        Confirmation,
+    }
+    let mut expected = path
+        .predecessor_read
+        .iter()
+        .map(|_| Followup::Predecessor)
+        .chain(path.events.iter().filter_map(|event| {
+            if is_redelivery_start(event) {
+                Some(Followup::Redelivery)
+            } else if is_continuation_start(event) {
+                Some(Followup::Continuation)
+            } else {
+                None
+            }
+        }))
+        // An attempt that stops at a backup probe never enters ReadIndex.
+        .chain(
+            path.confirmations
+                .iter()
+                .filter(|attempt| attempt.read_index_entered)
+                .map(|_| Followup::Confirmation),
+        );
+    let mut rows: Vec<_> = owner
+        .iter()
+        .map(|row| (row, false))
+        .chain(redelivery.iter().map(|row| (row, true)))
+        .collect();
+    rows.sort_unstable_by_key(|(row, _)| row.line);
+    let invalid = "invalid_server_trace_order";
+    let mut active = None;
+    let mut followups_started = false;
+    let mut previous_line = 0;
+    for (row, is_redelivery) in rows {
+        if row.line <= previous_line {
+            return Err(invalid);
+        }
+        previous_line = row.line;
+        match &row.event {
+            Event::Entered {
+                redelivery_of,
+                continuation_of,
+                confirmation_of,
+                attempt,
+                ..
+            } => {
+                if active.replace(is_redelivery).is_some() {
+                    return Err(invalid);
+                }
+                let kind = if redelivery_of.is_some() {
+                    Some(Followup::Redelivery)
+                } else if continuation_of.is_some() {
+                    // Attempt 0 waits for the predecessor before the install.
+                    Some(if *attempt == Some(0) {
+                        Followup::Predecessor
+                    } else {
+                        Followup::Continuation
+                    })
+                } else if confirmation_of.is_some() {
+                    Some(Followup::Confirmation)
+                } else {
+                    None
+                };
+                if let Some(kind) = kind {
+                    followups_started = true;
+                    if Some(kind) != expected.next() {
+                        return Err(invalid);
+                    }
+                } else if followups_started {
+                    return Err(invalid);
+                }
+            }
+            Event::Issued { .. } if active == Some(is_redelivery) => {}
+            Event::Finished { .. } if active == Some(is_redelivery) => active = None,
+            _ => return Err(invalid),
+        }
+    }
+    if active.is_some() || expected.next().is_some() {
+        return Err(invalid);
+    }
+    Ok(())
+}
+
+fn validate_redelivery_reads<'a>(
+    path: &PutPath,
+    mut rows: &'a [OwnerRow],
+) -> Result<Vec<&'a str>, &'static str> {
+    let invalid = "invalid_redelivery_read";
+    let watch = path.continuity.as_ref().unwrap_or(&Value::Null);
+    let records = physical_redeliveries(watch)?;
+    let changes = watch_authority_changes(watch)?;
+    let mut submitted = records.iter();
+    let mut contexts = Vec::new();
+    if rows.windows(2).any(|pair| pair[0].line >= pair[1].line) {
+        return Err(invalid);
+    }
+    let mut raft_attempt = 0;
+    let mut admitted = 0;
+    for pair in path.events.windows(2) {
+        if is_continuation_start(&pair[0]) {
+            raft_attempt += 1;
+        }
+        if matches!(pair[0].step(), ("proposal", "admitted" | "runtime_unknown")) {
+            admitted += 1;
+        }
+        if !is_redelivery_start(&pair[0]) {
+            continue;
+        }
+        raft_attempt += 1;
+        let result = pair[1].step();
+        let sent = matches!(result, ("redelivery", "submitted" | "possibly_submitted"));
+        let [entered, next, ..] = rows else {
+            return Err(invalid);
+        };
+        let Event::Entered {
+            redelivery_of: Some(original),
+            attempt: Some(attempt),
+            refresh_of: None,
+            initial_refresh: None,
+            confirmation_of: None,
+            continuation_of: None,
+        } = &entered.event
+        else {
+            return Err(invalid);
+        };
+        let count = if matches!(next.event, Event::Issued { .. }) {
+            3
+        } else {
+            2
+        };
+        let (group, tail) = rows.split_at_checked(count).ok_or(invalid)?;
+        let read = validate_attempt(group, sent)?;
+        rows = tail;
+        let proposals = watch["proposals"].as_array().ok_or(invalid)?;
+        // Only the proposal that is current at this event can be sent again.
+        let current = usize::checked_sub(admitted, 1).and_then(|index| proposals.get(index));
+        let original_matches = current.is_some_and(|proposal| {
+            serde_json::from_value::<[u8; 16]>(proposal["proof_context"].clone())
+                .is_ok_and(|bytes| format!("{:032x}", u128::from_be_bytes(bytes)) == *original)
+        });
+        let completed = read.outcome == Outcome::Completed;
+        // Every later cut of this PUT bounds the configuration of this read.
+        let later_configuration = |generation: u64| {
+            let position = admitted.saturating_sub(1);
+            changes
+                .iter()
+                .skip(generation as usize)
+                .map(|change| change.cut.configuration_index)
+                .chain(
+                    [
+                        &watch["invalidations"][position]["transition"]["cut"],
+                        &proposals.get(admitted).unwrap_or(&Value::Null)["cut"],
+                        &watch["effects"][0]["cut"],
+                    ]
+                    .into_iter()
+                    .filter_map(|cut| cut["configuration_index"].as_u64()),
+                )
+                .min()
+        };
+        let interrupted = matches!(read.outcome, Outcome::Completed | Outcome::Cancelled);
+        let outcome_matches = match result {
+            // The interrupt can win during the read or while storage is awaited.
+            ("redelivery", "cut_changed") => interrupted,
+            // Cancelling the whole PUT leaves no redelivery result behind.
+            ("decision", "cancelled") | ("deadline", "expired") => interrupted,
+            // A returned error is never a dropped read.
+            ("redelivery", "read_index_refused") => !interrupted,
+            (
+                "redelivery",
+                "submitted"
+                | "possibly_submitted"
+                | "temporarily_unavailable"
+                | "admission_refused"
+                | "storage_unavailable"
+                | "image_unverified",
+            ) => completed,
+            _ => false,
+        };
+        if !original_matches
+            || !outcome_matches
+            || *attempt != raft_attempt
+            || read.issued.is_some_and(|cut| {
+                Some((cut.term, cut.epoch)) != pair[0].authority()
+                    || read
+                        .installed_put
+                        .is_none_or(|[id, attempt_number, generation]| {
+                            watch["registration"]["watch"] != id
+                                || attempt_number != *attempt
+                                || (completed && read.put_generation != Some(generation))
+                                || read.put_generation.is_some_and(|finished| {
+                                    finished < generation || finished > changes.len() as u64
+                                })
+                                || later_configuration(generation)
+                                    .is_some_and(|later| cut.configuration_index > later)
+                                || !generation
+                                    .checked_sub(1)
+                                    .and_then(|index| changes.get(index as usize))
+                                    .is_some_and(|change| {
+                                        change.phase == "proposed"
+                                            && change.generation == generation
+                                            && change.cut.node == cut.node
+                                            && change.cut.term == cut.term
+                                            && change.cut.leader != 0
+                                            && Some(change.cut.leader) == cut.leader
+                                            && change.cut.configuration_index
+                                                <= cut.configuration_index
+                                    })
+                        })
+            })
+        {
+            return Err(invalid);
+        }
+        contexts.extend(read.context);
+        if sent {
+            let record = submitted.next().ok_or(invalid)?;
+            let cut = record.cut;
+            let authority = read.issued.ok_or(invalid)?;
+            if format!("{:032x}", u128::from_be_bytes(record.original_context)) != *original
+                || read.context
+                    != Some(format!("{:032x}", u128::from_be_bytes(record.proof_context)).as_str())
+                || read.installed_put != Some([record.watch, record.attempt, record.generation])
+                || read.put_generation != Some(record.generation)
+                || read.index != Some(record.proof_index)
+                || (
+                    cut.node,
+                    cut.term,
+                    Some(cut.leader),
+                    cut.epoch,
+                    cut.configuration_index,
+                ) != (
+                    authority.node,
+                    authority.term,
+                    authority.leader,
+                    authority.epoch,
+                    authority.configuration_index,
+                )
+            {
+                return Err(invalid);
+            }
+        }
+    }
+    if !rows.is_empty() || submitted.next().is_some() {
+        return Err(invalid);
+    }
+    Ok(contexts)
 }
 
 fn validate_proposed_value_digest(
@@ -5764,7 +6452,7 @@ fn reconcile<'a>(
             "sdk_error_code":attempt.error_code, "sdk_retry_advice":attempt.retry_advice,
             "sdk_peer_rejected":attempt.peer_rejected,
             "sdk":row.map(sdk_record),
-            "owner":rows.owner, "put_path":rows.put_path, "reply":rows.reply,
+            "owner":rows.owner, "redelivery":rows.redelivery, "put_path":rows.put_path, "reply":rows.reply,
         }));
     }
     for (slot, row) in sdk.rows.iter().enumerate() {
@@ -5777,7 +6465,7 @@ fn reconcile<'a>(
     for ((generation, correlation), rows) in owner {
         errors.push(json!({
             "error":"unmatched_owner_trace", "generation":generation, "correlation":correlation,
-            "owner":rows.owner, "put_path":rows.put_path, "reply":rows.reply,
+            "owner":rows.owner, "redelivery":rows.redelivery, "put_path":rows.put_path, "reply":rows.reply,
         }));
     }
     errors.extend(member_nodes.err());
@@ -6697,6 +7385,7 @@ mod tests {
             |error| reply(ReplyKind::None, Some(error as i32), None),
         );
         let rows = InvocationRows {
+            redelivery: Vec::new(),
             put_path: vec![ServerRow {
                 member_slot: 1,
                 line: owner.len() + 1,
@@ -7937,6 +8626,7 @@ mod tests {
             writer.error_code = Some("Unavailable");
             writer.retry_advice = Some("Never");
             let rows = InvocationRows {
+                redelivery: Vec::new(),
                 owner: Vec::new(),
                 put_path: row["path"]
                     .as_object()
@@ -8669,11 +9359,72 @@ mod tests {
     }
 
     fn replay_server_row(row: &Value) -> Result<(), &'static str> {
-        let path = captured_path(row)?;
+        replay_server_row_with_redelivery(row, false)
+    }
+
+    fn replay_server_row_with_redelivery(
+        row: &Value,
+        expect_redelivery: bool,
+    ) -> Result<(), &'static str> {
+        let mut path = captured_path(row)?;
+        if expect_redelivery {
+            let invalid = "invalid_captured_redelivery_owner";
+            let owner = captured_owner_node(&path).ok_or(invalid)?;
+            let watch = path.continuity.as_mut().ok_or(invalid)?;
+            let raw_owner = row["path"]["continuity"]["registration"]["cut"]["node"]
+                .as_u64()
+                .ok_or(invalid)?;
+            // Legacy replay already normalizes its common Raft observations.
+            // Normalize the additional cuts carried by the redelivery fixtures.
+            let normalize = |cut: &mut Value| {
+                let node = cut.get_mut("node").ok_or(invalid)?;
+                if node.as_u64() != Some(raw_owner) {
+                    return Err(invalid);
+                }
+                *node = json!(owner);
+                Ok(())
+            };
+            normalize(&mut watch["registration"]["cut"])?;
+            normalize(&mut watch["fresh_install"]["cut"])?;
+            for field in [
+                "proposals",
+                "effects",
+                "redeliveries",
+                "initial_transitions",
+            ] {
+                if let Some(history) = watch.get_mut(field).and_then(Value::as_array_mut) {
+                    for entry in history {
+                        normalize(&mut entry["cut"])?;
+                    }
+                }
+            }
+            if let Some(invalidations) =
+                watch.get_mut("invalidations").and_then(Value::as_array_mut)
+            {
+                for entry in invalidations {
+                    normalize(&mut entry["transition"]["cut"])?;
+                }
+            }
+            if let Some(transition) = watch
+                .get_mut("last_epoch_transition")
+                .filter(|row| row.is_object())
+            {
+                normalize(&mut transition["cut"])?;
+            }
+        }
         if let Some(expected) = row["value_sha256"].as_str() {
             validate_proposed_value_digest(&path, Some(expected))?;
         }
-        let records = captured_owner_rows(row, &path);
+        let mut in_redelivery = false;
+        let (redelivery, records): (Vec<_>, Vec<_>) = captured_owner_rows(row, &path)
+            .into_iter()
+            .partition(|row| {
+                if let Event::Entered { redelivery_of, .. } = &row.event {
+                    in_redelivery = redelivery_of.is_some();
+                }
+                in_redelivery
+            });
+        validate_read_order(&path, &records, &redelivery)?;
         let partition = path.continuity.as_ref().unwrap()["registration"]["partition"]
             .as_u64()
             .unwrap() as u32;
@@ -8697,17 +9448,20 @@ mod tests {
             })
             .unwrap_or(records.len());
         let (initial, followups) = records.split_at(boundary);
-        let reads = if path.first_read_context.is_some() {
-            validate_watched_initial_reads(&path, initial, true, partition, backups)?
+        let observed_initial = uses_observed_initial(&path, initial);
+        let success = path
+            .events
+            .last()
+            .is_some_and(|event| event.step() == ("decision", "success"));
+        let reads = if observed_initial {
+            validate_observed_initial_reads(&path, initial, success, partition)?
+        } else if path.first_read_context.is_some() {
+            validate_watched_initial_reads(&path, initial, success, partition, backups)?
         } else {
             validate_owner(1, false, initial)?
         };
         let read = reads.last().ok_or("missing_owner_trace")?;
-        validate_put_path(
-            &path,
-            Some(read.outcome),
-            uses_observed_initial(&path, initial),
-        )?;
+        validate_put_path(&path, Some(read.outcome), observed_initial)?;
         validate_readiness_probes(&path, Some(read), partition, backups)?;
         let (predecessor, followups) =
             validate_predecessor_read(&path, Some(read), followups, partition)?;
@@ -8717,7 +9471,7 @@ mod tests {
             followups,
             partition,
             backups,
-            uses_observed_initial(&path, initial),
+            observed_initial,
         )?;
         let mut writer = attempt(1, "applied");
         writer.partition = partition;
@@ -8731,6 +9485,9 @@ mod tests {
             backups,
         )?;
         assert_eq!(continuations.len(), path.continuations.len());
+        if expect_redelivery || !redelivery.is_empty() {
+            validate_redelivery_reads(&path, &redelivery)?;
+        }
         validate_put_success(&path, predecessor.as_ref().or(Some(read)), &continuations)
     }
 
@@ -8750,6 +9507,443 @@ mod tests {
             let row: Value = serde_json::from_str(line).unwrap();
             replay_server_row(&row).unwrap_or_else(|error| panic!("{}: {error}", row["case"]));
         }
+    }
+
+    #[test]
+    fn plan027_m3_replays_captured_redeliveries() {
+        let Some(file) = std::env::var_os("PLAN027_F1A_M3_FIXTURES") else {
+            return;
+        };
+        let input = std::fs::read_to_string(file).unwrap();
+        let mut count = 0;
+        for line in input.lines() {
+            let row: Value = serde_json::from_str(line).unwrap();
+            replay_server_row_with_redelivery(&row, true)
+                .unwrap_or_else(|error| panic!("{}: {error}", row["case"]));
+            count += 1;
+        }
+        assert_eq!(count, 8);
+        eprintln!("M3 replayed {count} captured redelivery schedules");
+    }
+
+    #[test]
+    fn plan027_m3_redelivery_order_includes_predecessor_and_entered_confirmations() {
+        let cases = [
+            (
+                include_str!("../fixtures/imap_put_catchup_rows.jsonl"),
+                "PredecessorApplyRetried",
+                true,
+            ),
+            (
+                include_str!("../fixtures/imap_put_election_rows.jsonl"),
+                "CancelledTransferDuringProbe",
+                false,
+            ),
+        ];
+        let fixtures = reinstall_fixtures();
+        let lost = fixtures
+            .iter()
+            .find(|row| row["case"] == "RedeliveryThenReinstall { lost: true }")
+            .unwrap();
+        let mut results = Vec::new();
+        for (input, case, predecessor) in cases {
+            let row = if predecessor {
+                input
+                    .lines()
+                    .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                    .find(|row| row["case"] == case)
+                    .unwrap()
+            } else {
+                election_server_row(case)
+            };
+            assert_eq!(replay_server_row(&row), Ok(()), "{case}");
+            let mut path = captured_path(&row).unwrap();
+            let witness = captured_path(lost).unwrap();
+            let started = witness
+                .events
+                .into_iter()
+                .find(is_redelivery_start)
+                .unwrap();
+            path.events.insert(path.events.len() - 1, started);
+            let mut owner = captured_owner_rows(&row, &path);
+            let start = owner
+                .iter()
+                .position(|row| {
+                    matches!(
+                        row.event,
+                        Event::Entered {
+                            attempt: Some(_),
+                            ..
+                        }
+                    )
+                })
+                .unwrap();
+            let at = if predecessor { owner.len() } else { start };
+            let mut redelivery: Vec<_> = captured_owner_rows(lost, &path)
+                .into_iter()
+                .skip(3)
+                .take(3)
+                .collect();
+            let count = redelivery.len();
+            assert_eq!(count, 3);
+            for row in &mut owner[at..] {
+                row.line += count;
+            }
+            for (offset, row) in redelivery.iter_mut().enumerate() {
+                row.line = at + offset + 1;
+            }
+            results.push((case, validate_read_order(&path, &owner, &redelivery)));
+            let swapped = if predecessor { start } else { owner.len() };
+            for row in &mut owner[start..] {
+                if predecessor {
+                    row.line += count;
+                } else {
+                    row.line -= count;
+                }
+            }
+            for (offset, row) in redelivery.iter_mut().enumerate() {
+                row.line = swapped + offset + 1;
+            }
+            let error = validate_read_order(&path, &owner, &redelivery);
+            eprintln!("{case} swapped: {error:?}");
+            assert_eq!(error, Err("invalid_server_trace_order"), "{case} swapped");
+        }
+        assert_eq!(results, cases.map(|(_, case, _)| (case, Ok(()))));
+    }
+
+    fn reinstall_fixtures() -> Vec<Value> {
+        let input = match std::env::var_os("PLAN027_F1A_REINSTALL_FIXTURES") {
+            Some(file) => std::fs::read_to_string(file).unwrap().into(),
+            None => std::borrow::Cow::Borrowed(include_str!(
+                "../fixtures/imap_put_redelivery_reinstall_rows.jsonl"
+            )),
+        };
+        input
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn plan027_m3_lost_redelivery_requires_issued_authority_and_current_proposal() {
+        let fixtures = reinstall_fixtures();
+        let row = fixtures
+            .iter()
+            .find(|row| row["case"] == "RedeliveryThenReinstall { lost: true }")
+            .unwrap();
+        assert_eq!(replay_server_row_with_redelivery(row, true), Ok(()));
+        let repeat = row["reads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|read| read["redelivery_of"].is_string())
+            .unwrap();
+        let mut results = Vec::new();
+        for (field, value) in [
+            ("generation", json!(1)),
+            ("leader", json!(1)),
+            ("term", json!(3)),
+            ("storage", json!("image_unverified")),
+            (
+                "proposal",
+                row["path"]["continuity"]["proposals"][1]["proof_context"].clone(),
+            ),
+            ("refused", json!("read_index_refused")),
+            ("configuration", json!(6)),
+            ("finished generation", json!(999)),
+        ] {
+            let mut forged = row.clone();
+            match field {
+                "configuration" => {
+                    forged["reads"][repeat + 1]["authority"]["configuration_index"] = value.clone();
+                    forged["reads"][repeat + 2]["retired_authority"]["configuration_index"] = value;
+                }
+                "finished generation" => {
+                    forged["reads"][repeat + 2]["put_generation"] = value;
+                }
+                "generation" => forged["reads"][repeat + 1]["installed_put"][2] = value,
+                "leader" => {
+                    // Keep the terminal diagnostics consistent with the forged issue.
+                    forged["reads"][repeat + 1]["authority"]["leader"] = value.clone();
+                    forged["reads"][repeat + 2]["retired_authority"]["leader"] = value;
+                }
+                "term" => {
+                    forged["path"]["events"]
+                        .as_array_mut()
+                        .unwrap()
+                        .iter_mut()
+                        .find(|event| {
+                            event["stage"] == "redelivery" && event["outcome"] == "started"
+                        })
+                        .unwrap()["term"] = value.clone();
+                    forged["reads"][repeat + 1]["authority"]["term"] = value.clone();
+                    forged["reads"][repeat + 2]["retired_authority"]["term"] = value;
+                }
+                "storage" | "refused" => {
+                    forged["path"]["events"]
+                        .as_array_mut()
+                        .unwrap()
+                        .iter_mut()
+                        .find(|event| {
+                            event["stage"] == "redelivery" && event["outcome"] == "cut_changed"
+                        })
+                        .unwrap()["outcome"] = value;
+                }
+                "proposal" => {
+                    let bytes: [u8; 16] = serde_json::from_value(value).unwrap();
+                    forged["reads"][repeat]["redelivery_of"] =
+                        json!(format!("{:032x}", u128::from_be_bytes(bytes)));
+                }
+                _ => unreachable!(),
+            }
+            let result = replay_server_row_with_redelivery(&forged, true);
+            eprintln!("lost redelivery, {field}: {result:?}");
+            results.push((field, result));
+        }
+        assert_eq!(
+            results,
+            [
+                "generation",
+                "leader",
+                "term",
+                "storage",
+                "proposal",
+                "refused",
+                "configuration",
+                "finished generation"
+            ]
+            .map(|field| { (field, Err("invalid_redelivery_read")) })
+        );
+    }
+
+    #[test]
+    fn plan027_m3_accepts_a_put_cancelled_while_it_prepares_a_redelivery() {
+        for row in reinstall_fixtures() {
+            let mut path = captured_path(&row).unwrap();
+            let owner = captured_owner_rows(&row, &path);
+            let start = owner
+                .iter()
+                .position(|row| {
+                    matches!(
+                        row.event,
+                        Event::Entered {
+                            redelivery_of: Some(_),
+                            ..
+                        }
+                    )
+                })
+                .unwrap();
+            let read = &owner[start..start + 3];
+            let started = path.events.iter().position(is_redelivery_start).unwrap();
+            path.events.truncate(started + 2);
+            // Keep only what the owner had recorded when the caller left.
+            let watch = path.continuity.as_mut().unwrap().as_object_mut().unwrap();
+            watch.remove("redeliveries");
+            for (stage, outcome, accepted) in [
+                ("decision", "cancelled", true),
+                ("deadline", "expired", true),
+                ("redelivery", "cut_changed", true),
+                ("redelivery", "read_index_refused", false),
+                ("certificate", "waiting", false),
+            ] {
+                path.events[started + 1].stage = stage.into();
+                path.events[started + 1].outcome = outcome.into();
+                assert_eq!(
+                    validate_redelivery_reads(&path, read).is_ok(),
+                    accepted,
+                    "{} {stage}/{outcome}",
+                    row["case"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn plan027_m3_replays_redelivery_before_reinstall() {
+        let mut cases = BTreeSet::new();
+        let mut cluster_results = Vec::new();
+        for row in reinstall_fixtures() {
+            replay_server_row_with_redelivery(&row, true)
+                .unwrap_or_else(|error| panic!("{}: {error}", row["case"]));
+            let mut forged = row.clone();
+            let reads = forged["reads"].as_array_mut().unwrap();
+            let repeat = reads
+                .iter()
+                .position(|row| row["redelivery_of"].is_string())
+                .unwrap();
+            let completed = reads[repeat + 2]["outcome"] == "completed";
+            assert_ne!(
+                completed,
+                row["case"] == "RedeliveryThenReinstall { lost: true }"
+            );
+            cases.insert(completed);
+            let reinstall = reads
+                .iter_mut()
+                .find(|row| {
+                    row["installed_put"]
+                        .as_array()
+                        .is_some_and(|binding| binding[1] == 2)
+                })
+                .unwrap();
+            reinstall["installed_put"][1] = json!(1);
+            assert_eq!(
+                replay_server_row_with_redelivery(&forged, true),
+                Err("invalid_installed_read_binding"),
+            );
+            let path = captured_path(&row).unwrap();
+            let watch = path.continuity.as_ref().unwrap();
+            let observed = &watch["effects"][0];
+            let cut = &observed["cut"];
+            let after = &observed["after"];
+            let (_, hash) = redelivery_hashes(serde_json::from_value(after.clone()).unwrap());
+            let epoch = json!({"run":"reinstall", "node":cut["node"], "index":cut["index"],
+                "entry_term":cut["term"], "hash":hash, "result":"unchanged"});
+            let effect = json!({"run":"reinstall", "data":{"node":cut["node"], "index":cut["index"],
+                "entry_term":cut["term"], "entry_sha256":hash, "proposal":after,
+                "before":observed["before"], "after":after, "result":"effective"}});
+            let records = OwnerRecords::from([(
+                (9, 1),
+                InvocationRows {
+                    put_path: vec![ServerRow {
+                        member_slot: 1,
+                        line: 10,
+                        record: captured_path(&row).unwrap(),
+                    }],
+                    ..InvocationRows::default()
+                },
+            )]);
+            assert!(cluster_redelivery_errors(
+                &records,
+                std::slice::from_ref(&epoch),
+                std::slice::from_ref(&effect),
+            )
+            .is_empty());
+            let excluded = &watch["invalidations"][0]["prefix"];
+            let (_, old_hash) =
+                redelivery_hashes(serde_json::from_value(excluded.clone()).unwrap());
+            let old_epoch = json!({"run":"reinstall", "node":cut["node"],
+                "index":cut["index"].as_u64().unwrap() + 1, "entry_term":cut["term"],
+                "hash":old_hash, "result":"duplicate"});
+            let late = json!({"run":"reinstall", "data":{"node":old_epoch["node"],
+                "index":old_epoch["index"], "entry_term":old_epoch["entry_term"],
+                "entry_sha256":old_hash, "proposal":excluded,
+                "before":after, "after":after, "result":"duplicate"}});
+            assert!(
+                cluster_redelivery_errors(
+                    &records,
+                    &[epoch.clone(), old_epoch.clone()],
+                    &[effect.clone(), late.clone()],
+                )
+                .is_empty(),
+                "late excluded proposal is a duplicate"
+            );
+
+            let mut effective_epoch = old_epoch.clone();
+            effective_epoch["result"] = json!("unchanged");
+            let mut effective = late.clone();
+            effective["data"]["before"] = watch["invalidations"][0]["prior"].clone();
+            effective["data"]["after"] = excluded.clone();
+            effective["data"]["result"] = json!("effective");
+            let mut unnamed = effective.clone();
+            unnamed["data"].as_object_mut().unwrap().remove("proposal");
+            let mut renamed = effective.clone();
+            renamed["data"]["proposal"]["version"] = json!(99);
+            let mut unknown = late;
+            unknown["data"]["result"] = json!("unknown");
+            for (name, epoch_row, effect_row) in [
+                (
+                    "effective row without a proposal",
+                    effective_epoch.clone(),
+                    unnamed,
+                ),
+                (
+                    "effective row of another proposal",
+                    effective_epoch.clone(),
+                    renamed,
+                ),
+                ("effective excluded proposal", effective_epoch, effective),
+                ("unknown result on excluded proposal", old_epoch, unknown),
+            ] {
+                let errors = cluster_redelivery_errors(
+                    &records,
+                    &[epoch.clone(), epoch_row],
+                    &[effect.clone(), effect_row],
+                );
+                let error = errors.first().map(|row| row["error"].clone());
+                eprintln!("{} {name}: {error:?}", row["case"]);
+                cluster_results.push(error);
+            }
+            for errors in [
+                cluster_redelivery_errors(&records, &[epoch], &[]),
+                cluster_redelivery_errors(&records, &[], &[effect]),
+            ] {
+                assert_eq!(errors[0]["error"], "invalid_cluster_redelivery_effect");
+            }
+        }
+        assert_eq!(cases, [false, true].into());
+        assert_eq!(
+            cluster_results,
+            vec![Some(json!("invalid_cluster_redelivery_effect")); 8]
+        );
+    }
+
+    #[test]
+    fn plan027_m3_preserves_redelivery_evidence() {
+        let Some(file) = std::env::var_os("PLAN027_F1A_M3_FIXTURES") else {
+            return;
+        };
+        let input = std::fs::read_to_string(file).unwrap();
+        let row: Value = serde_json::from_str(input.lines().next().unwrap()).unwrap();
+        assert_eq!(replay_server_row_with_redelivery(&row, true), Ok(()));
+        let generation = writer_generation(1);
+        let reply = json!(reply(ReplyKind::Mutation, Some(0), Some(true)));
+        let reads = row["reads"].as_array().unwrap();
+        let path = row["path"].to_string();
+        let log = reads
+            .iter()
+            .map(|read| format!("{PREFIX}{generation} 7 {read}\n"))
+            .collect::<String>();
+        let temp = tempfile::tempdir().unwrap();
+        for slot in 0..3 {
+            std::fs::write(
+                temp.path().join(format!("member-{slot}.log")),
+                if slot == 1 {
+                    format!("{log}{PUT_PATH_PREFIX}{generation} 7 {path}\n{REPLY_PREFIX}{generation} 7 {reply}\n")
+                } else {
+                    String::new()
+                },
+            )
+            .unwrap();
+        }
+        let (owner, errors) = owner_records(temp.path()).unwrap();
+        let mut rewound = row.clone();
+        rewound["reads"].as_array_mut().unwrap().rotate_left(3);
+        let report = reconcile(capture(0), [attempt(1, "applied")], owner, errors.clone());
+        let call = &report["calls"][0];
+        let failures = [
+            (
+                replay_server_row_with_redelivery(&rewound, true)
+                    == Err("invalid_server_trace_order"),
+                "ReadIndex order",
+            ),
+            (
+                call["redelivery"]
+                    .as_array()
+                    .is_some_and(|rows| rows.len() == 3),
+                "reported rows",
+            ),
+            (
+                errors
+                    .iter()
+                    .any(|row| row["error"] == "invalid_cluster_redelivery_effect"),
+                "missing effect evidence",
+            ),
+        ];
+        let failed: Vec<_> = failures
+            .into_iter()
+            .filter_map(|(ok, name)| (!ok).then_some(name))
+            .collect();
+        assert!(failed.is_empty(), "{failed:?}");
     }
 
     #[test]
@@ -8782,6 +9976,162 @@ mod tests {
                 Err("invalid_submitted_put_history")
             );
         }
+    }
+
+    #[test]
+    fn plan027_m3_redelivery_requires_unchanged_logical_proposal_and_fresh_proof() {
+        let mut row = proposed_server_row("BeforeEffectTermOnly");
+        let path = &mut row["path"];
+        let mut cut = path["continuity"]["authority_changes"][1]["cut"].clone();
+        for field in ["applied", "commit", "index"] {
+            cut[field] = json!(6);
+        }
+        let proposal = &path["continuity"]["proposals"][0];
+        let (command_id_sha256, entry_sha256) =
+            redelivery_hashes(serde_json::from_value(proposal["prefix"].clone()).unwrap());
+        let redelivery_context = [0x42u8; 16];
+        path["continuity"]["redeliveries"] = json!([{
+            "original_context": proposal["proof_context"], "prefix": proposal["prefix"],
+            "prior": proposal["prior"], "command_id_sha256":command_id_sha256,
+            "entry_sha256":entry_sha256, "watch":9, "attempt":1, "generation":2,
+            "original_configuration":0, "previous_term":1, "previous_generation":0,
+            "proof_context":redelivery_context, "candidate_index":6, "proof_index":6,
+            "cut":cut, "remaining_ns":100_000_000, "result":"submitted",
+        }]);
+        path["events"].as_array_mut().unwrap().splice(17..17, [
+            json!({"stage":"redelivery", "outcome":"started", "term":2, "epoch":3, "remaining_us":100000}),
+            json!({"stage":"redelivery", "outcome":"submitted", "term":null, "epoch":null, "remaining_us":100000}),
+        ]);
+        let context = format!("{:032x}", u128::from_be_bytes(redelivery_context));
+        let authority = json!({"term":2, "epoch":3, "node":cut["node"],
+            "leader":3, "configuration_index":0, "eligible":true});
+        let events = [
+            json!({"stage":"entered", "redelivery_of":row["path"]["proof_context"],"attempt":1}),
+            json!({"stage":"issued","context":context,"authority":authority,"installed_put":[9,1,2]}),
+            json!({"stage":"finished","context":context,"index":6,"put_generation":2,
+                "outcome":"completed","caller":"completed","retirement":"applied_delivered",
+                "retired_authority":authority,"authority_changes":{"configuration_index":false,
+                    "eligible":false,"epoch":false,"leader_changed":false,"leader_lost":false,"term":false}}),
+        ];
+        row["reads"]
+            .as_array_mut()
+            .unwrap()
+            .extend(events.iter().cloned());
+        assert_eq!(
+            replay_server_row(&row),
+            Ok(()),
+            "physical repeat is not a new logical proposal"
+        );
+        for (field, value) in [
+            ("previous_term", json!(2)),
+            ("previous_generation", json!(2)),
+            ("watch", json!(10)),
+            ("generation", json!(1)),
+            ("original_configuration", json!(1)),
+            ("original_context", json!(vec![0u8; 16])),
+            (
+                "prior",
+                row["path"]["continuity"]["proposals"][0]["prefix"].clone(),
+            ),
+            ("entry_sha256", json!("00".repeat(32))),
+            ("proof_index", json!(5)),
+            ("remaining_ns", json!(0)),
+        ] {
+            let mut corrupted = row.clone();
+            corrupted["path"]["continuity"]["redeliveries"][0][field] = value;
+            assert_eq!(
+                replay_server_row(&corrupted),
+                Err("invalid_redelivery_history"),
+                "{field}"
+            );
+        }
+        for field in ["partition", "epoch", "version", "digest", "previous"] {
+            let mut corrupted = row.clone();
+            let value = &mut corrupted["path"]["continuity"]["redeliveries"][0]["prefix"][field];
+            if let Some(number) = value.as_u64() {
+                *value = json!(number + 1);
+            } else {
+                value[0] = json!(255);
+            }
+            assert_eq!(
+                replay_server_row(&corrupted),
+                Err("invalid_redelivery_history"),
+                "{field}"
+            );
+        }
+        let mut changed_configuration = row.clone();
+        changed_configuration["path"]["continuity"]["redeliveries"][0]["cut"]
+            ["configuration_index"] = json!(7);
+        assert_eq!(
+            replay_server_row(&changed_configuration),
+            Err("invalid_redelivery_history")
+        );
+        let mut duplicate = row.clone();
+        let watch = &mut duplicate["path"]["continuity"];
+        watch["effects"][0]["before"] = watch["effects"][0]["after"].clone();
+        assert_eq!(
+            replay_server_row(&duplicate),
+            Err("invalid_submitted_put_history"),
+            "duplicate is not an effect"
+        );
+        let mut hidden = row.clone();
+        hidden["path"]["continuity"]
+            .as_object_mut()
+            .unwrap()
+            .remove("proposals");
+        assert!(
+            replay_server_row(&hidden).is_err(),
+            "original logical proposal is required"
+        );
+
+        let path = captured_path(&row).unwrap();
+        let mut records = OwnerRecords::new();
+        for (i, event) in events.iter().enumerate() {
+            add_log_row(&mut records, 1, i + 1, &format!("{PREFIX}9 1 {event}")).unwrap();
+        }
+        assert_eq!(
+            validate_redelivery_reads(&path, &records[&(9, 1)].redelivery),
+            Ok(vec![context.as_str()])
+        );
+        assert_eq!(
+            validate_redelivery_reads(&path, &[]),
+            Err("invalid_redelivery_read"),
+            "read assigned to another invocation"
+        );
+
+        let run = "redelivery";
+        let prefix = &row["path"]["continuity"]["proposals"][0]["prefix"];
+        let hash = &row["path"]["continuity"]["redeliveries"][0]["entry_sha256"];
+        let epoch = |node: u64, index: u64, result: &str| json!({"run":run,"node":node,"index":index,"entry_term":2,"hash":hash,"result":result});
+        let effect = |node: u64, index: u64, before: Value, result: &str| {
+            json!({"run":run,"data":{"node":node,"index":index,"entry_term":2,
+                "entry_sha256":hash,"proposal":prefix,"before":before,"after":prefix,"result":result}})
+        };
+        records.get_mut(&(9, 1)).unwrap().put_path.push(ServerRow {
+            member_slot: 1,
+            line: 4,
+            record: path,
+        });
+        let effects = [
+            effect(2, 7, Value::Null, "effective"),
+            effect(3, 7, Value::Null, "effective"),
+            effect(3, 8, prefix.clone(), "duplicate"),
+        ];
+        let epochs = [
+            epoch(2, 7, "unchanged"),
+            epoch(3, 7, "unchanged"),
+            epoch(3, 8, "duplicate"),
+        ];
+        assert!(cluster_redelivery_errors(&records, &epochs, &effects).is_empty());
+        let mut double = effects;
+        double[2] = effect(3, 8, Value::Null, "effective");
+        let mut epochs = epochs;
+        epochs[2] = epoch(3, 8, "unchanged");
+        assert_eq!(
+            cluster_redelivery_errors(&records, &epochs, &double)[0]["error"],
+            "invalid_cluster_redelivery_effect",
+            "two distinct journal indices cannot both be effects"
+        );
     }
 
     #[test]
@@ -8857,6 +10207,7 @@ mod tests {
                 records.insert(
                     (writer_generation(slot), 7),
                     InvocationRows {
+                        redelivery: Vec::new(),
                         owner,
                         put_path: vec![ServerRow {
                             member_slot: slot,
@@ -9917,6 +11268,7 @@ mod tests {
             initial_refresh: None,
             confirmation_of: None,
             continuation_of: None,
+            redelivery_of: None,
             attempt: None,
         };
         for entry in &mut row.owner {
@@ -10939,6 +12291,7 @@ mod tests {
                     initial_refresh: None,
                     confirmation_of: None,
                     continuation_of: None,
+                    redelivery_of: None,
                     attempt: None,
                 };
                 for entry in &mut third {
@@ -10955,6 +12308,7 @@ mod tests {
                     initial_refresh: None,
                     confirmation_of: None,
                     continuation_of: None,
+                    redelivery_of: None,
                     attempt: None,
                 }
             },

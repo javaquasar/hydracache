@@ -395,7 +395,7 @@ fn effect_result(
     after: Option<hydracache::PartitionValuePrefix>,
     duplicate_command: bool,
 ) -> &'static str {
-    if before != after && after == Some(proposal) {
+    if before != after && after == Some(proposal) && read_index::follows_prefix(proposal, before) {
         "effective"
     } else if duplicate_command || before == Some(proposal) {
         "duplicate"

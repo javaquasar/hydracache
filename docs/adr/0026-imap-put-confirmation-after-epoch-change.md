@@ -7,6 +7,7 @@ Accepted on 27 December 2026. [Owner decision](../testing/imap/0.75/od7-owner-de
 PLAN-020 stages A, B1, B2 and B3 passed their stage reviews.
 [PLAN-020 and evidence](../plans/0.75/PLAN-020.md)
 
+Amended by PLAN-027.5b2f1-A for delivery of the original certificate in a later Raft term.
 Amended on 29 December 2026 by PLAN-027.2 for verified changes of the applied Raft configuration,
 PLAN-027.5a for continued authority and epoch changes before a certificate takes effect, and
 PLAN-027.5b1 for waiting for a synchronous backup within the original write deadline.
@@ -61,9 +62,10 @@ checks the exact installed image, current certificate, roles, scope, admission a
 The final cut still has the candidate's authority and covers the read index with applied equal
 to commit.
 
-With the same epoch and configuration, the exact applied certificate gives the ordinary
-successful reply, including when a leader or term changes before or after application. This
-reply requires neither a registration nor additional probes or ReadIndex.
+For a PUT that has stayed on the ordinary path, an exact certificate applied in the same epoch
+and configuration gives a successful reply even across a leader or term change. This path can
+reply directly from the applied certificate. A PUT that enters redelivery uses the live
+registration and effect checks described below.
 
 PLAN-027.5b2b preserves eligibility for confirmation after an epoch or configuration change
 across elections when the live registration already observed the effect. A verified configuration
@@ -76,8 +78,46 @@ deadline. A different leader in the same term revokes eligibility.
 PLAN-027.5b2d preserves the live registration of a direct PUT with a fresh installation across
 elections, including after confirmed or possible submission. A submitted certificate is observed
 until its exact effect or until an unrelated applied epoch advance permanently excludes it.
-The owner never submits that certificate again. A Ready error fences the runtime and revokes
+A Ready error fences the runtime and revokes
 the registration, as do snapshot restore and removal of the owner from the voters.
+
+PLAN-027.5b2f1-A allows the same live direct PUT to redeliver the identical Raft command once
+in each strictly newer eligible term after a fresh installation. The registration, original
+writer, exact pending image, full predecessor, original proposal configuration and absolute
+deadline carry through every delivery. The term and authority generation of the last entry into
+Raft advance even on an uncertain submission. The owner remains a voter and the eligible voter leader must have a
+commit applied in its own term. Joint configurations and a known local leadership transfer
+suspend redelivery.
+A lost or refused ReadIndex leaves the term eligible for another bounded proof attempt
+within the original deadline. The ReadIndex window starts at 50 ms in each term, doubles after
+each timeout and is capped by the remaining time. Effect or authority change takes priority
+while waiting for ReadIndex or storage exclusion, even when preparation is also ready. The limit
+of one delivery per term applies at entry into Raft. Under the same Raft lock,
+entry transfers the outgoing queue, preserving the order of messages already in it. The batch
+can include messages from other calls. At most one detached dispatch task per PUT per term
+owns that batch independently of the callers. The task sends each peer's messages in order,
+with the transport timeout on each request (two seconds for HTTP). Scheduling between separate
+batches is independent.
+
+The original durable acknowledgements still attest to installation of the unchanged mutation.
+Each redelivery gets its own Safe ReadIndex bound to the registration, certificate, predecessor,
+attempt, authority generation, term, leader and applied configuration. At admission, the
+configuration index is at or below the candidate index, the candidate index is at or below the
+read index, and the read index is at or below the matching applied and commit indices.
+Under storage exclusion and the apply lock, the owner rechecks the exact pending image, full
+predecessor, route, scope, continuity and original deadline. A configuration-only change or an
+error in the same term leaves the owner observing the original proposal. The read proof
+establishes current authority. An older copy can still arrive. The command ID and the
+conditional monotone prefix transition allow a single effect even if both copies reach the log.
+
+An observed effect interrupts redelivery checks and waiting. From the start of redelivery
+preparation, a PUT can return `Stored` only if its live registration observed the exact transition
+from its predecessor to its certificate and it decides strictly before the original deadline.
+This rule also covers a preparation that never submits a new entry. An epoch or configuration
+change since the first delivery of that certificate also requires the existing confirmation path
+with fresh backup probes and Safe ReadIndex. Registration loss ends this permission. An unrelated epoch advance before the effect
+uses the existing replacement rules for a fresh image. Repeated sends of the same certificate
+use its original decision, installation and replica acknowledgements.
 
 An unsubmitted fresh image can be retained in the same epoch. An invalidated proposal requires
 a new image at the current epoch. The owner waits for eligible authority and a commit in its
@@ -86,7 +126,8 @@ coverage at every original backup and verifies the local pending image. An epoch
 installation and flush. A fresh replacement has the same pre-submission rights as the initial
 image. The owner collects new durable acknowledgements from every original backup before proposing
 within the original deadline. At unchanged epoch and configuration, the same ordinary reply rule
-applies to the first proposal and to a replacement. A changed epoch or configuration requires
+applies to the first proposal and to a replacement for calls that have not entered redelivery.
+A changed epoch or configuration requires
 confirmation of the exact effect through the live registration.
 
 The owner decides strictly before its original deadline. For a forwarded PUT, the ingress
@@ -101,8 +142,9 @@ current epoch. The owner verifies the original pending image, unchanged roles an
 applied and committed indices under the apply lock. An epoch advance allows replacing the pending
 image by changing its epoch alone. A configuration-only change retains the image and requires
 proof that submission was never possible. In either case the owner collects a complete new set of
-durable acknowledgements before proposing. At the same epoch a possibly submitted proposal can
-only be observed. The response names the epoch and version of the certificate that took effect.
+durable acknowledgements before proposing. At the same epoch a possibly submitted proposal
+remains under observation and may use the redelivery rule in a newer term.
+The response names the epoch and version of the certificate that took effect.
 For a direct PUT with a fresh installed image, an Apply call failure on the current cut can
 start a wait for that backup. After each failed call the owner must obtain a fresh exact
 `ReplicaPrefix(F,R₀)` from that backup for the current placement epoch F and predecessor R₀.
@@ -111,8 +153,7 @@ fence authorize the retry, the phase is before proposal, and the original deadli
 An unreadable or mismatched response ends the attempt. A failed coverage call during continuation
 or pinned assignment readiness can wait for the same backup under the same proof and cut. The
 owner pauses 5 ms before each Apply recovery probe and between coverage attempts, within the
-original deadline. A verified cut change requires a new set of acknowledgements. Earlier exact
-acknowledgements remain valid only within their own cut.
+original deadline. Apply recovery after a verified cut change requires a new set of acknowledgements.
 Until the first entry into the write-fence callback, a direct anonymous,
 unconditional point PUT without TTL can wait for an eligible leader under the
 registration from its first local route. That registration preserves the exact
@@ -130,8 +171,13 @@ checks readiness under the current proof within the original absolute deadline.
 The callback ends this permission, including when it starts PLAN-022 predecessor
 handling. The successor uses its own registration under its certified authority.
 The existing PLAN-019 route update rules apply to callers outside this observation.
-Catch-up on an unchanged cut keeps the ordinary reply: `Stored` once the exact certificate
-is applied in the same epoch. The M3 trace validator is stricter and accepts a later watch
+For calls that have not entered redelivery, catch-up on an unchanged cut keeps the ordinary
+reply once the exact certificate is applied in the same epoch. Under PLAN-022 a same-bytes PUT
+can adopt a pending image from a timed-out PUT. If the certificate takes effect after the
+successor starts and before its reply, that single transition can linearize the successor
+even when the preceding call's delayed packet supplies the certificate. The preceding call
+has an unknown outcome. If the certificate already took effect before the successor starts,
+the successor needs a new version. The M3 trace validator accepts a later watch
 revocation only when the recorded effect precedes it.
 
 Forwarded PUTs currently retain only the applied-certificate confirmation path. PLAN-027.5b

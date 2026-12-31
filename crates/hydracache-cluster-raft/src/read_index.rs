@@ -24,7 +24,8 @@ type InitialPutFenceResult<'a, S, T> =
 #[path = "put_continuity.rs"]
 pub(super) mod put_continuity;
 use put_continuity::{
-    InitialPut, InitialPutCut, PutAttempt, RaftPutCandidate, RaftPutContinuation, RaftPutWatch,
+    InitialPut, InitialPutCut, PutAttempt, RaftPutCandidate, RaftPutContinuation,
+    RaftPutRedelivery, RaftPutWatch,
 };
 
 #[cfg(feature = "od7-read-trace")]
@@ -72,6 +73,7 @@ enum ReadIndexMode<'a> {
     },
     ConfirmPut(&'a mut RaftPutCandidate),
     ContinuePut(&'a mut RaftPutContinuation),
+    RedeliverPut(&'a mut RaftPutRedelivery),
     Refresh {
         expected: Authority,
         old: ReadContext,
@@ -437,6 +439,9 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
             ReadIndexMode::ContinuePut(permit) if !permit.can_begin(&state, authority) => {
                 return Err(RaftReadIndexError::Unavailable);
             }
+            ReadIndexMode::RedeliverPut(permit) if !permit.can_begin(&state, authority) => {
+                return Err(RaftReadIndexError::Unavailable);
+            }
             ReadIndexMode::InitialPut(_, Some(initial))
                 if state.initial_put_prepare_started(initial) =>
             {
@@ -493,11 +498,13 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
         #[cfg(feature = "od7-read-trace")]
         let installed_put = match &mode {
             ReadIndexMode::ContinuePut(permit) => permit.trace_read_binding(),
+            ReadIndexMode::RedeliverPut(permit) => Some(permit.trace_binding().1),
             _ => None,
         };
         let put_attempt = match mode {
             ReadIndexMode::ConfirmPut(candidate) => Some(candidate.bind_context(context)),
             ReadIndexMode::ContinuePut(permit) => Some(permit.bind_context(context)),
+            ReadIndexMode::RedeliverPut(permit) => Some(permit.bind_context(context)),
             _ => None,
         };
         let (sender, completed) = oneshot::channel();
@@ -1181,6 +1188,11 @@ impl<'a, S: RaftLogStore> RaftReadIndexProof<'a, S> {
 }
 
 impl<S: RaftLogStore> RaftValueWriteFence<'_, S> {
+    /// Term in which this fence can admit a proposal.
+    pub fn term(&self) -> u64 {
+        self.0.authority.term
+    }
+
     /// Leader that issued the proof carried by this fence.
     pub fn leader_id(&self) -> u64 {
         self.0.leader_id()
@@ -1292,7 +1304,10 @@ impl<S: RaftLogStore> RaftValueWriteFence<'_, S> {
     }
 }
 
-fn follows_prefix(prefix: PartitionValuePrefix, prior: Option<PartitionValuePrefix>) -> bool {
+pub(super) fn follows_prefix(
+    prefix: PartitionValuePrefix,
+    prior: Option<PartitionValuePrefix>,
+) -> bool {
     prior.map_or(0, |p| p.version).checked_add(1) == Some(prefix.version)
         && prior.map_or([0; 32], |p| p.digest) == prefix.previous
 }

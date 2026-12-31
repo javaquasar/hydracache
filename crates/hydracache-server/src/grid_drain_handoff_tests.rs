@@ -518,6 +518,7 @@ async fn check_removal_interruption(interruption: RemovalInterruption) {
             }
         }
     };
+    assert_eq!(destinations, BTreeSet::from([a, c]));
     let (survivor, next_sink, leader) = match interruption {
         RemovalInterruption::PendingConfChange => {
             result.expect("HTTP ACK after successful outbound deliveries");

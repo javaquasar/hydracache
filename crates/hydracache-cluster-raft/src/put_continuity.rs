@@ -6,6 +6,7 @@ use hydracache::{
     PartitionReplicaRepair, PrimaryRebalanceCommand, PrimaryRebalanceWave,
 };
 use raft::{eraftpb::ConfState, ReadOnlyOption};
+use tokio::{sync::oneshot, time::Instant};
 
 use super::{
     follows_prefix, one_epoch_later, prefix_envelope, Arc, Authority, ClusterEpoch, NonZeroU64,
@@ -55,6 +56,8 @@ struct Slot {
     authority_generation: u64,
     continued: Option<PartitionValuePrefix>,
     fresh_install: Option<FreshInstall>,
+    last_submission: Option<PutSubmission>,
+    redelivery_interrupt: Option<oneshot::Sender<()>>,
     #[cfg(feature = "od7-read-trace")]
     diagnostic: RaftPutObservation,
     #[cfg(feature = "od7-read-trace")]
@@ -65,6 +68,30 @@ struct Slot {
 struct FreshInstall {
     prefix: PartitionValuePrefix,
     generation: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PutSubmission {
+    term: u64,
+    generation: u64,
+    deadline: Instant,
+}
+
+/// Permission to request a single fresh Safe ReadIndex for the original certificate.
+pub struct RaftPutRedelivery {
+    prefix: PartitionValuePrefix,
+    prior: Option<PartitionValuePrefix>,
+    original_configuration: u64,
+    last_submission: PutSubmission,
+    authority: Authority,
+    attempt: PutAttempt,
+    index: u64,
+    context: Option<ReadContext>,
+    begin_attempted: bool,
+    #[cfg(feature = "od7-read-trace")]
+    original_context: ReadContext,
+    #[cfg(feature = "od7-read-trace")]
+    watch: u64,
 }
 
 enum Phase {
@@ -154,6 +181,7 @@ pub struct RaftPutWatch<'a, S: RaftLogStore> {
     token: Arc<()>,
     reply_history: Arc<()>,
     submission_attempted: bool,
+    redelivery_started: bool,
     wait_initial: bool,
     released: AtomicBool,
     #[cfg(feature = "od7-read-trace")]
@@ -182,6 +210,8 @@ pub struct RaftPutDiagnostic {
     proposal_refusals: Vec<Proposal>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     proposals: Vec<Proposal>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    redeliveries: Vec<Redelivery>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     invalidations: Vec<ProposalInvalidation>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -269,6 +299,27 @@ struct Proposal {
     generation: Option<u64>,
 }
 
+#[cfg(feature = "od7-read-trace")]
+#[derive(Clone, Debug, Serialize)]
+struct Redelivery {
+    original_context: ReadContext,
+    prefix: PartitionValuePrefix,
+    prior: Option<PartitionValuePrefix>,
+    command_id_sha256: String,
+    entry_sha256: String,
+    watch: u64,
+    attempt: u64,
+    generation: u64,
+    original_configuration: u64,
+    previous_term: u64,
+    previous_generation: u64,
+    proof_context: ReadContext,
+    candidate_index: u64,
+    proof_index: u64,
+    cut: PutWatchCut,
+    remaining_ns: u64,
+    result: &'static str,
+}
 #[cfg(feature = "od7-read-trace")]
 #[derive(Clone, Debug, Serialize)]
 struct FreshInstallTrace {
@@ -654,6 +705,7 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
                     fresh_install: None,
                     proposal_refusals: Vec::new(),
                     proposals: Vec::new(),
+                    redeliveries: Vec::new(),
                     invalidations: Vec::new(),
                     effects: Vec::new(),
                     revocation: None,
@@ -701,6 +753,8 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
                     authority_generation: 0,
                     continued: None,
                     fresh_install: None,
+                    last_submission: None,
+                    redelivery_interrupt: None,
                     #[cfg(feature = "od7-read-trace")]
                     diagnostic: diagnostic.clone(),
                     #[cfg(feature = "od7-read-trace")]
@@ -713,6 +767,7 @@ impl<S: RaftLogStore> RaftMetadataRuntime<S> {
                 token,
                 reply_history: state.put_reply_history.clone(),
                 submission_attempted: false,
+                redelivery_started: false,
                 wait_initial,
                 released: AtomicBool::new(false),
                 #[cfg(feature = "od7-read-trace")]
@@ -755,7 +810,10 @@ impl<S: RaftLogStore> RaftPutWatch<'_, S> {
         {
             return None;
         }
-        if cut.epoch != prefix.epoch || cut.configuration_index != configuration {
+        if self.redelivery_started
+            || cut.epoch != prefix.epoch
+            || cut.configuration_index != configuration
+        {
             state.check_put_authority();
             let slot = self.slot_mut(&mut state.put_watches)?;
             if !matches!(slot.phase, Phase::Applied(expected, _) if expected == prefix) {
@@ -763,6 +821,266 @@ impl<S: RaftLogStore> RaftPutWatch<'_, S> {
             }
         }
         Some(decide(cut))
+    }
+}
+
+impl<'a, S: RaftLogStore> RaftPutWatch<'a, S> {
+    /// Select a newer authority for the still-proposed image. The receiver
+    /// completes when this watch leaves that cut or observes the effect.
+    pub fn redelivery(
+        &mut self,
+        prefix: PartitionValuePrefix,
+        prior: Option<PartitionValuePrefix>,
+    ) -> Option<(RaftPutRedelivery, oneshot::Receiver<()>)> {
+        let mut state = self
+            .runtime
+            .raft
+            .lock()
+            .expect("raft metadata state poisoned");
+        state.check_put_authority();
+        let authority = state.read_authority()?;
+        let slot = self.slot_mut(&mut state.put_watches)?;
+        let last_submission = slot.last_submission?;
+        if !self.submission_attempted {
+            return None;
+        }
+        let permit = RaftPutRedelivery {
+            prefix,
+            prior,
+            original_configuration: slot.proposal_configuration,
+            last_submission,
+            authority,
+            attempt: PutAttempt {
+                partition: self.partition,
+                token: self.token.clone(),
+                number: slot.attempt.checked_add(1)?,
+                generation: slot.authority_generation,
+            },
+            context: None,
+            index: state.applied_index,
+            begin_attempted: false,
+            #[cfg(feature = "od7-read-trace")]
+            original_context: self.diagnostic.snapshot().proposals.last()?.proof_context,
+            #[cfg(feature = "od7-read-trace")]
+            watch: self.diagnostic.watch_id(),
+        };
+        if !permit.eligible(&state) {
+            return None;
+        }
+        let slot = self.slot_mut(&mut state.put_watches)?;
+        let (interrupt, interrupted) = oneshot::channel();
+        slot.attempt = permit.attempt.number;
+        slot.redelivery_interrupt = Some(interrupt);
+        self.redelivery_started = true;
+        Some((permit, interrupted))
+    }
+
+    /// Issue the only Safe ReadIndex that can satisfy this redelivery permit.
+    pub fn begin_redelivery(
+        &self,
+        permit: &mut RaftPutRedelivery,
+        observe: bool,
+    ) -> Result<(RaftReadIndexRequest<'a, S>, Vec<RaftWireMessage>), RaftReadIndexError> {
+        if std::mem::replace(&mut permit.begin_attempted, true)
+            || !Arc::ptr_eq(&self.token, &permit.attempt.token)
+        {
+            return Err(RaftReadIndexError::Unavailable);
+        }
+        #[cfg(not(feature = "od7-read-trace"))]
+        let _ = observe;
+        self.runtime.issue_read_index_inner(
+            ReadIndexMode::RedeliverPut(permit),
+            #[cfg(feature = "od7-read-trace")]
+            observe,
+        )
+    }
+
+    /// Re-enter Raft with the same envelope. The caller holds storage exclusion
+    /// and has checked the exact pending image; the callback rechecks route
+    /// authorization and placement under the apply lock. On entry into Raft,
+    /// transfer the entire outbound queue in its existing order under that lock.
+    pub fn submit_redelivery(
+        &self,
+        permit: RaftPutRedelivery,
+        proof: RaftReadIndexProof<'a, S>,
+        ready: impl FnOnce(&RaftPartitionSnapshot) -> bool,
+    ) -> (RaftPutProposal, Vec<RaftWireMessage>) {
+        use RaftPutProposal::{Fatal, PossiblySubmitted, Submitted};
+        let refused = || (Fatal(RaftReadIndexError::Unavailable), Vec::new());
+        if !std::ptr::eq(self.runtime, proof.runtime)
+            || !Arc::ptr_eq(&self.token, &permit.attempt.token)
+            || permit.context != Some(proof.context)
+            || !proof
+                .put_attempt
+                .as_ref()
+                .is_some_and(|tag| tag.matches(&permit.attempt))
+            || permit.authority != proof.authority
+            || permit.index > proof.index.get()
+        {
+            return refused();
+        }
+        let mut state = self
+            .runtime
+            .raft
+            .lock()
+            .expect("raft metadata state poisoned");
+        state.check_put_authority();
+        if state.read_authority() == Some(proof.authority)
+            && matches!(
+                state.check_confirmation_leader(proof.authority),
+                Err(RaftPutCandidateRefusal::LeaderTransfer)
+            )
+        {
+            return (
+                RaftPutProposal::BeforeProposal(RaftFenceRefusal {
+                    ineligible: true,
+                    ..RaftFenceRefusal::default()
+                }),
+                Vec::new(),
+            );
+        }
+        if !permit.can_begin(&state, proof.authority) || proof.index.get() > state.applied_index {
+            return refused();
+        }
+        let Some(snapshot) = state.cached_partition_snapshot() else {
+            return refused();
+        };
+        if !self
+            .slot_mut(&mut state.put_watches)
+            .is_some_and(|slot| slot.matches_snapshot(&snapshot, self.partition))
+            || !ready(&snapshot)
+        {
+            return refused();
+        }
+        let envelope = prefix_envelope(permit.prefix);
+        #[cfg(feature = "od7-read-trace")]
+        let audit = (
+            trace::fingerprint(envelope.command_id.as_bytes()),
+            trace::fingerprint(&crate::encode_envelope(&envelope)),
+            PutWatchCut::capture(&state, None),
+        );
+        let mut entered = None;
+        let result = state.commit_command_if(envelope, || {
+            let now = Instant::now();
+            if now >= permit.last_submission.deadline {
+                return false;
+            }
+            entered = Some(now);
+            true
+        });
+        if let Some(_entered) = entered {
+            if let Some(slot) = self.slot_mut(&mut state.put_watches) {
+                slot.last_submission = Some(PutSubmission {
+                    term: permit.authority.term,
+                    generation: permit.attempt.generation,
+                    ..permit.last_submission
+                });
+            }
+            #[cfg(feature = "od7-read-trace")]
+            self.diagnostic.update(|diagnostic| {
+                let record = Redelivery {
+                    original_context: permit.original_context,
+                    prefix: permit.prefix,
+                    prior: permit.prior,
+                    command_id_sha256: audit.0,
+                    entry_sha256: audit.1,
+                    watch: permit.watch,
+                    attempt: permit.attempt.number,
+                    generation: permit.attempt.generation,
+                    original_configuration: permit.original_configuration,
+                    previous_term: permit.last_submission.term,
+                    previous_generation: permit.last_submission.generation,
+                    proof_context: proof.context,
+                    candidate_index: permit.index,
+                    proof_index: proof.index.get(),
+                    cut: audit.2,
+                    remaining_ns: (permit.last_submission.deadline - _entered)
+                        .as_nanos()
+                        .min(u64::MAX as u128) as u64,
+                    result: if result.is_ok() {
+                        "submitted"
+                    } else {
+                        "possibly_submitted"
+                    },
+                };
+                trace::put_record("redelivery", &record);
+                diagnostic.redeliveries.push(record);
+            });
+        }
+        if entered.is_some() {
+            let proposal = match result {
+                Ok(_) => Submitted,
+                Err(error) => PossiblySubmitted(error),
+            };
+            (proposal, std::mem::take(&mut state.outbound_messages))
+        } else {
+            match result {
+                Err(error) => (Fatal(RaftReadIndexError::Runtime(error)), Vec::new()),
+                Ok(_) => refused(),
+            }
+        }
+    }
+}
+
+impl RaftPutRedelivery {
+    /// Term in which this permit can enter Raft.
+    pub fn term(&self) -> u64 {
+        self.authority.term
+    }
+
+    fn eligible<S: RaftLogStore>(&self, state: &RaftRuntimeState<S>) -> bool {
+        let authority = self.authority;
+        !state.put_watches.joint
+            && state.put_watches.authority == Some(authority)
+            && state.check_confirmation_leader(authority).is_ok()
+            && authority.epoch == self.prefix.epoch
+            && authority.configuration_index >= self.original_configuration
+            && authority.configuration_index <= self.index
+            && self.index <= state.applied_index
+            && authority.term > self.last_submission.term
+            && self.attempt.generation > self.last_submission.generation
+            && Instant::now() < self.last_submission.deadline
+            && self.attempt.partition == self.prefix.partition
+            && state.value_prefixes.get(&self.prefix.partition).copied() == self.prior
+            && follows_prefix(self.prefix, self.prior)
+            && state.put_watches.slots.get(&self.prefix.partition).is_some_and(|slot| {
+                Arc::ptr_eq(&self.attempt.token, &slot.token)
+                    && matches!(slot.phase, Phase::Proposed(expected) if expected == self.prefix)
+                    && slot.observes_submitted(self.prefix)
+                    && slot.last_submission == Some(self.last_submission)
+                    && slot.proposal_configuration == self.original_configuration
+                    && slot.prior == self.prior
+            })
+    }
+
+    pub(super) fn can_begin<S: RaftLogStore>(
+        &self,
+        state: &RaftRuntimeState<S>,
+        authority: Authority,
+    ) -> bool {
+        self.authority == authority
+            && state.read_authority() == Some(authority)
+            && self.eligible(state)
+            && state
+                .put_watches
+                .slots
+                .get(&self.prefix.partition)
+                .is_some_and(|slot| self.attempt.matches_slot(slot))
+    }
+
+    pub(super) fn bind_context(&mut self, context: ReadContext) -> PutAttempt {
+        self.context = Some(context);
+        self.attempt.clone()
+    }
+
+    /// Link the physical delivery to the original logical proposal.
+    #[cfg(feature = "od7-read-trace")]
+    #[doc(hidden)]
+    pub fn trace_binding(&self) -> (ReadContext, [u64; 3]) {
+        (
+            self.original_context,
+            [self.watch, self.attempt.number, self.attempt.generation],
+        )
     }
 }
 
@@ -950,6 +1268,17 @@ impl<'a, S: RaftLogStore> RaftValueWriteFence<'a, S> {
                 called_raft = true;
                 true
             });
+            if let WatchedSubmission::Direct(Some(deadline)) = submission {
+                if called_raft && fresh && surviving_proposal {
+                    if let Some(slot) = watch.slot_mut(&mut state.put_watches) {
+                        slot.last_submission = Some(PutSubmission {
+                            term: self.0.authority.term,
+                            generation: self.authority_generation(),
+                            deadline,
+                        });
+                    }
+                }
+            }
             watch.submission_attempted = called_raft || matches!(result, Ok(Some(_)));
             #[cfg(feature = "od7-read-trace")]
             if fresh {
@@ -1984,6 +2313,7 @@ impl Slot {
     }
 
     fn set_phase(&mut self, phase: Phase) {
+        self.redelivery_interrupt.take();
         #[cfg(feature = "od7-read-trace")]
         self.diagnostic.update(|diagnostic| {
             diagnostic.phase = phase.label();
@@ -1999,6 +2329,7 @@ impl Slot {
         reason: &'static str,
         #[cfg(feature = "od7-read-trace")] cut: PutWatchCut,
     ) {
+        self.redelivery_interrupt.take();
         self.retire_initial_probes();
         #[cfg(not(feature = "od7-read-trace"))]
         let _ = reason;
@@ -2513,6 +2844,7 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
         let configuration_cut = PutWatchCut::capture(self, Some(index)).with_leader(new.leader);
         for slot in self.put_watches.slots.values_mut() {
             // The new authority fences every earlier attempt without changing its effect.
+            slot.redelivery_interrupt.take();
             slot.configuration_transitions += 1;
             slot.retire_initial_probes();
             #[cfg(feature = "od7-read-trace")]
@@ -2651,6 +2983,7 @@ impl<S: RaftLogStore> RaftRuntimeState<S> {
         #[cfg(feature = "od7-read-trace")]
         let joint = self.put_watches.joint;
         self.put_watches.slots.retain(|_, slot| {
+            slot.redelivery_interrupt.take();
             slot.retire_initial_probes();
             let survives = match slot.phase {
                 Phase::Watching => slot.fresh_install.is_some() || slot.waiting_initial(),

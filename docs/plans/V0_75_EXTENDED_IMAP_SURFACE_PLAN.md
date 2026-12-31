@@ -1156,13 +1156,21 @@ its term and no local transfer in progress, then collects fresh probes and a Saf
 the original deadline. The reply carries the original version and installation epoch.
 
 PLAN-027.5b2d keeps observing a fresh direct PUT through elections, including after confirmed
-or possible submission. The owner never resubmits that certificate. An unrelated applied epoch
+or possible submission. An unrelated applied epoch
 advance that precedes its effect permits a fresh installation and flush in the current epoch.
 An unsubmitted fresh image can be retained after elections at the same epoch, including a fresh
 replacement. Both paths obtain a Safe ReadIndex bound to the current authority generation,
 verify the exact predecessor at every backup and collect a fresh set of durable acknowledgements
 within the original deadline. A Ready error fences the runtime and revokes the registration.
 The ordinary `Stored` rule applies equally to the first and replacement proposals.
+
+PLAN-027.5b2f1-A permits an eligible live direct PUT to redeliver the unchanged certificate
+once per strictly newer Raft term, after a fresh Safe ReadIndex and a check of the exact pending
+image and predecessor. The original registration, writer, deadline, durable acknowledgements
+and proposal configuration stay with the invocation. An observed application stops the repeat
+check. Only that invocation's first observed effective transition can authorize `Stored`
+after redelivery, with fresh confirmation after an epoch or configuration change.
+[ADR-0026](../adr/0026-imap-put-confirmation-after-epoch-change.md)
 
 Proof collection may repeat within that deadline. Use one attempt's evidence for the accepted
 image and return its version and installation epoch. In PLAN-027.5b1 a direct PUT with a fresh
