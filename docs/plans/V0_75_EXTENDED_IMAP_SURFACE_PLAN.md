@@ -1196,9 +1196,16 @@ one `OwnerCall` v1 with the original routing epoch. Under the applied Raft fence
 checks the source node, generation and admission epoch, scope and ordered placement. Every
 final authority-change confirmation checks the source, including members outside the placement.
 The owner's original deadline and the ingress's original deadline bound their decisions
-independently. `OwnerReply` v1 carries the fingerprint and client outcome. The initial route
-renewal and the successor watch after PLAN-022 remain direct PUT permissions. The live M3
-forwarded-writer profile is a separate stage.
+independently. `OwnerReply` v1 carries the fingerprint and client outcome.
+
+PLAN-027.5b3.3 allows the owner to wait briefly for the exact call epoch before admitting a
+verified forwarded anonymous PUT with synchronous backups. It then permits initial proof
+renewal under the original live registration until the first write-fence callback. The owner
+rechecks the original source admission, exact predecessor, placement and scope within the same
+deadline. The successor watch after PLAN-022 remains a direct PUT permission. The initial
+admission check requires the call epoch exactly, and the ingress sends one call. The HTTP
+owner client uses a direct pooled HTTP/1.1 connection and accepts only HTTP 200.
+GET and REMOVE initial route handling are follow-up work. [ADR-0026](../adr/0026-imap-put-confirmation-after-epoch-change.md)
 
 Missing evidence after installation
 means `outcome_unknown`. Internal confirmation gives the client no permission to retry the

@@ -186,13 +186,18 @@ impl Trace {
             #[cfg(test)]
             capture,
         });
-        if let (Some(OwnerTraceId::Forwarded(id)), Some(epoch)) = (
+        if let (Some(OwnerTraceId::Forwarded(id)), Some(epoch), Ok((local_epoch, wait_count))) = (
             trace.as_ref().and_then(|trace| trace.invocation.as_ref()),
             routed_epoch,
+            crate::hc2::m3_reply::OWNER_PUT_VIEW.try_with(|view| *view),
         ) {
-            id.record(serde_json::json!({
-                "stage": "put_entered", "call_epoch": epoch.value(), "local_epoch": epoch.value(),
-            }));
+            let mut entered = serde_json::json!({
+                "stage": "put_entered", "call_epoch": epoch.value(), "local_epoch": local_epoch.value(),
+            });
+            if wait_count != 0 {
+                entered["wait_count"] = serde_json::json!(wait_count);
+            }
+            id.record(entered);
         }
         trace
     }

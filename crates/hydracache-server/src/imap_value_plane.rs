@@ -142,6 +142,7 @@ tokio::task_local! {
     static PUT_ROUTE_TEST_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>, bool);
     static PUT_INSTALL_TEST_GATE: Box<dyn Fn() + Send>;
     static SKIP_INSTALL_REGISTRATION_FOR_TEST: ();
+    static LEGACY_FORWARDED_WATCH: ();
     static PUT_READINESS_TEST_GATE: std::cell::RefCell<Option<(
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
@@ -252,6 +253,8 @@ pub(crate) trait ReplicaTransport: Send + Sync {
             .map_err(CandidateMiss::from_error)
     }
 
+    /// One call may enter the owner receive handler at most once.
+    /// A transport failure can leave the outcome unknown.
     async fn call_owner(&self, _request: &OwnerCall) -> CacheResult<OwnerReply> {
         Err(transport_unavailable())
     }
@@ -1541,7 +1544,8 @@ impl<S: RaftLogStore> ValueBackend<S> {
         Some((snapshot, watch))
     }
 
-    pub(crate) fn watch_direct_put_route(
+    /// Capture the route and start observing its initial authority under the same Raft lock.
+    pub(crate) fn watch_initial_put_route(
         &self,
         partition: PartitionId,
     ) -> Option<(
@@ -1556,6 +1560,25 @@ impl<S: RaftLogStore> ValueBackend<S> {
         )?;
         let watch = self.route_watch(partition, &snapshot, guard);
         Some((snapshot, watch, leader))
+    }
+
+    pub(crate) fn watch_forwarded_put_route(
+        &self,
+        partition: PartitionId,
+    ) -> Option<(Arc<RaftPartitionSnapshot>, Option<PutRouteWatch<'_, S>>)> {
+        #[cfg(test)]
+        if LEGACY_FORWARDED_WATCH.try_with(|_| ()).is_ok() {
+            return self.watch_put_route(partition);
+        }
+        if !self.has_sync_backups() {
+            return self.watch_put_route(partition);
+        }
+        let (snapshot, watch, _) = self.watch_initial_put_route(partition)?;
+        Some((snapshot, watch))
+    }
+
+    pub(crate) fn has_sync_backups(&self) -> bool {
+        self.replica.replication.sync_backups != 0
     }
 
     pub(crate) fn owner_only(&self) -> bool {
@@ -1831,6 +1854,18 @@ impl<S: RaftLogStore> ValueBackend<S> {
         if observe_reply {
             watch = None;
         }
+        let forwarded_initial = forwarded_check.is_some()
+            && watch
+                .as_ref()
+                .is_some_and(|watch| watch.guard.allows_initial_wait());
+        let initial_check = if forwarded_initial {
+            forwarded_check
+        } else {
+            refresh
+        };
+        // Both the retry loop and fence re-entry draw from the invocation's budgets.
+        let mut initial_issues = forwarded_initial.then_some(8);
+        let mut readiness_retries = forwarded_initial.then_some([2; 2]);
         let wait_for_proposal = matches!(input.operation, WriteOp::Put(..));
         #[cfg(feature = "od7-read-trace")]
         if let (Some(trace), Some(_)) = (trace.as_deref_mut(), refresh) {
@@ -1871,7 +1906,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 let current_input = input.as_mut().expect("unprepared PUT input");
                 #[cfg(feature = "od7-read-trace")]
                 let mut authority_waits = Vec::new();
-                let result = if let Some(check) = refresh {
+                let result = if let Some(check) = initial_check {
                     let epoch = current_input.routed_epoch.ok_or_else(before_apply)?;
                     crate::imap_owner_read::request_initial_put_read_index(
                         &self.raft,
@@ -1890,7 +1925,11 @@ impl<S: RaftLogStore> ValueBackend<S> {
                             },
                             crate::imap_owner_read::InitialPutRead::Refresh,
                         ),
+                        initial_issues.as_mut(),
                         |expected, leader, epoch_changed| {
+                            if forwarded_initial {
+                                return false;
+                            }
                             let Some(view) = self.raft.partition_snapshot() else {
                                 return false;
                             };
@@ -1943,7 +1982,9 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     put_path!(
                         trace,
                         "read_index",
-                        if refresh.is_some() && error.code == ClientErrorCode::DeadlineExceeded {
+                        if initial_check.is_some()
+                            && error.code == ClientErrorCode::DeadlineExceeded
+                        {
                             "deadline_expired"
                         } else {
                             "refused"
@@ -1970,8 +2011,13 @@ impl<S: RaftLogStore> ValueBackend<S> {
                         current_input,
                         watch
                             .as_ref()
-                            .filter(|_| direct && strict_reply)
-                            .map(|watch| (&proof, watch, refresh)),
+                            .filter(|_| {
+                                strict_reply
+                                    && (direct
+                                        || (forwarded_initial && proof.is_observed_initial()))
+                            })
+                            .map(|watch| (&proof, watch, initial_check)),
+                        readiness_retries.as_mut(),
                         deadline,
                         #[cfg(feature = "od7-read-trace")]
                         trace.as_deref_mut(),
@@ -2011,23 +2057,29 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     Some(put_path::stamp(&snapshot))
                 );
                 // PLAN-019 and a route update under the first proof share one allowance.
-                let can_update_route = !observed_initial
+                let can_update_route = refresh.is_some()
+                    && !observed_initial
                     && !renewed
                     && completed.is_none()
                     && input.routed_epoch.is_some_and(|epoch| {
                         epoch.value().checked_add(1) == Some(snapshot.epoch.value())
                     });
-                let checked_route = if reauthorize_initial || (completed.is_some() && recheck_route)
-                {
-                    refresh.and_then(|check| check(&snapshot, None))
-                } else {
-                    (renewed || recheck_route || initial_reauthorized || can_update_route)
-                        .then(|| refresh.and_then(|check| check(&snapshot, Some(leader))))
-                        .flatten()
-                };
-                if ((renewed || recheck_route) && checked_route != input.routed_epoch)
+                let direct_reauthorization = refresh.is_some() && reauthorize_initial;
+                let checked_route =
+                    if direct_reauthorization || (completed.is_some() && recheck_route) {
+                        refresh.and_then(|check| check(&snapshot, None))
+                    } else {
+                        (renewed || recheck_route || initial_reauthorized || can_update_route)
+                            .then(|| refresh.and_then(|check| check(&snapshot, Some(leader))))
+                            .flatten()
+                    };
+                // Forwarded PUTs revalidate the accepted epoch with forwarded_check,
+                // including after finishing a predecessor without rearming the watch.
+                if (refresh.is_some()
+                    && (renewed || recheck_route)
+                    && checked_route != input.routed_epoch)
                     || (initial_reauthorized && checked_route != Some(snapshot.epoch))
-                    || (reauthorize_initial && checked_route != Some(snapshot.epoch))
+                    || (direct_reauthorization && checked_route != Some(snapshot.epoch))
                 {
                     put_path!(
                         trace,
@@ -2040,9 +2092,14 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     );
                     return Err(before_apply());
                 }
+                let forwarded_reauthorization = forwarded_initial
+                    && observed_initial
+                    && reauthorize_initial
+                    && completed.is_none();
                 if forwarded_check.is_some_and(|check| {
-                    input.routed_epoch != Some(snapshot.epoch)
-                        || check(&snapshot, None) != Some(snapshot.epoch)
+                    check(&snapshot, None) != Some(snapshot.epoch)
+                        || (input.routed_epoch != Some(snapshot.epoch)
+                            && !forwarded_reauthorization)
                 }) {
                     put_path!(trace, "prepare", "forwarded_route_refused");
                     return Err(before_apply());
@@ -2053,7 +2110,8 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     return Err(before_apply());
                 }
                 if update_route
-                    || (reauthorize_initial && input.routed_epoch != Some(snapshot.epoch))
+                    || ((direct_reauthorization || forwarded_reauthorization)
+                        && input.routed_epoch != Some(snapshot.epoch))
                 {
                     input.routed_epoch = Some(snapshot.epoch);
                     renewed = true;
@@ -3146,6 +3204,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
             &PutRouteWatch<'_, S>,
             Option<RefreshRoute<'_>>,
         )>,
+        mut remaining_retries: Option<&mut [u8; 2]>,
         deadline: Instant,
         #[cfg(feature = "od7-read-trace")] mut trace: Option<&mut put_path::Trace>,
     ) -> Option<PromotionWriteCut> {
@@ -3248,6 +3307,12 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     Err(_) if !current() => return None,
                     Err(_) => {}
                 }
+                if remaining_retries
+                    .as_deref()
+                    .is_some_and(|remaining| remaining[slot] == 0)
+                {
+                    return None;
+                }
                 if !waited {
                     // Pending recovery keeps the existing one-shot coverage check.
                     let _storage = lane.storage.try_lock().ok()?;
@@ -3262,6 +3327,9 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 put_continuation::pause_backup_probe(deadline).await;
                 if !current() {
                     return None;
+                }
+                if let Some(remaining) = remaining_retries.as_deref_mut() {
+                    remaining[slot] -= 1;
                 }
             }
         }

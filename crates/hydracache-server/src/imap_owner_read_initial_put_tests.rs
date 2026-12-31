@@ -43,6 +43,7 @@ async fn request_initial_put_read_index<'a, S: RaftLogStore>(
         transport,
         deadline,
         super::InitialPutRead::First(owner.partition_snapshot().unwrap().epoch, None),
+        None,
         |_, _, _| allow_refresh(),
         |_| true,
         #[cfg(feature = "od7-read-trace")]

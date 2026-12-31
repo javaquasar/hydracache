@@ -1145,3 +1145,57 @@ async fn plan027_only_direct_completion_rearms_put_watch() {
         }
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_observed_predecessor_cannot_rearm() {
+    use crate::imap_hc2_route::{OwnerCall, RoutedValueBackend};
+
+    let mut group = Group::new().await;
+    let (p, _, _) = hold_proposal(&mut group).await;
+    let Group {
+        fixture,
+        backend,
+        mut cluster,
+        mut messages,
+        unrelated,
+    } = group;
+    let raft = backend.raft.clone();
+    let profile = deadline_profile();
+    let replica = &fixture.transport.replicas[0].local;
+    let call: OwnerCall = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "epoch": p.epoch,
+        "partition": p.partition,
+        "target": fixture.owner.local,
+        "source": replica,
+        "principal": profile.principal(),
+        "tenant": profile.tenant,
+        "expires_at_ms": u64::MAX,
+        "envelope": ClientRequestEnvelope::new("b", put(b"second")),
+    }))
+    .unwrap();
+    let owner = RoutedValueBackend::new(Arc::new(backend), profile, 1024);
+    let (mut pause, resume) = fixture.owner.pause_put_reply();
+    let mut attempt = Box::pin(owner.receive(replica.node.as_str(), p.epoch.value(), call));
+    let at_q = async {
+        tokio::select! {
+            reply = &mut attempt => panic!("completed before the successor proposal: {reply:?}"),
+            prefix = &mut pause => prefix.unwrap(),
+        }
+    };
+    let q = drive(&mut cluster, &mut messages, std::pin::pin!(at_q)).await;
+    assert_eq!(q.previous, p.digest);
+    cluster.drain_until_idle(raft.take_outbound_messages());
+    cluster.tick_node(cluster.leader_id().unwrap());
+    start_wave(&mut cluster, &fixture.owner, unrelated);
+    resume.send(()).unwrap();
+    let reply = drive(&mut cluster, &mut messages, attempt.as_mut()).await;
+    assert_eq!(reply.outcome, Err(ambiguous()));
+    let view = raft.partition_snapshot().unwrap();
+    assert_eq!(view.value_prefixes[&q.partition], q);
+    assert!(view.epoch > q.epoch);
+    assert_eq!(
+        fixture.owner.assert_put_history(q, &[b"first", b"second"]),
+        fixture.transport.replicas[0].assert_put_history(q, &[b"first", b"second"])
+    );
+}

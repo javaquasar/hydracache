@@ -2265,6 +2265,7 @@ struct HttpRaftMessageSink {
     auth: ClusterRouteAuth,
     scheme: &'static str,
     client: reqwest::Client,
+    owner_client: reqwest::Client,
     snapshot_feedback: Option<SnapshotDeliveryFeedback>,
     test_outbound_faults: Option<TestRaftOutboundFaultController>,
 }
@@ -2387,7 +2388,19 @@ impl HttpRaftMessageSink {
         auth: ClusterRouteAuth,
         config: &ServerConfig,
     ) -> CacheResult<Self> {
-        let (scheme, client) = raft_http_client(config)?;
+        let (scheme, certificate) = raft_http_tls(config)?;
+        let client = build_raft_http_client(raft_http_client_builder(), certificate.clone())?;
+        // Cleartext remains available for the explicitly non-TLS server profiles.
+        // Distributed HC/2 requires TLS and authorized cluster routes.
+        let owner_client = build_raft_http_client(
+            raft_http_client_builder()
+                .https_only(config.tls.enabled)
+                .http1_only()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never()),
+            certificate,
+        )?;
         let test_outbound_faults =
             test_raft_outbound_fault_controller_from_env(config, &local_node_id)?;
         Ok(Self {
@@ -2397,6 +2410,7 @@ impl HttpRaftMessageSink {
             auth,
             scheme,
             client,
+            owner_client,
             snapshot_feedback: None,
             test_outbound_faults,
         })
@@ -2557,20 +2571,17 @@ impl HttpRaftMessageSink {
         value_send: Option<TestValueSend>,
     ) -> CacheResult<R> {
         let (response, payload_len) = self
-            .send_value_request(target, epoch, request, value_send)
+            .send_value_request(&self.client, target, epoch, request, value_send)
             .await?;
         let response = response
             .and_then(reqwest::Response::error_for_status)
             .map_err(|_| CacheError::Backend("W10c replica unavailable".into()))?;
-        let ack = response
-            .json()
-            .await
-            .map_err(|_| CacheError::Decode("invalid W10c acknowledgement envelope".into()))?;
-        decode_value_ack(ack, target, payload_len)
+        read_value_ack(response, target, payload_len).await
     }
 
     async fn send_value_request<T: serde::Serialize + Sync>(
         &self,
+        client: &reqwest::Client,
         target: &ClusterNodeId,
         epoch: u64,
         request: &T,
@@ -2603,8 +2614,7 @@ impl HttpRaftMessageSink {
                 "W10c replica request exceeds transport bounds".into(),
             ));
         }
-        let response = self
-            .client
+        let response = client
             .post(format!(
                 "{}://{}{}",
                 self.scheme, endpoint, DEFAULT_REPLICATION_PATH
@@ -2616,6 +2626,18 @@ impl HttpRaftMessageSink {
             .await;
         Ok((response, payload.len()))
     }
+}
+
+async fn read_value_ack<R: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+    target: &ClusterNodeId,
+    payload_len: usize,
+) -> CacheResult<R> {
+    let ack = response
+        .json()
+        .await
+        .map_err(|_| CacheError::Decode("invalid W10c acknowledgement envelope".into()))?;
+    decode_value_ack(ack, target, payload_len)
 }
 
 fn decode_value_ack<R: serde::de::DeserializeOwned>(
@@ -2856,7 +2878,7 @@ impl ReplicaTransport for HttpRaftMessageSink {
     ) -> Result<ReplicaReady, CandidateMiss> {
         let target = &request.candidate.node;
         let (response, payload_len) = self
-            .send_value_request(target, request.epoch.value(), &request, None)
+            .send_value_request(&self.client, target, request.epoch.value(), &request, None)
             .await
             .map_err(CandidateMiss::from_error)?;
         let response = response.map_err(candidate_http_failure)?;
@@ -2871,8 +2893,21 @@ impl ReplicaTransport for HttpRaftMessageSink {
     }
 
     async fn call_owner(&self, request: &OwnerCall) -> CacheResult<OwnerReply> {
-        self.send_value_message(&request.target.node, request.epoch.value(), request, None)
-            .await
+        let target = &request.target.node;
+        let (response, payload_len) = self
+            .send_value_request(
+                &self.owner_client,
+                target,
+                request.epoch.value(),
+                request,
+                None,
+            )
+            .await?;
+        let response = response
+            .ok()
+            .filter(|reply| reply.status() == reqwest::StatusCode::OK)
+            .ok_or_else(|| CacheError::Backend("W10c replica unavailable".into()))?;
+        read_value_ack(response, target, payload_len).await
     }
 
     async fn call_owner_batch(&self, request: &OwnerBatchCall) -> CacheResult<OwnerBatchReply> {
@@ -2943,13 +2978,18 @@ impl HttpRaftMessageSink {
 }
 
 fn raft_http_client(config: &ServerConfig) -> CacheResult<(&'static str, reqwest::Client)> {
+    let (scheme, certificate) = raft_http_tls(config)?;
+    Ok((
+        scheme,
+        build_raft_http_client(raft_http_client_builder(), certificate)?,
+    ))
+}
+
+fn raft_http_tls(
+    config: &ServerConfig,
+) -> CacheResult<(&'static str, Option<reqwest::Certificate>)> {
     if !config.tls.enabled {
-        return Ok((
-            "http",
-            raft_http_client_builder().build().map_err(|error| {
-                CacheError::Backend(format!("failed to build raft HTTP client: {error}"))
-            })?,
-        ));
+        return Ok(("http", None));
     }
     install_default_rustls_provider();
     let ca_path = config
@@ -2969,13 +3009,24 @@ fn raft_http_client(config: &ServerConfig) -> CacheResult<(&'static str, reqwest
             ca_path.display()
         ))
     })?;
-    let client = raft_http_client_builder()
-        .add_root_certificate(certificate)
-        .build()
-        .map_err(|error| {
-            CacheError::Backend(format!("failed to build TLS raft client: {error}"))
-        })?;
-    Ok(("https", client))
+    Ok(("https", Some(certificate)))
+}
+
+fn build_raft_http_client(
+    builder: reqwest::ClientBuilder,
+    certificate: Option<reqwest::Certificate>,
+) -> CacheResult<reqwest::Client> {
+    match certificate {
+        Some(certificate) => builder
+            .add_root_certificate(certificate)
+            .build()
+            .map_err(|error| {
+                CacheError::Backend(format!("failed to build TLS raft client: {error}"))
+            }),
+        None => builder.build().map_err(|error| {
+            CacheError::Backend(format!("failed to build raft HTTP client: {error}"))
+        }),
+    }
 }
 
 fn raft_http_client_builder() -> reqwest::ClientBuilder {
@@ -5091,6 +5142,51 @@ impl<S: RaftLogStore> ClusterMessageHandler for RaftClusterMessageHandler<S> {
             payload.len(),
         ))
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_owner_http_transport<S: RaftLogStore>(
+    owner: Arc<RoutedValueBackend<S>>,
+    replica: Arc<ValueReplica>,
+    raft: Arc<RaftMetadataRuntime<S>>,
+    source: ClusterNodeId,
+    endpoint: std::net::SocketAddr,
+) -> (impl ReplicaTransport, axum::Router) {
+    let target = replica.local_member().node.clone();
+    let peers = Arc::new(RwLock::new(BTreeMap::from([(
+        raft_node_id(&target),
+        RaftPeer {
+            node_id: target.clone(),
+            endpoint: endpoint.to_string(),
+        },
+    )])));
+    let auth = ClusterRouteAuth::secure(
+        Arc::new(StaticNodeIdentityProvider::new(
+            source.clone(),
+            "key",
+            "token",
+        )),
+        Arc::new(AllowAllAuthorizer),
+    );
+    let (handler, _, _) = test_raft_handler(
+        target.clone(),
+        raft_node_id(&target),
+        raft,
+        peers.clone(),
+        Arc::new(NoopRaftMessageSink),
+    );
+    assert!(handler.value_replica.set(replica).is_ok());
+    handler.owner_service.set(owner).unwrap();
+    let routes = AxumClusterMessageService::new(target, Arc::new(handler), auth.clone()).routes();
+    let transport = HttpRaftMessageSink::new(
+        source.clone(),
+        raft_node_id(&source),
+        peers,
+        auth,
+        &ServerConfig::default(),
+    )
+    .unwrap();
+    (transport, routes)
 }
 
 #[cfg(test)]
@@ -7328,6 +7424,125 @@ mod tests {
             handler.raft_node_id
         );
         assert!(format!("{handler:?}").contains("RaftClusterMessageHandler"));
+    }
+
+    #[tokio::test]
+    async fn plan027_b33c_transport_refuses_redirects() {
+        use hydracache_client_protocol::{ClientRequest, ClientRequestEnvelope};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let status = Arc::new(std::sync::atomic::AtomicU16::new(200));
+        let app = Router::new().route(
+            DEFAULT_REPLICATION_PATH,
+            axum::routing::any({
+                let requests = requests.clone();
+                let status = status.clone();
+                move |axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<
+                    std::net::SocketAddr,
+                >,
+                      version: axum::http::Version,
+                      method: axum::http::Method,
+                      headers: axum::http::HeaderMap,
+                      body: axum::body::Bytes| async move {
+                    requests.lock().unwrap().push((peer, version, method));
+                    let mut ack = ClusterMessageAck::new(ClusterRoute::Replicate, "peer", 0);
+                    if let Ok(wire) = serde_json::from_slice::<ClusterOpaqueMessage>(&body) {
+                        assert_eq!(headers[HYDRACACHE_NODE_KEY_ID_HEADER], "key");
+                        assert_eq!(headers[HYDRACACHE_NODE_TOKEN_HEADER], "token");
+                        let payload = wire.decode_payload().unwrap();
+                        let call: OwnerCall = serde_json::from_slice(&payload).unwrap();
+                        ack.payload_len = payload.len();
+                        ack.application = Some(serde_json::json!({
+                            "fingerprint": crate::imap_value_journal::hash(&call),
+                            "outcome": {"Ok": hydracache_client_protocol::ClientResponse::Stored},
+                        }));
+                    }
+                    (
+                        StatusCode::from_u16(status.load(Ordering::Relaxed)).unwrap(),
+                        [(axum::http::header::LOCATION, DEFAULT_REPLICATION_PATH)],
+                        axum::Json(ack),
+                    )
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap()
+        });
+        let local = ClusterNodeId::from("local");
+        let target = ClusterNodeId::from("peer");
+        let call: OwnerCall = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "target": {"node": target, "generation": 1},
+            "epoch": 1,
+            "source": {"node": local, "generation": 1},
+            "partition": 0,
+            "principal": "test",
+            "tenant": "test",
+            "expires_at_ms": u64::MAX,
+            "envelope": ClientRequestEnvelope::new("transport", ClientRequest::Put {
+                ns: serde_json::from_value(serde_json::json!("test")).unwrap(),
+                key: serde_json::from_value(serde_json::json!({"segments": ["test"]})).unwrap(),
+                value: vec![1], ttl_ms: None, dimensions: vec![],
+            }),
+        }))
+        .unwrap();
+        let sink = HttpRaftMessageSink::new(
+            local.clone(),
+            raft_node_id(&local),
+            Arc::new(RwLock::new(BTreeMap::from([(
+                raft_node_id(&target),
+                RaftPeer {
+                    node_id: target,
+                    endpoint: address.to_string(),
+                },
+            )]))),
+            ClusterRouteAuth::secure(
+                Arc::new(StaticNodeIdentityProvider::new(local, "key", "token")),
+                Arc::new(AllowAllAuthorizer),
+            ),
+            &test_member_config("127.0.0.1:7000"),
+        )
+        .unwrap();
+        // Sequential ordinary calls share a pool and consume the full ACK.
+        for _ in 0..4 {
+            let reply = sink.call_owner(&call).await.unwrap();
+            assert_eq!(
+                reply.outcome,
+                Ok(hydracache_client_protocol::ClientResponse::Stored)
+            );
+        }
+        {
+            let rows = requests.lock().unwrap();
+            assert_eq!(rows.len(), 4);
+            let peers = rows
+                .iter()
+                .map(|(peer, _, _)| peer)
+                .collect::<BTreeSet<_>>();
+            assert_eq!(peers.len(), 1);
+            eprintln!(
+                "OwnerCall: {} calls across {} connection",
+                rows.len(),
+                peers.len()
+            );
+            assert!(rows.iter().all(|(_, version, method)| *version
+                == axum::http::Version::HTTP_11
+                && *method == axum::http::Method::POST));
+        }
+        // The JSON on each 3xx is an otherwise valid ACK.
+        for code in [301, 302, 303, 307, 308] {
+            status.store(code, Ordering::Relaxed);
+            let before = requests.lock().unwrap().len();
+            assert!(sink.call_owner(&call).await.is_err(), "HTTP {code}");
+            assert_eq!(requests.lock().unwrap().len() - before, 1, "HTTP {code}");
+        }
+        server.abort();
     }
 
     #[tokio::test]

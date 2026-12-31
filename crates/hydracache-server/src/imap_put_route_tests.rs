@@ -487,7 +487,9 @@ async fn ingress_reply(
             value: Some(b"held".to_vec())
         })
     );
-    eprintln!("ingress offset_ms={offset} cut={cut:?} identified={identified} fault={fault:?} P={prefix:?} reply={reply:?}");
+    eprintln!(
+        "ingress offset_ms={offset} cut={cut:?} identified={identified} fault={fault:?} P={prefix:?} reply={reply:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -871,6 +873,7 @@ enum TesterAuthorityCut {
     EpochAndConfiguration,
     Leadership,
     OwnerVote,
+    OwnerVoteRestored,
     Joint,
     OwnPrior,
     OwnPlacement,
@@ -905,7 +908,7 @@ async fn plan027_tester_initial_authority_rejections() {
     }
 }
 
-fn tester_enter_joint(cluster: &mut RuntimeRaftCluster) {
+pub(super) fn tester_enter_joint(cluster: &mut RuntimeRaftCluster) {
     enter_joint_without(cluster, 3);
 }
 
@@ -924,7 +927,10 @@ fn enter_joint_without(cluster: &mut RuntimeRaftCluster, removed: u64) {
     apply_test_configuration(cluster, joint);
 }
 
-fn apply_test_configuration(cluster: &mut RuntimeRaftCluster, change: raft::eraftpb::ConfChangeV2) {
+pub(super) fn apply_test_configuration(
+    cluster: &mut RuntimeRaftCluster,
+    change: raft::eraftpb::ConfChangeV2,
+) {
     use raft::eraftpb::{Entry, EntryType, Message};
     use raft::protocompat::PbMessageExt;
 
@@ -950,7 +956,35 @@ fn apply_test_configuration(cluster: &mut RuntimeRaftCluster, change: raft::eraf
     cluster.tick_node(leader_id);
 }
 
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_initial_rejects_lost_authority_and_prior() {
+    use TesterAuthorityCut::*;
+    for cut in [OwnerVote, Joint, OwnPrior, OwnPlacement] {
+        initial_authority_cuts(Origin::Forwarded, false, &[cut], false).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_initial_cannot_replace_revoked_watch() {
+    initial_authority_cuts(
+        Origin::Forwarded,
+        false,
+        &[TesterAuthorityCut::OwnerVoteRestored],
+        false,
+    )
+    .await;
+}
+
 async fn tester_initial_authority_cuts(
+    epoch_before_issue: bool,
+    cuts: &[TesterAuthorityCut],
+    store: bool,
+) {
+    initial_authority_cuts(Origin::Unarmed, epoch_before_issue, cuts, store).await;
+}
+
+async fn initial_authority_cuts(
+    origin: Origin,
     epoch_before_issue: bool,
     cuts: &[TesterAuthorityCut],
     store: bool,
@@ -972,7 +1006,7 @@ async fn tester_initial_authority_cuts(
     let reached = Arc::new(tokio::sync::Notify::new());
     let resume = Arc::new(tokio::sync::Notify::new());
     let attempt = entry.dispatch(
-        Origin::Unarmed,
+        origin,
         &original,
         ClientRequestEnvelope::new("tester-authority", put(b"order")),
         deadline,
@@ -1022,10 +1056,24 @@ async fn tester_initial_authority_cuts(
                     cluster.tick_node(3);
                     assert_eq!(cluster.leader_id(), Some(3));
                 }
-                OwnerVote => {
+                OwnerVote | OwnerVoteRestored => {
                     cluster.propose_remove_voter(1, 2).unwrap();
                     cluster.tick_node(1);
                     assert_eq!(entry.owner.raft.voter_ids().unwrap(), vec![1, 3]);
+                    let removed = entry.owner.raft.partition_snapshot().unwrap();
+                    assert_eq!(removed.applied_index, before.applied_index + 1);
+                    assert_eq!(removed.applied_index, removed.commit_index);
+                    if matches!(cut, OwnerVoteRestored) {
+                        cluster.propose_add_voter(1, 2).unwrap();
+                        cluster.tick_node(1);
+                        assert_eq!(entry.owner.raft.voter_ids().unwrap(), vec![1, 2, 3]);
+                        let restored = entry.owner.raft.partition_snapshot().unwrap();
+                        assert_eq!(restored.applied_index, removed.applied_index + 1);
+                        assert_eq!(restored.applied_index, restored.commit_index);
+                        assert_eq!(restored.epoch, before.epoch);
+                        assert_eq!(restored.value_prefixes, before.value_prefixes);
+                        assert_eq!(entry.placement(fixture.partition), original);
+                    }
                 }
                 Joint => {
                     tester_enter_joint(&mut cluster);
@@ -1089,12 +1137,22 @@ async fn tester_initial_authority_cuts(
             result = attempt.as_mut() => break result,
             message = messages.recv() => {
                 let message = message.unwrap();
-                proposals += usize::from(message.decode().unwrap().get_msg_type() == MessageType::MsgPropose);
+                let kind = message.decode().unwrap().get_msg_type();
+                if matches!(cuts.last(), Some(OwnerVoteRestored)) {
+                    assert_ne!(kind, MessageType::MsgReadIndex, "revoked watch issued a second Q");
+                }
+                proposals += usize::from(kind == MessageType::MsgPropose);
                 deliver_after_read_index(&mut cluster, message);
             }
         }
     };
     assert_eq!(contexts.len(), rounds);
+    if matches!(cuts.last(), Some(OwnerVoteRestored)) {
+        assert!(
+            messages.try_recv().is_err(),
+            "revoked watch left a queued Raft request"
+        );
+    }
     eprintln!(
         "epoch_before_issue={epoch_before_issue} cuts={cuts:?} reads={rounds} installs={} proposals={proposals} outcome={outcome:?}",
         fixture.owner.owner_applies()
@@ -1110,7 +1168,12 @@ async fn tester_initial_authority_cuts(
             assert_eq!(outcome, Err(before_apply()));
         }
         assert_eq!(proposals, 0);
-        assert_untouched(&fixture, &images);
+        if matches!(origin, Origin::Forwarded) && matches!(cuts.last(), Some(OwnPrior)) {
+            assert_eq!(journal_images(&fixture), images);
+            assert_eq!(fixture.owner.owner_applies(), 0);
+        } else {
+            assert_untouched(&fixture, &images);
+        }
     }
 }
 
@@ -1448,7 +1511,8 @@ async fn tester_three_configuration_cuts(fence_cuts: u8, stop: TesterInitialStop
     assert_eq!(configurations.len(), 3);
     eprintln!(
         "cuts={fence_cuts:03b} stop={stop:?} configurations={configurations:?} reads={} probes={probes} proposals={proposals} installs={} outcome={outcome:?}",
-        contexts.len(), fixture.owner.owner_applies(),
+        contexts.len(),
+        fixture.owner.owner_applies(),
     );
     if matches!(stop, TesterInitialStop::Store) {
         assert_eq!(outcome, Ok(ClientResponse::Stored));
@@ -1780,7 +1844,7 @@ async fn plan027_initial_leader_gap_other_registration_preserves_term_leader() {
         .filter(|partition| *partition != fixture.partition)
         .find(|&partition| entry.placement(partition).primary == route.primary)
         .unwrap();
-    let (_, watch, leader) = entry.owner.watch_direct_put_route(other).unwrap();
+    let (_, watch, leader) = entry.owner.watch_initial_put_route(other).unwrap();
     assert!(watch.is_some());
     assert_eq!(leader, 0);
     let mut heartbeat = raft::eraftpb::Message {
@@ -3237,10 +3301,13 @@ async fn plan027_route_accepts_one_prior_epoch_then_configuration_refresh() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn plan027_forwarded_and_explicit_routes_never_self_refresh() {
-    for origin in [Origin::Forwarded, Origin::Explicit] {
-        route_advanced_before_issue(false, origin, RouteAdvance::Once).await;
-    }
+async fn plan027_explicit_route_never_self_refreshes() {
+    route_advanced_before_issue(false, Origin::Explicit, RouteAdvance::Once).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_observed_forwarded_route_reauthorizes_before_issue() {
+    route_advanced_before_issue(false, Origin::Forwarded, RouteAdvance::Once).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -3262,6 +3329,12 @@ async fn plan027_route_rechecks_access_before_prepare_and_after_predecessor() {
     ] {
         route_advanced_before_issue(false, Origin::Unarmed, advance).await;
     }
+    route_advanced_before_issue(
+        false,
+        Origin::Forwarded,
+        RouteAdvance::RevokedAfterPredecessor,
+    )
+    .await;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3269,6 +3342,7 @@ enum RouteAdvance {
     Once,
     OnceThenConfiguration,
     Predecessor,
+    PredecessorElection,
     PredecessorThenEpoch,
     PredecessorAcrossEpoch,
     RefreshedPredecessor,
@@ -3603,12 +3677,14 @@ async fn plan027_first_proof_update_preserves_confirmation() {
         }
         eprintln!(
             "PLAN027 tester changed_voters={change_voters} route={} certificate={} confirmation={} read_index=2 replica_apply=1 proposals=1",
-            route.epoch.value(), prefix.epoch.value(), confirmation.epoch.value(),
+            route.epoch.value(),
+            prefix.epoch.value(),
+            confirmation.epoch.value(),
         );
     }
 }
 
-fn cancel_wave(cluster: &mut RuntimeRaftCluster, epoch: ClusterEpoch) {
+pub(super) fn cancel_wave(cluster: &mut RuntimeRaftCluster, epoch: ClusterEpoch) {
     let id = cluster.leader_id().unwrap();
     let leader = cluster.node(id);
     leader
@@ -3740,7 +3816,10 @@ async fn route_advanced_before_issue(leader: bool, origin: Origin, advance: Rout
     }
     assert!(matches!(messages.try_recv(), Err(TryRecvError::Empty)));
     assert_untouched(&fixture, &images);
-    if advance != RouteAdvance::PredecessorAcrossEpoch {
+    if !matches!(
+        advance,
+        RouteAdvance::PredecessorAcrossEpoch | RouteAdvance::PredecessorElection
+    ) {
         start_wave(&mut cluster, &fixture.owner, unrelated);
     }
     let skipped_epoch = matches!(
@@ -3759,6 +3838,10 @@ async fn route_advanced_before_issue(leader: bool, origin: Origin, advance: Rout
             assert_eq!(cluster.leader_id(), Some(to));
         }
     }
+    if advance == RouteAdvance::PredecessorElection {
+        cluster.request_leadership_transfer(1, 3).unwrap();
+        cluster.tick_node(3);
+    }
     let advanced = entry.owner.raft.partition_snapshot().unwrap();
     let current = entry.placement(fixture.partition);
     assert_eq!(
@@ -3768,7 +3851,7 @@ async fn route_advanced_before_issue(leader: bool, origin: Origin, advance: Rout
                 RouteAdvance::SkippedEpoch
                 | RouteAdvance::SkippedEpochWithConfiguration
                 | RouteAdvance::SkippedEpochAtFence => 2,
-                RouteAdvance::PredecessorAcrossEpoch => 0,
+                RouteAdvance::PredecessorAcrossEpoch | RouteAdvance::PredecessorElection => 0,
                 _ => 1,
             }
     );
@@ -3776,9 +3859,21 @@ async fn route_advanced_before_issue(leader: bool, origin: Origin, advance: Rout
     assert_eq!(current.backups, original.backups);
     assert_eq!(
         advanced.term > before.term,
-        advance == RouteAdvance::ChangedTerm
+        matches!(
+            advance,
+            RouteAdvance::ChangedTerm | RouteAdvance::PredecessorElection
+        )
     );
-    assert_eq!(cluster.leader_id(), Some(if leader { 2 } else { 1 }));
+    assert_eq!(
+        cluster.leader_id(),
+        Some(if leader {
+            2
+        } else if advance == RouteAdvance::PredecessorElection {
+            3
+        } else {
+            1
+        })
+    );
     if advance == RouteAdvance::LearnedLeader {
         assert_eq!(entry.owner.raft.leader_id(), Some(1));
     }
@@ -3786,6 +3881,7 @@ async fn route_advanced_before_issue(leader: bool, origin: Origin, advance: Rout
     let predecessor = matches!(
         advance,
         RouteAdvance::Predecessor
+            | RouteAdvance::PredecessorElection
             | RouteAdvance::PredecessorThenEpoch
             | RouteAdvance::PredecessorAcrossEpoch
             | RouteAdvance::RefreshedPredecessor
@@ -3955,7 +4051,11 @@ async fn route_advanced_before_issue(leader: bool, origin: Origin, advance: Rout
     eprintln!("PLAN027 path={path:?}");
     eprintln!(
         "PLAN027 origin={origin:?} case={advance:?} owner_is_leader={leader} term={}->{} route={} proof={} context={context:02x?} extra_reads={extra_reads} proposals={proposals} owner_applies={} replica_acks={} reply={reply:?}",
-        before.term, advanced.term, original.epoch.value(), advanced.epoch.value(), fixture.owner.owner_applies(),
+        before.term,
+        advanced.term,
+        original.epoch.value(),
+        advanced.epoch.value(),
+        fixture.owner.owner_applies(),
         fixture.transport.acks.lock().unwrap().len(),
     );
     // An epoch that moved after the certificate is refused without a second read.
@@ -3997,6 +4097,11 @@ async fn route_advanced_before_issue(leader: bool, origin: Origin, advance: Rout
         return;
     }
     let matched = late_trace
+        || (matches!(origin, Origin::Forwarded)
+            && matches!(
+                advance,
+                RouteAdvance::Once | RouteAdvance::Predecessor | RouteAdvance::PredecessorElection
+            ))
         || matches!(origin, Origin::Unarmed)
             && matches!(
                 advance,
@@ -4031,10 +4136,13 @@ async fn route_advanced_before_issue(leader: bool, origin: Origin, advance: Rout
             fixture.transport.replicas[0].assert_put_history(prefix, &[b"first"]);
             #[cfg(feature = "od7-read-trace")]
             if advance == RouteAdvance::RevokedAfterPredecessor {
-                assert!(path
-                    .events
-                    .iter()
-                    .any(|event| event.outcome == "refreshed_route_refused"));
+                let refusal = if matches!(origin, Origin::Forwarded) {
+                    "forwarded_route_refused"
+                } else {
+                    "refreshed_route_refused"
+                };
+                assert!(path.events.iter().any(|event| event.outcome == refusal));
+                assert_eq!(proposals, 1, "only the predecessor may be proposed");
             }
         } else {
             assert_untouched(&fixture, &images);
@@ -4095,8 +4203,21 @@ async fn route_advanced_before_issue(leader: bool, origin: Origin, advance: Rout
         if advance == RouteAdvance::RefreshedPredecessor {
             capture_initial_m3("InitialThenPredecessor", &path, &mut reads);
         }
+        if advance == RouteAdvance::PredecessorElection {
+            capture_initial_m3("ForwardedPredecessorElection", &path, &mut reads);
+        }
         if late_trace {
             capture_initial_m3("InitialLateTraceCompletion", &path, &mut reads);
+        }
+        if matches!(origin, Origin::Forwarded) && predecessor {
+            let trace = serde_json::to_value(&path).unwrap();
+            assert_eq!(
+                trace["continuity"]["registration"]["cut"]["epoch"],
+                original.epoch.value()
+            );
+            assert!(trace["initial_registration"].is_null());
+            assert!(trace["continuity"]["fresh_install"].is_null());
+            assert_eq!(proposals, 2, "one proposal for each installed write");
         }
         assert!(!path.refreshed);
         assert_eq!(path.start_epoch, Some(prefix.epoch.value()));
@@ -4105,7 +4226,7 @@ async fn route_advanced_before_issue(leader: bool, origin: Origin, advance: Rout
                 .iter()
                 .filter(|event| event.stage == "route" && event.outcome == "updated_under_proof")
                 .count(),
-            1
+            usize::from(advance != RouteAdvance::PredecessorElection)
         );
         assert_eq!(
             path.events
@@ -4114,6 +4235,17 @@ async fn route_advanced_before_issue(leader: bool, origin: Origin, advance: Rout
                 .count(),
             usize::from(predecessor)
         );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_updated_route_after_predecessor() {
+    for advance in [
+        RouteAdvance::Predecessor,
+        RouteAdvance::PredecessorElection,
+        RouteAdvance::PredecessorThenEpoch,
+    ] {
+        route_advanced_before_issue(false, Origin::Forwarded, advance).await;
     }
 }
 
@@ -5947,7 +6079,12 @@ async fn direct_refresh(leader: bool, case: DirectRefreshCase) {
     assert_untouched(&fixture, &images);
     eprintln!(
         "PLAN019 leader={:?} owner_is_leader={leader} term={} epoch={:?}->{:?} roles={:?}/{:?}          first={first_context:02x?} second={second_context:02x?} remaining={:?} installs=0/0",
-        cluster.leader_id(), before.term, original.epoch, current.epoch, current.primary, current.backups,
+        cluster.leader_id(),
+        before.term,
+        original.epoch,
+        current.epoch,
+        current.primary,
+        current.backups,
         deadline - Instant::now(),
     );
 
@@ -6064,7 +6201,8 @@ async fn direct_refresh(leader: bool, case: DirectRefreshCase) {
             value: Some(b"first".to_vec())
         })
     );
-    eprintln!("PLAN019 at_deadline={at_deadline} response={response:?} applied={} commit={}         proposals=1 installs=1/1 event_version=1 GET=1 image={owner_image:02x?}",
+    eprintln!(
+        "PLAN019 at_deadline={at_deadline} response={response:?} applied={} commit={}         proposals=1 installs=1/1 event_version=1 GET=1 image={owner_image:02x?}",
         after.applied_index, after.commit_index,
     );
 }
@@ -6107,12 +6245,8 @@ async fn plan019_refresh_cancel() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn plan007_original_route_is_preserved_when_unarmed_explicit_forwarded_or_scoped() {
-    for (origin, scoped) in [
-        (Origin::Explicit, false),
-        (Origin::Forwarded, false),
-        (Origin::Unarmed, true),
-    ] {
+async fn plan007_original_route_is_preserved_when_explicit_or_scoped() {
+    for (origin, scoped) in [(Origin::Explicit, false), (Origin::Unarmed, true)] {
         let Group {
             mut cluster,
             fixture,

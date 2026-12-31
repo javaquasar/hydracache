@@ -11,6 +11,8 @@ Amended by PLAN-027.5b2f1-A for delivery of the original certificate in a later 
 Amended on 29 December 2026 by PLAN-027.2 for verified changes of the applied Raft configuration,
 PLAN-027.5a for continued authority and epoch changes before a certificate takes effect, and
 PLAN-027.5b1 for waiting for a synchronous backup within the original write deadline.
+PLAN-027.5b3.3 extends initial authority observation to eligible forwarded PUTs after admission
+at the exact call epoch.
 The 28 December M3 runs recorded seven confirmations after an epoch advance, with an error
 in every run under writes and all acknowledged writes preserved. M3, OD-7, W10i and I5 remain open.
 [Diagnostic runs](../testing/imap/0.75/od7-local-m3-20261228/README.md)
@@ -194,11 +196,36 @@ These checks apply under the relevant Raft fences, including before the first in
 before submission and during every final confirmation attempt after an epoch or configuration
 change. The source check also covers members outside the partition placement.
 
-The incoming route uses its original epoch through the first installation. Waiting for
-eligible initial authority, renewing the initial proof and rearming the route after completing
-a predecessor remain direct PUT permissions. A call whose original registration was unavailable
-can take the ordinary path. The ingress makes one owner call and reports an unknown outcome
-after a lost reply. Missing evidence after installation means `outcome_unknown`.
+PLAN-027.5b3.3-B allows a verified forwarded PUT with required synchronous backups to wait for
+the exact epoch of its original `OwnerCall` under the original owner deadline. The owner checks
+the authorization and envelope before waiting and requires a fully applied view at the call
+epoch. The owner refuses a call if its applied epoch has passed the call epoch. Owner admission
+is held during the wait and through execution. The wait holds no partition writer, storage lock,
+Raft lock, ReadIndex slot or earlier watch. Drain or expiry ends the wait. There are up to six
+pauses of 5, 10, 20, 20, 20 and 20 ms. The owner must obtain the matching snapshot at or
+before the 95 ms cap and strictly before the original deadline, including time spent acquiring
+the snapshot after a pause.
+
+PLAN-027.5b3.3-A allows the same eligible forwarded PUT to renew its initial Safe ReadIndex
+through continuously observed unrelated changes before the first write-fence callback. It uses
+one registration bound to the exact admitted view, the original source admission, owner,
+ordered backup identities, scope and predecessor. The owner reauthorizes the route under the
+applied Raft fence and checks readiness against the current proof. The internal execution epoch
+may advance under this proof. A forwarded PUT can issue up to eight initial ReadIndex contexts
+and make up to two additional readiness probes per backup slot across the entire initial phase.
+The ordinary path without a watch is available to calls admitted without waiting for the
+epoch. A call that waited requires a registration at the call epoch. The first callback ends
+initial renewal, including when it starts PLAN-022 predecessor handling. After finishing the
+predecessor, the forwarded successor must revalidate the route at its accepted execution epoch.
+Rearming the successor remains a direct PUT permission.
+
+The ingress sends one `OwnerCall` with the original epoch and verifies its fingerprint in the
+reply. The dedicated pooled client uses HTTP/1.1 over the direct TLS cluster channel with
+cluster authorization. Redirects, proxies and application retries are disabled and only HTTP
+200 carries an acknowledgement. These controls give at most one owner handler entry per call
+on the trusted cluster channel. The ingress reports an unknown outcome after loss of the reply.
+Anonymous calls have no durable identity for arbitrary duplicate deliveries. Missing evidence
+after installation means `outcome_unknown`.
 The internal confirmation gives the client no permission to resubmit the anonymous operation.
 Reused pending mutations, restarted invocations, identified, conditional, expiring and bulk
 writes are outside this rule. ADR-0024 governs authoritative reads.
@@ -219,10 +246,13 @@ Each confirmation attempt can add one probe per
 synchronous backup and one Safe ReadIndex. Each continuation attempt can add the same quorum
 round and predecessor probes, a full durable replica round, and one owner install and flush when
 the epoch advances. A lagging backup may add predecessor probes and Apply attempts for its slot.
-The owner can wait for a stable voting configuration
-within the original deadline. Waiting and retries hold the partition writer and can delay moves
-or other operations. Lost continuity or incomplete evidence at the deadline leaves the outcome
-unknown. Two durable copies alone do not prove an accepted certificate.
+The owner can wait for a stable voting configuration within the original deadline. That wait
+and retries within the write path can hold the partition writer and delay moves or other
+operations. A forwarded PUT waits for epoch application before acquiring the writer. Explicit
+non-TLS server profiles retain cleartext HTTP/1.1 with the same one-call client policy.
+Distributed HC/2 requires configured TLS and cluster authorization. Lost continuity or
+incomplete evidence at the deadline leaves the outcome unknown. Two durable copies alone do not
+prove an accepted certificate.
 
 The trace records continuation and confirmation attempts and the point of decision. Complete
 cluster history is a separate acceptance requirement. Clean M3 requires zero unknown PUT outcomes

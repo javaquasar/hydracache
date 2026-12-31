@@ -83,6 +83,7 @@ impl OwnerFingerprint {
 
 tokio::task_local! {
     pub(crate) static ACCEPTED_OWNER_CALL: OwnerFingerprint;
+    pub(crate) static OWNER_PUT_VIEW: (hydracache::ClusterEpoch, u8);
 }
 
 pub(crate) fn record_admission_refusal(epoch: hydracache::ClusterEpoch, reason: &'static str) {

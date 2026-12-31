@@ -17,6 +17,17 @@ they are persisted or transmitted across processes.
 
 **PLAN-027.5b2f1-A.** Redelivery of an identical PUT certificate can put its v1 command ID and payload into multiple log entries. Full journal replay and snapshot tail recovery with such entries require readers with the PLAN-020 deduplication fix. Older readers can materialize the duplicate again and restore divergent state. The client wire version, Raft command encoding, SDK and durable snapshot format are unchanged. M3 requires paired epoch and Raft evidence for an observed effect in new traces with redelivery and retains the existing validation rules for older archives. [ADR-0026](adr/0026-imap-put-confirmation-after-epoch-change.md)
 
+**PLAN-027.5b3.3.** `OwnerCall` and `OwnerReply` remain v1 with the same fields and public
+retry policy. A newer owner accepts the compatible v1 format from an older ingress.
+The at-most-one owner-handler entry guarantee requires the dedicated ingress HTTP client
+introduced in b3.3 and a direct, trusted cluster channel. An older ingress retains its
+original transport policy. A newer ingress can receive the prior refusal from an older owner.
+Raft, Sled, the value journal and acknowledgement
+formats retain their registered versions. Recovery with duplicate command IDs still requires
+PLAN-020. The diagnostic validator recognizes the new observed first proofs and bounded wait
+for the call epoch. Complete older archives retain their validation rules.
+[ADR-0026](adr/0026-imap-put-confirmation-after-epoch-change.md)
+
 #### Scope and cut
 
 Use a replicated policy for a whole Raft group. An unprotected group can keep ordinary v1 behavior. Do not select protection by a caller flag, a task's optional wave field or a local feature switch. Before the barrier, deploy readers capable of the new entries, snapshot and export to every voter, learner, standby, restore tool and eligible joiner. Remain in v1 while mixed. Require an agreed capability set tied to the membership and deployment, no joint transition or active transfer, exclusive migration control, drained proposals and a verified pre-activation backup. Reject changes to these prerequisites before the activation entry. At position A, an ordered activation entry installs a non-reusable generation G and a floor A. Persist a format requirement outside the optional command history for startup and admission. Older binaries must be excluded before opening new stores, including uncommitted tails. Prevent joins and restores that would silently lose the floor.

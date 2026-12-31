@@ -32,6 +32,10 @@ pub(super) enum RouteRefusal {
     CallEpochBehind,
     CallEpochAhead,
     PlacementOwnerMismatch,
+    OwnerAppliedBehind,
+    OwnerEpochWaitExhausted,
+    OwnerIncompatibleRoster,
+    OwnerWatchUnavailable,
     Expired,
     OwnerDraining,
     OwnerSaturated,
@@ -77,7 +81,14 @@ impl RouteRefusal {
             Self::OuterEpochMismatch => outer != call && local.is_some(),
             Self::CallEpochBehind => outer == call && local.is_some_and(|epoch| call < epoch),
             Self::CallEpochAhead => outer == call && local.is_some_and(|epoch| call > epoch),
-            Self::PlacementOwnerMismatch | Self::Expired => outer == call && local == Some(call),
+            Self::PlacementOwnerMismatch
+            | Self::OwnerAppliedBehind
+            | Self::OwnerIncompatibleRoster
+            | Self::OwnerWatchUnavailable => outer == call && local == Some(call),
+            Self::OwnerEpochWaitExhausted => {
+                outer == call && local.is_some_and(|epoch| epoch <= call)
+            }
+            Self::Expired => outer == call && local.is_some_and(|epoch| epoch <= call),
             _ => outer == call && local.is_some(),
         }
     }
@@ -101,6 +112,8 @@ enum HopEvent {
     PutEntered {
         call_epoch: u64,
         local_epoch: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        wait_count: Option<u8>,
     },
     AdmissionRefused {
         reason: RouteRefusal,
@@ -126,7 +139,7 @@ enum HopEvent {
 }
 
 pub(super) enum ForwardDisposition {
-    Put { reply_expired: bool },
+    Put { reply_expired: bool, waited: bool },
     Refused(RouteRefusal),
 }
 
@@ -380,15 +393,21 @@ impl ForwardHop {
         {
             return Err("invalid_forward_trace_order");
         }
-        let refusal = match decision.record {
+        let (refusal, waited) = match decision.record {
             HopEvent::PutEntered {
                 call_epoch,
                 local_epoch,
-            } if call_epoch == epoch && local_epoch == epoch => None,
+                wait_count,
+            } if call_epoch == epoch
+                && local_epoch == epoch
+                && wait_count.is_none_or(|count| (1..=6).contains(&count)) =>
+            {
+                (None, wait_count.is_some())
+            }
             HopEvent::AdmissionRefused { reason, call_epoch }
                 if call_epoch == epoch && reason.is_admission() =>
             {
-                Some(reason)
+                (Some(reason), false)
             }
             HopEvent::RouteRefused {
                 reason,
@@ -399,7 +418,7 @@ impl ForwardHop {
                 && !reason.is_admission()
                 && reason.valid_epochs(call_epoch, outer_epoch, local_epoch) =>
             {
-                Some(reason)
+                (Some(reason), false)
             }
             _ => return Err("invalid_forward_route_decision"),
         };
@@ -438,21 +457,41 @@ impl ForwardHop {
         }
         Ok(match refusal {
             Some(reason) => ForwardDisposition::Refused(reason),
-            None => ForwardDisposition::Put { reply_expired },
+            None => ForwardDisposition::Put {
+                reply_expired,
+                waited,
+            },
         })
     }
 }
 
-pub(super) fn validate_path(path: &PutPath) -> Result<(), &'static str> {
+pub(super) fn validate_path(path: &PutPath, waited: bool) -> Result<(), &'static str> {
+    let registration = path
+        .continuity
+        .as_ref()
+        .and_then(|watch| watch.get("registration"));
+    let witnessed = registration.is_some_and(|registration| {
+        registration["result"] == "registered"
+            && registration["initial_joint"].is_boolean()
+            && registration["cut"]["epoch"].as_u64() == path.forwarded_epoch
+    });
+    // The ReadIndex validator checks the complete waited registration.
     if path.direct_route_epoch.is_some()
         || path.refreshed
-        || path.first_read_context.is_some()
         || path.initial_registration.is_some()
-        || path.observed_initial
-        || path
-            .replication
-            .as_ref()
-            .is_some_and(|cut| Some(cut.prefix.epoch) != path.forwarded_epoch)
+        || (waited && !witnessed)
+        || ((path.observed_initial || path.first_read_context.is_some()) && !witnessed)
+        || (path.predecessor_read.is_some()
+            && path.continuity.as_ref().is_some_and(|watch| {
+                !watch["fresh_install"].is_null() || !watch["proposal"].is_null()
+            }))
+        || path.replication.as_ref().is_some_and(|cut| {
+            Some(cut.prefix.epoch) != path.forwarded_epoch
+                && !(path.observed_initial
+                    && witnessed
+                    && Some(cut.prefix.epoch) == path.start_epoch
+                    && Some(cut.prefix.epoch) > path.forwarded_epoch)
+        })
     {
         return Err("invalid_forward_route");
     }
@@ -517,6 +556,7 @@ mod tests {
                             HopEvent::PutEntered {
                                 call_epoch: EPOCH,
                                 local_epoch: EPOCH,
+                                wait_count: None,
                             },
                         ),
                         row(
@@ -712,6 +752,7 @@ mod tests {
         fixture.hop.events[DECISION].record = HopEvent::PutEntered {
             call_epoch: 0,
             local_epoch: 0,
+            wait_count: None,
         };
         fixture.reject("zero epoch throughout the hop", "invalid_forward_route");
     }
@@ -753,12 +794,27 @@ mod tests {
     }
 
     #[test]
+    fn plan027_b33_forwarded_owner_epoch_wait_is_bounded() {
+        for count in [1, 6] {
+            let mut fixture = Fixture::new();
+            fixture.set_event_field(DECISION, "wait_count", json!(count));
+            assert!(fixture.validate().is_ok());
+        }
+        for count in [0, 7] {
+            let mut fixture = Fixture::new();
+            fixture.set_event_field(DECISION, "wait_count", json!(count));
+            fixture.reject("owner epoch wait count", "invalid_forward_route_decision");
+        }
+    }
+
+    #[test]
     fn plan027_b32_fix5_checks_each_route_decision_guard() {
         for (call_epoch, local_epoch) in [(EPOCH + 1, EPOCH), (EPOCH, EPOCH + 1)] {
             let mut fixture = Fixture::new();
             fixture.hop.events[DECISION].record = HopEvent::PutEntered {
                 call_epoch,
                 local_epoch,
+                wait_count: None,
             };
             fixture.reject(
                 "PUT entered with another epoch",
@@ -853,7 +909,8 @@ mod tests {
         assert!(matches!(
             fixture.validate(),
             Ok(ForwardDisposition::Put {
-                reply_expired: false
+                reply_expired: false,
+                waited: false,
             })
         ));
     }
@@ -887,7 +944,8 @@ mod tests {
         assert!(matches!(
             fixture.validate(),
             Ok(ForwardDisposition::Put {
-                reply_expired: false
+                reply_expired: false,
+                waited: false,
             })
         ));
         fixture.set_event_field(INGRESS_REPLY, "kind", json!("refused"));
@@ -934,7 +992,8 @@ mod tests {
         assert!(matches!(
             fixture.validate(),
             Ok(ForwardDisposition::Put {
-                reply_expired: true
+                reply_expired: true,
+                waited: false,
             })
         ));
 
@@ -950,7 +1009,7 @@ mod tests {
 
     #[test]
     fn plan027_b32_fix5_checks_each_forwarded_put_path_field() {
-        assert_eq!(validate_path(&put_path()), Ok(()));
+        assert_eq!(validate_path(&put_path(), false), Ok(()));
         let replicated_path = || {
             let mut path = put_path();
             path.replication = Some(
@@ -964,7 +1023,7 @@ mod tests {
             );
             path
         };
-        assert_eq!(validate_path(&replicated_path()), Ok(()));
+        assert_eq!(validate_path(&replicated_path(), false), Ok(()));
         for (case, change) in [
             (
                 "direct route",
@@ -985,7 +1044,7 @@ mod tests {
             let mut invalid = replicated_path();
             change(&mut invalid);
             assert_eq!(
-                validate_path(&invalid),
+                validate_path(&invalid, false),
                 Err("invalid_forward_route"),
                 "{case}"
             );

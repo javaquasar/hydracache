@@ -621,13 +621,15 @@ impl PutAuthorityWait {
     }
 }
 
-/// Obtain the initial proof for a direct unconditional PUT, using only
+/// Obtain the initial proof for a routed unconditional PUT, using only
 /// refresh permits recorded by Raft and reauthorizing each new request.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn request_initial_put_read_index<'a, S: RaftLogStore>(
     raft: &'a RaftMetadataRuntime<S>,
     transport: &Arc<dyn RaftMessageSink>,
     deadline: Instant,
     mut read: InitialPutRead<'a, '_, S>,
+    mut remaining_issues: Option<&mut u8>,
     mut allow_refresh: impl FnMut(ClusterEpoch, u64, bool) -> bool,
     allow_observed: impl Fn(&hydracache_cluster_raft::RaftPartitionSnapshot) -> bool + Sync,
     #[cfg(feature = "od7-read-trace")] trace: (
@@ -690,7 +692,10 @@ pub(crate) async fn request_initial_put_read_index<'a, S: RaftLogStore>(
         let mut current = Some(read);
         let begin = |#[cfg_attr(not(feature = "od7-read-trace"), allow(unused_variables))]
                      observe| {
-            match current.as_ref().expect("initial PUT request") {
+            if remaining_issues.as_deref() == Some(&0) {
+                return Err(RaftReadIndexError::Busy);
+            }
+            let issued = match current.as_ref().expect("initial PUT request") {
                 InitialPutRead::Observed(watch) => raft.begin_observed_initial_put(
                     watch,
                     deadline,
@@ -730,7 +735,13 @@ pub(crate) async fn request_initial_put_read_index<'a, S: RaftLogStore>(
                     }
                     InitialPutRead::Observed(..) => unreachable!("handled observed request"),
                 },
+            };
+            if issued.is_ok() {
+                if let Some(remaining) = remaining_issues.as_deref_mut() {
+                    *remaining -= 1;
+                }
             }
+            issued
         };
         #[cfg(feature = "od7-read-trace")]
         let result = observed_read_index_attempt(

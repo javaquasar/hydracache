@@ -2,6 +2,8 @@ use super::super::transitions::{assert_read, membership};
 use super::*;
 use pending::journal_cost::{Cost, COST};
 use std::cell::Cell;
+use std::future::Future;
+use std::pin::Pin;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Schedule {
@@ -368,7 +370,9 @@ async fn plan027_forwarded_cancel_releases_resources() {
             Err(hydracache_cluster_raft::RaftReadIndexError::Busy)
         ));
         drop(reads);
-        eprintln!("forwarded cancellation after replacement={cancel_after_replacement} restored ReadIndex slots=256");
+        eprintln!(
+            "forwarded cancellation after replacement={cancel_after_replacement} restored ReadIndex slots=256"
+        );
     }
 }
 
@@ -938,7 +942,10 @@ async fn plan027_forwarded_unregistered_install_cannot_continue() {
         fixture.transport.hold_ack.store(true, Ordering::Release);
         let mut op = Box::pin(SKIP_INSTALL_REGISTRATION_FOR_TEST.scope(
             (),
-            forward(&dispatcher, b"new", Instant::now() + WRITE_WAIT),
+            LEGACY_FORWARDED_WATCH.scope(
+                (),
+                forward(&dispatcher, b"new", Instant::now() + WRITE_WAIT),
+            ),
         ));
         drive(
             &mut cluster,
@@ -1050,4 +1057,1775 @@ async fn plan027_forwarded_election_during_probe_restarts_confirmation() {
     assert_eq!((repeated, reads.len()), (1, 1));
     assert_eq!(bridge.unwrap().calls.load(Ordering::Relaxed), 1);
     assert_single_prefix_proposal(&cluster, prefix);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum InitialForward {
+    BeforeIssue,
+    MissingWatch,
+    DuringRead,
+    Configuration,
+    Election,
+    Fence,
+    Multiple,
+    Readiness,
+    Backup(u64),
+    BackupDecode,
+    BackupEcho,
+    BackupAfterRefresh(u64),
+    ThenInstalled,
+    OwnPartition,
+    ReadLimit(usize),
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_epoch_before_initial_issue() {
+    forwarded_initial(InitialForward::BeforeIssue).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_initial_refresh_requires_its_registration() {
+    forwarded_initial(InitialForward::MissingWatch).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_bad_initial_probe_is_terminal() {
+    for schedule in [InitialForward::BackupDecode, InitialForward::BackupEcho] {
+        forwarded_initial(schedule).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_epoch_during_initial_read() {
+    forwarded_initial(InitialForward::DuringRead).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_configuration_during_initial_read() {
+    forwarded_initial(InitialForward::Configuration).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_initial_election() {
+    forwarded_initial(InitialForward::Election).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_initial_fence_refresh() {
+    forwarded_initial(InitialForward::Fence).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_multiple_initial_transitions() {
+    forwarded_initial(InitialForward::Multiple).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_pinned_readiness_refresh() {
+    forwarded_initial(InitialForward::Readiness).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_pinned_backup_wait() {
+    for misses in [1, 2, 3] {
+        forwarded_initial(InitialForward::Backup(misses)).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_initial_then_installed_continuation() {
+    forwarded_initial(InitialForward::ThenInstalled).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_initial_rejects_moving_partition() {
+    forwarded_initial(InitialForward::OwnPartition).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_initial_shared_read_limit() {
+    for cuts in [7, 8] {
+        forwarded_initial(InitialForward::ReadLimit(cuts)).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_readiness_budget_survives_fence_refresh() {
+    for misses in [3, 4] {
+        forwarded_initial(InitialForward::BackupAfterRefresh(misses)).await;
+    }
+}
+
+struct InitialProbe {
+    inner: Arc<PeerTransport>,
+    failures: u64,
+    calls: AtomicU64,
+    second_probe: Option<(Semaphore, Semaphore)>,
+    fault: InitialForward,
+}
+
+#[async_trait::async_trait]
+impl ReplicaTransport for InitialProbe {
+    async fn apply(&self, request: ReplicaApply) -> CacheResult<ReplicaApplyAck> {
+        self.inner.apply(request).await
+    }
+
+    async fn probe(&self, request: ReplicaPrefix) -> CacheResult<ReplicaPrefix> {
+        let count = self.calls.fetch_add(1, Ordering::Relaxed);
+        if let Some((entered, resume)) = self.second_probe.as_ref().filter(|_| count == 1) {
+            entered.add_permits(1);
+            resume.acquire().await.unwrap().forget();
+        }
+        if count < self.failures {
+            return match self.fault {
+                InitialForward::BackupDecode => {
+                    Err(CacheError::Decode("initial readiness probe".into()))
+                }
+                InitialForward::BackupEcho => {
+                    let mut echo = self.inner.probe(request).await?;
+                    echo.partition = PartitionId::new(echo.partition.value() + 1);
+                    Ok(echo)
+                }
+                _ => Err(replica_rejected()),
+            };
+        }
+        self.inner.probe(request).await
+    }
+}
+
+async fn forwarded_initial(schedule: InitialForward) {
+    use InitialForward::*;
+
+    let mut group = Group::new().await;
+    if matches!(
+        schedule,
+        Fence | Readiness | Backup(_) | BackupAfterRefresh(_) | BackupDecode | BackupEcho
+    ) {
+        group.pin_original_placement();
+    }
+    let Group {
+        mut cluster,
+        fixture,
+        mut backend,
+        mut messages,
+        unrelated,
+    } = group;
+    let raft = backend.raft.clone();
+    if schedule == OwnPartition {
+        let seed = ClientRequestEnvelope::new("seed before move", put(b"seed"));
+        let op = backend.write_at_proven("tenant", &seed, 1024, Instant::now() + WRITE_WAIT, None);
+        assert_eq!(
+            drive(&mut cluster, &mut messages, std::pin::pin!(op))
+                .await
+                .unwrap()
+                .0,
+            ClientResponse::Stored
+        );
+    }
+    let original = raft.partition_snapshot().unwrap();
+    let _occupied = (schedule == MissingWatch).then(|| {
+        raft.watch_direct_put_route(
+            fixture.partition,
+            &fixture.owner.local,
+            fixture.owner.replication.sync_backups,
+        )
+        .unwrap()
+        .1
+        .expect("occupy the original observation")
+    });
+    let failures = match schedule {
+        Backup(failures) | BackupAfterRefresh(failures) => Some(failures),
+        BackupDecode | BackupEcho => Some(1),
+        _ => None,
+    };
+    let probe = if let Some(failures) = failures {
+        let probe = Arc::new(InitialProbe {
+            inner: fixture.transport.clone(),
+            failures,
+            calls: AtomicU64::new(0),
+            fault: schedule,
+            second_probe: matches!(schedule, BackupAfterRefresh(_))
+                .then(|| (Semaphore::new(0), Semaphore::new(0))),
+        });
+        backend.value_transport = Some(probe.clone());
+        Some(probe)
+    } else {
+        None
+    };
+    let (dispatcher, bridge) = dispatcher_for_put(
+        backend,
+        Some((cluster.node(3), fixture.transport.replicas[0].clone())),
+    );
+    let bridge = bridge.unwrap();
+    let deadline = Instant::now() + WRITE_WAIT;
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let (ready_reached, mut at_readiness) = tokio::sync::oneshot::channel();
+    let (resume_ready, paused_readiness) = tokio::sync::oneshot::channel();
+    let put = async {
+        let op = forward(&dispatcher, b"initial", deadline);
+        match schedule {
+            BeforeIssue | MissingWatch | Fence => {
+                PUT_ROUTE_TEST_GATE
+                    .scope((reached.clone(), resume.clone(), schedule == Fence), op)
+                    .await
+            }
+            Readiness => {
+                PUT_READINESS_TEST_GATE
+                    .scope(
+                        std::cell::RefCell::new(Some((ready_reached, paused_readiness))),
+                        op,
+                    )
+                    .await
+            }
+            _ => op.await,
+        }
+    };
+    let owner_deadline = Arc::new(std::sync::OnceLock::new());
+    #[cfg(feature = "od7-read-trace")]
+    let (capture_path, mut paths) = tokio::sync::mpsc::unbounded_channel();
+    #[cfg(feature = "od7-read-trace")]
+    let (capture_reads, mut reads) = tokio::sync::mpsc::unbounded_channel();
+    #[cfg(feature = "od7-read-trace")]
+    let put = async {
+        if schedule == ThenInstalled {
+            put_path::CAPTURE
+                .scope(
+                    capture_path,
+                    crate::imap_owner_read::m3_read_trace::CAPTURE.scope(capture_reads, put),
+                )
+                .await
+        } else {
+            put.await
+        }
+    };
+    let mut put = std::pin::pin!(CAPTURE_PUT_DEADLINE.scope(owner_deadline.clone(), put));
+    let mut contexts = std::collections::BTreeSet::new();
+    if matches!(schedule, BeforeIssue | MissingWatch | Fence) {
+        tokio::select! {
+            reply = &mut put => panic!("completed before first proof: {reply:?}"),
+            () = reached.notified() => {}
+        }
+        if matches!(schedule, BeforeIssue | MissingWatch) {
+            start_wave(&mut cluster, &fixture.owner, unrelated);
+        }
+        resume.notify_one();
+    }
+    let (first, response) = hold_round(&mut cluster, put.as_mut(), &mut messages, false).await;
+    assert!(contexts.insert(first));
+    match schedule {
+        DuringRead | Multiple | ThenInstalled => {
+            start_wave(&mut cluster, &fixture.owner, unrelated)
+        }
+        OwnPartition => start_wave(&mut cluster, &fixture.owner, fixture.partition),
+        Configuration => {
+            cluster.propose_remove_voter(1, 3).unwrap();
+            cluster.tick_node(1);
+        }
+        Election => {
+            cluster.request_leadership_transfer(1, 3).unwrap();
+            cluster.tick_node(3);
+            assert_eq!(cluster.leader_id(), Some(3));
+        }
+        _ => {}
+    }
+    cluster.drain_until_idle(response);
+    if schedule == Fence {
+        tokio::select! {
+            reply = &mut put => panic!("completed before fence: {reply:?}"),
+            () = reached.notified() => {}
+        }
+        start_wave(&mut cluster, &fixture.owner, unrelated);
+        resume.notify_one();
+    } else if schedule == Readiness {
+        tokio::select! {
+            reply = &mut put => panic!("completed before readiness: {reply:?}"),
+            result = &mut at_readiness => result.unwrap(),
+        }
+        start_wave(&mut cluster, &fixture.owner, unrelated);
+        resume_ready.send(()).unwrap();
+    } else if let Some((entered, resume)) =
+        probe.as_ref().and_then(|probe| probe.second_probe.as_ref())
+    {
+        tokio::select! {
+            reply = &mut put => panic!("completed before the second probe: {reply:?}"),
+            permit = entered.acquire() => permit.unwrap().forget(),
+        }
+        start_wave(&mut cluster, &fixture.owner, unrelated);
+        resume.add_permits(1);
+    }
+    if matches!(
+        schedule,
+        DuringRead
+            | Multiple
+            | ThenInstalled
+            | Configuration
+            | Election
+            | Fence
+            | Readiness
+            | BackupAfterRefresh(_)
+    ) {
+        let (next, response) = hold_round(&mut cluster, put.as_mut(), &mut messages, false).await;
+        assert!(contexts.insert(next));
+        assert_eq!(fixture.owner.owner_applies(), 0);
+        if schedule == Multiple {
+            let leader = cluster.leader_id().unwrap();
+            let target = if leader == 1 { 3 } else { 1 };
+            cluster.request_leadership_transfer(leader, target).unwrap();
+            cluster.tick_node(target);
+            cluster.drain_until_idle(response);
+            let (last, response) =
+                hold_round(&mut cluster, put.as_mut(), &mut messages, false).await;
+            assert!(contexts.insert(last));
+            cluster.drain_until_idle(response);
+        } else {
+            cluster.drain_until_idle(response);
+        }
+        if schedule == Fence {
+            tokio::select! {
+                reply = &mut put => panic!("completed before replacement fence: {reply:?}"),
+                () = reached.notified() => {}
+            }
+            resume.notify_one();
+        }
+    }
+    if let ReadLimit(cuts) = schedule {
+        for cut in 0..cuts {
+            // Hold each completed proof at the fence in the dedicated test.
+            // Here retire an issued proof before delivering its response.
+            let leader = cluster.leader_id().unwrap();
+            let target = if leader == 1 { 3 } else { 1 };
+            cluster.request_leadership_transfer(leader, target).unwrap();
+            cluster.tick_node(target);
+            if cut + 1 == 8 {
+                break;
+            }
+            let (next, response) =
+                hold_round(&mut cluster, put.as_mut(), &mut messages, false).await;
+            assert!(contexts.insert(next));
+            if cut + 1 == cuts {
+                cluster.drain_until_idle(response);
+            }
+        }
+    }
+    if schedule == ThenInstalled {
+        fixture.transport.hold_ack.store(true, Ordering::Release);
+        tokio::select! {
+            result = &mut put => panic!("completed before first ACK: {result:?}"),
+            permit = fixture.transport.entered.acquire() => permit.unwrap().forget(),
+        }
+        assert_eq!(fixture.owner.owner_applies(), 1);
+        let cut = raft.partition_snapshot().unwrap().epoch;
+        // Finish the unrelated wave, preserving this PUT's placement.
+        let leader = cluster.node(cluster.leader_id().unwrap());
+        leader
+            .propose_primary_rebalance(hydracache::PrimaryRebalanceCommand::Cancel {
+                id: cut,
+                at_epoch: cut,
+            })
+            .unwrap();
+        cluster.drain_until_idle(leader.take_outbound_messages());
+        cluster.tick_node(cluster.leader_id().unwrap());
+        fixture.transport.hold_ack.store(false, Ordering::Release);
+        fixture.transport.release.add_permits(1);
+    }
+    let outcome = drive(&mut cluster, &mut messages, put.as_mut()).await;
+    assert_eq!(bridge.calls.load(Ordering::Relaxed), 1);
+    if let Some(probe) = probe {
+        let expected = match schedule {
+            Backup(misses) => (misses + 1).min(3),
+            BackupAfterRefresh(_) => 4,
+            BackupDecode | BackupEcho => 1,
+            _ => unreachable!(),
+        };
+        assert_eq!(probe.calls.load(Ordering::Relaxed), expected);
+    }
+    if matches!(
+        schedule,
+        OwnPartition
+            | MissingWatch
+            | ReadLimit(8)
+            | Backup(3)
+            | BackupAfterRefresh(4)
+            | BackupDecode
+            | BackupEcho
+    ) {
+        assert!(outcome.is_err(), "{schedule:?}: {outcome:?}");
+        let prior_writes = u64::from(schedule == OwnPartition);
+        assert_eq!(fixture.owner.owner_applies(), prior_writes);
+        assert_eq!(fixture.version(), prior_writes);
+        return;
+    }
+    assert_eq!(outcome, Ok(ClientResponse::Stored), "{schedule:?}");
+    assert!(Instant::now() < *owner_deadline.get().unwrap());
+    assert!(Instant::now() < deadline);
+    let final_view = raft.partition_snapshot().unwrap();
+    let prefix = final_view.value_prefixes[&fixture.partition];
+    assert_eq!((prefix.epoch, prefix.version), (final_view.epoch, 1));
+    assert_eq!(
+        fixture.owner.owner_applies(),
+        1 + u64::from(schedule == ThenInstalled)
+    );
+    let image = fixture.owner.assert_put_history(prefix, &[b"initial"]);
+    assert_eq!(
+        fixture.transport.replicas[0].assert_put_history(prefix, &[b"initial"]),
+        image
+    );
+    if schedule != Configuration {
+        assert_single_prefix_proposal(&cluster, prefix);
+    }
+    assert!(contexts.len() <= 8);
+    assert!(final_view.epoch >= original.epoch);
+    #[cfg(feature = "od7-read-trace")]
+    if schedule == ThenInstalled {
+        let captured = serde_json::json!({
+            "case": "ForwardedLaterEpoch",
+            "reads": std::iter::from_fn(|| reads.try_recv().ok()).collect::<Vec<_>>(),
+            "path": paths.try_recv().unwrap(),
+        });
+        eprintln!("PLAN027_B33_WAIT_M3 {captured}");
+    }
+    eprintln!(
+        "{schedule:?}: OwnerCall=1 contexts={} original={} installed={}",
+        contexts.len(),
+        original.epoch.value(),
+        prefix.epoch.value()
+    );
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OwnerLag {
+    CatchUp,
+    NewSource,
+    ThenRefresh,
+    Admission,
+    Cancel,
+    Drain,
+    SkipEpoch,
+    LastCheck,
+    AfterLimit,
+    SnapshotAtLimit,
+    SnapshotAfterLimit,
+    ImmediateSlowSnapshot,
+    Saturated,
+    Incompatible,
+    WrongGeneration,
+    NoRegistration,
+    #[cfg(feature = "od7-read-trace")]
+    RefusedBeforeIssue,
+    #[cfg(feature = "od7-read-trace")]
+    Interleaved,
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_owner_behind() {
+    forwarded_owner_lag(OwnerLag::CatchUp).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_owner_behind_new_source() {
+    forwarded_owner_lag(OwnerLag::NewSource).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_owner_behind_then_initial_refresh() {
+    forwarded_owner_lag(OwnerLag::ThenRefresh).await;
+}
+
+#[cfg(feature = "od7-read-trace")]
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_wait_registration_traces() {
+    use crate::hc2::m3_reply::OWNER_CALL_ROWS;
+
+    for schedule in [
+        OwnerLag::CatchUp,
+        OwnerLag::ThenRefresh,
+        OwnerLag::RefusedBeforeIssue,
+        OwnerLag::Interleaved,
+    ] {
+        OWNER_CALL_ROWS
+            .scope(Default::default(), forwarded_owner_lag(schedule))
+            .await;
+    }
+}
+
+#[cfg(feature = "od7-read-trace")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegistrationChange {
+    Stable,
+    Pinned,
+    Joint,
+    PinnedJoint,
+    EnterJoint,
+    LeaveJoint,
+    JointAfterEffect,
+    EpochBeforeEffect,
+    EpochAfterEffect,
+    EpochDuringPredecessor,
+    ElectBeforeEffect,
+    ElectAfterEffect,
+    ElectDuringRead,
+    ElectDuringPredecessor,
+    JointEpochBeforeEffect,
+    JointEpochAfterEffect,
+    JointEpochDuringPredecessor,
+    JointElectionBeforeEffect,
+    JointElectionAfterEffect,
+    JointElectionDuringRead,
+    JointElectionDuringPredecessor,
+    ObservedStable,
+    ObservedJoint,
+    ObservedExitJoint,
+    ObservedEpoch,
+    ObservedElection,
+}
+
+#[cfg(feature = "od7-read-trace")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadFinish {
+    Complete,
+    Predecessor,
+    BeforeIssue,
+    InitialDeadline,
+    PredecessorDeadline,
+}
+
+#[cfg(feature = "od7-read-trace")]
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_interleaving_traces() {
+    use ReadFinish::*;
+    use RegistrationChange::*;
+
+    for wait in [false, true] {
+        for change in [
+            Stable,
+            Pinned,
+            Joint,
+            PinnedJoint,
+            EnterJoint,
+            LeaveJoint,
+            JointAfterEffect,
+            EpochBeforeEffect,
+            EpochAfterEffect,
+            EpochDuringPredecessor,
+            ElectBeforeEffect,
+            ElectAfterEffect,
+            ElectDuringRead,
+            ElectDuringPredecessor,
+            JointEpochBeforeEffect,
+            JointEpochAfterEffect,
+            JointEpochDuringPredecessor,
+            JointElectionBeforeEffect,
+            JointElectionAfterEffect,
+            JointElectionDuringRead,
+            JointElectionDuringPredecessor,
+            ObservedStable,
+            ObservedJoint,
+            ObservedExitJoint,
+            ObservedEpoch,
+            ObservedElection,
+        ] {
+            for finish in [
+                Complete,
+                Predecessor,
+                BeforeIssue,
+                InitialDeadline,
+                PredecessorDeadline,
+            ] {
+                forwarded_interleaving_trace(wait, change, finish).await;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "od7-read-trace")]
+async fn forwarded_interleaving_trace(wait: bool, change: RegistrationChange, finish: ReadFinish) {
+    use super::super::route_tests::{apply_test_configuration, cancel_wave, tester_enter_joint};
+    use crate::hc2::m3_reply::{INGRESS_REPLY_DELAY, OWNER_CALL_ROWS};
+    use crate::imap_owner_read::m3_read_trace;
+    use hydracache_cluster_testkit::{RaftFilterAction, RaftPacketFilter};
+    use raft::eraftpb::{ConfChangeSingle, ConfChangeTransition, ConfChangeType, ConfChangeV2};
+    use serde_json::json;
+    use ReadFinish::*;
+    use RegistrationChange::*;
+
+    let case = format!("Interleaving-{wait}-{change:?}-{finish:?}");
+    eprintln!("BEGIN_FORWARD_INTERLEAVING {case}");
+    let mut group = Group::new().await;
+    if matches!(change, Pinned | PinnedJoint) {
+        group.pin_original_placement();
+    }
+    let Group {
+        mut cluster,
+        fixture,
+        backend,
+        mut messages,
+        unrelated,
+    } = group;
+    let raft = backend.raft.clone();
+    if wait {
+        cluster.filters().add_filter(
+            RaftPacketFilter::new()
+                .recv(2)
+                .message_type(MessageType::MsgAppend)
+                .action(RaftFilterAction::Hold),
+        );
+        super::super::route_fixture::propose_wave(&mut cluster, &fixture.owner, unrelated);
+        cluster.tick_node(1);
+        assert!(
+            cluster.node(3).partition_snapshot().unwrap().epoch
+                > raft.partition_snapshot().unwrap().epoch
+        );
+    }
+    if matches!(
+        change,
+        Joint
+            | PinnedJoint
+            | ObservedJoint
+            | JointEpochBeforeEffect
+            | JointEpochAfterEffect
+            | JointEpochDuringPredecessor
+    ) {
+        tester_enter_joint(&mut cluster);
+    }
+    if matches!(
+        change,
+        LeaveJoint
+            | ObservedExitJoint
+            | JointElectionBeforeEffect
+            | JointElectionAfterEffect
+            | JointElectionDuringRead
+            | JointElectionDuringPredecessor
+    ) {
+        // Keep both replicas in Raft through the exit or election.
+        let mut learner = ConfChangeSingle {
+            node_id: 4,
+            ..Default::default()
+        };
+        learner.set_change_type(ConfChangeType::AddLearnerNode);
+        let mut joint = ConfChangeV2 {
+            changes: vec![learner],
+            ..Default::default()
+        };
+        joint.set_transition(ConfChangeTransition::Explicit);
+        apply_test_configuration(&mut cluster, joint);
+    }
+    let backend = Arc::new(backend);
+    let (ingress, bridge) = forwarder(
+        cluster.node(3),
+        fixture.transport.replicas[0].clone(),
+        Arc::new(RoutedValueBackend::new(
+            backend.clone(),
+            deadline_profile(),
+            1024,
+        )),
+    );
+    let dispatcher = ClientSurfaceDispatcher::from_backend(Default::default(), ingress).unwrap();
+    // Let the owner's two-second limit expire while the ingress can still receive its reply.
+    let started = Instant::now();
+    let deadline = started + 2 * WRITE_WAIT;
+    let (path_tx, mut paths) = mpsc::unbounded_channel();
+    let (read_tx, mut reads) = mpsc::unbounded_channel();
+    let capture = std::cell::RefCell::new(Vec::new());
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let mut op = std::pin::pin!(OWNER_CALL_ROWS.scope(Default::default(), async {
+        let result = PUT_ROUTE_TEST_GATE
+            .scope(
+                (reached.clone(), resume.clone(), false),
+                put_path::CAPTURE.scope(
+                    path_tx,
+                    m3_read_trace::CAPTURE.scope(
+                        read_tx,
+                        INGRESS_REPLY_DELAY
+                            .scope(Duration::ZERO, forward(&dispatcher, b"x", deadline)),
+                    ),
+                ),
+            )
+            .await;
+        capture.replace(OWNER_CALL_ROWS.with(|rows| rows.borrow().clone()));
+        result
+    }));
+    if wait {
+        assert!(futures_util::poll!(op.as_mut()).is_pending());
+        cluster.filters().recover();
+        let packets = cluster.filters().release_held();
+        cluster.drain_until_idle(packets);
+        cluster.tick_node(1);
+        tokio::time::advance(Duration::from_millis(5)).await;
+    }
+    tokio::select! {
+        result = op.as_mut() => panic!("{case}: completed before registration: {result:?}"),
+        () = reached.notified() => {}
+    }
+    assert!(
+        messages.try_recv().is_err(),
+        "{case}: ReadIndex before the gate"
+    );
+    let elect = |cluster: &mut RuntimeRaftCluster| {
+        cluster.request_leadership_transfer(1, 3).unwrap();
+        cluster.tick_node(3);
+        assert_eq!(cluster.leader_id(), Some(3));
+    };
+    let advance_epoch = |cluster: &mut RuntimeRaftCluster| {
+        if wait {
+            cancel_wave(cluster, raft.partition_snapshot().unwrap().epoch);
+        } else {
+            start_wave(cluster, &fixture.owner, unrelated);
+        }
+    };
+    match change {
+        EnterJoint => tester_enter_joint(&mut cluster),
+        LeaveJoint | ObservedExitJoint => apply_test_configuration(
+            &mut cluster,
+            ConfChangeV2 {
+                context: b"leave".to_vec(),
+                ..Default::default()
+            },
+        ),
+        EpochBeforeEffect | JointEpochBeforeEffect | ObservedEpoch => advance_epoch(&mut cluster),
+        ElectBeforeEffect | JointElectionBeforeEffect | ObservedElection => elect(&mut cluster),
+        _ => {}
+    }
+    let interleaved = !matches!(
+        change,
+        ObservedStable | ObservedJoint | ObservedExitJoint | ObservedEpoch | ObservedElection
+    );
+    let seed = if interleaved {
+        let prior = ClientRequestEnvelope::new("interleaved-y", super::put(b"y"));
+        let prior = backend.write_at_proven("tenant", &prior, 1024, deadline, None);
+        assert_eq!(
+            drive(&mut cluster, &mut messages, std::pin::pin!(prior))
+                .await
+                .unwrap()
+                .0,
+            ClientResponse::Stored,
+            "{case}",
+        );
+        let seed = raft.partition_snapshot().unwrap().value_prefixes[&fixture.partition];
+        assert_eq!(seed.version, 1, "{case}");
+        Some(seed)
+    } else {
+        None
+    };
+    match change {
+        EpochAfterEffect | JointEpochAfterEffect => advance_epoch(&mut cluster),
+        ElectAfterEffect | JointElectionAfterEffect => elect(&mut cluster),
+        JointAfterEffect => tester_enter_joint(&mut cluster),
+        _ => {}
+    }
+    if matches!(finish, Predecessor | PredecessorDeadline) {
+        let pending = ClientRequestEnvelope::new("interleaved-z", super::put(b"z"));
+        let mut pending =
+            Box::pin(backend.write_at_proven("tenant", &pending, 1024, deadline, None));
+        loop {
+            let packet = tokio::select! {
+                reply = pending.as_mut() => panic!("{case}: pending PUT completed: {reply:?}"),
+                packet = messages.recv() => packet.unwrap(),
+            };
+            if packet.decode().unwrap().get_msg_type() == MessageType::MsgPropose {
+                break;
+            }
+            cluster.drain_until_idle([packet]);
+        }
+        drop(pending);
+        assert_eq!(fixture.version(), u64::from(interleaved), "{case}");
+    }
+    let expire = started + WRITE_WAIT + Duration::from_millis(1);
+    if finish == BeforeIssue {
+        tokio::time::advance(expire - Instant::now()).await;
+    }
+    resume.notify_one();
+    let mut issues = 0;
+    let result = loop {
+        tokio::select! {
+            biased;
+            result = op.as_mut() => break result,
+            packet = messages.recv() => {
+                let packet = packet.unwrap();
+                if packet.decode().unwrap().get_msg_type() == MessageType::MsgReadIndex {
+                    issues += 1;
+                    if issues == 1 && matches!(change, ElectDuringRead | JointElectionDuringRead) {
+                        let reply = hold_response(&mut cluster, packet);
+                        elect(&mut cluster);
+                        cluster.drain_until_idle([reply]);
+                        continue;
+                    }
+                    if issues == 2 && matches!(change, ElectDuringPredecessor | EpochDuringPredecessor
+                        | JointElectionDuringPredecessor | JointEpochDuringPredecessor)
+                    {
+                        let reply = hold_response(&mut cluster, packet);
+                        if matches!(change, ElectDuringPredecessor | JointElectionDuringPredecessor) {
+                            elect(&mut cluster);
+                        } else {
+                            advance_epoch(&mut cluster);
+                        }
+                        cluster.drain_until_idle([reply]);
+                        continue;
+                    }
+                    if (issues == 1 && finish == InitialDeadline)
+                        || (issues == 2 && finish == PredecessorDeadline)
+                    {
+                        let _held = hold_response(&mut cluster, packet);
+                        tokio::time::advance(expire - Instant::now()).await;
+                        continue;
+                    }
+                }
+                cluster.drain_until_idle([packet]);
+            }
+        }
+    };
+    assert_eq!(bridge.calls.load(Ordering::Relaxed), 1, "{case}");
+    let path = paths.try_recv().unwrap();
+    assert!(paths.try_recv().is_err(), "{case}");
+    let reads: Vec<_> = std::iter::from_fn(|| reads.try_recv().ok()).collect();
+    let captured = capture.take();
+    let hop: Vec<_> = captured.iter().map(|(_, row)| row).collect();
+    let decision = hop
+        .iter()
+        .copied()
+        .find(|row| row["stage"] == "put_entered")
+        .unwrap();
+    assert_eq!(decision.get("wait_count").is_some(), wait, "{case}");
+    let success = result == Ok(ClientResponse::Stored);
+    let error = result.err().map(|error| error.code);
+    assert!(
+        success
+            || matches!(
+                error,
+                Some(ClientErrorCode::BackendUnavailable | ClientErrorCode::DeadlineExceeded)
+            ),
+        "{case}: {error:?}"
+    );
+    let snapshot = raft.partition_snapshot().unwrap();
+    let prefix = snapshot.value_prefixes.get(&fixture.partition).copied();
+    let version = prefix.map_or(0, |prefix| prefix.version as usize);
+    let mut history: Vec<&[u8]> = if interleaved { vec![b"y"] } else { Vec::new() };
+    if version > history.len() + usize::from(success) {
+        history.push(b"z");
+    }
+    if success {
+        history.push(b"x");
+    }
+    assert_eq!(version, history.len(), "{case}");
+    if let Some(prefix) = prefix {
+        for replica in [&fixture.owner, &fixture.transport.replicas[0]] {
+            replica.assert_put_history(prefix, &history);
+        }
+    }
+    if matches!(change, Stable | Pinned | Joint | PinnedJoint) {
+        assert_eq!(success, matches!(finish, Complete | Predecessor), "{case}");
+    }
+    if change == ObservedExitJoint && finish != BeforeIssue {
+        assert!(
+            reads
+                .iter()
+                .any(|row| row["stage"] == "issued" && row["initial_put"].is_array()),
+            "{case}"
+        );
+    }
+    let row = json!({
+        "case": case, "decision": decision, "reads": reads, "path": path, "hop": hop,
+        "error": match error {
+            None => None,
+            Some(ClientErrorCode::DeadlineExceeded) => Some("DeadlineExceeded"),
+            Some(ClientErrorCode::BackendUnavailable) => Some("Unavailable"),
+            Some(error) => panic!("{case}: unexpected {error:?}"),
+        },
+        "seed": seed,
+        "history": history.iter().map(|value| std::str::from_utf8(value).unwrap()).collect::<Vec<_>>(),
+    });
+    eprintln!("PLAN027_FORWARD_INTERLEAVING {row}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_owner_wait_holds_only_admission() {
+    forwarded_owner_lag(OwnerLag::Admission).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_owner_wait_cancelled() {
+    forwarded_owner_lag(OwnerLag::Cancel).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_owner_wait_drain() {
+    forwarded_owner_lag(OwnerLag::Drain).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_owner_wait_boundaries() {
+    for schedule in [
+        OwnerLag::LastCheck,
+        OwnerLag::AfterLimit,
+        OwnerLag::SkipEpoch,
+        OwnerLag::Saturated,
+        OwnerLag::Incompatible,
+        OwnerLag::WrongGeneration,
+        OwnerLag::NoRegistration,
+    ] {
+        forwarded_owner_lag(schedule).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_snapshot_wait_cap() {
+    for schedule in [
+        OwnerLag::SnapshotAtLimit,
+        OwnerLag::ImmediateSlowSnapshot,
+        OwnerLag::SnapshotAfterLimit,
+    ] {
+        #[cfg(not(feature = "od7-read-trace"))]
+        forwarded_owner_lag(schedule).await;
+        #[cfg(feature = "od7-read-trace")]
+        {
+            use crate::hc2::m3_reply::OWNER_CALL_ROWS;
+
+            OWNER_CALL_ROWS
+                .scope(Default::default(), async {
+                    forwarded_owner_lag(schedule).await;
+                    OWNER_CALL_ROWS.with(|rows| {
+                        let rows = rows.borrow();
+                        let decision = rows
+                            .iter()
+                            .map(|(_, row)| row)
+                            .find(|row| {
+                                matches!(
+                                    row["stage"].as_str(),
+                                    Some("put_entered" | "route_refused")
+                                )
+                            })
+                            .unwrap();
+                        assert_eq!(decision["call_epoch"], decision["local_epoch"]);
+                        match schedule {
+                            OwnerLag::SnapshotAtLimit => {
+                                assert_eq!(decision["stage"], "put_entered");
+                                assert_eq!(decision["wait_count"], 5);
+                            }
+                            OwnerLag::ImmediateSlowSnapshot => {
+                                assert_eq!(decision["stage"], "put_entered");
+                                assert!(decision.get("wait_count").is_none());
+                            }
+                            OwnerLag::SnapshotAfterLimit => {
+                                assert_eq!(decision["stage"], "route_refused");
+                                assert_eq!(decision["reason"], "owner_epoch_wait_exhausted");
+                            }
+                            _ => unreachable!(),
+                        }
+                    });
+                })
+                .await;
+        }
+    }
+}
+
+fn poll_with_snapshot_delay<F: Future>(
+    mut put: Pin<&mut F>,
+    millis: u64,
+) -> std::task::Poll<F::Output> {
+    use crate::imap_hc2_route::BEFORE_FORWARDED_PUT_SNAPSHOT;
+    use std::task::{Context, Waker};
+
+    let before = Instant::now();
+    let context = &mut Context::from_waker(Waker::noop());
+    let advance_snapshot = Box::new(move || {
+        // Tokio advances its paused clock before the future's first yield.
+        let advance = tokio::time::advance(Duration::from_millis(millis));
+        assert!(std::pin::pin!(advance)
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+    });
+    let result =
+        BEFORE_FORWARDED_PUT_SNAPSHOT.sync_scope(advance_snapshot, || put.as_mut().poll(context));
+    assert_eq!(Instant::now() - before, Duration::from_millis(millis));
+    result
+}
+
+async fn forwarded_owner_lag(schedule: OwnerLag) {
+    use hydracache_cluster_testkit::{RaftFilterAction, RaftPacketFilter};
+    use OwnerLag::*;
+
+    #[cfg(feature = "od7-read-trace")]
+    let interleaved = schedule == Interleaved;
+    #[cfg(not(feature = "od7-read-trace"))]
+    let interleaved = false;
+    let operations = Arc::new(IMapOps::new(crate::config::IMapOperationalConfig {
+        max_inflight: 1 + usize::from(interleaved),
+        ..Default::default()
+    }));
+    // Each node owns its admission capacity. The fixture constructs the owner first.
+    let mut owner_operations = Some(operations.clone());
+    let mut group = Group::with_replicas(|who, config| {
+        let mut replica = replica(who, config, scope);
+        Arc::get_mut(&mut replica).unwrap().operations = owner_operations.take();
+        replica
+    })
+    .await;
+    if schedule == NewSource {
+        group.pin_original_placement();
+    }
+    let Group {
+        mut cluster,
+        fixture,
+        backend,
+        mut messages,
+        unrelated,
+    } = group;
+    let raft = backend.raft.clone();
+    let old = raft.partition_snapshot().unwrap();
+    cluster.filters().add_filter(
+        RaftPacketFilter::new()
+            .recv(2)
+            .message_type(MessageType::MsgAppend)
+            .action(RaftFilterAction::Hold),
+    );
+    if schedule == NewSource {
+        cluster.join_member(1, "new-source").await.unwrap();
+    } else {
+        super::super::route_fixture::propose_wave(&mut cluster, &fixture.owner, unrelated);
+        cluster.tick_node(1);
+    }
+    let source_view = cluster.node(3).partition_snapshot().unwrap();
+    assert!(source_view.epoch > old.epoch);
+    assert_eq!(raft.partition_snapshot().unwrap().epoch, old.epoch);
+    let members = source_view
+        .members
+        .iter()
+        .map(|member| PartitionMember {
+            node: member.node_id.clone(),
+            generation: member.generation,
+        })
+        .collect::<Vec<_>>();
+    let compatibles = if schedule == Incompatible {
+        Vec::new()
+    } else {
+        members.clone()
+    };
+    operations.record_compatible(&source_view, compatibles);
+    let source = if schedule == NewSource {
+        let member = members
+            .into_iter()
+            .find(|member| member.node.as_str() == "new-source")
+            .unwrap();
+        assert!(!old.members.iter().any(|entry| entry.node_id == member.node));
+        replica(member, fixture.owner.replication, scope)
+    } else if schedule == WrongGeneration {
+        let mut member = fixture.transport.replicas[0].local.clone();
+        member.generation = member.generation.next();
+        replica(member, fixture.owner.replication, scope)
+    } else {
+        fixture.transport.replicas[0].clone()
+    };
+    let backend = Arc::new(backend);
+    let owner = Arc::new(RoutedValueBackend::new(
+        backend.clone(),
+        deadline_profile(),
+        1024,
+    ));
+    let (ingress, bridge) = forwarder(cluster.node(3), source, owner);
+    let dispatcher = ClientSurfaceDispatcher::from_backend(Default::default(), ingress).unwrap();
+    let started = Instant::now();
+    let deadline = Instant::now() + WRITE_WAIT;
+    let put = forward(&dispatcher, b"late view", deadline);
+    #[cfg(feature = "od7-read-trace")]
+    let (capture, mut paths) = tokio::sync::mpsc::unbounded_channel();
+    #[cfg(feature = "od7-read-trace")]
+    let put = put_path::CAPTURE.scope(capture, put);
+    #[cfg(feature = "od7-read-trace")]
+    let (capture_reads, mut reads) = tokio::sync::mpsc::unbounded_channel();
+    #[cfg(feature = "od7-read-trace")]
+    let put = crate::imap_owner_read::m3_read_trace::CAPTURE.scope(capture_reads, put);
+    #[cfg(feature = "od7-read-trace")]
+    let (reached, resume) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    #[cfg(feature = "od7-read-trace")]
+    let put = async {
+        if matches!(schedule, RefusedBeforeIssue | Interleaved) {
+            PUT_ROUTE_TEST_GATE
+                .scope((reached.clone(), resume.clone(), false), put)
+                .await
+        } else {
+            put.await
+        }
+    };
+    let mut put = Box::pin(put);
+    if schedule == Saturated {
+        let permit = operations.enter(true).unwrap();
+        assert_eq!(put.await.unwrap_err().code, ClientErrorCode::RateLimited);
+        drop(permit);
+        assert_eq!(operations.inflight(), 0);
+        return;
+    }
+    if schedule == WrongGeneration {
+        assert_eq!(
+            futures_util::poll!(put.as_mut()),
+            std::task::Poll::Ready(Err(crate::imap_owner_read::unavailable()))
+        );
+        assert_eq!(operations.inflight(), 0);
+        assert_eq!(fixture.version(), 0);
+        return;
+    }
+    if schedule != ImmediateSlowSnapshot {
+        assert!(
+            futures_util::poll!(put.as_mut()).is_pending(),
+            "{schedule:?}"
+        );
+    }
+    if schedule != ImmediateSlowSnapshot {
+        assert_eq!(operations.inflight(), 1);
+        assert_eq!(fixture.owner.writes.available_permits(), MAX_WRITES);
+        {
+            let lane = fixture.owner.lane(fixture.partition).unwrap();
+            let _writer = lane.writer.try_acquire().unwrap();
+            let _storage = lane.storage.try_lock().unwrap();
+            let (_, watch, _) = raft
+                .watch_direct_put_route(
+                    fixture.partition,
+                    &fixture.owner.local,
+                    fixture.owner.replication.sync_backups,
+                )
+                .unwrap();
+            assert!(
+                watch.is_some(),
+                "owner waiting holds a registration from the old epoch"
+            );
+            let reads: Vec<_> = (0..256)
+                .map(|_| raft.begin_read_index().unwrap().0)
+                .collect();
+            drop(reads);
+        }
+        assert!(messages.try_recv().is_err());
+        assert_eq!(fixture.owner.owner_applies(), 0);
+        if schedule == Cancel {
+            drop(put);
+            assert_eq!(operations.inflight(), 0);
+            return;
+        }
+        if schedule == Drain {
+            let before = Instant::now();
+            operations.begin_drain();
+            assert_eq!(
+                put.await.unwrap_err().code,
+                ClientErrorCode::BackendUnavailable
+            );
+            assert_eq!(Instant::now(), before);
+            assert_eq!(operations.inflight(), 0);
+            return;
+        }
+        if schedule == SkipEpoch {
+            let leader = cluster.node(1);
+            let epoch = source_view.epoch;
+            leader
+                .propose_primary_rebalance(hydracache::PrimaryRebalanceCommand::Cancel {
+                    id: epoch,
+                    at_epoch: epoch,
+                })
+                .unwrap();
+            cluster.drain_until_idle(leader.take_outbound_messages());
+            cluster.tick_node(1);
+        }
+        if matches!(schedule, LastCheck | AfterLimit) {
+            for millis in [5, 10, 20, 20, 20] {
+                tokio::time::advance(Duration::from_millis(millis)).await;
+                assert!(futures_util::poll!(put.as_mut()).is_pending());
+            }
+            if schedule == AfterLimit {
+                tokio::time::advance(Duration::from_millis(20)).await;
+                assert_eq!(
+                    put.await.unwrap_err().code,
+                    ClientErrorCode::BackendUnavailable
+                );
+                assert_eq!(operations.inflight(), 0);
+                assert_eq!(fixture.version(), 0);
+                return;
+            }
+        }
+        if matches!(schedule, SnapshotAtLimit | SnapshotAfterLimit) {
+            for millis in [5, 10, 20, 20] {
+                tokio::time::advance(Duration::from_millis(millis)).await;
+                assert!(futures_util::poll!(put.as_mut()).is_pending());
+                assert!(messages.try_recv().is_err());
+            }
+            tokio::time::advance(Duration::from_millis(20)).await;
+            assert_eq!(Instant::now() - started, Duration::from_millis(75));
+        }
+    }
+    cluster.filters().recover();
+    let delayed = cluster.filters().release_held();
+    cluster.drain_until_idle(delayed);
+    cluster.tick_node(1);
+    let caught = raft.partition_snapshot().unwrap();
+    assert_eq!(
+        caught.epoch.value(),
+        source_view.epoch.value() + u64::from(schedule == SkipEpoch)
+    );
+    assert_eq!(caught.applied_index, caught.commit_index);
+    match schedule {
+        SnapshotAfterLimit => {
+            assert_eq!(
+                poll_with_snapshot_delay(put.as_mut(), 21),
+                std::task::Poll::Ready(Err(crate::imap_owner_read::unavailable()))
+            );
+            assert_eq!(Instant::now() - started, Duration::from_millis(96));
+            assert_eq!(operations.inflight(), 0);
+            assert!(
+                messages.try_recv().is_err(),
+                "issued a ReadIndex or proposal"
+            );
+            #[cfg(feature = "od7-read-trace")]
+            assert!(paths.try_recv().is_err(), "entered PUT");
+            assert_eq!(fixture.owner.owner_applies(), 0);
+            assert_eq!(fixture.version(), 0);
+            let (_, watch, _) = raft
+                .watch_direct_put_route(
+                    fixture.partition,
+                    &fixture.owner.local,
+                    fixture.owner.replication.sync_backups,
+                )
+                .unwrap();
+            assert!(watch.is_some(), "late snapshot leaked its registration");
+            return;
+        }
+        SnapshotAtLimit => {
+            assert!(poll_with_snapshot_delay(put.as_mut(), 20).is_pending());
+            assert_eq!(Instant::now() - started, Duration::from_millis(95));
+        }
+        ImmediateSlowSnapshot => {
+            assert!(poll_with_snapshot_delay(put.as_mut(), 96).is_pending());
+            assert_eq!(Instant::now() - started, Duration::from_millis(96));
+        }
+        _ => {}
+    }
+    let _occupied = (schedule == NoRegistration).then(|| {
+        raft.watch_direct_put_route(
+            fixture.partition,
+            &fixture.owner.local,
+            fixture.owner.replication.sync_backups,
+        )
+        .unwrap()
+        .1
+        .expect("occupy registration in the caught-up epoch")
+    });
+    #[cfg(feature = "od7-read-trace")]
+    if matches!(schedule, RefusedBeforeIssue | Interleaved) {
+        tokio::time::advance(Duration::from_millis(5)).await;
+        tokio::select! {
+            reply = put.as_mut() => panic!("completed before registered PUT reached the gate: {reply:?}"),
+            () = reached.notified() => {}
+        }
+        assert!(messages.try_recv().is_err(), "issued Q before the gate");
+        if interleaved {
+            let earlier = ClientRequestEnvelope::new("interleaved", super::put(b"interleaved"));
+            let earlier = backend.write_at_proven("tenant", &earlier, 1024, deadline, None);
+            assert_eq!(
+                drive(&mut cluster, &mut messages, std::pin::pin!(earlier))
+                    .await
+                    .unwrap()
+                    .0,
+                ClientResponse::Stored
+            );
+            assert_eq!(fixture.version(), 1);
+        } else {
+            cluster.propose_remove_voter(1, 2).unwrap();
+            cluster.tick_node(1);
+        }
+        resume.notify_one();
+    }
+    if schedule == ThenRefresh {
+        let (first, old_reply) = hold_round(&mut cluster, put.as_mut(), &mut messages, false).await;
+        let leader = cluster.node(1);
+        let epoch = caught.epoch;
+        leader
+            .propose_primary_rebalance(hydracache::PrimaryRebalanceCommand::Cancel {
+                id: epoch,
+                at_epoch: epoch,
+            })
+            .unwrap();
+        cluster.drain_until_idle(leader.take_outbound_messages());
+        cluster.tick_node(1);
+        let (next, reply) = hold_round(&mut cluster, put.as_mut(), &mut messages, false).await;
+        assert_ne!(first, next);
+        cluster.drain_until_idle(old_reply.into_iter().chain(reply));
+    }
+    let result = drive(&mut cluster, &mut messages, put.as_mut()).await;
+    assert_eq!(bridge.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(operations.inflight(), 0);
+    #[cfg(feature = "od7-read-trace")]
+    if matches!(
+        schedule,
+        CatchUp | ThenRefresh | RefusedBeforeIssue | Interleaved
+    ) {
+        use crate::hc2::m3_reply::OWNER_CALL_ROWS;
+
+        let path = paths.try_recv().unwrap();
+        let reads: Vec<_> = std::iter::from_fn(|| reads.try_recv().ok()).collect();
+        let _ = OWNER_CALL_ROWS.try_with(|rows| {
+            let rows = rows.borrow();
+            let decision = rows
+                .iter()
+                .map(|(_, row)| row)
+                .find(|row| row["stage"] == "put_entered")
+                .unwrap();
+            assert!(decision["wait_count"].as_u64().unwrap() > 0);
+            let captured = serde_json::json!({
+                "case": format!("Wait{schedule:?}"),
+                "decision": decision,
+                "reads": reads,
+                "path": path,
+            });
+            eprintln!("PLAN027_B33_WAIT_M3 {captured}");
+        });
+        if schedule == RefusedBeforeIssue {
+            assert!(result.is_err());
+            assert!(reads.iter().all(|row| row["stage"] != "issued"));
+            assert_eq!(fixture.version(), 0);
+            return;
+        }
+        if interleaved {
+            assert_eq!(result, Ok(ClientResponse::Stored));
+            let prefix = raft.partition_snapshot().unwrap().value_prefixes[&fixture.partition];
+            assert_eq!(prefix.version, 2);
+            assert_eq!(
+                fixture
+                    .owner
+                    .assert_put_history(prefix, &[b"interleaved", b"late view"]),
+                fixture.transport.replicas[0]
+                    .assert_put_history(prefix, &[b"interleaved", b"late view"])
+            );
+            assert!(reads
+                .iter()
+                .any(|row| row["stage"] == "issued" && row["initial_put"].is_null()));
+            return;
+        }
+    }
+    if matches!(schedule, SkipEpoch | NoRegistration | Incompatible) {
+        assert_eq!(result, Err(crate::imap_owner_read::unavailable()));
+        assert_eq!(fixture.owner.owner_applies(), 0);
+        assert_eq!(fixture.version(), 0);
+        return;
+    }
+    assert_eq!(result, Ok(ClientResponse::Stored), "{schedule:?}");
+    assert!(Instant::now() < deadline);
+    let view = raft.partition_snapshot().unwrap();
+    let prefix = view.value_prefixes[&fixture.partition];
+    assert_eq!(prefix.version, 1);
+    assert_eq!(prefix.epoch, view.epoch);
+    let image = fixture.owner.assert_put_history(prefix, &[b"late view"]);
+    assert_eq!(
+        fixture.transport.replicas[0].assert_put_history(prefix, &[b"late view"]),
+        image
+    );
+    assert_single_prefix_proposal(&cluster, prefix);
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_initial_rejects_mismatched_saved_source_epoch() {
+    use crate::imap_hc2_route::SAVED_SOURCE_EPOCH;
+
+    let Group {
+        mut cluster,
+        fixture,
+        backend,
+        mut messages,
+        ..
+    } = Group::new().await;
+    let source = &fixture.transport.replicas[0].local;
+    let before = backend.raft.partition_snapshot().unwrap();
+    let admitted = before
+        .members
+        .iter()
+        .find(|member| member.node_id == source.node && member.generation == source.generation)
+        .unwrap();
+    let wrong_epoch = ClusterEpoch::new(admitted.epoch.value() + 1);
+    let (dispatcher, _) = dispatcher_for_put(
+        backend,
+        Some((cluster.node(3), fixture.transport.replicas[0].clone())),
+    );
+    let attempt = SAVED_SOURCE_EPOCH.scope(
+        wrong_epoch,
+        forward(
+            &dispatcher,
+            b"mismatched source",
+            Instant::now() + WRITE_WAIT,
+        ),
+    );
+    let result = drive(&mut cluster, &mut messages, std::pin::pin!(attempt)).await;
+    assert_eq!(result, Err(before_apply()));
+    assert_eq!(fixture.owner.owner_applies(), 0);
+    assert_eq!(fixture.version(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_observed_unregistered_install_refuses_before_flush() {
+    let Group {
+        mut cluster,
+        fixture,
+        backend,
+        mut messages,
+        ..
+    } = Group::new().await;
+    let (dispatcher, bridge) = dispatcher_for_put(
+        backend,
+        Some((cluster.node(3), fixture.transport.replicas[0].clone())),
+    );
+    let attempt = SKIP_INSTALL_REGISTRATION_FOR_TEST.scope(
+        (),
+        forward(&dispatcher, b"new", Instant::now() + WRITE_WAIT),
+    );
+    let reply = drive(&mut cluster, &mut messages, std::pin::pin!(attempt)).await;
+    assert_unknown(reply);
+    assert_eq!(fixture.owner.owner_applies(), 0);
+    assert_eq!(fixture.transport.apply_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(fixture.version(), 0);
+    assert_eq!(bridge.unwrap().calls.load(Ordering::Relaxed), 1);
+}
+
+fn owner_call(
+    route: &crate::imap_topology::PartitionPlacement,
+    source: &PartitionMember,
+    value: &[u8],
+) -> OwnerCall {
+    let profile = deadline_profile();
+    serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "target": route.primary,
+        "epoch": route.epoch,
+        "source": source,
+        "partition": route.partition,
+        "principal": profile.principal(),
+        "tenant": profile.tenant,
+        "expires_at_ms": u64::MAX,
+        "envelope": ClientRequestEnvelope::new("owner-call", put(value)),
+    }))
+    .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_delayed_duplicate_after_other_write() {
+    let Group {
+        mut cluster,
+        fixture,
+        backend,
+        mut messages,
+        unrelated,
+    } = Group::new().await;
+    let raft = backend.raft.clone();
+    let routed = RoutedValueBackend::new(Arc::new(backend), deadline_profile(), 1024);
+    let route = || {
+        fixture
+            .owner
+            .placement(&raft.partition_snapshot().unwrap(), fixture.partition)
+            .unwrap()
+    };
+    let source = &fixture.transport.replicas[0].local;
+    let original = route();
+    for (index, value) in [b"first".as_slice(), b"second".as_slice()]
+        .into_iter()
+        .enumerate()
+    {
+        if index == 1 {
+            start_wave(&mut cluster, &fixture.owner, unrelated);
+        }
+        let current = route();
+        let put = routed.receive(
+            source.node.as_str(),
+            current.epoch.value(),
+            owner_call(&current, source, value),
+        );
+        let result = drive(&mut cluster, &mut messages, std::pin::pin!(put)).await;
+        assert_eq!(result.outcome, Ok(ClientResponse::Stored));
+    }
+    let duplicate = routed.receive(
+        source.node.as_str(),
+        original.epoch.value(),
+        owner_call(&original, source, b"first"),
+    );
+    let result = drive(&mut cluster, &mut messages, std::pin::pin!(duplicate)).await;
+    assert_eq!(result.outcome, Err(crate::imap_owner_read::unavailable()));
+    assert_eq!(fixture.owner.owner_applies(), 2);
+    let prefix = raft.partition_snapshot().unwrap().value_prefixes[&fixture.partition];
+    assert_eq!(prefix.version, 2);
+    assert_eq!(
+        fixture
+            .owner
+            .assert_put_history(prefix, &[b"first", b"second"]),
+        fixture.transport.replicas[0].assert_put_history(prefix, &[b"first", b"second"])
+    );
+}
+
+#[tokio::test]
+async fn plan027_b33c_transport_real_owner_redirect_and_lost_reply() {
+    use axum::{
+        body::{Body, Bytes},
+        extract::{ConnectInfo, Request},
+        middleware::{self, Next},
+        serve::ListenerExt,
+    };
+    use std::net::SocketAddr;
+
+    let Group {
+        mut cluster,
+        fixture,
+        backend,
+        mut messages,
+        ..
+    } = Group::new().await;
+    let raft = backend.raft.clone();
+    let route = fixture
+        .owner
+        .placement(&raft.partition_snapshot().unwrap(), fixture.partition)
+        .unwrap();
+    let source = &fixture.transport.replicas[0].local;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (transport, routes) = crate::grid_host::test_owner_http_transport(
+        Arc::new(RoutedValueBackend::new(
+            Arc::new(backend),
+            deadline_profile(),
+            1024,
+        )),
+        fixture.owner.clone(),
+        raft.clone(),
+        source.node.clone(),
+        listener.local_addr().unwrap(),
+    );
+    struct HttpReplies {
+        connections: Mutex<Vec<SocketAddr>>,
+        accepted: AtomicU64,
+        mode: std::sync::atomic::AtomicU16,
+        resume: Semaphore,
+    }
+    let replies = Arc::new(HttpReplies {
+        connections: Mutex::new(Vec::new()),
+        accepted: AtomicU64::new(0),
+        mode: std::sync::atomic::AtomicU16::new(200),
+        resume: Semaphore::new(0),
+    });
+    let routes = routes.layer(middleware::from_fn_with_state(
+        replies.clone(),
+        |axum::extract::State(replies): axum::extract::State<Arc<HttpReplies>>,
+         ConnectInfo(peer): ConnectInfo<SocketAddr>,
+         request: Request,
+         next: Next| async move {
+            assert_eq!(request.version(), axum::http::Version::HTTP_11);
+            let path = request.uri().path().to_owned();
+            replies.connections.lock().unwrap().push(peer);
+            let mut response = next.run(request).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            match replies.mode.load(Ordering::Relaxed) {
+                code @ (307 | 308) => {
+                    *response.status_mut() = StatusCode::from_u16(code).unwrap();
+                    response
+                        .headers_mut()
+                        .insert(axum::http::header::LOCATION, path.parse().unwrap());
+                    response
+                }
+                0 => {
+                    let lost = std::io::Error::other("connection lost after owner response");
+                    let stream = futures_util::stream::once(async { Err::<Bytes, _>(lost) });
+                    axum::response::Response::new(Body::from_stream(stream))
+                }
+                1 => {
+                    replies.resume.acquire().await.unwrap().forget();
+                    response
+                }
+                200 => response,
+                299 => {
+                    response
+                        .headers_mut()
+                        .insert(axum::http::header::CONNECTION, "close".parse().unwrap());
+                    response
+                }
+                code => panic!("unexpected test mode {code}"),
+            }
+        },
+    ));
+    let counted = replies.clone();
+    let listener = listener.tap_io(move |_| {
+        counted.accepted.fetch_add(1, Ordering::Relaxed);
+    });
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            routes.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let values = [b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8"];
+    for (index, (status, value)) in [200, 200, 200, 299, 307, 308, 0, 1]
+        .into_iter()
+        .zip(values)
+        .enumerate()
+    {
+        replies.mode.store(status, Ordering::Relaxed);
+        let call = owner_call(&route, source, value);
+        let reply = drive(
+            &mut cluster,
+            &mut messages,
+            std::pin::pin!(transport.call_owner(&call)),
+        )
+        .await;
+        if matches!(status, 200 | 299) {
+            assert_eq!(reply.unwrap().outcome, Ok(ClientResponse::Stored));
+        } else {
+            assert!(reply.is_err(), "response mode {status}");
+        }
+        assert_eq!(fixture.owner.owner_applies(), (index + 1) as u64);
+        assert_eq!(fixture.version(), (index + 1) as u64);
+        if status == 1 {
+            replies.resume.add_permits(1);
+        }
+        assert_eq!(replies.connections.lock().unwrap().len(), index + 1);
+        if index < 4 {
+            assert_eq!(replies.accepted.load(Ordering::Relaxed), 1);
+        }
+    }
+    server.abort();
+    let peers = replies.connections.lock().unwrap();
+    assert_ne!(
+        peers[3], peers[4],
+        "calls after closing the pooled socket must reconnect"
+    );
+    let ordinary_connections = peers[..4]
+        .iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    assert_eq!(ordinary_connections, 1);
+    eprintln!(
+        "ordinary forwarded PUTs: 4 calls, 4 owner effects, {ordinary_connections} connection"
+    );
+    let prefix = raft.partition_snapshot().unwrap().value_prefixes[&fixture.partition];
+    let history = values.map(|value| value.as_slice());
+    assert_eq!(
+        fixture.owner.assert_put_history(prefix, &history),
+        fixture.transport.replicas[0].assert_put_history(prefix, &history)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_forwarded_owner_wait_preserves_original_deadline() {
+    use hydracache_cluster_testkit::{RaftFilterAction, RaftPacketFilter};
+
+    let Group {
+        mut cluster,
+        fixture,
+        backend,
+        mut messages,
+        unrelated,
+    } = Group::new().await;
+    cluster.filters().add_filter(
+        RaftPacketFilter::new()
+            .recv(2)
+            .message_type(MessageType::MsgAppend)
+            .action(RaftFilterAction::Hold),
+    );
+    let epoch = super::super::route_fixture::propose_wave(&mut cluster, &fixture.owner, unrelated);
+    cluster.tick_node(1);
+    let view = cluster.node(3).partition_snapshot().unwrap();
+    assert_eq!(view.epoch, epoch);
+    let route = fixture.owner.placement(&view, fixture.partition).unwrap();
+    let source = &fixture.transport.replicas[0].local;
+    let routed = RoutedValueBackend::new(Arc::new(backend), deadline_profile(), 1024);
+    let mut call = serde_json::to_value(owner_call(&route, source, b"deadline")).unwrap();
+    call["expires_at_ms"] = serde_json::json!(crate::hc2::unix_time_ms() + 200);
+    let mut put = std::pin::pin!(async {
+        routed
+            .receive(
+                source.node.as_str(),
+                epoch.value(),
+                serde_json::from_value(call).unwrap(),
+            )
+            .await
+            .outcome
+    });
+    assert!(futures_util::poll!(put.as_mut()).is_pending());
+    for delay in [5, 10, 20, 20] {
+        tokio::time::advance(Duration::from_millis(delay)).await;
+        assert!(futures_util::poll!(put.as_mut()).is_pending());
+    }
+    cluster.filters().recover();
+    let delayed = cluster.filters().release_held();
+    cluster.drain_until_idle(delayed);
+    cluster.tick_node(1);
+    let (_, reply) = hold_round(&mut cluster, put.as_mut(), &mut messages, false).await;
+    tokio::time::advance(Duration::from_millis(126)).await;
+    cluster.drain_until_idle(reply);
+    let result = drive(&mut cluster, &mut messages, put.as_mut()).await;
+    assert_eq!(result.unwrap_err().code, ClientErrorCode::DeadlineExceeded);
+    assert_eq!(fixture.owner.owner_applies(), 0);
+    assert_eq!(fixture.version(), 0);
+}
+
+#[tokio::test]
+async fn plan027_b33c_transport_disconnect_before_owner_receive() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    let Group {
+        fixture, backend, ..
+    } = Group::new().await;
+    let raft = backend.raft.clone();
+    let view = raft.partition_snapshot().unwrap();
+    let route = fixture.owner.placement(&view, fixture.partition).unwrap();
+    let source = &fixture.transport.replicas[0].local;
+    let owner = Arc::new(RoutedValueBackend::new(
+        Arc::new(backend),
+        deadline_profile(),
+        1024,
+    ));
+    for stop in 0..4 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (transport, _) = crate::grid_host::test_owner_http_transport(
+            owner.clone(),
+            fixture.owner.clone(),
+            raft.clone(),
+            source.node.clone(),
+            listener.local_addr().unwrap(),
+        );
+        let call = owner_call(&route, source, b"disconnect");
+        let mut pending = std::pin::pin!(transport.call_owner(&call));
+        let disconnect = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            // Read only the chosen portion of the request, then close without an ACK.
+            if stop == 0 {
+                return;
+            }
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+            assert!(line.starts_with("POST "));
+            let mut len = None;
+            loop {
+                line.clear();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+            if stop > 1 {
+                let size = if stop == 2 { 1 } else { len.unwrap() };
+                let mut body = vec![0; size];
+                socket.read_exact(&mut body).await.unwrap();
+                if stop == 3 {
+                    let decoded: hydracache_cluster_transport_axum::ClusterOpaqueMessage =
+                        serde_json::from_slice(&body).unwrap();
+                    let full: OwnerCall =
+                        serde_json::from_slice(&decoded.decode_payload().unwrap()).unwrap();
+                    assert_eq!(hash(&full), hash(&call));
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            () = disconnect => {}
+            reply = &mut pending => panic!("no local TCP connection reached cut {stop}: {reply:?}"),
+        }
+        assert!(pending.await.is_err());
+        assert!(futures_util::poll!(std::pin::pin!(listener.accept())).is_pending());
+        assert_eq!(fixture.owner.owner_applies(), 0);
+    }
 }

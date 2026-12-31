@@ -411,6 +411,7 @@ fn owner_records_with_seeds(
     let mut errors = Vec::new();
     let mut epoch_rows = Vec::new();
     let mut effect_rows = Vec::new();
+    let mut watch_rows = BTreeMap::<_, Vec<_>>::new();
     for member_slot in 0..3 {
         let file = File::open(process_root.join(format!("member-{member_slot}.log")))?;
         let expected_node = expected_nodes.map(|nodes| nodes[usize::from(member_slot)]);
@@ -451,6 +452,21 @@ fn owner_records_with_seeds(
                     } else {
                         effect_rows.push(row);
                     }
+                } else {
+                    let data = &row.record["data"];
+                    let watch = match row.record["event"].as_str() {
+                        Some("registration") if data["result"] == "registered" => {
+                            data["watch"].as_u64()
+                        }
+                        Some("epoch_transition") => data[0].as_u64(),
+                        _ => None,
+                    };
+                    if let Some(watch) = watch {
+                        watch_rows
+                            .entry((member_slot, watch))
+                            .or_default()
+                            .push(row);
+                    }
                 }
                 continue;
             }
@@ -469,6 +485,44 @@ fn owner_records_with_seeds(
         }
     }
     forwards.bind(&mut records, &mut errors);
+    for (&(generation, correlation), invocation) in &records {
+        if invocation.forwarded.is_none() {
+            continue;
+        }
+        for path in &invocation.put_path {
+            let Some(watch) = path.record.continuity.as_ref() else {
+                continue;
+            };
+            let Some(id) = watch["registration"]["watch"].as_u64() else {
+                continue;
+            };
+            let witnesses = watch_rows.get(&(path.member_slot, id));
+            let registration = &watch["registration"];
+            let epoch = &watch["last_epoch_transition"];
+            // Fixtures can omit the separate watch stream. When the owner
+            // records it, join by watch ID and compare the reported cuts.
+            let owner_records_watches = watch_rows
+                .range((path.member_slot, 0)..=(path.member_slot, u64::MAX))
+                .any(|(_, rows)| rows.iter().any(|row| row.record["event"] == "registration"));
+            if owner_records_watches
+                && registration["initial_joint"].is_boolean()
+                && witnesses.is_none_or(|rows| {
+                    !rows.iter().any(|row| {
+                        row.record["event"] == "registration" && row.record["data"] == *registration
+                    }) || (!epoch.is_null()
+                        && !rows.iter().any(|row| {
+                            row.record["event"] == "epoch_transition"
+                                && row.record["data"][1] == *epoch
+                        }))
+                })
+            {
+                errors.push(
+                    json!({"error":"invalid_forwarded_watch_witness", "generation":generation,
+                    "correlation":correlation, "member_slot":path.member_slot, "line":path.line}),
+                );
+            }
+        }
+    }
     errors.extend(cluster_redelivery_errors(
         &records,
         &epoch_rows,
@@ -533,6 +587,43 @@ fn applied_entry<'a>(
 
 fn effect_entry(row: &ServerRow<Value>) -> Option<AppliedEntry<'_>> {
     applied_entry(&row.record, &row.record["data"], "entry_sha256")
+}
+
+fn forwarded_predecessor_evidence<'a>(
+    path: &PutPath,
+    rows: &'a [OwnerRow],
+) -> Option<(confirmation::Prefix, u64, OwnerAttempt<'a>)> {
+    let predecessor = path.predecessor_read.as_ref()?;
+    let split = rows.iter().position(|row| {
+        matches!(
+            row.event,
+            Event::Entered {
+                continuation_of: Some(_),
+                attempt: Some(0),
+                ..
+            }
+        )
+    })?;
+    let start = rows[..split]
+        .iter()
+        .rposition(|row| matches!(row.event, Event::Entered { .. }))?;
+    let initial = validate_attempt(&rows[start..split], true).ok()?;
+    if initial.context != path.proof_context.as_deref()
+        || path
+            .replication
+            .as_ref()
+            .is_some_and(|replication| replication.prior != Some(predecessor.prefix))
+    {
+        return None;
+    }
+    let (read, _) = validate_predecessor_read(
+        path,
+        Some(&initial),
+        &rows[split..],
+        predecessor.prefix.partition,
+    )
+    .ok()?;
+    Some((predecessor.prefix, initial.index?, read?))
 }
 
 fn cluster_redelivery_errors(
@@ -650,7 +741,7 @@ fn cluster_redelivery_errors(
                 .map(|delivery| {
                     (
                         json!(delivery.prefix),
-                        json!(delivery.prior),
+                        Some(json!(delivery.prior)),
                         delivery.entry_sha256,
                     )
                 })
@@ -674,7 +765,7 @@ fn cluster_redelivery_errors(
                     {
                         certificates.push((
                             json!(prefix),
-                            json!(prior),
+                            Some(json!(prior)),
                             redelivery_hashes(prefix).1,
                         ));
                     }
@@ -702,10 +793,23 @@ fn cluster_redelivery_errors(
                 let Ok(prefix) = serde_json::from_value(after.clone()) else {
                     continue;
                 };
-                certificates.push((after.clone(), before.clone(), redelivery_hashes(prefix).1));
+                certificates.push((
+                    after.clone(),
+                    Some(before.clone()),
+                    redelivery_hashes(prefix).1,
+                ));
+            }
+            // PLAN-022 certifies the predecessor before installing the writer's
+            // value. Its certificate is visible in Raft even if the second Q times out.
+            let predecessor = forwarded
+                .then(|| forwarded_predecessor_evidence(&path.record, &invocation.owner))
+                .flatten();
+            if let Some((prefix, _, _)) = &predecessor {
+                certificates.push((json!(prefix), None, redelivery_hashes(*prefix).1));
             }
             let mut invocation_effects = Vec::new();
             for (prefix, prior, expected_hash) in certificates {
+                let predecessor = predecessor.as_ref().filter(|_| prior.is_none());
                 let mut effective = BTreeSet::new();
                 let mut valid = true;
                 for row in effect_rows {
@@ -726,9 +830,20 @@ fn cluster_redelivery_errors(
                         valid = false;
                         continue;
                     };
-                    let effect = data.get("before") == Some(&prior)
-                        && data["after"] == prefix
-                        && prior != prefix;
+                    let effect = data["after"] == prefix
+                        && data["before"] != prefix
+                        && if let Some(prior) = &prior {
+                            data.get("before") == Some(prior)
+                        } else {
+                            predecessor.is_some_and(|(prefix, initial_index, read)| {
+                                data.get("before")
+                                    .and_then(|before| serde_json::from_value(before.clone()).ok())
+                                    .is_some_and(|before| prefix_follows(*prefix, before))
+                                    && *initial_index < index
+                                    && read.index.is_none_or(|proof| index <= proof)
+                                    && read.issued.is_none_or(|authority| term <= authority.term)
+                            })
+                        };
                     let epoch = epochs.get(&(run, node, index, term, hash));
                     valid &= hash == expected_hash
                         && epoch.is_some()
@@ -783,13 +898,18 @@ fn cluster_redelivery_errors(
                             .is_none_or(|(_, index, _, _)| effect["cut"]["index"] != *index)
                     })
                 {
-                    errors.push(json!({"error":"invalid_cluster_redelivery_effect",
+                    let error = if predecessor.is_some() {
+                        "invalid_forward_predecessor_effect"
+                    } else {
+                        "invalid_cluster_redelivery_effect"
+                    };
+                    errors.push(json!({"error":error,
                         "generation":generation, "correlation":correlation, "prefix":prefix}));
                 }
                 if valid {
                     for &entry in &effective {
                         let claimant = claimed_effects.entry(entry).or_default();
-                        if success {
+                        if success && predecessor.is_none() {
                             let first = *claimant.get_or_insert(id);
                             if first != id {
                                 errors.push(json!({"error":"raft_effect_claimed_by_multiple_successful_calls",
@@ -799,7 +919,7 @@ fn cluster_redelivery_errors(
                         }
                     }
                 }
-                if forwarded {
+                if forwarded && predecessor.is_none() {
                     invocation_effects.extend(
                         effective
                             .into_iter()
@@ -1264,6 +1384,190 @@ struct InitialTransition {
     reason: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InitialEpochSummary {
+    cut: ConfirmationWatchCut,
+    previous_epoch: u64,
+    entry_term: u64,
+    command: String,
+    affects_partition: bool,
+    previous_phase: String,
+    phase: String,
+}
+
+fn validate_initial_epoch_summary(
+    path: &PutPath,
+    continuity: &Value,
+    history: &[InitialTransition],
+) -> Result<(), &'static str> {
+    let invalid = "invalid_initial_history";
+    let last = history.last().ok_or(invalid)?.cut;
+    let initial_epoch = history.iter().rfind(|item| item.reason == "epoch");
+    let Some(summary) = continuity
+        .get("last_epoch_transition")
+        .filter(|row| !row.is_null())
+    else {
+        return if initial_epoch.is_none()
+            && path
+                .continuations
+                .iter()
+                .all(|attempt| attempt.last_transition_index == 0)
+            && path
+                .confirmations
+                .iter()
+                .all(|attempt| attempt.last_transition_index == 0)
+        {
+            Ok(())
+        } else {
+            Err(invalid)
+        };
+    };
+    let summary: InitialEpochSummary =
+        serde_json::from_value(summary.clone()).map_err(|_| invalid)?;
+    let cut = summary.cut;
+    if cut.node != last.node
+        || summary.previous_epoch.checked_add(1) != Some(cut.epoch)
+        || cut.index != cut.applied
+        || cut.configuration_index > cut.index
+        || cut.index > cut.commit
+        || !(1..=cut.term).contains(&summary.entry_term)
+        || !matches!(
+            summary.command.as_str(),
+            "member" | "leave" | "start" | "cancel" | "promote" | "repair"
+        )
+        || (summary.command == "cancel" && summary.affects_partition)
+    {
+        return Err(invalid);
+    }
+
+    if cut.epoch == last.epoch {
+        let expected = initial_epoch.ok_or(invalid)?.cut;
+        // The epoch summary uses the raw leader. Initial history masks a
+        // removed leader until the runtime recognizes an eligible one.
+        let removed = history
+            .iter()
+            .position(|item| item.cut == expected)
+            .and_then(|position| {
+                history[..position]
+                    .windows(2)
+                    .rfind(|pair| {
+                        pair[1].reason == "leader_removed" && pair[1].cut.term == expected.term
+                    })
+                    .map(|pair| pair[0].cut.leader)
+            });
+        if (ConfirmationWatchCut {
+            leader: expected.leader,
+            ..cut
+        }) != expected
+            || (cut.leader != expected.leader
+                && !(expected.leader == 0 && removed == Some(cut.leader)))
+            || summary.affects_partition
+            || summary.previous_phase != "watching"
+            || summary.phase != "watching"
+        {
+            return Err(invalid);
+        }
+        return Ok(());
+    }
+
+    // A later apply can overwrite the summary once initial preparation is over.
+    // Order it after the initial history and, when present, the first install.
+    let install: Option<ConfirmationWatchCut> = continuity["fresh_install"]
+        .get("cut")
+        .map(|value| serde_json::from_value(value.clone()).map_err(|_| invalid))
+        .transpose()?;
+    let lower = install.unwrap_or(last);
+    let expected_phase = if summary.affects_partition {
+        "revoked"
+    } else if summary.previous_phase == "proposed" {
+        "proposal_expired"
+    } else {
+        summary.previous_phase.as_str()
+    };
+    if summary.previous_epoch < lower.epoch
+        || cut.index <= lower.applied
+        || cut.term < lower.term
+        || cut.configuration_index < lower.configuration_index
+        || cut.commit < lower.commit
+        || (cut.term == lower.term
+            && lower.leader != 0
+            && cut.leader != 0
+            && cut.leader != lower.leader)
+        || !matches!(
+            summary.previous_phase.as_str(),
+            "watching" | "proposed" | "proposal_expired" | "applied"
+        )
+        || summary.phase != expected_phase
+        || (summary.affects_partition
+            && (continuity["revocation"]["cut"] != continuity["last_epoch_transition"]["cut"]
+                || continuity["revocation"]["phase"] != summary.previous_phase
+                || !matches!(
+                    (
+                        summary.command.as_str(),
+                        continuity["revocation"]["reason"].as_str()
+                    ),
+                    ("start", Some("own_task_started"))
+                        | (
+                            "member",
+                            Some(
+                                "backup_generation_changed"
+                                    | "owner_generation_changed"
+                                    | "member_placement_changed"
+                            )
+                        )
+                        | ("leave", Some("member_left_placement_changed"))
+                        | ("promote", Some("primary_promoted"))
+                        | ("repair", Some("backup_replaced"))
+                )))
+    {
+        return Err(invalid);
+    }
+    if let Some(invalidation) = continuity["invalidations"]
+        .as_array()
+        .and_then(|rows| rows.last())
+    {
+        let transition = &invalidation["transition"];
+        let invalidated = transition["cut"]["epoch"].as_u64().ok_or(invalid)?;
+        if invalidated > cut.epoch
+            || (invalidated == cut.epoch && transition != &continuity["last_epoch_transition"])
+        {
+            return Err(invalid);
+        }
+    }
+    // A continuation, confirmation or final certificate observed at this
+    // epoch bounds the apply cut. An older observation can precede this entry.
+    if path.continuations.iter().any(|attempt| {
+        (attempt.epoch == cut.epoch
+            && !summary.affects_partition
+            && attempt.last_transition_index != cut.index)
+            || (attempt.epoch >= cut.epoch
+                && (attempt.candidate_index < cut.index
+                    || attempt.configuration_index < cut.configuration_index))
+    }) || path.confirmations.iter().any(|attempt| {
+        (attempt.epoch == cut.epoch
+            && !summary.affects_partition
+            && attempt.last_transition_index != cut.index)
+            || (attempt.epoch >= cut.epoch && attempt.candidate_index < cut.index)
+    }) || path.certificate_cut.as_ref().is_some_and(|certificate| {
+        certificate.epoch >= cut.epoch
+            && (certificate.applied < cut.index
+                || certificate.commit < cut.commit
+                || certificate.configuration_index < cut.configuration_index
+                || certificate.term < cut.term)
+    }) {
+        return Err(invalid);
+    }
+    Ok(())
+}
+
+fn observed_route_epoch(path: &PutPath) -> Option<u64> {
+    match (path.direct_route_epoch, path.forwarded_epoch) {
+        (Some(epoch), None) | (None, Some(epoch)) => Some(epoch),
+        _ => None,
+    }
+}
+
 fn validate_initial_history(
     path: &PutPath,
     partition: u32,
@@ -1282,8 +1586,9 @@ fn validate_initial_history(
         .ok_or(invalid)?;
     if registration["result"] != "registered"
         || registration["partition"] != partition
-        || Some(previous.epoch) != path.direct_route_epoch
+        || Some(previous.epoch) != observed_route_epoch(path)
         || previous.node == 0
+        || previous.index != previous.applied
         || previous.commit != previous.applied
         || previous.configuration_index > previous.applied
     {
@@ -1314,7 +1619,11 @@ fn validate_initial_history(
         let configuration = cut.configuration_index > previous.configuration_index;
         let epoch = cut.epoch != previous.epoch;
         let reason = if epoch {
-            if previous.epoch.checked_add(1) != Some(cut.epoch) || configuration || term_or_leader {
+            if previous.epoch.checked_add(1) != Some(cut.epoch)
+                || cut.index <= previous.applied
+                || configuration
+                || term_or_leader
+            {
                 return Err(invalid);
             }
             "epoch"
@@ -1345,9 +1654,12 @@ fn validate_initial_history(
             || cut.configuration_index < previous.configuration_index
             || cut.applied < previous.applied
             || cut.commit < previous.commit
+            || cut.index != cut.applied
             || cut.index > cut.commit
+            || cut.configuration_index > cut.applied
             || (!configuration && joint != transition.joint)
-            || (configuration && cut.configuration_index > cut.commit)
+            || (configuration
+                && (cut.configuration_index != cut.index || cut.index <= previous.applied))
         {
             return Err(invalid);
         }
@@ -1357,6 +1669,9 @@ fn validate_initial_history(
         joint = transition.joint;
         previous = cut;
         checked.push(transition);
+    }
+    if path.initial_registration.is_none() {
+        validate_initial_epoch_summary(path, continuity, &checked)?;
     }
     let changes = watch_authority_changes(history).map_err(|_| invalid)?;
     if changes.len() < generation as usize
@@ -1738,7 +2053,7 @@ fn validate_observed_initial_reads<'a>(
                 || term != issued.term
                 || history[position].joint
                 || index < issued.configuration_index
-                || index < history[position].cut.index
+                || index < history[position].cut.commit
                 || initial_refresh
                     .as_ref()
                     .is_some_and(|permit| index < permit.applied)
@@ -1769,6 +2084,29 @@ fn validate_observed_initial_reads<'a>(
             return Err(invalid);
         }
         reads.push(current);
+    }
+    if path.forwarded_epoch.is_some() {
+        if reads.iter().filter(|read| read.issued.is_some()).count() > 8 {
+            return Err("forward_initial_read_limit");
+        }
+        let mut retries = BTreeMap::<usize, usize>::new();
+        for probes in path
+            .initial_fences
+            .iter()
+            .map(|fence| &fence.readiness_probes)
+            .chain(std::iter::once(&path.readiness_probes))
+        {
+            for pair in probes
+                .windows(2)
+                .filter(|pair| pair[0].slot == pair[1].slot)
+            {
+                let spent = retries.entry(pair[0].slot).or_default();
+                *spent += 1;
+                if *spent > 2 {
+                    return Err("forward_initial_probe_limit");
+                }
+            }
+        }
     }
     let result = path
         .events
@@ -1837,10 +2175,10 @@ fn validate_observed_initial_reads<'a>(
         return Err("missing_initial_readiness");
     }
     if path.predecessor_read.is_none() {
-        if let Some(image) = path
+        if let Some((watch, image)) = path
             .continuity
             .as_ref()
-            .and_then(|watch| watch.get("fresh_install"))
+            .and_then(|watch| watch.get("fresh_install").map(|image| (watch, image)))
         {
             let proof = reads.last().ok_or(invalid)?;
             let [_, generation, issued_index, _] = proof.initial_put.ok_or(invalid)?;
@@ -1849,8 +2187,20 @@ fn validate_observed_initial_reads<'a>(
             let authority = proof.issued.ok_or(invalid)?;
             let context: [u8; 16] =
                 serde_json::from_value(image["proof_context"].clone()).map_err(|_| invalid)?;
+            let prefix: confirmation::Prefix =
+                serde_json::from_value(image["prefix"].clone()).map_err(|_| invalid)?;
+            let prior: Option<confirmation::Prefix> =
+                serde_json::from_value(image.get("prior").ok_or(invalid)?.clone())
+                    .map_err(|_| invalid)?;
             if image["generation"] != generation
                 || image["prepare_started"] != true
+                || prefix.partition != partition
+                || prefix.epoch != cut.epoch
+                || !prefix_follows(prefix, prior)
+                || watch["registration"].get("prior") != image.get("prior")
+                || path.replication.as_ref().is_some_and(|replication| {
+                    prefix != replication.prefix || prior != replication.prior
+                })
                 || proof.outcome != Outcome::Completed
                 || proof.context != Some(format!("{:032x}", u128::from_be_bytes(context)).as_str())
                 || (
@@ -1866,7 +2216,14 @@ fn validate_observed_initial_reads<'a>(
                     authority.epoch,
                     authority.configuration_index,
                 )
+                || cut.index != cut.applied
                 || cut.applied != cut.commit
+                || watch["proposal"]["cut"]["applied"]
+                    .as_u64()
+                    .is_some_and(|applied| applied < cut.applied)
+                || watch["effect_index"]
+                    .as_u64()
+                    .is_some_and(|effect| effect <= cut.applied)
                 || proof
                     .index
                     .is_none_or(|index| cut.applied < index || index < issued_index)
@@ -2652,9 +3009,14 @@ fn validate_put_path(
     let last = steps.last().copied().unwrap().step();
     let update = ("route", "updated_under_proof");
     let checked_route = steps.iter().position(|event| event.step() == update);
+    let route_epoch = if observed_initial {
+        observed_route_epoch(path)
+    } else {
+        path.direct_route_epoch
+    };
     if let Some(position) = checked_route {
         if path.refreshed
-            || path.direct_route_epoch.is_none_or(|epoch| {
+            || route_epoch.is_none_or(|epoch| {
                 if observed_initial {
                     path.start_epoch.is_none_or(|start| start <= epoch)
                 } else {
@@ -2671,9 +3033,7 @@ fn validate_put_path(
             return Err("invalid_route_update_under_proof");
         }
     } else if !path.refreshed
-        && path
-            .direct_route_epoch
-            .is_some_and(|epoch| path.start_epoch != Some(epoch))
+        && route_epoch.is_some_and(|epoch| path.start_epoch != Some(epoch))
         && steps.iter().any(|event| {
             event.stage == "local_install"
                 || matches!(
@@ -3391,6 +3751,10 @@ fn validate_readiness_probes(
         backups,
         |_, _| Ok(()),
     )?;
+    // A predecessor read starts only after every backup proved its image.
+    if path.predecessor_read.is_some() && exact != backups {
+        return Err("invalid_readiness_coverage");
+    }
     if cut.is_some_and(|cut| {
         exact != backups
             || cut.prior != request.required
@@ -3737,6 +4101,22 @@ fn validate_initial_replication_registration(
                         .all(|(record, role)| role_matches(record, role))
             })
     };
+    if let Some(predecessor) = path
+        .predecessor_read
+        .as_ref()
+        .filter(|_| path.forwarded_epoch.is_some())
+    {
+        let prior = registration.get("prior").ok_or("invalid_initial_watch")?;
+        let prior = serde_json::from_value(prior.clone()).map_err(|_| "invalid_initial_watch")?;
+        if !matches_replication(registration)
+            || path.initial_registration.is_some()
+            || !prefix_follows(predecessor.prefix, prior)
+            || replication.prior != Some(predecessor.prefix)
+        {
+            return Err("invalid_successor_watch");
+        }
+        return Ok(());
+    }
     if !matches_replication(registration)
         || registration.get("prior") != Some(&json!(replication.prior))
     {
@@ -3782,7 +4162,7 @@ fn validate_continuations<'a>(
     mut rows: &'a [OwnerRow],
     partition: u32,
     backups: usize,
-    observed_initial: bool,
+    initial_history_checked: bool,
 ) -> Result<(Vec<OwnerAttempt<'a>>, &'a [OwnerRow]), &'static str> {
     let events = &path.events;
     let mut starts = events
@@ -3795,7 +4175,7 @@ fn validate_continuations<'a>(
     let mut current = None;
     let mut previous: Option<&ContinuationAttempt> = None;
     let mut authorised: Option<&confirmation::Decision> = None;
-    let history = installed_authority_history(path, initial, observed_initial)?;
+    let history = installed_authority_history(path, initial, initial_history_checked)?;
     let mut previous_context = initial.and_then(|read| read.context);
     let mut previous_retirement: Option<Authority> = None;
     let first_generation = initial
@@ -4680,6 +5060,7 @@ fn validate_put_success(
     path: &PutPath,
     initial: Option<&OwnerAttempt<'_>>,
     continuations: &[OwnerAttempt<'_>],
+    interleaved_forward: bool,
 ) -> Result<(), &'static str> {
     let [.., previous, decision] = path.events.as_slice() else {
         return Err("missing_put_decision");
@@ -4689,7 +5070,8 @@ fn validate_put_success(
     }
 
     let confirmation = path.confirmations.first();
-    let requires_effect = path.first_read_context.is_some()
+    let requires_effect = (path.first_read_context.is_some()
+        && !(path.forwarded_epoch.is_some() && path.predecessor_read.is_some()))
         || !path.continuations.is_empty()
         || confirmation.is_some()
         || waited_for_replica(path);
@@ -4861,7 +5243,13 @@ fn validate_put_success(
             };
             if (late_effect
                 && (cut.generation != Some(late_generation)
-                    || !watch.is_some_and(|watch| late_effect_was_revoked(watch, used, cut))))
+                    || !watch.is_some_and(|watch| {
+                        if interleaved_forward {
+                            registration_was_lost(watch, prior, false, read, cut)
+                        } else {
+                            late_effect_was_revoked(watch, used, cut)
+                        }
+                    })))
                 || (discarded
                     && (cut.generation.is_some()
                         || !watch.is_some_and(|watch| {
@@ -5331,10 +5719,25 @@ fn watch_authority_changes(
     Ok(changes)
 }
 
+fn forwarded_predecessor_uses_initial_watch(path: &PutPath, watch: &Value) -> bool {
+    path.forwarded_epoch.is_some()
+        && path.predecessor_read.is_some()
+        && path.initial_registration.is_none()
+        && [
+            "fresh_install",
+            "proposal",
+            "proposals",
+            "effect_index",
+            "effect_cut",
+        ]
+        .iter()
+        .all(|field| watch[*field].is_null())
+}
+
 fn installed_authority_history(
     path: &PutPath,
     initial: Option<&OwnerAttempt<'_>>,
-    observed_initial: bool,
+    initial_history_checked: bool,
 ) -> Result<Vec<ConfirmationAuthorityChange>, &'static str> {
     let invalid = "invalid_installed_authority_history";
     let watch = path.continuity.as_ref().unwrap_or(&Value::Null);
@@ -5342,8 +5745,11 @@ fn installed_authority_history(
     if watch.get("redeliveries").is_some() && !watch["proposals"].is_array() {
         return Err(invalid);
     }
-    // The observed initial validator checks these changes against the registration.
-    if observed_initial && has_no_installed_put(path) {
+    // The initial validators already checked pre-install changes against the registration.
+    // A forwarded successor can also install with the original watch still recorded.
+    if initial_history_checked
+        && (has_no_installed_put(path) || forwarded_predecessor_uses_initial_watch(path, watch))
+    {
         return Ok(Vec::new());
     }
     if watch["proposals"].is_array() {
@@ -5497,7 +5903,9 @@ fn confirmation_history(
 ) -> Result<Option<ConfirmationHistory>, &'static str> {
     let invalid = "invalid_confirmation_authority_history";
     let diagnostic = path.continuity.as_ref().unwrap_or(&Value::Null);
-    if diagnostic["effect_cut"].is_null() && diagnostic["authority_changes"].is_null() {
+    if (diagnostic["effect_cut"].is_null() && diagnostic["authority_changes"].is_null())
+        || forwarded_predecessor_uses_initial_watch(path, diagnostic)
+    {
         return Ok(None);
     }
     let watch = diagnostic["registration"]["watch"]
@@ -6295,13 +6703,6 @@ fn validate_confirmation<'a>(
 
 fn uses_observed_initial(path: &PutPath, rows: &[OwnerRow]) -> bool {
     path.observed_initial
-        // The trusted registration records initial_joint even before issuing Q.
-        // Older registrations do not carry this field.
-        || (path.continuity.as_ref().is_some_and(|watch| {
-            watch["registration"]["initial_joint"].is_boolean()
-        }) && path.events.iter().rev().nth(1).is_some_and(|event| {
-            event.step() == ("read_index", "deadline_expired")
-        }))
         || rows.iter().any(|row| {
             matches!(
                 row.event,
@@ -6311,6 +6712,219 @@ fn uses_observed_initial(path: &PutPath, rows: &[OwnerRow]) -> bool {
                 }
             )
         })
+        // A modern watch can expire before issuing Q. After an intervening
+        // effect, the server can issue an ordinary Q under that same watch.
+        || (path.continuity.as_ref().is_some_and(|watch| {
+            watch["registration"]["initial_joint"].is_boolean()
+                && !(path.forwarded_epoch.is_some()
+                    && watch["revocation"]["reason"] == "different_effect"
+                    && rows.iter().any(|row| matches!(row.event, Event::Issued { .. })))
+        }) && path.events.iter().rev().nth(1).is_some_and(|event| {
+            event.step() == ("read_index", "deadline_expired")
+        }))
+}
+
+fn validate_forwarded_registration(
+    path: &PutPath,
+    reads: &[OwnerAttempt<'_>],
+    attempt: WriterAttempt<'_>,
+    fixture_nodes: Option<&[u64; 3]>,
+    backups: usize,
+    observed_initial: bool,
+) -> Result<bool, &'static str> {
+    let invalid = "invalid_initial_history";
+    let watch = path.continuity.as_ref().ok_or(invalid)?;
+    let registration = &watch["registration"];
+    let cut: ConfirmationWatchCut =
+        serde_json::from_value(registration["cut"].clone()).map_err(|_| invalid)?;
+    let prior: Option<confirmation::Prefix> =
+        serde_json::from_value(registration.get("prior").ok_or(invalid)?.clone())
+            .map_err(|_| invalid)?;
+    let role = |record: &Value| {
+        let fingerprint = record["node_sha256"].as_str().ok_or(invalid)?;
+        if fingerprint.len() != 64
+            || !fingerprint
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(invalid);
+        }
+        Ok(Role {
+            node: record["node"].as_u64().ok_or(invalid)?,
+            generation: record["generation"].as_u64().ok_or(invalid)?,
+        })
+    };
+    let roles = confirmation::Roles {
+        owner: role(&registration["owner"])?,
+        backups: registration["backups"]
+            .as_array()
+            .ok_or(invalid)?
+            .iter()
+            .map(role)
+            .collect::<Result<_, _>>()?,
+    };
+    if !valid_replica_roles(&roles, cut.node, backups, fixture_nodes)
+        || fixture_nodes.is_some_and(|nodes| {
+            roles.owner.node != nodes[usize::from(attempt.writer_slot)]
+                || roles.backups.iter().any(|role| {
+                    role.node != nodes[usize::from(writer_ingress(attempt.writer_slot, true))]
+                })
+        })
+        || prior.is_some_and(|prior| {
+            prior.partition != attempt.partition || prior.version == 0 || prior.epoch > cut.epoch
+        })
+        || path
+            .replication
+            .as_ref()
+            .is_some_and(|replication| replication.roles != roles)
+    {
+        return Err(invalid);
+    }
+
+    let mut interleaved = false;
+    let readiness_prior = if observed_initial {
+        if let Some(predecessor) = &path.predecessor_read {
+            if !prefix_follows(predecessor.prefix, prior) {
+                return Err(invalid);
+            }
+        } else if path
+            .replication
+            .as_ref()
+            .is_some_and(|replication| replication.prior != prior)
+        {
+            return Err(invalid);
+        }
+        Some(prior)
+    } else {
+        let (_, history) = validate_initial_history(path, attempt.partition)?;
+        if let Some((read, authority)) = reads
+            .first()
+            .and_then(|read| read.issued.map(|authority| (read, authority)))
+        {
+            // An ordinary Q is allowed only after an intervening effect revoked
+            // the registration on its original route, before its first issue.
+            let revocation: ConfirmationWatchCut =
+                serde_json::from_value(watch["revocation"]["cut"].clone()).map_err(|_| invalid)?;
+            let same_authority = |cut: ConfirmationWatchCut| {
+                (
+                    cut.node,
+                    cut.term,
+                    Some(cut.leader),
+                    cut.epoch,
+                    cut.configuration_index,
+                ) == (
+                    authority.node,
+                    authority.term,
+                    authority.leader,
+                    authority.epoch,
+                    authority.configuration_index,
+                )
+            };
+            if history.len() != 1
+                || !same_authority(cut)
+                || !same_authority(revocation)
+                || watch["phase"] != "revoked"
+                || watch["revocation"]["phase"] != "watching"
+                || watch["revocation"]["reason"] != "different_effect"
+                || ["fresh_install", "proposals", "effect_index", "effect_cut"]
+                    .iter()
+                    .any(|field| !watch[*field].is_null())
+                || path.initial_registration.is_some()
+                || !path.confirmations.is_empty()
+                || !path.continuations.is_empty()
+                || revocation.index != revocation.applied
+                || revocation.index <= cut.applied
+                || revocation.commit < revocation.index
+                || read.index.is_some_and(|index| index < revocation.commit)
+            {
+                return Err(invalid);
+            }
+            let follows_interleaving = |current: confirmation::Prefix| {
+                let registered_version = prior.map_or(0, |prior| prior.version);
+                current.partition == attempt.partition
+                    && current.epoch <= cut.epoch
+                    && current.version > registered_version
+                    && (current.version - registered_version != 1 || prefix_follows(current, prior))
+            };
+            interleaved = true;
+            if let Some(predecessor) = &path.predecessor_read {
+                // Readiness used Y before PLAN-022 completed Z. The ensuing
+                // installation is based on Z, without registering a new watch.
+                let ready = path
+                    .readiness_probes
+                    .first()
+                    .map(|probe| {
+                        probe
+                            .request
+                            .as_ref()
+                            .and_then(|request| request.required)
+                            .filter(|&required| {
+                                follows_interleaving(required)
+                                    && prefix_follows(predecessor.prefix, Some(required))
+                            })
+                            .ok_or(invalid)
+                    })
+                    .transpose()?;
+                if predecessor
+                    .prefix
+                    .version
+                    .saturating_sub(prior.map_or(0, |prior| prior.version))
+                    < 2
+                    || path
+                        .replication
+                        .as_ref()
+                        .is_some_and(|replication| replication.prior != Some(predecessor.prefix))
+                {
+                    return Err(invalid);
+                }
+                ready.map(Some)
+            } else {
+                let readiness_prior = path
+                    .replication
+                    .as_ref()
+                    .map(|replication| replication.prior);
+                if readiness_prior
+                    .is_some_and(|prior| prior.is_none_or(|current| !follows_interleaving(current)))
+                {
+                    return Err(invalid);
+                }
+                readiness_prior
+            }
+        } else {
+            if !has_no_installed_put(path) {
+                return Err(invalid);
+            }
+            if let Some(revocation) = watch.get("revocation").filter(|row| !row.is_null()) {
+                let revoked: ConfirmationWatchCut =
+                    serde_json::from_value(revocation["cut"].clone()).map_err(|_| invalid)?;
+                let last = history.last().ok_or(invalid)?.cut;
+                if watch["phase"] != "revoked"
+                    || revocation["phase"] != "watching"
+                    || revoked.node != last.node
+                    || revoked.term < last.term
+                    || revoked.epoch < last.epoch
+                    || revoked.configuration_index < last.configuration_index
+                    || revoked.configuration_index > revoked.applied
+                    || revoked.index != revoked.applied
+                    || revoked.applied < last.applied
+                    || revoked.commit < last.commit.max(revoked.applied)
+                {
+                    return Err(invalid);
+                }
+            }
+            Some(prior)
+        }
+    };
+
+    if path.readiness_probes.iter().any(|probe| {
+        probe.request.as_ref().is_none_or(|request| {
+            roles.backups.get(probe.slot) != Some(&request.target)
+                || readiness_prior.is_some_and(|prior| request.required != prior)
+        })
+    }) {
+        return Err(invalid);
+    }
+    Ok(interleaved)
 }
 
 #[derive(Debug, PartialEq)]
@@ -6366,9 +6980,12 @@ fn validate_server<'a>(
             "wrong_owner"
         });
     }
-    let (path, reply_expired) = if let Some(hop) = &rows.forwarded {
-        let reply_expired = match hop.validate(attempt, reply, rows)? {
-            forward::ForwardDisposition::Put { reply_expired } => reply_expired,
+    let (path, reply_expired, waited) = if let Some(hop) = &rows.forwarded {
+        let (reply_expired, waited) = match hop.validate(attempt, reply, rows)? {
+            forward::ForwardDisposition::Put {
+                reply_expired,
+                waited,
+            } => (reply_expired, waited),
             forward::ForwardDisposition::Refused(reason) => {
                 if !rows.put_path.is_empty()
                     || !rows.owner.is_empty()
@@ -6396,10 +7013,10 @@ fn validate_server<'a>(
         if path.member_slot != attempt.writer_slot {
             return Err("wrong_owner");
         }
-        forward::validate_path(&path.record)?;
-        (path, reply_expired)
+        forward::validate_path(&path.record, waited)?;
+        (path, reply_expired, waited)
     } else {
-        (path.expect("direct path already checked"), false)
+        (path.expect("direct path already checked"), false, false)
     };
     if rows
         .owner
@@ -6463,6 +7080,27 @@ fn validate_server<'a>(
         Vec::new()
     } else {
         validate_owner(attempt.writer_slot, attempt.outcome == "applied", initial)?
+    };
+    let check_forwarded_registration = waited
+        || (forwarded
+            && !observed_initial
+            && path.record.continuity.as_ref().is_some_and(|watch| {
+                watch["registration"]["initial_joint"].is_boolean()
+                    && (watch["revocation"]["reason"] == "different_effect"
+                        || (has_no_installed_put(&path.record)
+                            && reads.iter().all(|read| read.issued.is_none())))
+            }));
+    let interleaved_forward = if check_forwarded_registration {
+        validate_forwarded_registration(
+            &path.record,
+            &reads,
+            attempt,
+            fixture_nodes,
+            backups,
+            observed_initial,
+        )?
+    } else {
+        false
     };
     if !watched_initial && path.record.refreshed != (reads.len() == 2) {
         return Err("read_index_refresh_path_mismatch");
@@ -6550,7 +7188,7 @@ fn validate_server<'a>(
         confirmation,
         attempt.partition,
         backups,
-        observed_initial,
+        observed_initial || (check_forwarded_registration && has_no_installed_put(&path.record)),
     )?;
     let confirmations = validate_confirmation(
         &path.record,
@@ -6561,7 +7199,12 @@ fn validate_server<'a>(
         fixture_nodes,
         backups,
     )?;
-    validate_put_success(&path.record, predecessor.as_ref().or(read), &continuations)?;
+    validate_put_success(
+        &path.record,
+        predecessor.as_ref().or(read),
+        &continuations,
+        interleaved_forward,
+    )?;
     let redelivered = validate_redelivery_reads(&path.record, &rows.redelivery)?;
     // Keep direct trace diagnostics ahead of the fixture-specific placement check.
     if let Some(nodes) = fixture_nodes.filter(|_| !forwarded) {
@@ -7318,14 +7961,53 @@ mod tests {
     }
 
     impl ForwardFixture {
+        fn change_path(&mut self, change: impl FnOnce(&mut Value)) {
+            let (_, line) = self
+                .logs
+                .iter_mut()
+                .find(|(_, line)| line.starts_with(PUT_PATH_PREFIX))
+                .unwrap();
+            let (prefix, payload) = line.split_once(" {").unwrap();
+            let mut path = serde_json::from_str(&format!("{{{payload}")).unwrap();
+            change(&mut path);
+            *line = format!("{prefix} {path}");
+        }
+
+        fn record_epoch_wait(&mut self, count: u8) {
+            let index = self.hop("put_entered");
+            let (prefix, payload) = self.logs[index].1.split_once(" {").unwrap();
+            let mut decision: Value = serde_json::from_str(&format!("{{{payload}")).unwrap();
+            decision["wait_count"] = json!(count);
+            self.logs[index].1 = format!("{prefix} {decision}");
+        }
+
         fn push_call(&mut self, slot: u8, path: PutPath, reads: Vec<OwnerRow>, value: &[u8]) {
             let ingress = writer_ingress(slot, true);
             let generation = writer_generation(slot);
             let fingerprint = format!("{slot:064x}");
             let digest: [u8; 32] = sha2::Sha256::digest(value).into();
-            let replication = path.replication.as_ref().unwrap();
-            let partition = replication.prefix.partition;
-            let epoch = replication.prefix.epoch;
+            let replication = path.replication.as_ref();
+            let partition = replication.map_or_else(
+                || {
+                    path.continuity.as_ref().unwrap()["registration"]["partition"]
+                        .as_u64()
+                        .unwrap() as u32
+                },
+                |cut| cut.prefix.partition,
+            );
+            let epoch = path
+                .forwarded_epoch
+                .unwrap_or_else(|| replication.unwrap().prefix.epoch);
+            let (kind, reply) = if let Some((error, _)) = self.sdk_refusal {
+                let error = if error == "DeadlineExceeded" {
+                    StableErrorCode::StableErrorDeadlineExceeded
+                } else {
+                    StableErrorCode::StableErrorUnavailable
+                };
+                ("refused", reply(ReplyKind::None, Some(error as i32), None))
+            } else {
+                ("stored", reply(ReplyKind::Mutation, Some(0), Some(true)))
+            };
             let hop = |payload: Value| format!("HYDRACACHE_M3_OWNER_CALL {fingerprint} {payload}");
             self.attempts
                 .push((slot, partition, crate::hex_digest(&digest)));
@@ -7343,12 +8025,14 @@ mod tests {
             }));
             self.logs.extend([
                 (slot, format!("{PUT_PATH_PREFIX}owner_call {fingerprint} {}", json!(path))),
-                (slot, hop(json!({"stage":"owner_reply", "kind":"stored"}))),
-                (ingress, hop(json!({"stage":"ingress_reply", "generation":generation, "correlation":7, "kind":"stored"}))),
-                (ingress, format!("{REPLY_PREFIX}{generation} 7 {}",
-                    json!(reply(ReplyKind::Mutation, Some(0), Some(true))))),
+                (slot, hop(json!({"stage":"owner_reply", "kind":kind}))),
+                (ingress, hop(json!({"stage":"ingress_reply", "generation":generation, "correlation":7, "kind":kind}))),
+                (ingress, format!("{REPLY_PREFIX}{generation} 7 {}", json!(reply))),
             ]);
-            let cut = path.certificate_cut.as_ref().unwrap();
+            let (Some(replication), Some(cut)) = (replication, path.certificate_cut.as_ref())
+            else {
+                return;
+            };
             let index = path
                 .continuity
                 .as_ref()
@@ -7400,8 +8084,17 @@ mod tests {
         }
 
         fn report_with_nodes(&self, forward_writers: bool, nodes: Option<[u64; 3]>) -> Value {
+            self.report_with_seeds(forward_writers, nodes, &[])
+        }
+
+        fn report_with_seeds(
+            &self,
+            forward_writers: bool,
+            nodes: Option<[u64; 3]>,
+            seeds: &[confirmation::Prefix],
+        ) -> Value {
             let (records, errors) =
-                self.records_with_identity(&[], nodes.as_ref(), Some("synthetic"));
+                self.records_with_identity(seeds, nodes.as_ref(), Some("synthetic"));
             let mut sdk = capture(0);
             for slot in [1, 2] {
                 if !self.attempts.iter().any(|(writer, _, _)| *writer == slot) {
@@ -9374,6 +10067,593 @@ mod tests {
             .unwrap_or_else(|| panic!("missing {case}"))
     }
 
+    #[test]
+    fn plan027_b33_forwarded_observed_fence_proof_is_bound_to_call_epoch() {
+        for case in ["InitialFenceConfiguration", "InitialFenceEpoch"] {
+            let row = normalize_initial_row(&observed_initial_server_row(case)).unwrap();
+            let mut path = captured_path(&row).unwrap();
+            let owner = captured_owner_rows(&row, &path);
+            let epoch = path.direct_route_epoch.take().unwrap();
+            path.forwarded_epoch = Some(epoch);
+            let mut fixture = ForwardFixture {
+                logs: Vec::new(),
+                attempts: Vec::new(),
+                sdk_refusal: None,
+            };
+            fixture.push_call(1, path, owner, b"first");
+            let report = fixture.report(true);
+            assert_eq!(report["run_passed"], true, "{case}: {}", report["errors"]);
+
+            let index = fixture.hop("put_entered");
+            fixture.logs[index].1 = fixture.logs[index].1.replace(
+                &format!("\"local_epoch\":{epoch}"),
+                &format!("\"local_epoch\":{}", epoch + 1),
+            );
+            fixture.reject("invalid_forward_route_decision");
+        }
+    }
+
+    fn forwarded_fence_fixture(row: &Value) -> ForwardFixture {
+        let mut path = captured_path(row).unwrap();
+        let owner = captured_owner_rows(row, &path);
+        path.forwarded_epoch = path.direct_route_epoch.take();
+        let mut fixture = ForwardFixture {
+            logs: Vec::new(),
+            attempts: Vec::new(),
+            sdk_refusal: None,
+        };
+        fixture.push_call(1, path, owner, b"first");
+        fixture
+    }
+
+    fn b33_forwarded_server_row(case: &str) -> Value {
+        include_str!("../fixtures/imap_put_forwarded_b33_rows.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|row| row["case"] == case)
+            .unwrap_or_else(|| panic!("missing {case}"))
+    }
+
+    fn b33_captured_forward(row: &Value, value: &[u8]) -> ForwardFixture {
+        let raft = row["raft"].as_array();
+        let owner = row["path"]["continuity"]["registration"]["owner"]["node"].as_u64();
+        let row = normalize_initial_row_for_owner(row, owner).unwrap();
+        let registration = &row["path"]["continuity"]["registration"];
+        let epoch = row["decision"]["call_epoch"]
+            .as_u64()
+            .or_else(|| registration["cut"]["epoch"].as_u64());
+        let refused =
+            row["path"]["events"].as_array().unwrap().last().unwrap()["outcome"] == "before_apply";
+        let mut path = captured_path(&row).unwrap();
+        path.forwarded_epoch = epoch;
+        let reads = captured_owner_rows(&row, &path);
+        let error = match row["error"].as_str() {
+            Some("DeadlineExceeded") => Some("DeadlineExceeded"),
+            Some("Unavailable") => Some("Unavailable"),
+            Some(error) => panic!("unexpected captured reply {error}"),
+            None => refused.then_some("Unavailable"),
+        };
+        let mut fixture = ForwardFixture {
+            logs: Vec::new(),
+            attempts: Vec::new(),
+            sdk_refusal: error.map(|error| (error, true)),
+        };
+        fixture.push_call(1, path, reads, value);
+        if let Some(waited) = row["decision"]["wait_count"].as_u64() {
+            fixture.record_epoch_wait(u8::try_from(waited).unwrap());
+        }
+        if let Some(hop) = row["hop"].as_array() {
+            assert_eq!(hop.len(), 5);
+            for record in hop {
+                let index = fixture.hop(record["stage"].as_str().unwrap());
+                fixture.logs[index].1 = format!("HYDRACACHE_M3_OWNER_CALL {:064x} {record}", 1);
+            }
+        }
+        if let Some(records) = raft {
+            fixture.logs.retain(|(_, line)| {
+                !line.starts_with("HYDRACACHE_M3_EPOCH ")
+                    && !line.starts_with("HYDRACACHE_M3_PUT_RAFT ")
+            });
+            let registration = &row["path"]["continuity"]["registration"];
+            let owner = registration["owner"]["node"].clone();
+            let backup = registration["backups"][0]["node"].clone();
+            for entry in records {
+                let mut record = entry["row"].clone();
+                record["run"] = json!("synthetic");
+                let (tag, node) = match entry["tag"].as_str().unwrap() {
+                    "epoch" => ("HYDRACACHE_M3_EPOCH", &mut record["node"]),
+                    "effect" => ("HYDRACACHE_M3_PUT_RAFT", &mut record["data"]["node"]),
+                    "registration" => {
+                        ("HYDRACACHE_M3_PUT_RAFT", &mut record["data"]["cut"]["node"])
+                    }
+                    "epoch_transition" => (
+                        "HYDRACACHE_M3_PUT_RAFT",
+                        &mut record["data"][1]["cut"]["node"],
+                    ),
+                    kind => panic!("unexpected Raft fixture record {kind}"),
+                };
+                let slot = match node.as_u64().unwrap() {
+                    2 => {
+                        *node = owner.clone();
+                        1
+                    }
+                    3 => {
+                        *node = backup.clone();
+                        2
+                    }
+                    node => panic!("unexpected fixture node {node}"),
+                };
+                fixture.logs.push((slot, format!("{tag} {record}")));
+            }
+        }
+        fixture
+    }
+
+    #[test]
+    fn plan027_b33_forwarded_predecessor_election_reconciles() {
+        let row = b33_forwarded_server_row("ForwardedPredecessorElection");
+        let normalized = normalize_initial_row(&row).unwrap();
+        let path = captured_path(&normalized).unwrap();
+        let reads = captured_owner_rows(&normalized, &path);
+        let predecessor = path.predecessor_read.as_ref().unwrap().prefix;
+        assert_eq!(path.replication.as_ref().unwrap().prior, Some(predecessor));
+        assert_eq!(predecessor.version, 1);
+        assert_eq!(path.replication.as_ref().unwrap().prefix.version, 2);
+        assert!(path.initial_registration.is_none());
+        assert!(row["path"]["continuity"]["fresh_install"].is_null());
+        assert_eq!(
+            row["path"]["continuity"]["authority_changes"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let proof = path.predecessor_read.as_ref().unwrap().proof_index.unwrap();
+        let initial = reads
+            .iter()
+            .find_map(|row| match row.event {
+                Event::Finished { index, .. } => index,
+                _ => None,
+            })
+            .unwrap();
+        let effects = row["raft"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| {
+                entry["tag"] == "effect" && entry["row"]["data"]["after"] == json!(predecessor)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(effects.len(), 2);
+        assert!(effects.iter().all(|effect| {
+            let index = effect["row"]["data"]["index"].as_u64().unwrap();
+            initial < index && index <= proof
+        }));
+        let mut fixture = b33_captured_forward(&row, b"second");
+        let report = fixture.report_with_seeds(true, None, &[predecessor]);
+        assert_eq!(report["run_passed"], true, "{}", report["errors"]);
+
+        fixture.change_path(|path| {
+            path["continuity"]["authority_changes"][0]["previous"]["leader"] = json!(3);
+        });
+        let report = fixture.report_with_seeds(true, None, &[predecessor]);
+        assert_eq!(report["complete"], false);
+        assert!(
+            report["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["error"] == "invalid_initial_history"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn plan027_b33_forwarded_initial_epoch_summary_cannot_hide_transition() {
+        let mut row =
+            normalize_initial_row(&observed_initial_server_row("InitialFenceEpoch")).unwrap();
+        row["path"]["continuity"]["last_epoch_transition"]["cut"]["epoch"] = json!(5);
+        forwarded_fence_fixture(&row).reject("invalid_initial_history");
+    }
+
+    #[test]
+    fn plan027_b33_forwarded_epoch_summary_checks_every_cut_field() {
+        let row = normalize_initial_row(&observed_initial_server_row("InitialFenceEpoch")).unwrap();
+        for (field, value) in [
+            ("node", json!(1)),
+            ("term", json!(2)),
+            ("leader", json!(3)),
+            ("epoch", json!(7)),
+            ("configuration_index", json!(1)),
+            ("applied", json!(7)),
+            ("commit", json!(9)),
+            ("index", json!(7)),
+        ] {
+            let mut damaged = row.clone();
+            damaged["path"]["continuity"]["last_epoch_transition"]["cut"][field] = value;
+            forwarded_fence_fixture(&damaged).reject("invalid_initial_history");
+        }
+        for (field, value) in [
+            ("previous_epoch", json!(4)),
+            ("entry_term", json!(2)),
+            ("command", json!("prefix")),
+            ("previous_phase", json!("applied")),
+            ("phase", json!("applied")),
+        ] {
+            let mut damaged = row.clone();
+            damaged["path"]["continuity"]["last_epoch_transition"][field] = value;
+            forwarded_fence_fixture(&damaged).reject("invalid_initial_history");
+        }
+        let mut damaged = row;
+        damaged["path"]["continuity"]["last_epoch_transition"] = Value::Null;
+        forwarded_fence_fixture(&damaged).reject("invalid_initial_history");
+    }
+
+    #[test]
+    fn plan027_b33_forwarded_initial_image_cannot_forge_applied_index() {
+        let mut row =
+            normalize_initial_row(&observed_initial_server_row("InitialFenceEpoch")).unwrap();
+        row["path"]["continuity"]["fresh_install"]["cut"]["index"] = json!(7);
+        forwarded_fence_fixture(&row).reject("invalid_observed_initial_read");
+    }
+
+    #[test]
+    fn plan027_b33_forwarded_initial_image_checks_every_cut_field() {
+        let row = normalize_initial_row(&observed_initial_server_row("InitialFenceEpoch")).unwrap();
+        for (field, value) in [
+            ("node", json!(1)),
+            ("term", json!(2)),
+            ("leader", json!(3)),
+            ("epoch", json!(7)),
+            ("configuration_index", json!(1)),
+            ("applied", json!(7)),
+            ("commit", json!(9)),
+        ] {
+            let mut damaged = row.clone();
+            damaged["path"]["continuity"]["fresh_install"]["cut"][field] = value;
+            forwarded_fence_fixture(&damaged).reject("invalid_observed_initial_read");
+        }
+    }
+
+    #[test]
+    fn plan027_b33_forwarded_epoch_summary_can_follow_install() {
+        let row = b33_forwarded_server_row("ForwardedLaterEpoch");
+        let watch = &row["path"]["continuity"];
+        assert_eq!(watch["fresh_install"]["cut"]["epoch"], 4);
+        assert_eq!(watch["last_epoch_transition"]["cut"]["epoch"], 5);
+        let mut fixture = b33_captured_forward(&row, b"initial");
+        let report = fixture.report(true);
+        assert_eq!(report["run_passed"], true, "{}", report["errors"]);
+        fixture.change_path(|path| {
+            path["continuity"]["last_epoch_transition"] = Value::Null;
+        });
+        fixture.reject("invalid_initial_history");
+    }
+
+    #[test]
+    fn plan027_b33_forwarded_wait_requires_complete_registration() {
+        let mut fixture = forwarded_fixture(1);
+        fixture.record_epoch_wait(1);
+        fixture.change_path(|path| {
+            path["continuity"] = json!({"registration": {
+                "result":"registered", "initial_joint":false, "partition":149,
+                "watch":123, "cut":{"epoch":5}
+            }});
+        });
+        fixture.reject("invalid_initial_history");
+    }
+
+    #[test]
+    fn plan027_b33_forwarded_wait_reconciles_server_schedules() {
+        for case in [
+            "WaitCatchUp",
+            "WaitThenRefresh",
+            "WaitRefusedBeforeIssue",
+            "WaitInterleaved",
+        ] {
+            let row = b33_forwarded_server_row(case);
+            let fixture = b33_captured_forward(&row, b"late view");
+            let seeds: Vec<confirmation::Prefix> = if case == "WaitInterleaved" {
+                vec![serde_json::from_value(row["path"]["replication"]["prior"].clone()).unwrap()]
+            } else {
+                Vec::new()
+            };
+            let report = fixture.report_with_seeds(true, None, &seeds);
+            assert_eq!(report["complete"], true, "{case}: {}", report["errors"]);
+            assert_eq!(
+                report["run_passed"],
+                case != "WaitRefusedBeforeIssue",
+                "{case}: {}",
+                report["errors"]
+            );
+        }
+    }
+
+    fn b33_interleaving_report(row: &Value) -> Value {
+        let fixture = b33_captured_forward(row, b"x");
+        let seed: Option<confirmation::Prefix> =
+            serde_json::from_value(row["seed"].clone()).unwrap();
+        fixture.report_with_seeds(true, None, seed.as_slice())
+    }
+
+    fn assert_b33_interleavings(rows: &str) {
+        let failures: Vec<_> = rows
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter_map(|row| {
+                let report = b33_interleaving_report(&row);
+                let passed = row["error"].is_null();
+                (report["complete"] != true || report["run_passed"] != passed).then(|| {
+                    json!({"case": row["case"], "errors": report["errors"],
+                        "complete": report["complete"], "run_passed": report["run_passed"]})
+                })
+            })
+            .collect();
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn plan027_b33_forwarded_interleaving_reconciles_server_traces() {
+        assert_b33_interleavings(include_str!(
+            "../fixtures/imap_put_forwarded_b33_interleaving.jsonl"
+        ));
+    }
+
+    #[test]
+    fn plan027_b33_forwarded_interleaving_does_not_authorize_an_observed_read_in_joint() {
+        let fixture = include_str!("../fixtures/imap_put_forwarded_b33_interleaving.jsonl");
+        let mut row = fixture
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|row| row["case"].as_str().unwrap().ends_with("-Joint-Complete"))
+            .unwrap();
+        let watch = &row["path"]["continuity"]["registration"];
+        assert_eq!(watch["initial_joint"], true);
+        assert!(row["reads"][1]["initial_put"].is_null());
+        row["reads"][1]["initial_put"] = json!([
+            watch["watch"],
+            0,
+            watch["cut"]["commit"],
+            watch["cut"]["term"]
+        ]);
+        row["reads"][2]["put_generation"] = json!(0);
+        let report = b33_interleaving_report(&row);
+        assert_eq!(report["complete"], false);
+        assert!(
+            report["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["error"] == "invalid_observed_initial_read"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn plan027_b33_forwarded_interleaving_preserves_observed_deadline_evidence() {
+        let mut row = observed_initial_server_row("InitialRound3StableQuorum");
+        assert_eq!(replay_initial_deadline(&row), Ok(()));
+        row["reads"][1]["initial_put"] = Value::Null;
+        row["reads"][2]["put_generation"] = Value::Null;
+        assert_eq!(
+            replay_initial_deadline(&row),
+            Err("invalid_observed_initial_read")
+        );
+    }
+
+    #[test]
+    fn plan027_b33_forwarded_interleaving_bounds_predecessor_raft_effect() {
+        let fixture = include_str!("../fixtures/imap_put_forwarded_b33_interleaving.jsonl");
+        let mut row = fixture
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|row| row["case"] == "TesterInterleavedPredecessor")
+            .unwrap();
+        let prefix = row["path"]["predecessor_read"]["prefix"].clone();
+        let later = json!(row["path"]["certificate_cut"]["applied"].as_u64().unwrap() + 1);
+        let witness = row["raft"].as_array_mut().unwrap();
+        let old_index = witness
+            .iter()
+            .find(|entry| entry["row"]["data"]["proposal"] == prefix)
+            .unwrap()["row"]["data"]["index"]
+            .clone();
+        for entry in witness {
+            if entry["row"]["data"]["proposal"] == prefix {
+                entry["row"]["data"]["index"] = later.clone();
+            } else if entry["tag"] == "epoch" && entry["row"]["index"] == old_index {
+                entry["row"]["index"] = later.clone();
+            }
+        }
+        let report = b33_interleaving_report(&row);
+        assert_eq!(report["complete"], false);
+        assert!(
+            report["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["error"] == "invalid_forward_predecessor_effect"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn plan027_b33_forwarded_interleaving_binds_readiness_to_the_intervening_prefix() {
+        let fixture = include_str!("../fixtures/imap_put_forwarded_b33_interleaving.jsonl");
+        let mut row = fixture
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|row| row["case"] == "Interleaving-true-Pinned-Predecessor")
+            .unwrap();
+        let path = &row["path"];
+        assert_eq!(
+            path["readiness_probes"][0]["request"]["required"],
+            row["seed"]
+        );
+        assert_eq!(
+            path["replication"]["prior"],
+            path["predecessor_read"]["prefix"]
+        );
+        assert_ne!(path["replication"]["prior"], row["seed"]);
+        assert_eq!(b33_interleaving_report(&row)["run_passed"], true);
+
+        let predecessor = path["predecessor_read"]["prefix"].clone();
+        row["path"]["readiness_probes"][0]["request"]["required"] = predecessor.clone();
+        row["path"]["readiness_probes"][0]["response"]["echo"]["required"] = predecessor;
+        let report = b33_interleaving_report(&row);
+        assert_eq!(report["complete"], false);
+        assert!(
+            report["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["error"] == "invalid_initial_history"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn plan027_b33_forwarded_predecessor_requires_complete_readiness() {
+        let fixture = include_str!("../fixtures/imap_put_forwarded_b33_interleaving.jsonl");
+        let row = fixture
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|row| row["case"] == "Interleaving-true-Pinned-Predecessor")
+            .unwrap();
+        assert_eq!(b33_interleaving_report(&row)["run_passed"], true);
+
+        let mut decode = row.clone();
+        decode["path"]["readiness_probes"][0]["response"] = json!("decode");
+        let mut echo = row.clone();
+        let epoch = &mut echo["path"]["readiness_probes"][0]["response"]["echo"]["epoch"];
+        *epoch = json!(epoch.as_u64().unwrap() + 1);
+        for (case, row, error) in [
+            ("decode", decode, "invalid_readiness_coverage"),
+            ("echo", echo, "invalid_backup_probe_response"),
+        ] {
+            let report = b33_interleaving_report(&row);
+            assert_eq!(report["complete"], false, "{case}: {report}");
+            assert!(
+                report["errors"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["error"] == error),
+                "{case}: {report}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan027_b33_forwarded_interleaving_reconciles_capture_matrix() {
+        if let Ok(path) = std::env::var("PLAN027_B33_INTERLEAVING_MATRIX") {
+            let rows = std::fs::read_to_string(path).unwrap();
+            assert_eq!(rows.lines().count(), 260);
+            assert_b33_interleavings(&rows);
+        }
+    }
+
+    #[test]
+    fn plan027_b33_forwarded_wait_registration_is_bound_to_reads_and_witness() {
+        let row = b33_forwarded_server_row("WaitCatchUp");
+        for (field, value) in [
+            ("/watch", json!(123)),
+            ("/initial_joint", json!(true)),
+            ("/cut/term", json!(2)),
+            ("/cut/leader", json!(3)),
+            ("/cut/applied", json!(5)),
+            ("/cut/index", json!(5)),
+            ("/cut/commit", json!(7)),
+            ("/owner/generation", json!(2)),
+            ("/backups/0/generation", json!(2)),
+        ] {
+            let mut fixture = b33_captured_forward(&row, b"late view");
+            fixture.change_path(|path| {
+                *path["continuity"]["registration"]
+                    .pointer_mut(field)
+                    .unwrap() = value;
+            });
+            let report = fixture.report(true);
+            assert_eq!(report["complete"], false, "{field}");
+        }
+
+        let row = b33_forwarded_server_row("WaitRefusedBeforeIssue");
+        for (field, value) in [("/watch", json!(123)), ("/owner/generation", json!(2))] {
+            let mut refused = b33_captured_forward(&row, b"late view");
+            refused.change_path(|path| {
+                *path["continuity"]["registration"]
+                    .pointer_mut(field)
+                    .unwrap() = value;
+            });
+            refused.reject("invalid_forwarded_watch_witness");
+        }
+
+        let mut refreshed =
+            b33_captured_forward(&b33_forwarded_server_row("WaitThenRefresh"), b"late view");
+        // A different valid epoch command still contradicts the actual Raft record.
+        refreshed.change_path(|path| {
+            path["continuity"]["last_epoch_transition"]["command"] = json!("start");
+        });
+        refreshed.reject("invalid_forwarded_watch_witness");
+    }
+
+    #[test]
+    fn plan027_b33_forwarded_initial_epoch_requires_unaffected_partition() {
+        let mut row =
+            normalize_initial_row(&observed_initial_server_row("InitialFenceEpoch")).unwrap();
+        assert_eq!(
+            forwarded_fence_fixture(&row).report(true)["run_passed"],
+            true
+        );
+        row["path"]["continuity"]["last_epoch_transition"]["affects_partition"] = json!(true);
+        forwarded_fence_fixture(&row).reject("invalid_initial_history");
+    }
+
+    #[test]
+    fn plan027_b33_forwarded_initial_epoch_must_follow_registration() {
+        let mut row =
+            normalize_initial_row(&observed_initial_server_row("InitialFenceEpoch")).unwrap();
+        assert_eq!(
+            forwarded_fence_fixture(&row).report(true)["run_passed"],
+            true
+        );
+        let watch = &mut row["path"]["continuity"];
+        watch["initial_transitions"][0]["cut"]["index"] =
+            watch["registration"]["cut"]["index"].clone();
+        forwarded_fence_fixture(&row).reject("invalid_initial_history");
+    }
+
+    #[test]
+    fn plan027_b33_forwarded_initial_image_matches_replication() {
+        let mut row =
+            normalize_initial_row(&observed_initial_server_row("InitialFenceEpoch")).unwrap();
+        assert_eq!(
+            forwarded_fence_fixture(&row).report(true)["run_passed"],
+            true
+        );
+        let byte = &mut row["path"]["continuity"]["fresh_install"]["prefix"]["digest"][0];
+        *byte = json!(byte.as_u64().unwrap() ^ 1);
+        forwarded_fence_fixture(&row).reject("invalid_observed_initial_read");
+    }
+
+    #[test]
+    fn plan027_b33_forwarded_wait_requires_registration_at_call_epoch() {
+        let mut fixture = forwarded_fixture(1);
+        assert_eq!(fixture.report(true)["run_passed"], true);
+        fixture.record_epoch_wait(1);
+        fixture.reject("invalid_forward_route");
+
+        for case in [
+            "InitialRound3StableInstall",
+            "InitialFenceConfiguration",
+            "InitialFenceEpoch",
+        ] {
+            let row = normalize_initial_row(&observed_initial_server_row(case)).unwrap();
+            let mut fixture = forwarded_fence_fixture(&row);
+            fixture.record_epoch_wait(1);
+            assert_eq!(fixture.report(true)["run_passed"], true, "{case}");
+        }
+    }
+
     fn observed_initial_server_row(case: &str) -> Value {
         include_str!("../fixtures/imap_put_initial_wait_rows.jsonl")
             .lines()
@@ -9884,9 +11164,24 @@ mod tests {
         sdk_outcome: &'static str,
         error: Option<StableErrorCode>,
     ) -> Result<(), &'static str> {
+        let row = normalize_initial_row(row)?;
+        let backups = row["path"]["replication"]["roles"]["backups"]
+            .as_array()
+            .map_or(1, Vec::len);
+        replay_captured_reply(&row, backups, sdk_outcome, error)
+    }
+
+    fn normalize_initial_row(row: &Value) -> Result<Value, &'static str> {
+        normalize_initial_row_for_owner(row, None)
+    }
+
+    fn normalize_initial_row_for_owner(
+        row: &Value,
+        owner: Option<u64>,
+    ) -> Result<Value, &'static str> {
         let mut row = row.clone();
-        let node = row["path"]["replication"]["roles"]["owner"]["node"]
-            .as_u64()
+        let node = owner
+            .or_else(|| row["path"]["replication"]["roles"]["owner"]["node"].as_u64())
             .map_or_else(
                 || row["path"]["continuity"]["registration"]["cut"]["node"].clone(),
                 |node| json!(node),
@@ -9915,7 +11210,7 @@ mod tests {
             }
             original["cut"]["node"] = node.clone();
         }
-        if row["path"]["observed_initial"] == true {
+        if owner.is_some() || row["path"]["observed_initial"] == true {
             fn translate_nodes(value: &mut Value, raw: &Value, node: &Value) {
                 match value {
                     Value::Object(fields) => {
@@ -9934,13 +11229,17 @@ mod tests {
                     _ => {}
                 }
             }
-            translate_nodes(&mut row, &registration_node, &node);
+            translate_nodes(&mut row["path"], &registration_node, &node);
+            for event in row["reads"].as_array_mut().unwrap() {
+                for field in ["authority", "retired_authority"] {
+                    if event[field].is_object() {
+                        event[field]["node"] = node.clone();
+                    }
+                }
+            }
         }
         row["path"]["continuity"]["registration"]["cut"]["node"] = node;
-        let backups = row["path"]["replication"]["roles"]["backups"]
-            .as_array()
-            .map_or(1, Vec::len);
-        replay_captured_reply(&row, backups, sdk_outcome, error)
+        Ok(row)
     }
 
     #[test]
@@ -11454,7 +12753,12 @@ mod tests {
         if expect_redelivery || !redelivery.is_empty() {
             validate_redelivery_reads(&path, &redelivery)?;
         }
-        validate_put_success(&path, predecessor.as_ref().or(Some(read)), &continuations)
+        validate_put_success(
+            &path,
+            predecessor.as_ref().or(Some(read)),
+            &continuations,
+            false,
+        )
     }
 
     #[test]
@@ -12792,7 +14096,9 @@ mod tests {
                 &mut rows,
                 1,
                 5,
-                &format!("{REPLY_PREFIX}75101 7 {{\"error\":0,\"retry\":1,\"kind\":\"mutation\",\"cancelled\":false}}"),
+                &format!(
+                    "{REPLY_PREFIX}75101 7 {{\"error\":0,\"retry\":1,\"kind\":\"mutation\",\"cancelled\":false}}"
+                ),
             ),
             Err("malformed_reply_row")
         );

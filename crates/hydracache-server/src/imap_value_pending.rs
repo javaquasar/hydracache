@@ -332,6 +332,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     lane,
                     next,
                     None,
+                    None,
                     deadline,
                     #[cfg(feature = "od7-read-trace")]
                     None,

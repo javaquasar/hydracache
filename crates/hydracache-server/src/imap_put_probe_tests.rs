@@ -138,6 +138,7 @@ async fn plan006_fresh_proof_cannot_rewrite_the_direct_call_epoch() {
         &backend.raft_transport,
         deadline,
         crate::imap_owner_read::InitialPutRead::First(before.epoch, None),
+        None,
         |_, _, _| true,
         |_| true,
         (|_| {}, &mut authority_wait),
@@ -167,7 +168,7 @@ async fn plan006_fresh_proof_cannot_rewrite_the_direct_call_epoch() {
     assert_eq!(contexts.len(), 2);
     assert_ne!(contexts[0], contexts[1]);
     let ready = backend
-        .ready_to_write(lane, &input, None, deadline, None)
+        .ready_to_write(lane, &input, None, None, deadline, None)
         .await;
     let _storage = lane.storage.try_lock().unwrap();
     let (prepared, _fence) = fresh
