@@ -350,6 +350,11 @@ pub const IMAP_METRIC_DESCRIPTORS: &[IMapMetricDescriptor] = &[
         "Failed or cancelled IMap replica acknowledgement waits."
     ),
     imap_metric!(
+        "candidate_probe_misses_total",
+        "counter",
+        "Missed IMap replica readiness probes by reason."
+    ),
+    imap_metric!(
         "replica_ack_seconds",
         "histogram",
         "Time spent waiting for successful IMap replica acknowledgements."

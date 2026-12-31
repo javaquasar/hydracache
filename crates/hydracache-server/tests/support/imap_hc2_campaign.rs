@@ -68,6 +68,11 @@ pub(super) struct ReplicaCheckpoint {
 }
 
 impl ReplicaCheckpoint {
+    #[cfg(target_os = "linux")]
+    pub fn digests(&self) -> &[IMapReplicaDigest; 2] {
+        &self.digests
+    }
+
     #[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
     pub fn prefix(&self) -> hydracache::PartitionValuePrefix {
         self.digests[0].prefix

@@ -15,6 +15,7 @@ use tokio::sync::{watch, Semaphore, SemaphorePermit, TryAcquireError};
 
 use crate::config::IMapOperationalConfig;
 use crate::imap_topology::PartitionMember;
+use crate::imap_value_plane::CandidateMissReason;
 
 pub(crate) const VALUE_WIRE_GENERATION: u16 = 2;
 pub(crate) const MAX_VALUE_MEMBERS: usize = 16;
@@ -228,6 +229,7 @@ pub(crate) struct IMapCounters {
     pub repairs: AtomicU64,
     pub handoffs: AtomicU64,
     pub dedup_replays: AtomicU64,
+    pub candidate_misses: [AtomicU64; CandidateMissReason::ALL.len()],
     ack_count: AtomicU64,
     ack_failed: AtomicU64,
     ack_sum_us: AtomicU64,
@@ -538,6 +540,12 @@ impl IMapOps {
                 value.load(Ordering::Relaxed)
             );
         }
+        let name = "hydracache_imap_candidate_probe_misses_total";
+        write_imap_metric_header(&mut out, name);
+        for reason in CandidateMissReason::ALL {
+            let count = counters.candidate_misses[reason as usize].load(Ordering::Relaxed);
+            let _ = writeln!(out, "{name}{{reason=\"{}\"}} {count}", reason.label());
+        }
         let partitions = IMapPartitionCounts::from_rows(&evidence.observation.rows);
         write_imap_metric_header(&mut out, "hydracache_imap_partitions");
         for (label, count) in [
@@ -768,6 +776,15 @@ mod tests {
         assert!(metrics.contains("hydracache_imap_replica_ack_seconds_bucket{le=\"0.000100\"} 1\n"));
         assert!(metrics.contains("hydracache_imap_replica_ack_seconds_bucket{le=\"0.000500\"} 2\n"));
         assert!(metrics.contains("hydracache_imap_replica_ack_seconds_count 2\n"));
+        assert_eq!(
+            metrics
+                .lines()
+                .filter(|line| line.starts_with("hydracache_imap_candidate_probe_misses_total{"))
+                .count(),
+            CandidateMissReason::ALL.len()
+        );
+        assert!(metrics
+            .contains("hydracache_imap_candidate_probe_misses_total{reason=\"epoch_behind\"} 0\n"));
         assert!(metrics.contains("hydracache_imap_replica_ack_failed_total 2\n"));
         assert!(metrics.contains("hydracache_imap_interrupted_installs NaN\n"));
         assert!(!metrics.contains("partition_id="));

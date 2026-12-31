@@ -391,7 +391,7 @@ impl ValueReplica {
             .filter(|owner| admitted(snapshot, owner))
             .map(|owner| (owner.node.clone(), owner.clone()))
             .collect();
-        self.observe_replica_endpoints(snapshot.epoch, transport, samples, &mut health, owners)
+        self.observe_replica_endpoints(snapshot, transport, samples, &mut health, owners)
             .await;
         let mut targets = Vec::new();
         let mut damaged = None;

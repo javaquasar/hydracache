@@ -82,7 +82,9 @@ pub(crate) use pending::test_point::REFUSE_FIRST_PROPOSAL;
 use pending::{apply_exact_replica, ExactAck, PreparedWrite};
 pub(crate) use primary_policy::{OrphanObservation, OrphanSourceActivity};
 pub use rebalance::ReplicaRebalanceReport;
-pub(crate) use rebalance::{BackupObservations, RebalanceHealth, RebalanceRequest};
+pub(crate) use rebalance::{
+    BackupObservations, CandidateMiss, CandidateMissReason, RebalanceHealth, RebalanceRequest,
+};
 
 pub(crate) const MAX_VALUE_BYTES: usize = 128 * 1024;
 const MAX_KEY_HEX_BYTES: usize = 64 * 1024;
@@ -236,6 +238,18 @@ pub(crate) trait ReplicaTransport: Send + Sync {
     }
     async fn check_candidate(&self, _request: ReplicaReady) -> CacheResult<ReplicaReady> {
         Err(repair_error("candidate transport unavailable"))
+    }
+
+    /// Like `check_candidate`, but names the reason of a miss.
+    /// The caller stops waiting at `deadline`.
+    async fn observe_candidate(
+        &self,
+        request: ReplicaReady,
+        _deadline: Instant,
+    ) -> Result<ReplicaReady, CandidateMiss> {
+        self.check_candidate(request)
+            .await
+            .map_err(CandidateMiss::from_error)
     }
 
     async fn call_owner(&self, _request: &OwnerCall) -> CacheResult<OwnerReply> {

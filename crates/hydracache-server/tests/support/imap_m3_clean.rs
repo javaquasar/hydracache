@@ -9,6 +9,7 @@ use hydracache_client_hc2::{ClientError, MutationResult};
 use hydracache_server::IMapReplicaDigest;
 use tokio::time::{timeout, timeout_at};
 
+use super::clean_audit::{survivor_candidates, verified_image};
 use super::*;
 
 #[cfg(feature = "od7-read-trace")]
@@ -614,6 +615,71 @@ async fn audit_reads(
     (matched, reads)
 }
 
+async fn audit_seed(
+    evidence: &mut Evidence,
+    cluster: &MemberCluster,
+    http: &reqwest::Client,
+    seed: &WriterSeed,
+    result: Option<&WriterResult>,
+    complete: bool,
+) -> (bool, usize) {
+    let initial_slots = [seed.slot, 3 - seed.slot];
+    let candidates = survivor_candidates(initial_slots, complete);
+    let (acknowledged, expected) = result.map_or((0, &seed.initial_value), |result| {
+        (result.acknowledged, &result.last_acknowledged)
+    });
+    let version = 1 + acknowledged;
+    let check = audit_pair(
+        cluster,
+        http,
+        &candidates,
+        seed.partition,
+        version,
+        seed.before.epoch(),
+    )
+    .await;
+    let (slots, verified, receipt) = match check {
+        Ok((slots, checkpoint)) => {
+            let reads = audit_reads(cluster, slots, &seed.key, expected).await;
+            let verified = verified_image(
+                checkpoint.digests().each_ref().map(Some),
+                &seed.before.digests()[0],
+                version,
+                acknowledged == 0,
+            ) && reads.0;
+            (
+                Some(slots),
+                verified,
+                json!({"checkpoint":checkpoint, "sdk_reads":reads.1}),
+            )
+        }
+        Err(error) => (None, false, json!({"error":error})),
+    };
+    let role_changed = slots.map(|slots| slots != initial_slots);
+    let mut observation = json!({
+        "partition":seed.partition, "slots":slots, "initial_slots":initial_slots,
+        "role_changed":role_changed, "verified":verified
+    });
+    if result.is_some() {
+        observation["kind"] = json!("writer");
+        observation["writer_slot"] = json!(seed.slot);
+        observation["expected_version"] = json!(version);
+        observation["expected_value_sha256"] = json!(sha256_hex(expected));
+        observation["receipt"] = receipt;
+    } else {
+        observation["kind"] = json!("ranking");
+        observation
+            .as_object_mut()
+            .unwrap()
+            .extend(receipt.as_object().unwrap().clone());
+    }
+    if slots.is_none() {
+        observation["candidate_slots"] = json!(candidates);
+    }
+    evidence.record("post_drain_verified", observation);
+    (verified, usize::from(role_changed == Some(true)))
+}
+
 async fn audit_after(
     evidence: &mut Evidence,
     cluster: &MemberCluster,
@@ -622,7 +688,8 @@ async fn audit_after(
     writers: &[WriterSeed; 2],
     results: &[WriterResult; 2],
     complete: bool,
-) -> bool {
+) -> (bool, usize) {
+    let initial_slots = [0, 1];
     let candidates: &[[u8; 2]] = if complete {
         &[[1, 2], [2, 1]]
     } else {
@@ -630,75 +697,46 @@ async fn audit_after(
     };
     let copy_epoch = copy.before.epoch() + u64::from(complete);
     let copy_audit = audit_pair(cluster, http, candidates, copy.partition, 1, copy_epoch).await;
-    let mut verified = match copy_audit {
+    let (mut verified, mut role_changes) = match copy_audit {
         Ok((slots, checkpoint)) => {
-            let before = checkpoint_digest(&json!(copy.before));
-            let after = json!(checkpoint);
-            let digest = checkpoint_digest(&after);
             let reads = audit_reads(cluster, slots, &copy.key, &copy.value).await;
-            let verified = reads.0
-                && before.prefix == digest.prefix
-                && before.image_sha256 == digest.image_sha256
-                && before.rows == digest.rows
-                && before.retained_outcomes == digest.retained_outcomes;
+            let before = &copy.before.digests()[0];
+            let verified = verified_image(
+                checkpoint.digests().each_ref().map(Some),
+                before,
+                before.prefix.version,
+                true,
+            ) && reads.0;
+            let role_changed = slots != initial_slots;
             evidence.record(
                 "post_drain_verified",
                 json!({
                     "kind":"copy", "partition":copy.partition, "slots":slots, "verified":verified,
-                    "checkpoint":after, "sdk_reads":reads.1
+                    "initial_slots":initial_slots, "role_changed":role_changed,
+                    "checkpoint":checkpoint, "sdk_reads":reads.1
                 }),
             );
-            verified
+            (verified, usize::from(role_changed))
         }
         Err(error) => {
             evidence.record(
                 "post_drain_verified",
                 json!({
                     "kind":"copy", "partition":copy.partition, "verified":false,
+                    "initial_slots":initial_slots, "role_changed":null,
                     "error":error, "candidate_slots":candidates
                 }),
             );
-            false
+            (false, 0)
         }
     };
     for (writer, result) in writers.iter().zip(results) {
-        let slots = [writer.slot, 3 - writer.slot];
-        let version = 1 + result.acknowledged;
-        let check = audit_pair(
-            cluster,
-            http,
-            &[slots],
-            writer.partition,
-            version,
-            writer.before.epoch(),
-        )
-        .await;
-        let (matched, receipt) = match check {
-            Ok((_, checkpoint)) => {
-                let after = json!(checkpoint);
-                let digest = checkpoint_digest(&after);
-                let reads =
-                    audit_reads(cluster, slots, &writer.key, &result.last_acknowledged).await;
-                let matched = reads.0
-                    && digest.prefix.version == version
-                    && digest.rows == writer.before.rows()
-                    && digest.retained_outcomes
-                        == checkpoint_digest(&json!(writer.before)).retained_outcomes;
-                (matched, json!({"checkpoint":after, "sdk_reads":reads.1}))
-            }
-            Err(error) => (false, json!({"error":error})),
-        };
-        evidence.record(
-            "post_drain_verified",
-            json!({
-                "kind":"writer", "writer_slot":writer.slot, "partition":writer.partition,
-                "slots":slots, "verified":matched, "expected_version":version,
-                "expected_value_sha256":sha256_hex(&result.last_acknowledged), "receipt":receipt
-            }),
-        );
+        let (matched, changes) =
+            audit_seed(evidence, cluster, http, writer, Some(result), complete).await;
         verified &= matched;
+        role_changes += changes;
     }
-    verified
+    (verified, role_changes)
 }
 
 fn preregister(
@@ -1021,7 +1059,7 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
         };
         evidence.record("failed_drain_roster", roster);
     }
-    let replicas_verified = audit_after(
+    let (replicas_verified, role_changes) = audit_after(
         &mut evidence,
         &cluster,
         &http,
@@ -1031,41 +1069,8 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
         complete,
     )
     .await;
-    let ranking_after = audit_pair(
-        &cluster,
-        &http,
-        &[[1, 2]],
-        ranking.partition,
-        1,
-        ranking.before.epoch(),
-    )
-    .await;
-    let ranking_verified = match ranking_after {
-        Ok((slots, checkpoint)) => {
-            let before = checkpoint_digest(&json!(ranking.before));
-            let after = json!(checkpoint);
-            let digest = checkpoint_digest(&after);
-            let reads = audit_reads(&cluster, slots, &ranking.key, &ranking.initial_value).await;
-            let matched = reads.0
-                && before.prefix == digest.prefix
-                && before.image_sha256 == digest.image_sha256;
-            evidence.record("post_drain_verified", json!({
-            "kind":"ranking", "partition":ranking.partition,"slots":slots,"verified":matched,
-            "checkpoint":after,"sdk_reads":reads.1
-        }));
-            matched
-        }
-        Err(error) => {
-            evidence.record(
-                "post_drain_verified",
-                json!({
-                    "kind":"ranking", "partition":ranking.partition,"verified":false,
-                    "error":error
-                }),
-            );
-            false
-        }
-    };
+    let (ranking_verified, ranking_role_changes) =
+        audit_seed(&mut evidence, &cluster, &http, &ranking, None, complete).await;
     let replicas_verified = replicas_verified && ranking_verified;
     let drain_body_ok = body
         .is_some_and(|body| body["drain"]["timed_out"] == false && body["drain"]["remaining"] == 0);
@@ -1083,7 +1088,7 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
     evidence.record("clean_result", json!({
         "passed":passed,"within_deadline":within_deadline,"replicas_verified":replicas_verified,
         "drain_body_ok":drain_body_ok,"writers_overlapped":writers_overlapped,"writers_ok":writer_failure.is_none(),
-        "stages_ok":stages["passed"]
+        "stages_ok":stages["passed"], "role_changes":role_changes + ranking_role_changes
     }));
     #[cfg(feature = "od7-read-trace")]
     let process_root = cluster.spec.root.clone();

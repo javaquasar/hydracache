@@ -7,6 +7,9 @@ use tokio::time::{sleep, Instant};
 use super::*;
 use imap_hc2_campaign::{observe_certified_pair, owner_checkpoint, ReplicaCheckpoint};
 
+#[path = "imap_m3_clean_audit.rs"]
+mod clean_audit;
+
 #[cfg(target_os = "linux")]
 #[path = "imap_m3_clean.rs"]
 mod clean;
@@ -22,6 +25,7 @@ const LOG_PREFIXES: &[&str] = &[
     "HYDRACACHE_IMAP_EVACUATION ",
     "HYDRACACHE_IMAP_DRAIN ",
     "HYDRACACHE_IMAP_PRIMARY_WAVE ",
+    "HYDRACACHE_IMAP_REPLICA_FAILED ",
     "HYDRACACHE_TEST_RAFT_OUTBOUND_FAULT_HIT ",
 ];
 

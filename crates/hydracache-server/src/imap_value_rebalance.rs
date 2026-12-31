@@ -20,26 +20,221 @@ pub(crate) struct RebalanceHealth {
     pub suspect: BTreeSet<ClusterNodeId>,
 }
 
+const FAILED_AFTER: u8 = 2;
+const CANDIDATE_REFUSED: &str = "W10f replica repair: candidate scope, owner or membership changed";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CandidateMissReason {
+    Timeout,
+    Transport,
+    InvalidReply,
+    RefusedUnknown,
+    Draining,
+    ApplyLag,
+    EpochBehind,
+    EpochAhead,
+    RequestEpoch,
+    IdentityOrGeneration,
+    Scope,
+    Membership,
+}
+
+impl CandidateMissReason {
+    pub(crate) const ALL: [Self; 12] = [
+        Self::Timeout,
+        Self::Transport,
+        Self::InvalidReply,
+        Self::RefusedUnknown,
+        Self::Draining,
+        Self::ApplyLag,
+        Self::EpochBehind,
+        Self::EpochAhead,
+        Self::RequestEpoch,
+        Self::IdentityOrGeneration,
+        Self::Scope,
+        Self::Membership,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::Transport => "transport",
+            Self::InvalidReply => "invalid_reply",
+            Self::RefusedUnknown => "refused_unknown",
+            Self::Draining => "draining",
+            Self::ApplyLag => "apply_lag",
+            Self::EpochBehind => "epoch_behind",
+            Self::EpochAhead => "epoch_ahead",
+            Self::RequestEpoch => "request_epoch",
+            Self::IdentityOrGeneration => "identity_or_generation",
+            Self::Scope => "scope",
+            Self::Membership => "membership",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProbeCut {
+    term: u64,
+    epoch: u64,
+    applied: u64,
+    commit: u64,
+}
+
+impl From<&RaftPartitionSnapshot> for ProbeCut {
+    fn from(snapshot: &RaftPartitionSnapshot) -> Self {
+        Self {
+            term: snapshot.term,
+            epoch: snapshot.epoch.value(),
+            applied: snapshot.applied_index,
+            commit: snapshot.commit_index,
+        }
+    }
+}
+
+impl fmt::Display for ProbeCut {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            out,
+            "{} {} {} {}",
+            self.term, self.epoch, self.applied, self.commit
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CandidateMiss {
+    reason: CandidateMissReason,
+    recipient: Option<ProbeCut>,
+}
+
+impl From<CandidateMissReason> for CandidateMiss {
+    fn from(reason: CandidateMissReason) -> Self {
+        Self {
+            reason,
+            recipient: None,
+        }
+    }
+}
+
+impl CandidateMiss {
+    pub(crate) fn refusal(
+        reason: CandidateMissReason,
+        snapshot: Option<&RaftPartitionSnapshot>,
+    ) -> CacheError {
+        let detail = match snapshot {
+            Some(snapshot) => format!(
+                "{CANDIDATE_REFUSED}: {} {}",
+                reason.label(),
+                ProbeCut::from(snapshot)
+            ),
+            None => format!("{CANDIDATE_REFUSED}: {}", reason.label()),
+        };
+        CacheError::Backend(detail)
+    }
+
+    pub(crate) fn from_error(error: CacheError) -> Self {
+        match error {
+            CacheError::Backend(message) if message.starts_with(CANDIDATE_REFUSED) => {
+                Self::from_refusal_detail(&message)
+            }
+            CacheError::Decode(_) => CandidateMissReason::InvalidReply.into(),
+            _ => CandidateMissReason::Transport.into(),
+        }
+    }
+
+    pub(crate) fn from_http_refusal(message: &str) -> Self {
+        if message == "cache backend error: draining member cannot receive a repair" {
+            return CandidateMissReason::Draining.into();
+        }
+        message
+            .strip_prefix("cache backend error: ")
+            .filter(|detail| detail.starts_with(CANDIDATE_REFUSED))
+            .map_or_else(
+                || CandidateMissReason::RefusedUnknown.into(),
+                Self::from_refusal_detail,
+            )
+    }
+
+    fn from_refusal_detail(detail: &str) -> Self {
+        if detail == CANDIDATE_REFUSED {
+            return CandidateMissReason::RefusedUnknown.into();
+        }
+        let parse = || {
+            let mut fields = detail
+                .strip_prefix(CANDIDATE_REFUSED)?
+                .strip_prefix(": ")?
+                .split_ascii_whitespace();
+            let label = fields.next()?;
+            let reason = CandidateMissReason::ALL.into_iter().find(|reason| {
+                !matches!(
+                    reason,
+                    CandidateMissReason::Timeout
+                        | CandidateMissReason::Transport
+                        | CandidateMissReason::InvalidReply
+                        | CandidateMissReason::RefusedUnknown
+                ) && reason.label() == label
+            })?;
+            let Some(term) = fields.next() else {
+                return Some(reason.into());
+            };
+            let recipient = ProbeCut {
+                term: term.parse().ok()?,
+                epoch: fields.next()?.parse().ok()?,
+                applied: fields.next()?.parse().ok()?,
+                commit: fields.next()?.parse().ok()?,
+            };
+            fields.next().is_none().then_some(Self {
+                reason,
+                recipient: Some(recipient),
+            })
+        };
+        parse().unwrap_or_else(|| CandidateMissReason::InvalidReply.into())
+    }
+}
+
+struct ProbeMissStreak {
+    generation: ClusterGeneration,
+    count: u8,
+    last: CandidateMiss,
+    observer: ProbeCut,
+}
+
 #[derive(Default)]
 pub(crate) struct BackupObservations {
-    misses: BTreeMap<ClusterNodeId, (ClusterGeneration, u8)>,
+    misses: BTreeMap<ClusterNodeId, ProbeMissStreak>,
     next: usize,
 }
 
 impl BackupObservations {
-    fn record(&mut self, replica: &PartitionMember, ready: bool) {
-        if ready {
+    fn record(
+        &mut self,
+        replica: &PartitionMember,
+        result: Result<(), CandidateMiss>,
+        observer: ProbeCut,
+    ) -> Option<&ProbeMissStreak> {
+        let Err(last) = result else {
             self.misses.remove(&replica.node);
-            return;
-        }
-        let entry = self
+            return None;
+        };
+        let streak = self
             .misses
             .entry(replica.node.clone())
-            .or_insert((replica.generation, 0));
-        if entry.0 != replica.generation {
-            *entry = (replica.generation, 0);
+            .or_insert(ProbeMissStreak {
+                generation: replica.generation,
+                count: 0,
+                last,
+                observer,
+            });
+        if streak.generation != replica.generation {
+            streak.generation = replica.generation;
+            streak.count = 0;
         }
-        entry.1 = (entry.1 + 1).min(2);
+        let newly_failed = streak.count == FAILED_AFTER - 1;
+        streak.count = (streak.count + 1).min(FAILED_AFTER);
+        streak.last = last;
+        streak.observer = observer;
+        newly_failed.then_some(streak)
     }
 }
 
@@ -96,22 +291,22 @@ impl ValueReplica {
             .filter(|backup| admitted(snapshot, backup))
             .map(|backup| (backup.node.clone(), backup))
             .collect();
-        self.observe_replica_endpoints(snapshot.epoch, transport, samples, health, peers)
+        self.observe_replica_endpoints(snapshot, transport, samples, health, peers)
             .await;
     }
 
     pub(super) async fn observe_replica_endpoints(
         &self,
-        epoch: ClusterEpoch,
+        snapshot: &RaftPartitionSnapshot,
         transport: &dyn ReplicaTransport,
         samples: &mut BackupObservations,
         health: &mut RebalanceHealth,
         peers: BTreeMap<ClusterNodeId, PartitionMember>,
     ) {
-        samples.misses.retain(|id, (generation, _)| {
+        samples.misses.retain(|id, streak| {
             peers
                 .get(id)
-                .is_some_and(|peer| &peer.generation == generation)
+                .is_some_and(|peer| peer.generation == streak.generation)
         });
         let peers: Vec<_> = peers.into_values().collect();
         let count = peers.len();
@@ -122,14 +317,30 @@ impl ValueReplica {
         for offset in 0..count.min(WATCH_PROBES) {
             let peer = &peers[(start + offset) % count];
             if !health.failed.contains(&peer.node) {
-                let probe = self.candidate_probe(peer.clone(), epoch);
-                let ready = timeout_at(
-                    Instant::now() + PROBE_WAIT,
-                    transport.check_candidate(probe.clone()),
+                let probe = self.candidate_probe(peer.clone(), snapshot.epoch);
+                let deadline = Instant::now() + PROBE_WAIT;
+                let result = match timeout_at(
+                    deadline,
+                    transport.observe_candidate(probe.clone(), deadline),
                 )
                 .await
-                .is_ok_and(|reply| reply.is_ok_and(|reply| reply == probe));
-                samples.record(peer, ready);
+                {
+                    Ok(Ok(reply)) if reply == probe => Ok(()),
+                    Ok(Ok(_)) => Err(CandidateMissReason::InvalidReply.into()),
+                    Ok(Err(miss)) => Err(miss),
+                    Err(_) => Err(CandidateMissReason::Timeout.into()),
+                };
+                if let (Err(miss), Some(ops)) = (&result, &self.operations) {
+                    ops.counters.candidate_misses[miss.reason as usize]
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(streak) = samples.record(peer, result, snapshot.into()) {
+                    eprintln!(
+                        "HYDRACACHE_IMAP_REPLICA_FAILED observer={} recipient={} generation={} reason={} misses={} observer_cut={:?} recipient_cut={:?}",
+                        self.local.node, peer.node, peer.generation.value(), streak.last.reason.label(),
+                        streak.count, streak.observer, streak.last.recipient,
+                    );
+                }
             }
         }
         samples.next = (start + count.min(WATCH_PROBES)) % count;
@@ -137,7 +348,7 @@ impl ValueReplica {
             samples
                 .misses
                 .iter()
-                .filter(|(_, (_, misses))| *misses >= 2)
+                .filter(|(_, streak)| streak.count >= FAILED_AFTER)
                 .map(|(node, _)| node.clone()),
         );
     }
@@ -164,30 +375,49 @@ impl ValueReplica {
         epoch: u64,
         request: ReplicaReady,
     ) -> CacheResult<ReplicaReady> {
-        let eligible = match request.wire_generation {
-            Some(version) => {
-                self.operations.is_some() && version == crate::imap_ops::VALUE_WIRE_GENERATION
-            }
-            None => self
+        use CandidateMissReason::*;
+
+        let ineligible_generation = request.wire_generation.is_some_and(|version| {
+            self.operations.is_none() || version != crate::imap_ops::VALUE_WIRE_GENERATION
+        });
+        let draining = request.wire_generation.is_none()
+            && self
                 .operations
                 .as_ref()
-                .is_none_or(|ops| !ops.is_draining()),
-        };
-        if !eligible
-            || snapshot.applied_index != snapshot.commit_index
-            || request.epoch != snapshot.epoch
-            || epoch != request.epoch.value()
-            || request.candidate != self.local
+                .is_some_and(|ops| ops.is_draining());
+        // Who asks and who answers do not depend on the applied state, so a lag
+        // must not hide them. Member generations do, so they follow the epoch.
+        let wrong_identity = request.candidate != self.local
             || request.owner.node == self.local.node
-            || request.owner.node.as_str() != sender
-            || request.scope != self.repair_scope()
+            || request.owner.node.as_str() != sender;
+        let reason = if ineligible_generation || wrong_identity {
+            IdentityOrGeneration
+        } else if draining {
+            Draining
+        } else if snapshot.applied_index != snapshot.commit_index {
+            ApplyLag
+        } else if snapshot.epoch < request.epoch {
+            EpochBehind
+        } else if snapshot.epoch > request.epoch {
+            EpochAhead
+        } else if epoch != request.epoch.value() {
+            RequestEpoch
+        } else if [&request.owner, &self.local].into_iter().any(|identity| {
+            snapshot.members.iter().any(|member| {
+                member.node_id == identity.node && member.generation != identity.generation
+            }) && !admitted(snapshot, identity)
+        }) {
+            IdentityOrGeneration
+        } else if request.scope != self.repair_scope()
             || request.sync_backups != self.replication.sync_backups
-            || !admitted(snapshot, &request.owner)
-            || !admitted(snapshot, &self.local)
         {
-            return Err(repair_error("candidate scope, owner or membership changed"));
-        }
-        Ok(request)
+            Scope
+        } else if !admitted(snapshot, &request.owner) || !admitted(snapshot, &self.local) {
+            Membership
+        } else {
+            return Ok(request);
+        };
+        Err(CandidateMiss::refusal(reason, Some(snapshot)))
     }
 
     pub(crate) async fn rebalance_backups<S: RaftLogStore>(
@@ -524,12 +754,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn candidate_reply_requires_exact_scope_generation_epoch_and_profile() {
-        let (mut snapshot, profile) = fixture();
-        let replica = ValueReplica::with_journal(
+    fn probe_replica(name: &str, profile: ReplicationConfig) -> ValueReplica {
+        let mut replica = ValueReplica::with_journal(
             ValueJournal::temporary(),
-            member("spare", 1),
+            member(name, 1),
             ReplicaReadScope::new(
                 "test".into(),
                 Namespace::new("test").unwrap(),
@@ -539,54 +767,298 @@ mod tests {
             profile,
         )
         .unwrap();
-        let probe = ReplicaReady {
-            candidate: member("spare", 1),
-            owner: member("owner", 1),
-            epoch: snapshot.epoch,
-            scope: replica.repair_scope(),
-            sync_backups: profile.sync_backups,
-            wire_generation: None,
-        };
+        replica.operations = Some(Arc::new(IMapOps::new(Default::default())));
+        replica
+    }
+
+    #[test]
+    fn plan027_w1_candidate_refusals_report_the_exact_reason() {
+        use CandidateMissReason::*;
+
+        let (mut snapshot, profile) = fixture();
+        let receiver = probe_replica("spare", profile);
+        let owner = probe_replica("owner", profile);
+        let probe = owner.candidate_probe(receiver.local.clone(), snapshot.epoch);
         let epoch = snapshot.epoch.value();
         assert_eq!(
-            replica
+            receiver
                 .check_candidate(&snapshot, "owner", epoch, probe.clone())
                 .unwrap(),
-            probe
+            probe,
         );
-        for invalid in [
-            ReplicaReady {
-                candidate: member("spare", 2),
-                ..probe.clone()
-            },
-            ReplicaReady {
-                owner: member("owner", 2),
-                ..probe.clone()
-            },
-            ReplicaReady {
-                epoch: ClusterEpoch::new(epoch - 1),
-                ..probe.clone()
-            },
-            ReplicaReady {
-                scope: [0; 32],
-                ..probe.clone()
-            },
-            ReplicaReady {
-                sync_backups: 1,
-                ..probe.clone()
-            },
+        let refusal = |snapshot: &RaftPartitionSnapshot, sender, envelope_epoch, request| {
+            let error = receiver
+                .check_candidate(snapshot, sender, envelope_epoch, request)
+                .unwrap_err();
+            let miss = CandidateMiss::from_error(error);
+            assert_eq!(miss.recipient, Some(snapshot.into()));
+            miss.reason
+        };
+        for (request, expected) in [
+            (
+                ReplicaReady {
+                    candidate: member("spare", 2),
+                    ..probe.clone()
+                },
+                IdentityOrGeneration,
+            ),
+            (
+                ReplicaReady {
+                    owner: member("owner", 2),
+                    ..probe.clone()
+                },
+                IdentityOrGeneration,
+            ),
+            (
+                ReplicaReady {
+                    wire_generation: Some(u16::MAX),
+                    ..probe.clone()
+                },
+                IdentityOrGeneration,
+            ),
+            (
+                ReplicaReady {
+                    epoch: ClusterEpoch::new(epoch - 1),
+                    ..probe.clone()
+                },
+                EpochAhead,
+            ),
+            (
+                ReplicaReady {
+                    scope: [0; 32],
+                    ..probe.clone()
+                },
+                Scope,
+            ),
+            (
+                ReplicaReady {
+                    sync_backups: 1,
+                    ..probe.clone()
+                },
+                Scope,
+            ),
         ] {
-            assert!(replica
-                .check_candidate(&snapshot, "owner", epoch, invalid)
-                .is_err());
+            assert_eq!(
+                refusal(&snapshot, "owner", request.epoch.value(), request),
+                expected
+            );
         }
-        assert!(replica
-            .check_candidate(&snapshot, "another", epoch, probe.clone())
-            .is_err());
+        assert_eq!(
+            refusal(&snapshot, "owner", epoch - 1, probe.clone()),
+            RequestEpoch
+        );
+        assert_eq!(
+            refusal(&snapshot, "another", epoch, probe.clone()),
+            IdentityOrGeneration
+        );
+
         snapshot.applied_index -= 1;
-        assert!(replica
-            .check_candidate(&snapshot, "owner", epoch, probe)
-            .is_err());
+        assert_eq!(refusal(&snapshot, "owner", epoch, probe.clone()), ApplyLag);
+        assert_eq!(
+            refusal(&snapshot, "another", epoch, probe.clone()),
+            IdentityOrGeneration,
+            "a lag hid a wrong sender"
+        );
+        snapshot.applied_index += 1;
+
+        let stale_recipient = ReplicaReady {
+            candidate: member("spare", 2),
+            epoch: ClusterEpoch::new(epoch + 1),
+            ..probe.clone()
+        };
+        assert_eq!(
+            refusal(&snapshot, "owner", epoch + 1, stale_recipient),
+            IdentityOrGeneration,
+            "an epoch hid a wrong recipient generation"
+        );
+        let stale_owner = ReplicaReady {
+            owner: member("owner", 2),
+            scope: [0; 32],
+            ..probe.clone()
+        };
+        assert_eq!(
+            refusal(&snapshot, "owner", epoch, stale_owner),
+            IdentityOrGeneration,
+            "a scope hid a wrong owner generation"
+        );
+
+        snapshot
+            .members
+            .retain(|member| member.node_id != owner.local.node);
+        assert_eq!(
+            refusal(&snapshot, "owner", epoch, probe.clone()),
+            Membership
+        );
+        snapshot.members = fixture().0.members;
+
+        receiver.operations.as_ref().unwrap().begin_drain();
+        assert_eq!(refusal(&snapshot, "owner", epoch, probe.clone()), Draining);
+        let versioned = ReplicaReady {
+            wire_generation: Some(crate::imap_ops::VALUE_WIRE_GENERATION),
+            ..probe
+        };
+        assert_eq!(
+            receiver
+                .check_candidate(&snapshot, "owner", epoch, versioned.clone())
+                .unwrap(),
+            versioned
+        );
+    }
+
+    enum ProbeEndpoint {
+        Reply {
+            replica: Box<ValueReplica>,
+            snapshot: Box<RaftPartitionSnapshot>,
+            responses: AtomicU64,
+        },
+        Timeout,
+        TransportError,
+        WrongReply,
+    }
+
+    #[async_trait::async_trait]
+    impl ReplicaTransport for ProbeEndpoint {
+        async fn apply(&self, _: ReplicaApply) -> CacheResult<ReplicaApplyAck> {
+            unreachable!()
+        }
+
+        async fn probe(&self, _: ReplicaPrefix) -> CacheResult<ReplicaPrefix> {
+            unreachable!()
+        }
+
+        async fn check_candidate(&self, request: ReplicaReady) -> CacheResult<ReplicaReady> {
+            match self {
+                Self::Reply {
+                    replica,
+                    snapshot,
+                    responses,
+                } => {
+                    responses.fetch_add(1, Ordering::Relaxed);
+                    let sender = request.owner.node.clone();
+                    replica.check_candidate(
+                        snapshot,
+                        sender.as_str(),
+                        request.epoch.value(),
+                        request,
+                    )
+                }
+                Self::Timeout => std::future::pending().await,
+                Self::TransportError => Err(repair_error("unreachable")),
+                Self::WrongReply => Ok(ReplicaReady {
+                    epoch: ClusterEpoch::new(1),
+                    ..request
+                }),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn plan027_w1_live_candidate_one_epoch_behind_fails_on_second_refusal() {
+        let (mut observer, profile) = fixture();
+        observer.term = 2;
+        let owner = probe_replica("owner", profile);
+        let replica = probe_replica("spare", profile);
+        let peer = replica.local.clone();
+        let mut recipient = fixture().0;
+        recipient.epoch = ClusterEpoch::new(observer.epoch.value() - 1);
+        recipient.applied_index -= 1;
+        recipient.commit_index -= 1;
+        let recipient_cut = ProbeCut::from(&recipient);
+        let endpoint = ProbeEndpoint::Reply {
+            replica: Box::new(replica),
+            snapshot: Box::new(recipient),
+            responses: AtomicU64::new(0),
+        };
+        let mut samples = BackupObservations::default();
+        for count in 1..=2 {
+            // The caller reconstructs health from discovery on every pass.
+            let mut health = RebalanceHealth::default();
+            owner
+                .observe_replica_endpoints(
+                    &observer,
+                    &endpoint,
+                    &mut samples,
+                    &mut health,
+                    BTreeMap::from([(peer.node.clone(), peer.clone())]),
+                )
+                .await;
+            assert_eq!(health.failed.contains(&peer.node), count == 2);
+            let streak = &samples.misses[&peer.node];
+            assert_eq!(streak.count, count);
+            assert_eq!(streak.last.reason, CandidateMissReason::EpochBehind);
+            assert_eq!(streak.observer, ProbeCut::from(&observer));
+            assert_eq!(streak.last.recipient, Some(recipient_cut));
+        }
+        let ProbeEndpoint::Reply { responses, .. } = &endpoint else {
+            unreachable!()
+        };
+        assert_eq!(responses.load(Ordering::Relaxed), 2);
+        let counters = &owner.operations.as_ref().unwrap().counters.candidate_misses;
+        assert_eq!(
+            counters[CandidateMissReason::EpochBehind as usize].load(Ordering::Relaxed),
+            2
+        );
+        assert_eq!(
+            counters
+                .iter()
+                .map(|count| count.load(Ordering::Relaxed))
+                .sum::<u64>(),
+            2
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn plan027_w1_candidate_timeout_is_a_distinct_miss() {
+        let (snapshot, profile) = fixture();
+        let owner = probe_replica("owner", profile);
+        let peer = member("spare", 1);
+        let mut samples = BackupObservations::default();
+        let mut health = RebalanceHealth::default();
+        let start = Instant::now();
+        for count in 1..=2 {
+            owner
+                .observe_replica_endpoints(
+                    &snapshot,
+                    &ProbeEndpoint::Timeout,
+                    &mut samples,
+                    &mut health,
+                    BTreeMap::from([(peer.node.clone(), peer.clone())]),
+                )
+                .await;
+            let streak = &samples.misses[&peer.node];
+            assert_eq!(streak.count, count);
+            assert_eq!(streak.last, CandidateMissReason::Timeout.into());
+            assert_eq!(health.failed.contains(&peer.node), count == 2);
+        }
+        assert!(start.elapsed() >= 2 * PROBE_WAIT);
+    }
+
+    #[tokio::test]
+    async fn plan027_w1_transport_failure_and_wrong_reply_are_distinct_misses() {
+        let (snapshot, profile) = fixture();
+        let owner = probe_replica("owner", profile);
+        let peer = member("spare", 1);
+        let mut samples = BackupObservations::default();
+        let mut health = RebalanceHealth::default();
+        for (endpoint, reason) in [
+            (
+                ProbeEndpoint::TransportError,
+                CandidateMissReason::Transport,
+            ),
+            (ProbeEndpoint::WrongReply, CandidateMissReason::InvalidReply),
+        ] {
+            owner
+                .observe_replica_endpoints(
+                    &snapshot,
+                    &endpoint,
+                    &mut samples,
+                    &mut health,
+                    BTreeMap::from([(peer.node.clone(), peer.clone())]),
+                )
+                .await;
+            assert_eq!(samples.misses[&peer.node].last, reason.into());
+        }
+        assert!(health.failed.contains(&peer.node));
     }
 
     #[test]
@@ -594,14 +1066,17 @@ mod tests {
         let mut checks = BackupObservations::default();
         let old = member("backup", 1);
         let restarted = member("backup", 2);
-        checks.record(&old, false);
-        assert_eq!(checks.misses[&old.node], (old.generation, 1));
-        checks.record(&old, false);
-        checks.record(&old, false);
-        assert_eq!(checks.misses[&old.node], (old.generation, 2));
-        checks.record(&restarted, false);
-        assert_eq!(checks.misses[&old.node], (restarted.generation, 1));
-        checks.record(&restarted, true);
+        let observer = ProbeCut::from(&fixture().0);
+        let miss = Err(CandidateMissReason::Timeout.into());
+        assert!(checks.record(&old, miss, observer).is_none());
+        assert_eq!(checks.misses[&old.node].count, 1);
+        assert!(checks.record(&old, miss, observer).is_some());
+        assert!(checks.record(&old, miss, observer).is_none());
+        assert_eq!(checks.misses[&old.node].count, 2);
+        assert!(checks.record(&restarted, miss, observer).is_none());
+        assert_eq!(checks.misses[&old.node].generation, restarted.generation);
+        assert_eq!(checks.misses[&old.node].count, 1);
+        checks.record(&restarted, Ok(()), observer);
         assert!(checks.misses.is_empty());
     }
 }

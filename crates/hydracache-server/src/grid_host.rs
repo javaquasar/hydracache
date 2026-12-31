@@ -28,8 +28,8 @@ use hydracache_cluster_raft::{
 use hydracache_cluster_transport_axum::{
     tls::TlsStartupPolicy, AllowAllAuthorizer, AxumClusterMessageService, ClusterMessageAck,
     ClusterMessageHandler, ClusterOpaqueMessage, ClusterRoute, ClusterRouteAuth,
-    StaticNodeIdentityProvider, DEFAULT_RAFT_APPEND_PATH, DEFAULT_REPLICATION_PATH,
-    MAX_CLUSTER_MESSAGE_HTTP_BODY_BYTES,
+    ClusterRouteErrorBody, StaticNodeIdentityProvider, DEFAULT_RAFT_APPEND_PATH,
+    DEFAULT_REPLICATION_PATH, MAX_CLUSTER_MESSAGE_HTTP_BODY_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
@@ -44,9 +44,10 @@ use crate::imap_hc2_route::{
     RoutedValueBackend,
 };
 use crate::imap_value_plane::{
-    BackupObservations, OrphanObservation, OrphanSourceActivity, RebalanceHealth, RebalanceRequest,
-    ReplicaApply, ReplicaApplyAck, ReplicaMessage, ReplicaPrefix, ReplicaRebalanceReport,
-    ReplicaTransport, ValueBackend, ValueReplica,
+    BackupObservations, CandidateMiss, CandidateMissReason, OrphanObservation,
+    OrphanSourceActivity, RebalanceHealth, RebalanceRequest, ReplicaApply, ReplicaApplyAck,
+    ReplicaMessage, ReplicaPrefix, ReplicaRebalanceReport, ReplicaTransport, ValueBackend,
+    ValueReplica,
 };
 use crate::imap_value_repair::{
     RepairReceipt, RepairRequest, RepairStep, ReplicaReady, ReplicaRepairOutcome,
@@ -2555,6 +2556,26 @@ impl HttpRaftMessageSink {
         request: &T,
         value_send: Option<TestValueSend>,
     ) -> CacheResult<R> {
+        let (response, payload_len) = self
+            .send_value_request(target, epoch, request, value_send)
+            .await?;
+        let response = response
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|_| CacheError::Backend("W10c replica unavailable".into()))?;
+        let ack = response
+            .json()
+            .await
+            .map_err(|_| CacheError::Decode("invalid W10c acknowledgement envelope".into()))?;
+        decode_value_ack(ack, target, payload_len)
+    }
+
+    async fn send_value_request<T: serde::Serialize + Sync>(
+        &self,
+        target: &ClusterNodeId,
+        epoch: u64,
+        request: &T,
+        value_send: Option<TestValueSend>,
+    ) -> CacheResult<(Result<reqwest::Response, reqwest::Error>, usize)> {
         let endpoint = self
             .peers
             .read()
@@ -2592,27 +2613,198 @@ impl HttpRaftMessageSink {
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body)
             .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|_| CacheError::Backend("W10c replica unavailable".into()))?;
-        let ack: ClusterMessageAck = response
-            .json()
-            .await
-            .map_err(|_| CacheError::Decode("invalid W10c acknowledgement envelope".into()))?;
-        if ack.route != ClusterRoute::Replicate
-            || ack.handled_by != target.as_str()
-            || ack.payload_len != payload.len()
-        {
-            return Err(CacheError::Decode(
-                "wrong W10c acknowledgement envelope".into(),
-            ));
-        }
-        serde_json::from_value(
-            ack.application
-                .ok_or_else(|| CacheError::Decode("typed replica ACK missing".into()))?,
-        )
-        .map_err(|_| CacheError::Decode("invalid W10c application acknowledgement".into()))
+            .await;
+        Ok((response, payload.len()))
     }
+}
+
+fn decode_value_ack<R: serde::de::DeserializeOwned>(
+    ack: ClusterMessageAck,
+    target: &ClusterNodeId,
+    payload_len: usize,
+) -> CacheResult<R> {
+    if ack.route != ClusterRoute::Replicate
+        || ack.handled_by != target.as_str()
+        || ack.payload_len != payload_len
+    {
+        return Err(CacheError::Decode(
+            "wrong W10c acknowledgement envelope".into(),
+        ));
+    }
+    serde_json::from_value(
+        ack.application
+            .ok_or_else(|| CacheError::Decode("typed replica ACK missing".into()))?,
+    )
+    .map_err(|_| CacheError::Decode("invalid W10c application acknowledgement".into()))
+}
+
+fn candidate_http_failure(error: reqwest::Error) -> CandidateMiss {
+    if error.is_timeout() {
+        CandidateMissReason::Timeout.into()
+    } else if error.is_decode() {
+        CandidateMissReason::InvalidReply.into()
+    } else {
+        CandidateMissReason::Transport.into()
+    }
+}
+
+fn candidate_http_refusal(body: &[u8]) -> CandidateMiss {
+    match serde_json::from_slice::<ClusterRouteErrorBody>(body) {
+        Ok(error)
+            if error.route == ClusterRoute::Replicate.as_str() && error.code == "handler-error" =>
+        {
+            CandidateMiss::from_http_refusal(&error.message)
+        }
+        _ => CandidateMissReason::InvalidReply.into(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn plan027_w1_http_candidate_refusal_preserves_legacy_and_reports_lag() {
+    let encoded = |message: &str, route: &str| {
+        serde_json::to_vec(&ClusterRouteErrorBody {
+            code: "handler-error".to_owned(),
+            message: message.to_owned(),
+            route: route.to_owned(),
+        })
+        .unwrap()
+    };
+    let route = ClusterRoute::Replicate.as_str();
+    let legacy =
+        "cache backend error: W10f replica repair: candidate scope, owner or membership changed";
+    let lag = format!("{legacy}: epoch_behind 2 7 11 11");
+    let expected = CandidateMiss::from_error(CacheError::Backend(
+        lag.strip_prefix("cache backend error: ")
+            .unwrap()
+            .to_owned(),
+    ));
+    assert_ne!(expected, CandidateMissReason::InvalidReply.into());
+    assert_eq!(candidate_http_refusal(&encoded(&lag, route)), expected);
+    for detail in [
+        format!("{legacy}: draining"),
+        "cache backend error: draining member cannot receive a repair".to_owned(),
+    ] {
+        assert_eq!(
+            candidate_http_refusal(&encoded(&detail, route)),
+            CandidateMissReason::Draining.into()
+        );
+    }
+    assert_eq!(
+        candidate_http_refusal(&encoded(legacy, route)),
+        CandidateMissReason::RefusedUnknown.into()
+    );
+    assert_eq!(
+        candidate_http_refusal(&encoded(&lag, "wrong-route")),
+        CandidateMissReason::InvalidReply.into()
+    );
+    assert_eq!(
+        candidate_http_refusal(&encoded(
+            &format!("{legacy}: unknown_reason 2 7 11 11"),
+            route
+        )),
+        CandidateMissReason::InvalidReply.into()
+    );
+    assert_eq!(
+        candidate_http_refusal(b"malformed"),
+        CandidateMissReason::InvalidReply.into()
+    );
+}
+
+/// How long a refused probe waits for the text of the refusal.
+///
+/// The status already decides the miss. Members are probed one after another,
+/// so a peer that stalls its body must not hold up the rest of the pass.
+const REFUSAL_DETAIL_WAIT: Duration = Duration::from_millis(20);
+
+async fn read_candidate_refusal(
+    mut response: reqwest::Response,
+    deadline: tokio::time::Instant,
+) -> CandidateMiss {
+    const MAX_ERROR_BYTES: usize = 1024;
+    let read = async {
+        let mut body = Vec::new();
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) if chunk.len() <= MAX_ERROR_BYTES - body.len() => {
+                    body.extend_from_slice(&chunk)
+                }
+                Ok(Some(_)) => return CandidateMissReason::InvalidReply.into(),
+                Ok(None) => return candidate_http_refusal(&body),
+                Err(_) => return CandidateMissReason::RefusedUnknown.into(),
+            }
+        }
+    };
+    // Ending no later than the probe keeps a received refusal from being
+    // reported as a timeout.
+    let deadline = deadline.min(tokio::time::Instant::now() + REFUSAL_DETAIL_WAIT);
+    tokio::time::timeout_at(deadline, read)
+        .await
+        .unwrap_or_else(|_| CandidateMissReason::RefusedUnknown.into())
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn plan027_w1_stalled_refusal_body_does_not_hold_up_the_pass() {
+    let refusal = serde_json::to_vec(&ClusterRouteErrorBody {
+        code: "handler-error".to_owned(),
+        message: "cache backend error: draining member cannot receive a repair".to_owned(),
+        route: ClusterRoute::Replicate.as_str().to_owned(),
+    })
+    .unwrap();
+    // JSON allows trailing spaces, so padding keeps the refusal readable.
+    let padded = |size| {
+        let mut body = refusal.clone();
+        body.resize(size, b' ');
+        body
+    };
+    let reply = |body: reqwest::Body| {
+        reqwest::Response::from(
+            axum::http::Response::builder()
+                .status(500)
+                .body(body)
+                .unwrap(),
+        )
+    };
+    let delayed = |delay: Duration| {
+        let body = refusal.clone();
+        reqwest::Body::wrap_stream(futures_util::stream::once(async move {
+            tokio::time::sleep(delay).await;
+            Ok::<_, std::io::Error>(body)
+        }))
+    };
+    for (body, expected) in [
+        (padded(1024).into(), CandidateMissReason::Draining),
+        (padded(1025).into(), CandidateMissReason::InvalidReply),
+        (
+            delayed(Duration::from_millis(5)),
+            CandidateMissReason::Draining,
+        ),
+        (
+            delayed(Duration::from_millis(500)),
+            CandidateMissReason::RefusedUnknown,
+        ),
+        (delayed(Duration::MAX), CandidateMissReason::RefusedUnknown),
+    ] {
+        let started = tokio::time::Instant::now();
+        let deadline = started + Duration::from_millis(600);
+        assert_eq!(
+            read_candidate_refusal(reply(body), deadline).await,
+            expected.into()
+        );
+        assert!(started.elapsed() <= REFUSAL_DETAIL_WAIT + Duration::from_millis(1));
+    }
+
+    // The status arrives just before the probe ends and the body never does.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
+    let late = async {
+        tokio::time::sleep(Duration::from_millis(590)).await;
+        read_candidate_refusal(reply(delayed(Duration::MAX)), deadline).await
+    };
+    assert_eq!(
+        tokio::time::timeout_at(deadline, late).await,
+        Ok(CandidateMissReason::RefusedUnknown.into())
+    );
 }
 
 #[async_trait::async_trait]
@@ -2655,6 +2847,27 @@ impl ReplicaTransport for HttpRaftMessageSink {
             None,
         )
         .await
+    }
+
+    async fn observe_candidate(
+        &self,
+        request: ReplicaReady,
+        deadline: tokio::time::Instant,
+    ) -> Result<ReplicaReady, CandidateMiss> {
+        let target = &request.candidate.node;
+        let (response, payload_len) = self
+            .send_value_request(target, request.epoch.value(), &request, None)
+            .await
+            .map_err(CandidateMiss::from_error)?;
+        let response = response.map_err(candidate_http_failure)?;
+        if response.status() == reqwest::StatusCode::INTERNAL_SERVER_ERROR {
+            return Err(read_candidate_refusal(response, deadline).await);
+        }
+        let response = response
+            .error_for_status()
+            .map_err(candidate_http_failure)?;
+        let ack = response.json().await.map_err(candidate_http_failure)?;
+        decode_value_ack(ack, target, payload_len).map_err(CandidateMiss::from_error)
     }
 
     async fn call_owner(&self, request: &OwnerCall) -> CacheResult<OwnerReply> {
@@ -4724,6 +4937,12 @@ impl<S: RaftLogStore> ClusterMessageHandler for RaftClusterMessageHandler<S> {
                             | ReplicaMessage::Events(_)
                     ) || matches!(&request, ReplicaMessage::Prefix(probe) if probe.wave.is_some()))
                 {
+                    if matches!(request, ReplicaMessage::Ready(_)) {
+                        return Err(CandidateMiss::refusal(
+                            CandidateMissReason::Draining,
+                            self.raft.partition_snapshot().as_ref(),
+                        ));
+                    }
                     return Err(CacheError::Backend(
                         "draining member cannot receive a repair".into(),
                     ));
