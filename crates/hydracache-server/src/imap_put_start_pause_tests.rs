@@ -42,7 +42,11 @@ impl ReplicaTransport for Bridge {
     async fn probe(&self, r: ReplicaPrefix) -> CacheResult<ReplicaPrefix> {
         self.replicas.probe(r).await
     }
-    async fn call_owner(&self, r: &OwnerCall) -> CacheResult<OwnerReply> {
+    async fn call_owner(
+        &self,
+        r: &OwnerCall,
+        _deadline: Option<tokio::time::Instant>,
+    ) -> Result<OwnerReply, OwnerCallError> {
         let data = serde_json::to_vec(r).unwrap();
         self.sent.lock().unwrap().push(data.clone());
         if self.hold.load(Ordering::Acquire) {

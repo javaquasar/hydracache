@@ -40,7 +40,11 @@ impl ReplicaTransport for HeldOwnerReply {
         panic!("ingress cannot probe replicas for a forwarded write")
     }
 
-    async fn call_owner(&self, call: &OwnerCall) -> CacheResult<OwnerReply> {
+    async fn call_owner(
+        &self,
+        call: &OwnerCall,
+        _deadline: Option<tokio::time::Instant>,
+    ) -> Result<OwnerReply, OwnerCallError> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         let call = serde_json::from_slice::<OwnerCall>(&serde_json::to_vec(call).unwrap()).unwrap();
         let reply = self
@@ -57,7 +61,7 @@ impl ReplicaTransport for HeldOwnerReply {
                 wire["fingerprint"] = serde_json::to_value([0u8; 32]).unwrap();
                 Ok(serde_json::from_value(wire).unwrap())
             }
-            HeldReplyFault::Transport => Err(transport_unavailable()),
+            HeldReplyFault::Transport => Err(transport_unavailable().into()),
         }
     }
 }
@@ -100,6 +104,10 @@ async fn plan027_b32_fix1_receive_checks_both_epoch_directions() {
     let placement = fixture.owner.placement(&view, fixture.partition).unwrap();
     let epoch = placement.epoch.value();
     let source = &placement.backups[0];
+    let source_admitted_before_stale_call = view
+        .members
+        .iter()
+        .any(|member| member.node_id == source.node && member.epoch.value() < epoch);
     let original = journal_images(&fixture);
     for (call_epoch, reason) in [
         (epoch - 1, Some("call_epoch_behind")),
@@ -146,12 +154,35 @@ async fn plan027_b32_fix1_receive_checks_both_epoch_directions() {
             } else {
                 ClientErrorCode::BackendUnavailable
             };
-            assert_eq!(reply.outcome.unwrap_err().code, expected);
-            assert_eq!(
-                decision,
-                &json!({"stage":"route_refused", "reason":reason, "call_epoch":call_epoch, "outer_epoch":call_epoch, "local_epoch":epoch})
-            );
-            assert_eq!(response, &json!({"stage":"owner_reply", "kind":"refused"}));
+            let error = reply.outcome.unwrap_err();
+            assert_eq!(error.code, expected);
+            if reason == "call_epoch_behind" && source_admitted_before_stale_call {
+                let source_epoch = view
+                    .members
+                    .iter()
+                    .find(|member| member.node_id == source.node)
+                    .unwrap()
+                    .epoch;
+                assert_eq!(
+                    decision,
+                    &json!({"stage":"not_started", "call_epoch":call_epoch, "outer_epoch":call_epoch,
+                        "observed_epoch":epoch,"applied":view.applied_index,"commit":view.commit_index,
+                        "remaining_ns":2_000_000_000u64, "source_admission_epoch":source_epoch.value(),
+                        "wait_count":0})
+                );
+                assert_eq!(
+                    response,
+                    &json!({"stage":"owner_reply", "kind":"not_started"})
+                );
+                assert_eq!(error.message, format!("imap_owner_not_started_v1 {epoch}"));
+                assert!(!error.retryable && error.retry_after_ms.is_none());
+            } else {
+                assert_eq!(
+                    decision,
+                    &json!({"stage":"route_refused", "reason":reason, "call_epoch":call_epoch, "outer_epoch":call_epoch, "local_epoch":epoch})
+                );
+                assert_eq!(response, &json!({"stage":"owner_reply", "kind":"refused"}));
+            }
             assert!(matches!(paths.try_recv(), Err(TryRecvError::Disconnected)));
             assert!(matches!(reads.try_recv(), Err(TryRecvError::Disconnected)));
             assert_untouched(&fixture, &original);

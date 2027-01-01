@@ -45,9 +45,9 @@ use crate::imap_hc2_route::{
 };
 use crate::imap_value_plane::{
     BackupObservations, CandidateMiss, CandidateMissReason, OrphanObservation,
-    OrphanSourceActivity, RebalanceHealth, RebalanceRequest, ReplicaApply, ReplicaApplyAck,
-    ReplicaMessage, ReplicaPrefix, ReplicaRebalanceReport, ReplicaTransport, ValueBackend,
-    ValueReplica,
+    OrphanSourceActivity, OwnerCallError, RebalanceHealth, RebalanceRequest, ReplicaApply,
+    ReplicaApplyAck, ReplicaMessage, ReplicaPrefix, ReplicaRebalanceReport, ReplicaTransport,
+    ValueBackend, ValueReplica,
 };
 use crate::imap_value_repair::{
     RepairReceipt, RepairRequest, RepairStep, ReplicaReady, ReplicaRepairOutcome,
@@ -2380,6 +2380,15 @@ async fn wait_for_snapshot_authority_loss(
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static BEFORE_VALUE_HTTP_SEND: std::time::Duration;
+    pub(crate) static TEST_VALUE_HTTP_POSTS: std::sync::mpsc::Sender<reqwest::Request>;
+}
+
+#[cfg(test)]
+pub(crate) use tests::test_owner_sink;
+
 impl HttpRaftMessageSink {
     fn new(
         local_node_id: ClusterNodeId,
@@ -2571,7 +2580,7 @@ impl HttpRaftMessageSink {
         value_send: Option<TestValueSend>,
     ) -> CacheResult<R> {
         let (response, payload_len) = self
-            .send_value_request(&self.client, target, epoch, request, value_send)
+            .send_value_request(target, epoch, request, value_send)
             .await?;
         let response = response
             .and_then(reqwest::Response::error_for_status)
@@ -2581,12 +2590,25 @@ impl HttpRaftMessageSink {
 
     async fn send_value_request<T: serde::Serialize + Sync>(
         &self,
-        client: &reqwest::Client,
         target: &ClusterNodeId,
         epoch: u64,
         request: &T,
         value_send: Option<TestValueSend>,
     ) -> CacheResult<(Result<reqwest::Response, reqwest::Error>, usize)> {
+        let (request, payload_len) = self
+            .prepare_value_request(&self.client, target, epoch, request, value_send)
+            .await?;
+        Ok((request.send().await, payload_len))
+    }
+
+    async fn prepare_value_request<T: serde::Serialize + Sync>(
+        &self,
+        client: &reqwest::Client,
+        target: &ClusterNodeId,
+        epoch: u64,
+        request: &T,
+        value_send: Option<TestValueSend>,
+    ) -> CacheResult<(reqwest::RequestBuilder, usize)> {
         let endpoint = self
             .peers
             .read()
@@ -2614,17 +2636,15 @@ impl HttpRaftMessageSink {
                 "W10c replica request exceeds transport bounds".into(),
             ));
         }
-        let response = client
+        let request = client
             .post(format!(
                 "{}://{}{}",
                 self.scheme, endpoint, DEFAULT_REPLICATION_PATH
             ))
             .headers(self.authenticated_headers()?)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body)
-            .send()
-            .await;
-        Ok((response, payload.len()))
+            .body(body);
+        Ok((request, payload.len()))
     }
 }
 
@@ -2878,7 +2898,7 @@ impl ReplicaTransport for HttpRaftMessageSink {
     ) -> Result<ReplicaReady, CandidateMiss> {
         let target = &request.candidate.node;
         let (response, payload_len) = self
-            .send_value_request(&self.client, target, request.epoch.value(), &request, None)
+            .send_value_request(target, request.epoch.value(), &request, None)
             .await
             .map_err(CandidateMiss::from_error)?;
         let response = response.map_err(candidate_http_failure)?;
@@ -2892,10 +2912,15 @@ impl ReplicaTransport for HttpRaftMessageSink {
         decode_value_ack(ack, target, payload_len).map_err(CandidateMiss::from_error)
     }
 
-    async fn call_owner(&self, request: &OwnerCall) -> CacheResult<OwnerReply> {
+    async fn call_owner(
+        &self,
+        request: &OwnerCall,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<OwnerReply, OwnerCallError> {
         let target = &request.target.node;
-        let (response, payload_len) = self
-            .send_value_request(
+        let anonymous_put = request.is_anonymous_put();
+        let (http_request, payload_len) = self
+            .prepare_value_request(
                 &self.owner_client,
                 target,
                 request.epoch.value(),
@@ -2903,11 +2928,52 @@ impl ReplicaTransport for HttpRaftMessageSink {
                 None,
             )
             .await?;
-        let response = response
+        #[cfg(test)]
+        if let Ok(delay) = BEFORE_VALUE_HTTP_SEND.try_with(|delay| *delay) {
+            use std::future::Future;
+            let advance = tokio::time::advance(delay);
+            // Advance during request preparation without yielding to the caller's timeout.
+            assert!(std::pin::pin!(advance)
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_pending());
+        }
+        // Request serialization and authenticated header construction have completed.
+        if anonymous_put && deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+        {
+            return Err(OwnerCallError::DeadlineBeforeSend);
+        }
+        #[cfg(test)]
+        let response = if let Ok(posts) = TEST_VALUE_HTTP_POSTS.try_with(Clone::clone) {
+            // Hand the prepared POST to the test transport, then lose the ACK body.
+            posts.send(http_request.build().unwrap()).unwrap();
+            let body = reqwest::Body::wrap_stream(futures_util::stream::once(async {
+                Err::<Vec<u8>, _>(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+            }));
+            Ok(reqwest::Response::from(axum::http::Response::new(body)))
+        } else {
+            http_request.send().await
+        };
+        #[cfg(not(test))]
+        let response = http_request.send().await;
+        let mut response = response
             .ok()
             .filter(|reply| reply.status() == reqwest::StatusCode::OK)
             .ok_or_else(|| CacheError::Backend("W10c replica unavailable".into()))?;
-        read_value_ack(response, target, payload_len).await
+        if anonymous_put {
+            let invalid = || CacheError::Decode("invalid W10c PUT acknowledgement".into());
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(|_| invalid())? {
+                if chunk.len() > MAX_CLUSTER_MESSAGE_HTTP_BODY_BYTES - body.len() {
+                    return Err(invalid().into());
+                }
+                body.extend_from_slice(&chunk);
+            }
+            return crate::imap_hc2_route::put_ack::decode(&body, target, payload_len)
+                .map_err(Into::into);
+        }
+        read_value_ack(response, target, payload_len)
+            .await
+            .map_err(Into::into)
     }
 
     async fn call_owner_batch(&self, request: &OwnerBatchCall) -> CacheResult<OwnerBatchReply> {
@@ -7428,8 +7494,6 @@ mod tests {
 
     #[tokio::test]
     async fn plan027_b33c_transport_refuses_redirects() {
-        use hydracache_client_protocol::{ClientRequest, ClientRequestEnvelope};
-
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -7477,42 +7541,11 @@ mod tests {
         });
         let local = ClusterNodeId::from("local");
         let target = ClusterNodeId::from("peer");
-        let call: OwnerCall = serde_json::from_value(serde_json::json!({
-            "version": 1,
-            "target": {"node": target, "generation": 1},
-            "epoch": 1,
-            "source": {"node": local, "generation": 1},
-            "partition": 0,
-            "principal": "test",
-            "tenant": "test",
-            "expires_at_ms": u64::MAX,
-            "envelope": ClientRequestEnvelope::new("transport", ClientRequest::Put {
-                ns: serde_json::from_value(serde_json::json!("test")).unwrap(),
-                key: serde_json::from_value(serde_json::json!({"segments": ["test"]})).unwrap(),
-                value: vec![1], ttl_ms: None, dimensions: vec![],
-            }),
-        }))
-        .unwrap();
-        let sink = HttpRaftMessageSink::new(
-            local.clone(),
-            raft_node_id(&local),
-            Arc::new(RwLock::new(BTreeMap::from([(
-                raft_node_id(&target),
-                RaftPeer {
-                    node_id: target,
-                    endpoint: address.to_string(),
-                },
-            )]))),
-            ClusterRouteAuth::secure(
-                Arc::new(StaticNodeIdentityProvider::new(local, "key", "token")),
-                Arc::new(AllowAllAuthorizer),
-            ),
-            &test_member_config("127.0.0.1:7000"),
-        )
-        .unwrap();
+        let call = sample_owner_put(&local, &target);
+        let sink = test_owner_sink(local, target, address.to_string());
         // Sequential ordinary calls share a pool and consume the full ACK.
         for _ in 0..4 {
-            let reply = sink.call_owner(&call).await.unwrap();
+            let reply = sink.call_owner(&call, None).await.unwrap();
             assert_eq!(
                 reply.outcome,
                 Ok(hydracache_client_protocol::ClientResponse::Stored)
@@ -7539,10 +7572,102 @@ mod tests {
         for code in [301, 302, 303, 307, 308] {
             status.store(code, Ordering::Relaxed);
             let before = requests.lock().unwrap().len();
-            assert!(sink.call_owner(&call).await.is_err(), "HTTP {code}");
+            assert!(sink.call_owner(&call, None).await.is_err(), "HTTP {code}");
             assert_eq!(requests.lock().unwrap().len() - before, 1, "HTTP {code}");
         }
+        status.store(200, Ordering::Relaxed);
+        tokio::time::pause();
+        let before = requests.lock().unwrap().len();
+        for elapsed in [5, 6] {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(5);
+            let reply = BEFORE_VALUE_HTTP_SEND
+                .scope(
+                    std::time::Duration::from_millis(elapsed),
+                    sink.call_owner(&call, Some(deadline)),
+                )
+                .await;
+            assert!(
+                matches!(reply, Err(OwnerCallError::DeadlineBeforeSend)),
+                "elapsed={elapsed}"
+            );
+        }
+        tokio::time::resume();
+        // A subsequent call acts as a barrier on the reused connection.
+        assert!(sink.call_owner(&call, None).await.is_ok());
+        assert_eq!(requests.lock().unwrap().len(), before + 1);
         server.abort();
+    }
+
+    fn sample_owner_put(local: &ClusterNodeId, target: &ClusterNodeId) -> OwnerCall {
+        use hydracache_client_protocol::{ClientRequest, ClientRequestEnvelope};
+        serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "target": {"node": target, "generation": 1},
+            "epoch": 1,
+            "source": {"node": local, "generation": 1},
+            "partition": 0,
+            "principal": "test",
+            "tenant": "test",
+            "expires_at_ms": u64::MAX,
+            "envelope": ClientRequestEnvelope::new("transport", ClientRequest::Put {
+                ns: serde_json::from_value(serde_json::json!("test")).unwrap(),
+                key: serde_json::from_value(serde_json::json!({"segments": ["test"]})).unwrap(),
+                value: vec![1], ttl_ms: None, dimensions: vec![],
+            }),
+        }))
+        .unwrap()
+    }
+
+    pub(crate) fn test_owner_sink(
+        local: ClusterNodeId,
+        target: ClusterNodeId,
+        endpoint: String,
+    ) -> impl ReplicaTransport {
+        HttpRaftMessageSink::new(
+            local.clone(),
+            raft_node_id(&local),
+            Arc::new(RwLock::new(BTreeMap::from([(
+                raft_node_id(&target),
+                RaftPeer {
+                    node_id: target,
+                    endpoint,
+                },
+            )]))),
+            ClusterRouteAuth::secure(
+                Arc::new(StaticNodeIdentityProvider::new(local, "key", "token")),
+                Arc::new(AllowAllAuthorizer),
+            ),
+            &test_member_config("127.0.0.1:7000"),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn plan027_b33c_http_deadline_after_request_preparation() {
+        let local = ClusterNodeId::from("local");
+        let target = ClusterNodeId::from("peer");
+        let call = sample_owner_put(&local, &target);
+        // An invalid URL makes the send path observable without using a socket.
+        let sink = test_owner_sink(local, target, "[invalid".into());
+        for (elapsed, expired) in [(4, false), (5, true), (6, true)] {
+            let now = tokio::time::Instant::now();
+            let deadline = now + std::time::Duration::from_millis(5);
+            let reply = BEFORE_VALUE_HTTP_SEND
+                .scope(
+                    std::time::Duration::from_millis(elapsed),
+                    sink.call_owner(&call, Some(deadline)),
+                )
+                .await;
+            let error = reply.unwrap_err();
+            assert!(
+                if expired {
+                    matches!(error, OwnerCallError::DeadlineBeforeSend)
+                } else {
+                    matches!(error, OwnerCallError::Transport(CacheError::Backend(_)))
+                },
+                "elapsed={elapsed}, error={error:?}"
+            );
+        }
     }
 
     #[tokio::test]

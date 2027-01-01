@@ -28,6 +28,24 @@ PLAN-020. The diagnostic validator recognizes the new observed first proofs and 
 for the call epoch. Complete older archives retain their validation rules.
 [ADR-0026](adr/0026-imap-put-confirmation-after-epoch-change.md)
 
+**PLAN-027.5b3.3-C.** `OwnerCall` and `OwnerReply` retain the v1 field sets and encodings. For
+an eligible anonymous unconditional point PUT without TTL, the reserved internal message
+`imap_owner_not_started_v1 <F>` denotes a terminal refusal before forwarded PUT execution.
+F is a canonical unsigned decimal applied epoch strictly greater than the call epoch.
+The indication requires HTTP 200 on the dedicated direct authenticated transport without
+automatic retries, an exact replication ACK, the matching fingerprint, and an `Err` with
+`backend_unavailable`, `retryable=false` and explicit `retry_after_ms=null`. Unknown, missing,
+repeated or contradictory fields and unsupported marker versions confer no reroute permission.
+
+The older ingress reads the marker as an ordinary refusal. The newer ingress reads an ordinary
+refusal from an older owner without rerouting. Supporting peers allow one ingress reroute
+within the original invocation and expiry. The marker is consumed internally. Public HC/2
+framing, stable error codes, `RetryDirective::Never`, SDK behavior and the formats for Raft,
+value journals and snapshots stay the same. PLAN-020 recovery reader requirements still apply
+to mixed deployments. The new M3 trace grammar is selected by the registered diagnostic profile.
+Historical archives retain their original validation rules.
+[ADR-0026](adr/0026-imap-put-confirmation-after-epoch-change.md)
+
 #### Scope and cut
 
 Use a replicated policy for a whole Raft group. An unprotected group can keep ordinary v1 behavior. Do not select protection by a caller flag, a task's optional wave field or a local feature switch. Before the barrier, deploy readers capable of the new entries, snapshot and export to every voter, learner, standby, restore tool and eligible joiner. Remain in v1 while mixed. Require an agreed capability set tied to the membership and deployment, no joint transition or active transfer, exclusive migration control, drained proposals and a verified pre-activation backup. Reject changes to these prerequisites before the activation entry. At position A, an ordered activation entry installs a non-reusable generation G and a floor A. Persist a format requirement outside the optional command history for startup and admission. Older binaries must be excluded before opening new stores, including uncommitted tails. Prevent joins and restores that would silently lose the floor.

@@ -869,6 +869,7 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
     let roster = serde_json::from_value(json!({"ports":PORTS, "identities":names})).unwrap();
     evidence.record("registration", json!({
         "mode":"clean", "writers":writer_count, "forward_writers":forward_writers,
+        "forward_profile":if forward_writers { "plan027-b33c" } else { "direct" },
         "ports":PORTS, "members":names, "drain_ms":DRAIN_MS,
         "clock":"driver monotonic Instant relative to POST for *_us; timeline envelope relative to evidence creation",
         "log_poll_ms":LOG_INTERVAL.as_millis(), "max_writer_attempts":MAX_ATTEMPTS,

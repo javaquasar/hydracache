@@ -1379,7 +1379,7 @@ fn to_client_request(
     })
 }
 
-fn from_dispatch_response(response: ClientResponseEnvelope) -> InvocationResponse {
+pub(crate) fn from_dispatch_response(response: ClientResponseEnvelope) -> InvocationResponse {
     match response.result {
         Ok(ClientResponse::Value { value }) => {
             wire_success(Some(invocation_response::Result::Value(ValueResult {

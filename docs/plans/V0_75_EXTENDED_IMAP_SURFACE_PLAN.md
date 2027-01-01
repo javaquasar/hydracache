@@ -970,6 +970,9 @@ it can reuse the same contract without becoming a release dependency.
   return structured `stale_owner` advice without mutation;
 - bound proxy hops to one owner hop, detect loops, reject contradictory ownership, and expose proxy
   versus direct counters without key/tenant labels;
+- allow at most two sequential owner sends by the original ingress for an eligible PUT under
+  PLAN-027.5b3.3-C. A second send requires an exact terminal refusal of the first call before
+  execution. Each send remains one hop, and an owner never forwards the call;
 - refresh/reroute only within the original invocation and replay budgets; never reset a deadline
   or convert terminal security/capability failures into topology retries;
 - authenticate and authorize the internal route independently of the external HC/2 connection.
@@ -994,6 +997,9 @@ it can reuse the same contract without becoming a release dependency.
 5. Return `StaleOwnerAdvice { observed_epoch, current_epoch, current_owner }` only from an
    authenticated member. The proxy refreshes once and re-invokes only when the command's replay
    class allows it and the original deadline remains positive.
+   For PLAN-027.5b3.3-C, the exact authenticated refusal before execution permits one reroute
+   of the eligible PUT. The ingress checks this refusal against the live exchange and rechecks
+   admission and placement on a fully applied route within the original deadline.
 6. Record `direct`, `proxied`, `stale_owner`, `rerouted`, `loop_rejected`, `deadline_rejected` and
    `auth_rejected` counters. Never label metrics by key, tenant or partition.
 
@@ -1191,8 +1197,8 @@ and repeats readiness with the fresh proof within the original deadline. The fir
 ends this permission, including when it starts PLAN-022 predecessor handling.
 
 PLAN-027.5b3.1 gives a verified forwarded anonymous unconditional point PUT without TTL the
-same continuation rights after its own registered and flushed installation. The ingress uses
-one `OwnerCall` v1 with the original routing epoch. Under the applied Raft fences the owner
+same continuation rights after its own registered and flushed installation. The initial
+`OwnerCall` v1 carries the original routing epoch. Under the applied Raft fences the owner
 checks the source node, generation and admission epoch, scope and ordered placement. Every
 final authority-change confirmation checks the source, including members outside the placement.
 The owner's original deadline and the ingress's original deadline bound their decisions
@@ -1203,8 +1209,14 @@ verified forwarded anonymous PUT with synchronous backups. It then permits initi
 renewal under the original live registration until the first write-fence callback. The owner
 rechecks the original source admission, exact predecessor, placement and scope within the same
 deadline. The successor watch after PLAN-022 remains a direct PUT permission. The initial
-admission check requires the call epoch exactly, and the ingress sends one call. The HTTP
+admission check requires the call epoch exactly. The HTTP
 owner client uses a direct pooled HTTP/1.1 connection and accepts only HTTP 200.
+PLAN-027.5b3.3-C adds one ingress reroute after verifying the exact v1 ACK and terminal refusal
+before execution. The original client deadline, serialized expiry and normalized request stay
+bound to the invocation. The refreshed owner starts with fresh authority and predecessor evidence.
+Only a timely, verified `Stored` authorizes success on a forwarded PUT. A lost or ambiguous
+reply and a second refusal are terminal for routing. Public HC/2 retry behavior remains
+`RetryDirective::Never`.
 GET and REMOVE initial route handling are follow-up work. [ADR-0026](../adr/0026-imap-put-confirmation-after-epoch-change.md)
 
 Missing evidence after installation

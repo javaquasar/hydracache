@@ -80,11 +80,15 @@ impl ReplicaTransport for Link {
         Ok(request)
     }
 
-    async fn call_owner(&self, request: &OwnerCall) -> CacheResult<OwnerReply> {
+    async fn call_owner(
+        &self,
+        request: &OwnerCall,
+        _deadline: Option<tokio::time::Instant>,
+    ) -> Result<OwnerReply, OwnerCallError> {
         let bytes = serde_json::to_vec(request).unwrap();
         self.calls.lock().unwrap().push(bytes.clone());
         if self.lose_calls.load(Ordering::Acquire) {
-            return Err(transport_unavailable());
+            return Err(transport_unavailable().into());
         }
         let route = self.remote.get().unwrap().upgrade().unwrap();
         let call: OwnerCall = serde_json::from_slice(&bytes).unwrap();

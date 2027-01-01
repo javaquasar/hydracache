@@ -44,6 +44,12 @@ struct InvocationRows {
     reply: Vec<ServerRow<Reply>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     forwarded: Option<ForwardHop>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_forward: Option<ForwardHop>,
+    #[serde(skip)]
+    forward_profile_c: bool,
+    #[serde(skip)]
+    expected_refresh_slot: Option<u8>,
 }
 
 #[derive(Serialize)]
@@ -400,11 +406,22 @@ fn owner_records(process_root: &Path) -> io::Result<(OwnerRecords, Vec<Value>)> 
     owner_records_with_seeds(process_root, &[], None, None)
 }
 
+#[cfg(test)]
 fn owner_records_with_seeds(
     process_root: &Path,
     seeds: &[confirmation::Prefix],
     expected_nodes: Option<&[u64; 3]>,
     expected_run: Option<&str>,
+) -> io::Result<(OwnerRecords, Vec<Value>)> {
+    owner_records_with_profile(process_root, seeds, expected_nodes, expected_run, None)
+}
+
+fn owner_records_with_profile(
+    process_root: &Path,
+    seeds: &[confirmation::Prefix],
+    expected_nodes: Option<&[u64; 3]>,
+    expected_run: Option<&str>,
+    refreshed_slots: Option<&BTreeMap<Invocation, u8>>,
 ) -> io::Result<(OwnerRecords, Vec<Value>)> {
     let mut records = OwnerRecords::new();
     let mut forwards = ForwardTraces::default();
@@ -484,7 +501,11 @@ fn owner_records_with_seeds(
             }
         }
     }
-    forwards.bind(&mut records, &mut errors);
+    if let Some(slots) = refreshed_slots {
+        forwards.bind_c(&mut records, &mut errors, slots);
+    } else {
+        forwards.bind(&mut records, &mut errors);
+    }
     for (&(generation, correlation), invocation) in &records {
         if invocation.forwarded.is_none() {
             continue;
@@ -712,21 +733,29 @@ fn cluster_redelivery_errors(
         let received = invocation
             .forwarded
             .as_ref()
-            .and_then(ForwardHop::received_at);
+            .and_then(ForwardHop::execution_at);
         for path in &invocation.put_path {
-            let forwarded = invocation.forwarded.is_some();
+            let forwarded = path.record.forwarded_epoch.is_some();
             let success = path
                 .record
                 .events
                 .last()
                 .is_some_and(|event| event.step() == ("decision", "success"));
+            let local_success = success
+                && invocation.forward_profile_c
+                && invocation
+                    .forwarded
+                    .as_ref()
+                    .and_then(ForwardHop::local_execution_at)
+                    .is_some();
+            let check_own_effect = forwarded || local_success;
             let watch = path.record.continuity.as_ref().unwrap_or(&Value::Null);
             let Ok(deliveries) = physical_redeliveries(watch) else {
                 continue;
             };
             let redelivered =
                 !deliveries.is_empty() || path.record.events.iter().any(is_redelivery_start);
-            if !forwarded && !redelivered && path.record.replication.is_none() {
+            if !check_own_effect && !redelivered && path.record.replication.is_none() {
                 continue;
             }
             if !forwarded && redelivered && epochs.is_empty() && effect_rows.is_empty() {
@@ -746,7 +775,7 @@ fn cluster_redelivery_errors(
                     )
                 })
                 .collect();
-            if forwarded || path.record.replication.is_some() {
+            if check_own_effect || path.record.replication.is_some() {
                 let prefixes = path
                     .record
                     .replication
@@ -919,7 +948,7 @@ fn cluster_redelivery_errors(
                         }
                     }
                 }
-                if forwarded && predecessor.is_none() {
+                if check_own_effect && predecessor.is_none() {
                     invocation_effects.extend(
                         effective
                             .into_iter()
@@ -927,7 +956,7 @@ fn cluster_redelivery_errors(
                     );
                 }
             }
-            if forwarded {
+            if check_own_effect {
                 let valid = match invocation_effects.as_slice() {
                     [] => !success,
                     [(prefix, index, entry_term)] => {
@@ -6964,12 +6993,13 @@ fn validate_server<'a>(
         _ => return Err("repeated_hc2_reply"),
     };
     let forwarded = rows.forwarded.is_some();
-    if path.is_some_and(|path| path.member_slot != attempt.writer_slot)
+    let execution_slot = rows.expected_refresh_slot.unwrap_or(attempt.writer_slot);
+    if path.is_some_and(|path| path.member_slot != execution_slot)
         || rows
             .owner
             .iter()
             .chain(&rows.redelivery)
-            .any(|row| row.member_slot != attempt.writer_slot)
+            .any(|row| row.member_slot != execution_slot)
     {
         return Err("wrong_owner");
     }
@@ -6980,13 +7010,20 @@ fn validate_server<'a>(
             "wrong_owner"
         });
     }
-    let (path, reply_expired, waited) = if let Some(hop) = &rows.forwarded {
-        let (reply_expired, waited) = match hop.validate(attempt, reply, rows)? {
+    let (path, reply_expired, waited, forwarded) = if let Some(hop) = &rows.forwarded {
+        let checked = if rows.forward_profile_c {
+            hop.validate_c(attempt, reply, rows, fixture_nodes, backups)?
+        } else {
+            hop.validate(attempt, reply, rows)?
+        };
+        let (reply_expired, waited, remote) = match checked {
             forward::ForwardDisposition::Put {
                 reply_expired,
                 waited,
-            } => (reply_expired, waited),
-            forward::ForwardDisposition::Refused(reason) => {
+            } => (reply_expired, waited, true),
+            forward::ForwardDisposition::Local => (false, false, false),
+            forward::ForwardDisposition::Refused(reason)
+            | forward::ForwardDisposition::RefreshRefused(reason) => {
                 if !rows.put_path.is_empty()
                     || !rows.owner.is_empty()
                     || !rows.redelivery.is_empty()
@@ -6998,7 +7035,13 @@ fn validate_server<'a>(
                     || reply.record.retry != Some(RetryDirective::Never as i32)
                     || reply.record.cancelled
                 {
-                    return Err("invalid_forward_route_refusal_reply");
+                    return Err(
+                        if matches!(checked, forward::ForwardDisposition::RefreshRefused(_)) {
+                            "invalid_forward_refresh_stop_reply"
+                        } else {
+                            "invalid_forward_route_refusal_reply"
+                        },
+                    );
                 }
                 if attempt.outcome != "sdk_error"
                     || attempt.error_code != Some(sdk_error)
@@ -7010,14 +7053,30 @@ fn validate_server<'a>(
             }
         };
         let path = required_put_path(rows, attempt)?;
-        if path.member_slot != attempt.writer_slot {
+        if path.member_slot != execution_slot {
             return Err("wrong_owner");
         }
-        forward::validate_path(&path.record, waited)?;
-        (path, reply_expired, waited)
+        if remote {
+            forward::validate_path(&path.record, waited)?;
+        }
+        (path, reply_expired, waited, remote)
     } else {
-        (path.expect("direct path already checked"), false, false)
+        (
+            path.expect("direct path already checked"),
+            false,
+            false,
+            false,
+        )
     };
+    let execution_nodes = fixture_nodes.map(|nodes| {
+        let mut nodes = *nodes;
+        nodes.swap(
+            usize::from(execution_slot),
+            usize::from(attempt.writer_slot),
+        );
+        nodes
+    });
+    let fixture_nodes = execution_nodes.as_ref();
     if rows
         .owner
         .windows(2)
@@ -7053,6 +7112,23 @@ fn validate_server<'a>(
         .unwrap_or(rows.owner.len());
     let (initial, confirmation) = rows.owner.split_at(confirmation);
     let observed_initial = uses_observed_initial(&path.record, initial);
+    if rows.forward_profile_c
+        && rows
+            .forwarded
+            .as_ref()
+            .and_then(ForwardHop::local_execution_at)
+            .is_some()
+        && path
+            .record
+            .events
+            .last()
+            .is_some_and(|event| event.step() == ("decision", "success"))
+    {
+        validate_initial_history(&path.record, attempt.partition)?;
+        if path.record.certificate_cut.is_none() {
+            return Err("missing_certificate_cut");
+        }
+    }
     if !observed_initial
         && (!path.record.initial_authority_waits.is_empty()
             || path.record.initial_wait_deadline_overrun_ns.is_some())
@@ -7079,7 +7155,7 @@ fn validate_server<'a>(
     } else if initial.is_empty() {
         Vec::new()
     } else {
-        validate_owner(attempt.writer_slot, attempt.outcome == "applied", initial)?
+        validate_owner(execution_slot, attempt.outcome == "applied", initial)?
     };
     let check_forwarded_registration = waited
         || (forwarded
@@ -7531,6 +7607,7 @@ fn reconcile<'a>(
     let mut slots = BTreeSet::new();
     let mut contexts = BTreeSet::new();
     let mut forwarded_puts = 0;
+    let mut forward_counts = forward::Counts::default();
     let mut route_refusals = BTreeMap::<RouteRefusal, usize>::new();
     let mut all_applied = true;
     if sdk.repeated_stages != 0 {
@@ -7604,7 +7681,12 @@ fn reconcile<'a>(
             "owner":rows.owner, "redelivery":rows.redelivery, "put_path":rows.put_path, "reply":rows.reply,
         });
         if let Some(hop) = rows.forwarded {
+            hop.count(&mut forward_counts);
             call["forwarded"] = json!(hop);
+        }
+        if let Some(hop) = rows.first_forward {
+            hop.count(&mut forward_counts);
+            call["first_forward"] = json!(hop);
         }
         calls.push(call);
     }
@@ -7629,7 +7711,12 @@ fn reconcile<'a>(
     let run_passed = complete && (!forward_writers || (all_applied && forwarded_puts > 0));
     json!({"complete":complete, "run_passed":run_passed,
         "calls":calls, "errors":errors, "member_raft_nodes":fixture_nodes,
-        "forwarded_puts":forwarded_puts, "route_refusals":route_refusals})
+        "sdk_attempts":calls.len(), "forwarded_puts":forwarded_puts, "route_refusals":route_refusals,
+        "owner_calls":forward_counts.owner_calls,
+        "not_started_refusals":forward_counts.not_started,
+        "refresh_attempts":forward_counts.refreshed + forward_counts.stopped,
+        "remote_resends":forward_counts.resends, "local_after_refresh":forward_counts.local,
+        "refresh_stops":forward_counts.stopped})
 }
 
 /// The clean fixture keeps one backup of each partition.
@@ -7656,11 +7743,13 @@ pub(super) fn save(
         .iter()
         .map(|writer| writer.trace_prefix().into())
         .collect();
-    let (owner, errors) = owner_records_with_seeds(
+    let refreshed_slots = BTreeMap::new();
+    let (owner, errors) = owner_records_with_profile(
         process_root,
         &seeds,
         Some(&fixture_nodes),
         Some(expected_run),
+        forward_writers.then_some(&refreshed_slots),
     )?;
     let attempts = writers.iter().zip(results).flat_map(|(writer, result)| {
         result.attempts.iter().map(|attempt| WriterAttempt {
@@ -7674,7 +7763,7 @@ pub(super) fn save(
             value_sha256: attempt["value_sha256"].as_str(),
         })
     });
-    let report = reconcile(
+    let mut report = reconcile(
         sdk,
         attempts,
         owner,
@@ -7683,6 +7772,11 @@ pub(super) fn save(
         CLEAN_BACKUPS,
         forward_writers,
     );
+    report["forward_profile"] = json!(if forward_writers {
+        "plan027-b33c"
+    } else {
+        "direct"
+    });
     let result = TraceResult {
         complete: report["complete"] == true,
         run_passed: report["run_passed"] == true,
@@ -7954,6 +8048,7 @@ mod tests {
             .collect()
     }
 
+    #[derive(Clone)]
     struct ForwardFixture {
         logs: Vec<(u8, String)>,
         attempts: Vec<(u8, u32, String)>,
@@ -8065,6 +8160,16 @@ mod tests {
             nodes: Option<&[u64; 3]>,
             run: Option<&str>,
         ) -> (OwnerRecords, Vec<Value>) {
+            self.records_for_profile(seeds, nodes, run, None)
+        }
+
+        fn records_for_profile(
+            &self,
+            seeds: &[confirmation::Prefix],
+            nodes: Option<&[u64; 3]>,
+            run: Option<&str>,
+            refreshed_slots: Option<&BTreeMap<Invocation, u8>>,
+        ) -> (OwnerRecords, Vec<Value>) {
             let temp = tempfile::tempdir().unwrap();
             for slot in 0..3 {
                 let log = self
@@ -8076,7 +8181,7 @@ mod tests {
                     .join("\n");
                 std::fs::write(temp.path().join(format!("member-{slot}.log")), log).unwrap();
             }
-            owner_records_with_seeds(temp.path(), seeds, nodes, run).unwrap()
+            owner_records_with_profile(temp.path(), seeds, nodes, run, refreshed_slots).unwrap()
         }
 
         fn report(&self, forward_writers: bool) -> Value {
@@ -8093,8 +8198,18 @@ mod tests {
             nodes: Option<[u64; 3]>,
             seeds: &[confirmation::Prefix],
         ) -> Value {
+            self.report_for_profile(forward_writers, nodes, seeds, None)
+        }
+
+        fn report_for_profile(
+            &self,
+            forward_writers: bool,
+            nodes: Option<[u64; 3]>,
+            seeds: &[confirmation::Prefix],
+            refreshed_slots: Option<&BTreeMap<Invocation, u8>>,
+        ) -> Value {
             let (records, errors) =
-                self.records_with_identity(seeds, nodes.as_ref(), Some("synthetic"));
+                self.records_for_profile(seeds, nodes.as_ref(), Some("synthetic"), refreshed_slots);
             let mut sdk = capture(0);
             for slot in [1, 2] {
                 if !self.attempts.iter().any(|(writer, _, _)| *writer == slot) {
@@ -8178,6 +8293,461 @@ mod tests {
 
     fn forwarded_fixture(writers: u8) -> ForwardFixture {
         forwarded_fixture_for(1..=writers)
+    }
+
+    fn rewrite_forward_row(line: &mut String, rewrite: impl FnOnce(&mut Value)) {
+        let (prefix, payload) = line.split_once(" {").unwrap();
+        let mut row: Value = serde_json::from_str(&format!("{{{payload}")).unwrap();
+        rewrite(&mut row);
+        *line = format!("{prefix} {row}");
+    }
+
+    fn refresh_fixture() -> ForwardFixture {
+        let mut fixture = forwarded_fixture(1);
+        // The rejected fingerprint sorts after the executing fingerprint.
+        // Filesystem order and fingerprint order cannot establish causality.
+        let first = "f1".repeat(32);
+        let generation = writer_generation(1);
+        let value_sha: [u8; 32] = sha2::Sha256::digest(b"m3-writer-1-1").into();
+        let partition = fixture.attempts[0].1;
+        let source = json!({"node":2,"generation":2});
+        let target = json!({"node":1,"generation":1});
+        let intent = json!({
+            "send_no":1, "intent_sha256":vec![11; 32], "scope":vec![12; 32],
+            "expires_at_ms":2000, "source":source, "target":target,
+            "source_admission_epoch":1, "parent_fingerprint":null,
+        });
+        rewrite_forward_row(&mut fixture.logs[0].1, |row| {
+            row["intent"] = intent.clone();
+            row["intent"]["send_no"] = json!(2);
+            row["intent"]["parent_fingerprint"] = json!(first);
+        });
+        let event = |slot, row: Value| (slot, format!("HYDRACACHE_M3_OWNER_CALL {first} {row}"));
+        fixture.logs.splice(0..0, [
+            event(2, json!({"stage":"sent","generation":generation,"correlation":7,
+                "partition":partition,"epoch":4,"value_sha256":value_sha,"intent":intent})),
+            event(1, json!({"stage":"received","partition":partition,"epoch":4,"value_sha256":value_sha})),
+            event(1, json!({"stage":"not_started","call_epoch":4,"outer_epoch":4,
+                "observed_epoch":5,"applied":17,"commit":17,
+                "source_admission_epoch":1,"remaining_ns":200000000,"wait_count":0})),
+            event(1, json!({"stage":"owner_reply","kind":"not_started"})),
+            event(2, json!({"stage":"ingress_reply","generation":generation,"correlation":7,
+                "kind":"not_started","reply_expired":false,"refusal":{"epoch":5,"remaining_ns":200000000}})),
+            event(2, json!({"stage":"route_refreshed","epoch":5,"target":target,"backups":[source],
+                "expires_at_ms":2000,"pauses":1,"elapsed_ns":5000000,"remaining_ns":195000000,"local":false})),
+        ]);
+        fixture
+    }
+
+    fn refresh_report(fixture: &ForwardFixture) -> Value {
+        fixture.report_for_profile(true, Some([3, 1, 2]), &[], Some(&BTreeMap::new()))
+    }
+
+    fn reject_refresh(fixture: &ForwardFixture, expected: &str) {
+        let report = refresh_report(fixture);
+        assert_eq!(report["complete"], false, "{report}");
+        assert!(
+            report["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["error"] == expected),
+            "expected {expected}, got {}",
+            report["errors"]
+        );
+    }
+
+    #[test]
+    fn plan027_b33c_trace_links_two_sends_to_one_execution() {
+        let report = refresh_report(&refresh_fixture());
+        assert_eq!(report["errors"], json!([]), "{report}");
+        assert_eq!(report["complete"], true);
+        assert_eq!(report["run_passed"], true);
+        assert_eq!(report["sdk_attempts"], 1);
+        assert_eq!(report["owner_calls"], 2);
+        assert_eq!(report["remote_resends"], 1);
+        assert_eq!(report["not_started_refusals"], 1);
+        assert_eq!(report["forwarded_puts"], 1);
+    }
+
+    #[test]
+    fn plan027_b33c_trace_refresh_spends_original_remaining_time() {
+        let mut fixture = refresh_fixture();
+        assert_eq!(refresh_report(&fixture)["run_passed"], true);
+        let refused = fixture.hop("ingress_reply");
+        rewrite_forward_row(&mut fixture.logs[refused].1, |row| {
+            row["refusal"]["remaining_ns"] = json!(4_000_000);
+        });
+        let refreshed = fixture.hop("route_refreshed");
+        rewrite_forward_row(&mut fixture.logs[refreshed].1, |row| {
+            row["remaining_ns"] = json!(1_000_000);
+        });
+        reject_refresh(&fixture, "forward_refresh_budget_exceeded");
+    }
+
+    #[test]
+    fn plan027_b33c_trace_requires_explicit_send_intent() {
+        let legacy = forwarded_fixture(1);
+        assert_eq!(legacy.report(true)["run_passed"], true);
+        reject_refresh(&legacy, "missing_forward_send_intent");
+    }
+
+    #[test]
+    fn plan027_b33c_trace_stopped_refresh_is_complete_but_fails_the_run() {
+        let mut fixture = refresh_fixture();
+        fixture.logs.truncate(6);
+        rewrite_forward_row(&mut fixture.logs[5].1, |row| {
+            *row = json!({"stage":"refresh_stopped","reason":"unavailable"});
+        });
+        fixture.logs.push((
+            2,
+            format!(
+                "{REPLY_PREFIX}{} 7 {}",
+                writer_generation(1),
+                json!(reply(
+                    ReplyKind::None,
+                    Some(StableErrorCode::StableErrorUnavailable as i32),
+                    None
+                ))
+            ),
+        ));
+        fixture.sdk_refusal = Some(("Unavailable", true));
+        let report = refresh_report(&fixture);
+        assert_eq!(report["errors"], json!([]), "{report}");
+        assert_eq!(report["complete"], true);
+        assert_eq!(report["run_passed"], false);
+        assert_eq!(report["refresh_stops"], 1);
+        assert_eq!(report["forwarded_puts"], 0);
+    }
+
+    #[test]
+    fn plan027_b33c_trace_local_success_requires_its_execution_evidence() {
+        let captured = observed_initial_server_row("InitialFenceConfiguration");
+        // Use the fixture's Raft IDs for both authority and wire roles.
+        let roles = &captured["path"]["replication"]["roles"];
+        let normalized = captured
+            .to_string()
+            .replace(
+                &format!(r#""node":{}"#, roles["owner"]["node"]),
+                r#""node":2"#,
+            )
+            .replace(
+                &format!(r#""node":{}"#, roles["backups"][0]["node"]),
+                r#""node":1"#,
+            );
+        let captured: Value = serde_json::from_str(&normalized).unwrap();
+        let proven: PutPath = serde_json::from_value(captured["path"].clone()).unwrap();
+        let replication = proven.replication.as_ref().unwrap();
+        let owner = replication.roles.owner;
+        let backup = replication.roles.backups[0];
+        let prefix = replication.prefix;
+        let value_sha: [u8; 32] = serde_json::from_value(
+            captured["path"]["continuity"]["proposed_images"][0]["value_sha256"].clone(),
+        )
+        .unwrap();
+        let digest = crate::hex_digest(&value_sha);
+        let generation = writer_generation(1);
+        let slots = BTreeMap::from([((generation, 7), 2)]);
+        let report = |fixture: &ForwardFixture| {
+            fixture.report_for_profile(true, Some([3, 1, 2]), &[], Some(&slots))
+        };
+        let mut fixture = refresh_fixture();
+        fixture.attempts[0] = (1, prefix.partition, digest);
+        fixture.logs.truncate(6);
+        rewrite_forward_row(&mut fixture.logs[0].1, |row| {
+            row["partition"] = json!(prefix.partition);
+            row["value_sha256"] = json!(value_sha);
+            row["intent"]["source"] = json!(owner);
+            row["intent"]["target"] = json!(backup);
+        });
+        rewrite_forward_row(&mut fixture.logs[1].1, |row| {
+            row["partition"] = json!(prefix.partition);
+            row["value_sha256"] = json!(value_sha);
+        });
+        rewrite_forward_row(&mut fixture.logs[5].1, |row| {
+            row["local"] = json!(true);
+            row["target"] = json!(owner);
+            row["backups"] = json!([backup]);
+        });
+        fixture.logs.push((
+            2,
+            format!(
+                "HYDRACACHE_M3_OWNER_CALL {} {}",
+                "f1".repeat(32),
+                json!({"stage":"local_put_entered","epoch":5,"reason":null})
+            ),
+        ));
+        let with_path = |fixture: &mut ForwardFixture, reads: &[Value], path: Value| {
+            fixture.logs.extend(
+                reads
+                    .iter()
+                    .map(|event| (2, format!("{PREFIX}{generation} 7 {event}"))),
+            );
+            fixture
+                .logs
+                .push((2, format!("{PUT_PATH_PREFIX}{generation} 7 {path}")));
+            fixture.logs.push((
+                2,
+                format!(
+                    "{REPLY_PREFIX}{generation} 7 {}",
+                    json!(reply(ReplyKind::Mutation, Some(0), Some(true)))
+                ),
+            ));
+        };
+        let mut no_proof = fixture.clone();
+        let mut ordinary = path(Some((3, 5)), success_events());
+        ordinary.direct_route_epoch = Some(5);
+        with_path(
+            &mut no_proof,
+            &owner_rows(2, CONTEXT_ONE)
+                .iter()
+                .map(|row| json!(row.event))
+                .collect::<Vec<_>>(),
+            json!(ordinary),
+        );
+        let reads = captured["reads"].as_array().unwrap();
+        with_path(&mut fixture, reads, captured["path"].clone());
+        let no_effect = fixture.clone();
+
+        let cut = proven.certificate_cut.as_ref().unwrap();
+        fixture.logs.extend(effect_log(
+            2,
+            owner.node,
+            cut.applied,
+            cut.term,
+            prefix,
+            None,
+        ));
+        let positive = report(&fixture);
+        assert_eq!(positive["complete"], true, "{}", positive["errors"]);
+        assert_eq!(positive["run_passed"], true, "{}", positive["errors"]);
+
+        let mut no_registration = fixture.clone();
+        let path_line = no_registration
+            .logs
+            .iter_mut()
+            .find(|(_, line)| line.starts_with(PUT_PATH_PREFIX))
+            .unwrap();
+        let mut damaged = captured["path"].clone();
+        damaged["continuity"]["registration"] = Value::Null;
+        path_line.1 = format!("{PUT_PATH_PREFIX}{generation} 7 {damaged}");
+        let mut no_certificate = fixture.clone();
+        let path_line = no_certificate
+            .logs
+            .iter_mut()
+            .find(|(_, line)| line.starts_with(PUT_PATH_PREFIX))
+            .unwrap();
+        let mut damaged = captured["path"].clone();
+        damaged["certificate_cut"] = Value::Null;
+        path_line.1 = format!("{PUT_PATH_PREFIX}{generation} 7 {damaged}");
+
+        let mut duplicate_effect = fixture.clone();
+        duplicate_effect.logs.extend(effect_log(
+            2,
+            owner.node,
+            cut.applied + 1,
+            cut.term,
+            prefix,
+            None,
+        ));
+        for (broken, expected) in [
+            (no_proof, "invalid_initial_history"),
+            (no_registration, "invalid_initial_history"),
+            (no_certificate, "missing_certificate_cut"),
+            (no_effect, "invalid_forward_effect"),
+            (duplicate_effect, "invalid_forward_effect"),
+        ] {
+            let result = report(&broken);
+            assert_eq!(
+                result["complete"], false,
+                "{expected}: {}",
+                result["errors"]
+            );
+            assert!(
+                result["errors"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["error"] == expected),
+                "expected {expected}: {}",
+                result["errors"]
+            );
+        }
+    }
+
+    #[test]
+    fn plan027_b33c_trace_local_path_needs_an_independent_placement_and_entry() {
+        let mut fixture = refresh_fixture();
+        let remote_lines = fixture.logs.split_off(6);
+        rewrite_forward_row(&mut fixture.logs[5].1, |row| {
+            row["local"] = json!(true);
+            row["target"] = json!({"node":2,"generation":2});
+            row["backups"] = json!([{"node":1,"generation":1}]);
+        });
+        fixture.logs.push((
+            2,
+            format!(
+                "HYDRACACHE_M3_OWNER_CALL {} {}",
+                "f1".repeat(32),
+                json!({"stage":"local_put_entered","epoch":5,"reason":null})
+            ),
+        ));
+        let remote_id = format!("owner_call {:064x}", 1);
+        let direct_id = format!("{} 7", writer_generation(1));
+        for (_, line) in remote_lines {
+            if line.starts_with(REPLY_PREFIX) {
+                fixture.logs.push((2, line));
+            } else if line.starts_with(PUT_PATH_PREFIX) {
+                let mut line = line.replacen(&remote_id, &direct_id, 1);
+                rewrite_forward_row(&mut line, |row| {
+                    row["direct_route_epoch"] = json!(5);
+                    row["replication"]["roles"] = json!({"owner":{"node":2,"generation":2},
+                        "backups":[{"node":1,"generation":1}]});
+                });
+                fixture.logs.push((2, line));
+            }
+        }
+        let slots = BTreeMap::from([((writer_generation(1), 7), 2)]);
+        let nodes = [3, 1, 2];
+        let validate = |fixture: &ForwardFixture, slots: &BTreeMap<Invocation, u8>| {
+            let (records, _) =
+                fixture.records_for_profile(&[], Some(&nodes), Some("synthetic"), Some(slots));
+            let rows = &records[&(writer_generation(1), 7)];
+            let (slot, partition, digest) = &fixture.attempts[0];
+            let attempt = WriterAttempt {
+                partition: *partition,
+                value_sha256: Some(digest),
+                ..attempt(*slot, "applied")
+            };
+            rows.forwarded.as_ref().unwrap().validate_c(
+                attempt,
+                &rows.reply[0],
+                rows,
+                Some(&nodes),
+                1,
+            )
+        };
+        assert!(matches!(
+            validate(&fixture, &slots),
+            Ok(forward::ForwardDisposition::Local)
+        ));
+        assert_eq!(
+            validate(&fixture, &BTreeMap::new()).err(),
+            Some("wrong_forward_roles")
+        );
+        fixture.logs.remove(6);
+        assert_eq!(
+            validate(&fixture, &slots).err(),
+            Some("missing_forward_local_decision")
+        );
+    }
+
+    #[test]
+    fn plan027_b33c_trace_rejects_damaged_chain() {
+        let changes = [
+            (
+                6,
+                "/intent/parent_fingerprint",
+                json!("e0".repeat(32)),
+                "invalid_forward_retry_parent",
+            ),
+            (
+                6,
+                "/intent/send_no",
+                json!(1),
+                "invalid_forward_send_sequence",
+            ),
+            (
+                6,
+                "/intent/expires_at_ms",
+                json!(2001),
+                "forward_deadline_changed",
+            ),
+            (
+                6,
+                "/intent/source_admission_epoch",
+                json!(2),
+                "forward_intent_mismatch",
+            ),
+            (
+                6,
+                "/intent/intent_sha256/0",
+                json!(99),
+                "forward_intent_mismatch",
+            ),
+            (6, "/intent/scope/0", json!(99), "forward_intent_mismatch"),
+            (5, "/epoch", json!(4), "invalid_forward_refresh_epoch"),
+            (
+                5,
+                "/elapsed_ns",
+                json!(95_000_001),
+                "forward_refresh_budget_exceeded",
+            ),
+            (5, "/backups/0/node", json!(3), "wrong_forward_roles"),
+            (4, "/refusal/epoch", json!(6), "invalid_forward_not_started"),
+            (2, "/applied", json!(16), "invalid_forward_not_started"),
+        ];
+        for (index, field, value, error) in changes {
+            let mut fixture = refresh_fixture();
+            rewrite_forward_row(&mut fixture.logs[index].1, |row| {
+                *row.pointer_mut(field).unwrap() = value
+            });
+            reject_refresh(&fixture, error);
+        }
+        let mut missing = refresh_fixture();
+        rewrite_forward_row(&mut missing.logs[6].1, |row| {
+            row.as_object_mut().unwrap().remove("intent");
+        });
+        reject_refresh(&missing, "missing_forward_send_intent");
+        let mut missing = refresh_fixture();
+        missing.logs.remove(5);
+        reject_refresh(&missing, "missing_forward_refresh_decision");
+        let mut ordinary = refresh_fixture();
+        rewrite_forward_row(&mut ordinary.logs[2].1, |row| {
+            *row = json!({"stage":"route_refused","reason":"call_epoch_behind",
+                "call_epoch":4,"outer_epoch":4,"local_epoch":5});
+        });
+        reject_refresh(&ordinary, "forward_retry_without_not_started");
+        let mut repeated = refresh_fixture();
+        repeated.logs.insert(2, (0, repeated.logs[1].1.clone()));
+        reject_refresh(&repeated, "repeated_forward_hop");
+        let mut crossed = refresh_fixture();
+        rewrite_forward_row(&mut crossed.logs[6].1, |row| row["correlation"] = json!(8));
+        reject_refresh(&crossed, "invalid_forward_send_sequence");
+        let mut missing_reply = refresh_fixture();
+        let last = missing_reply
+            .logs
+            .iter()
+            .rposition(|(_, line)| line.contains("\"stage\":\"ingress_reply\""))
+            .unwrap();
+        missing_reply.logs.remove(last);
+        reject_refresh(&missing_reply, "missing_forward_ingress_reply");
+        let mut early = refresh_fixture();
+        let (_, owner_effect) = early
+            .logs
+            .iter()
+            .find(|(slot, line)| *slot == 1 && line.starts_with("HYDRACACHE_M3_PUT_RAFT "))
+            .unwrap()
+            .clone();
+        let index = early
+            .logs
+            .iter()
+            .position(|(slot, line)| *slot == 1 && line == &owner_effect)
+            .unwrap();
+        early.logs.remove(index);
+        early.logs.insert(6, (1, owner_effect));
+        reject_refresh(&early, "raft_apply_before_owner_receive");
+        let mut first_executed = refresh_fixture();
+        let index = first_executed
+            .logs
+            .iter()
+            .position(|(_, line)| line.starts_with(PUT_PATH_PREFIX))
+            .unwrap();
+        first_executed.logs[index].1 =
+            first_executed.logs[index]
+                .1
+                .replacen(&format!("{:064x}", 1), &"f1".repeat(32), 1);
+        reject_refresh(&first_executed, "execution_after_forward_route_refusal");
     }
 
     fn forwarded_fixture_for(slots: impl IntoIterator<Item = u8>) -> ForwardFixture {
@@ -10055,6 +10625,7 @@ mod tests {
                 record: reply,
             }],
             owner,
+            ..Default::default()
         };
         validate_server(writer, &RequestStages::default(), &rows, None, backups).map(|_| ())
     }
@@ -11911,6 +12482,7 @@ mod tests {
                         None,
                     ),
                 }],
+                ..Default::default()
             };
             assert_eq!(
                 validate_server(writer, &RequestStages::default(), &rows, None, 1).map(|_| ()),
@@ -13495,6 +14067,7 @@ mod tests {
                             line: line + 1,
                             record: reply(ReplyKind::Mutation, Some(0), Some(true)),
                         }],
+                        ..Default::default()
                     },
                 );
                 attempts.push(WriterAttempt {

@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use hydracache::{CacheError, CacheResult, ClusterEpoch, PartitionId};
 use hydracache_client_protocol::{
-    ClientErrorCode, ClientErrorEnvelope, ClientRequest, ClientRequestEnvelope, Namespace,
-    StructuredKey,
+    ClientErrorCode, ClientErrorEnvelope, ClientRequest, ClientRequestEnvelope, ClientResponse,
+    Namespace, StructuredKey,
 };
 use hydracache_client_transport_axum::{
     ClientBackendFuture, ClientBackendOutcome, ClientDataBackend, VerifiedClientRequest,
@@ -24,7 +24,7 @@ use crate::imap_owner_read::unavailable;
 use crate::imap_topology::{PartitionMember, PartitionPlacement};
 use crate::imap_value_journal::hash;
 use crate::imap_value_plane::{
-    AppliedOutcome, AppliedVersion, CheckedPutRoute, PutRouteWatch, ValueBackend,
+    AppliedOutcome, AppliedVersion, CheckedPutRoute, OwnerCallError, PutRouteWatch, ValueBackend,
     WriteReplyDeadline,
 };
 use crate::value_plane_subscription::{EventPage, EventPoll, ListenerView};
@@ -33,6 +33,8 @@ const OWNER_CALL_VERSION: u16 = 1;
 const OWNER_BUDGET: Duration = Duration::from_millis(2_000);
 const OWNER_EPOCH_WAIT: Duration = Duration::from_millis(95);
 const OWNER_EPOCH_PAUSES_MS: [u64; 6] = [5, 10, 20, 20, 20, 20];
+const NOT_STARTED_PREFIX: &str = "imap_owner_not_started_";
+const NOT_STARTED_V1: &str = "imap_owner_not_started_v1 ";
 
 // The deployed profile is immutable. Exercise revocation at both test-only
 // checkpoints using a replacement backend with the same authorization method.
@@ -44,6 +46,9 @@ tokio::task_local! {
 #[path = "imap_hc2_bulk_route.rs"]
 mod bulk;
 pub(crate) use bulk::{BatchExecution, BatchState, OwnerBatchCall, OwnerBatchReply};
+
+#[path = "imap_hc2_put_ack.rs"]
+pub(crate) mod put_ack;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,8 +64,26 @@ pub(crate) struct OwnerCall {
     envelope: ClientRequestEnvelope,
 }
 
+impl OwnerCall {
+    pub(crate) fn is_anonymous_put(&self) -> bool {
+        confirmable_put(&self.envelope)
+    }
+}
+
 #[cfg(feature = "od7-read-trace")]
 impl OwnerCall {
+    fn trace_intent(&self) -> [u8; 32] {
+        hash((
+            self.version,
+            &self.source,
+            self.partition,
+            &self.principal,
+            &self.tenant,
+            self.expires_at_ms,
+            &self.envelope,
+        ))
+    }
+
     fn traced_put_value(&self) -> Option<[u8; 32]> {
         use sha2::{Digest, Sha256};
         let enabled = m3_reply::forward_writers();
@@ -87,6 +110,72 @@ pub(crate) struct OwnerReply {
     pub(crate) outcome: ClientBackendOutcome,
 }
 
+enum OwnerDecision {
+    Finished(ClientBackendOutcome),
+    NotStarted(ClusterEpoch),
+}
+
+impl OwnerDecision {
+    fn encode(self, fingerprint: [u8; 32]) -> OwnerReply {
+        let outcome = match self {
+            Self::NotStarted(epoch) => Err(ClientErrorEnvelope::new(
+                ClientErrorCode::BackendUnavailable,
+                false,
+                format!("{NOT_STARTED_V1}{}", epoch.value()),
+            )),
+            Self::Finished(Err(error)) if reserved_not_started(&error.message) => {
+                Err(outcome_unknown())
+            }
+            Self::Finished(outcome) => outcome,
+        };
+        OwnerReply {
+            fingerprint,
+            outcome,
+        }
+    }
+}
+
+enum CheckedOwnerReply {
+    Finished(ClientBackendOutcome),
+    NotStarted { epoch: ClusterEpoch, late: bool },
+}
+
+impl OwnerReply {
+    fn check(self, call: &OwnerCall, fingerprint: [u8; 32]) -> CheckedOwnerReply {
+        if self.fingerprint != fingerprint {
+            return CheckedOwnerReply::Finished(Err(outcome_unknown()));
+        }
+        match self.outcome {
+            Err(error) if reserved_not_started(&error.message) => {
+                if call.is_anonymous_put()
+                    && error.code == ClientErrorCode::BackendUnavailable
+                    && !error.retryable
+                    && error.retry_after_ms.is_none()
+                {
+                    if let Some(epoch) = parse_not_started(&error.message, call.epoch) {
+                        return CheckedOwnerReply::NotStarted { epoch, late: false };
+                    }
+                }
+                CheckedOwnerReply::Finished(Err(outcome_unknown()))
+            }
+            Ok(response) if call.is_anonymous_put() && response != ClientResponse::Stored => {
+                CheckedOwnerReply::Finished(Err(outcome_unknown()))
+            }
+            outcome => CheckedOwnerReply::Finished(outcome),
+        }
+    }
+}
+
+fn reserved_not_started(message: &str) -> bool {
+    message.trim_start().starts_with(NOT_STARTED_PREFIX)
+}
+
+fn parse_not_started(message: &str, call_epoch: ClusterEpoch) -> Option<ClusterEpoch> {
+    let value = message.strip_prefix(NOT_STARTED_V1)?;
+    let epoch = value.parse::<u64>().ok()?;
+    (epoch > call_epoch.value() && epoch.to_string() == value).then(|| ClusterEpoch::new(epoch))
+}
+
 struct ForwardedPutOrigin<'a> {
     peer: &'a str,
     source_epoch: ClusterEpoch,
@@ -97,6 +186,9 @@ struct ForwardedPutOrigin<'a> {
 #[cfg(test)]
 tokio::task_local! {
     pub(crate) static BEFORE_FORWARDED_PUT_SNAPSHOT: Box<dyn Fn() + Send>;
+    pub(crate) static BEFORE_REFRESH_ROUTE_WATCH: Box<dyn Fn() + Send>;
+    pub(crate) static AFTER_OWNER_SEND_TRACE: Box<dyn Fn() + Send>;
+    pub(crate) static OWNER_CALL_WALL_MS: u64;
     pub(crate) static SAVED_SOURCE_EPOCH: ClusterEpoch;
 }
 
@@ -104,6 +196,7 @@ pub(crate) struct RoutedValueBackend<S: RaftLogStore> {
     owner: Arc<ValueBackend<S>>,
     profile: DistributedHc2Config,
     principal: String,
+    scope: [u8; 32],
     max_value_bytes: usize,
     owner_batches: tokio::sync::Semaphore,
 }
@@ -124,10 +217,12 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
         max_value_bytes: usize,
     ) -> Self {
         let principal = profile.principal();
+        let scope = owner.event_scope();
         Self {
             owner,
             profile,
             principal,
+            scope,
             max_value_bytes,
             owner_batches: tokio::sync::Semaphore::new(bulk::MAX_OWNER_BATCHES),
         }
@@ -232,7 +327,7 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
     }
 
     pub(crate) fn event_scope(&self) -> [u8; 32] {
-        self.owner.event_scope()
+        self.scope
     }
 
     pub(crate) async fn fetch_events(&self, request: &EventPoll) -> CacheResult<EventPage> {
@@ -355,7 +450,16 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
         deadline: Instant,
         watch: Option<PutRouteWatch<'a, S>>,
     ) -> ClientBackendOutcome {
-        let _admission = self.admit_owner()?;
+        let admission = self.admit_owner();
+        #[cfg(feature = "od7-read-trace")]
+        let _ = m3_reply::REFRESHED_LOCAL_PUT.try_with(|id| {
+            id.record(serde_json::json!({
+                "stage": if admission.is_ok() { "local_put_entered" } else { "local_admission_refused" },
+                "epoch": call.epoch.value(),
+                "reason": admission.as_ref().err().map(refresh_stop_reason),
+            }));
+        });
+        let _admission = admission?;
         if route_leader == 0 && watch.is_none() {
             return Err(crate::imap_value_plane::before_apply());
         }
@@ -532,29 +636,35 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
         call: OwnerCall,
     ) -> OwnerReply {
         let fingerprint = hash(&call);
+        let decision = self.receive_checked(peer, outer_epoch, &call);
         #[cfg(feature = "od7-read-trace")]
-        if let Some(value_sha256) = call.traced_put_value() {
+        let trace = call.traced_put_value().map(|value_sha256| {
             let id = OwnerFingerprint(fingerprint);
             id.record(serde_json::json!({
                 "stage": "received", "partition": call.partition.value(), "epoch": call.epoch.value(),
                 "value_sha256": value_sha256,
             }));
-            let outcome = ACCEPTED_OWNER_CALL
-                .scope(id, self.receive_checked(peer, outer_epoch, &call))
-                .await;
+            id
+        });
+        #[cfg(feature = "od7-read-trace")]
+        let decision = match trace {
+            Some(id) => ACCEPTED_OWNER_CALL.scope(id, decision).await,
+            None => decision.await,
+        };
+        #[cfg(not(feature = "od7-read-trace"))]
+        let decision = decision.await;
+        let decision = decision.unwrap_or_else(|error| OwnerDecision::Finished(Err(error)));
+        #[cfg(feature = "od7-read-trace")]
+        if let Some(id) = trace {
             id.record(serde_json::json!({
-                "stage": "owner_reply", "kind": m3_reply::owner_reply_kind(&outcome),
+                "stage": "owner_reply",
+                "kind": match &decision {
+                    OwnerDecision::Finished(outcome) => m3_reply::owner_reply_kind(outcome),
+                    OwnerDecision::NotStarted(_) => "not_started",
+                },
             }));
-            return OwnerReply {
-                fingerprint,
-                outcome,
-            };
         }
-        let outcome = self.receive_checked(peer, outer_epoch, &call).await;
-        OwnerReply {
-            fingerprint,
-            outcome,
-        }
+        decision.encode(fingerprint)
     }
 
     async fn receive_checked(
@@ -562,7 +672,7 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
         peer: &str,
         outer_epoch: u64,
         call: &OwnerCall,
-    ) -> ClientBackendOutcome {
+    ) -> Result<OwnerDecision, ClientErrorEnvelope> {
         #[cfg(feature = "od7-read-trace")]
         let record_refusal = |reason, local_epoch: Option<ClusterEpoch>| {
             let _ = ACCEPTED_OWNER_CALL.try_with(|id| {
@@ -709,9 +819,6 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
                         None
                     );
                     observed_epoch = view.epoch;
-                    if observed_epoch > call.epoch {
-                        stale!("call_epoch_behind", observed_epoch);
-                    }
                     // The synchronous Raft snapshot can take longer than the wait budget.
                     let now = Instant::now();
                     if now >= deadline {
@@ -725,7 +832,9 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
                     if incompatible_source_generation(&view, &call.source) {
                         stale!("source_generation_mismatch", observed_epoch);
                     }
-                    if observed_epoch == call.epoch && view.applied_index == view.commit_index {
+                    if observed_epoch > call.epoch
+                        || (observed_epoch == call.epoch && view.applied_index == view.commit_index)
+                    {
                         matched = Some((view, registration));
                         break;
                     }
@@ -780,6 +889,48 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
         let Some(placement) = self.owner.replica.placement(snapshot, partition) else {
             stale!("placement_missing", snapshot.epoch);
         };
+        if placement.epoch > call.epoch && confirmable && !self.owner.owner_only() {
+            if source_member.epoch > call.epoch
+                || !self.roster_compatible(snapshot)
+                || admitted_epoch(snapshot, &call.target).is_none()
+                || !valid_roles(snapshot, &placement)
+            {
+                stale!("call_epoch_behind", placement.epoch);
+            }
+            let deadline = match waited_deadline {
+                Some(deadline) => deadline,
+                None => original_deadline(placement.epoch)?,
+            };
+            let _admission = match admission {
+                Some(permit) => permit,
+                None => self.admit_forwarded_put(call.epoch)?,
+            };
+            drop(watch);
+            if self.operations().is_some_and(IMapOps::is_draining) {
+                #[cfg(feature = "od7-read-trace")]
+                m3_reply::record_admission_refusal(call.epoch, "owner_draining");
+                return Err(owner_draining());
+            }
+            let decision_at = Instant::now();
+            if decision_at >= deadline {
+                #[cfg(feature = "od7-read-trace")]
+                record_refusal("expired", Some(placement.epoch));
+                return Err(deadline_error());
+            }
+            self.observe_stale_route();
+            #[cfg(feature = "od7-read-trace")]
+            let _ = ACCEPTED_OWNER_CALL.try_with(|id| {
+                id.record(serde_json::json!({
+                    "stage": "not_started", "call_epoch": call.epoch.value(),
+                    "outer_epoch": outer_epoch, "observed_epoch": snapshot.epoch.value(),
+                    "applied": snapshot.applied_index, "commit": snapshot.commit_index,
+                    "remaining_ns": deadline.saturating_duration_since(decision_at).as_nanos() as u64,
+                    "source_admission_epoch": source_member.epoch.value(),
+                    "wait_count": wait_count,
+                }));
+            });
+            return Ok(OwnerDecision::NotStarted(placement.epoch));
+        }
         if placement.epoch != call.epoch {
             stale!(
                 if call.epoch < placement.epoch {
@@ -837,9 +988,11 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
             );
             #[cfg(feature = "od7-read-trace")]
             let execution = m3_reply::OWNER_PUT_VIEW.scope((snapshot.epoch, wait_count), execution);
-            execution.await
+            Ok(OwnerDecision::Finished(execution.await))
         } else {
-            self.execute_at_owner(call, deadline).await
+            Ok(OwnerDecision::Finished(
+                self.execute_at_owner(call, deadline).await,
+            ))
         }
     }
 }
@@ -858,6 +1011,357 @@ fn incompatible_source_generation(view: &RaftPartitionSnapshot, source: &Partiti
         .any(|member| member.node_id == source.node && member.generation != source.generation)
 }
 
+fn admitted_epoch(view: &RaftPartitionSnapshot, role: &PartitionMember) -> Option<ClusterEpoch> {
+    view.members
+        .iter()
+        .find(|member| member.node_id == role.node && member.generation == role.generation)
+        .map(|member| member.epoch)
+}
+
+fn valid_roles(view: &RaftPartitionSnapshot, placement: &PartitionPlacement) -> bool {
+    let roles = std::iter::once(&placement.primary).chain(&placement.backups);
+    roles
+        .clone()
+        .all(|role| admitted_epoch(view, role).is_some())
+        && roles.clone().enumerate().all(|(index, role)| {
+            !roles
+                .clone()
+                .take(index)
+                .any(|prior| prior.node == role.node)
+        })
+}
+
+#[cfg(feature = "od7-read-trace")]
+fn refresh_stop_reason(error: &ClientErrorEnvelope) -> &'static str {
+    match error.code {
+        ClientErrorCode::Unauthorized => "unauthorized",
+        ClientErrorCode::DeadlineExceeded => "expired",
+        ClientErrorCode::RateLimited => "owner_saturated",
+        _ if *error == owner_draining() => "owner_draining",
+        _ => "unavailable",
+    }
+}
+
+#[cfg(feature = "od7-read-trace")]
+fn trace_role(role: &PartitionMember) -> serde_json::Value {
+    serde_json::json!({
+        "node": crate::grid_host::raft_node_id(&role.node),
+        "generation": role.generation.value(),
+    })
+}
+
+struct OwnerSend {
+    fingerprint: [u8; 32],
+    #[cfg(feature = "od7-read-trace")]
+    source_epoch: Option<ClusterEpoch>,
+    #[cfg(feature = "od7-read-trace")]
+    parent: Option<[u8; 32]>,
+}
+
+impl<S: RaftLogStore> RoutedValueBackend<S> {
+    async fn send_owner_once(
+        &self,
+        call: &OwnerCall,
+        send: OwnerSend,
+        deadline: Instant,
+    ) -> CheckedOwnerReply {
+        let Some(transport) = &self.owner.value_transport else {
+            return CheckedOwnerReply::Finished(Err(unavailable()));
+        };
+        let anonymous_put = call.is_anonymous_put();
+        if anonymous_put && Instant::now() >= deadline {
+            return CheckedOwnerReply::Finished(Err(deadline_error()));
+        }
+        #[cfg(feature = "od7-read-trace")]
+        let forward_trace = m3_reply::m3_writer_invocation().and_then(|id| {
+            call.traced_put_value()
+                .map(|value_sha256| (id, value_sha256))
+        });
+        #[cfg(feature = "od7-read-trace")]
+        if let Some(((generation, correlation), value_sha256)) = forward_trace {
+            OwnerFingerprint(send.fingerprint).record(serde_json::json!({
+                "stage": "sent", "generation": generation, "correlation": correlation,
+                "partition": call.partition.value(), "epoch": call.epoch.value(),
+                "value_sha256": value_sha256,
+                "intent": {
+                    "send_no": if send.parent.is_some() { 2 } else { 1 },
+                    "intent_sha256": call.trace_intent(),
+                    "scope": self.event_scope(),
+                    "expires_at_ms": call.expires_at_ms,
+                    "source": trace_role(&call.source),
+                    "source_admission_epoch": send.source_epoch.map(ClusterEpoch::value),
+                    "target": trace_role(&call.target),
+                    "parent_fingerprint": send.parent.map(|parent| OwnerFingerprint(parent).to_string()),
+                },
+            }));
+        }
+        #[cfg(test)]
+        let _ = AFTER_OWNER_SEND_TRACE.try_with(|after| after());
+        // A drain during diagnostic recording still precedes transport handoff.
+        if anonymous_put {
+            if let Err(error) = self.check_refresh_live(deadline) {
+                return CheckedOwnerReply::Finished(Err(error));
+            }
+        }
+        let reply = match timeout_at(
+            deadline,
+            transport.call_owner(call, anonymous_put.then_some(deadline)),
+        )
+        .await
+        {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(OwnerCallError::DeadlineBeforeSend)) => {
+                return CheckedOwnerReply::Finished(Err(deadline_error()));
+            }
+            Ok(Err(OwnerCallError::Transport(_))) | Err(_) => {
+                return CheckedOwnerReply::Finished(Err(outcome_unknown()));
+            }
+        };
+        let mut checked = reply.check(call, send.fingerprint);
+        let decision_at = Instant::now();
+        if let CheckedOwnerReply::NotStarted { late, .. } = &mut checked {
+            *late = decision_at >= deadline;
+        }
+        let reply_expired = anonymous_put
+            && matches!(checked, CheckedOwnerReply::Finished(Ok(_)))
+            && decision_at >= deadline;
+        #[cfg(feature = "od7-read-trace")]
+        if let Some(((generation, correlation), _)) = forward_trace {
+            OwnerFingerprint(send.fingerprint).record(serde_json::json!({
+                "stage": "ingress_reply", "generation": generation, "correlation": correlation,
+                "kind": match &checked {
+                    CheckedOwnerReply::Finished(outcome) => m3_reply::owner_reply_kind(outcome),
+                    CheckedOwnerReply::NotStarted { .. } => "not_started",
+                },
+                "reply_expired": reply_expired,
+                "refusal": match &checked {
+                    CheckedOwnerReply::NotStarted { epoch, .. } => Some(serde_json::json!({
+                        "epoch": epoch.value(),
+                        "remaining_ns": deadline.saturating_duration_since(decision_at).as_nanos() as u64,
+                    })),
+                    _ => None,
+                },
+            }));
+        }
+        if reply_expired {
+            return CheckedOwnerReply::Finished(Err(outcome_unknown()));
+        }
+        checked
+    }
+
+    fn validate_refreshed_route(
+        &self,
+        call: &OwnerCall,
+        view: &RaftPartitionSnapshot,
+        refused_epoch: ClusterEpoch,
+        source_epoch: ClusterEpoch,
+    ) -> Result<PartitionPlacement, ClientErrorEnvelope> {
+        #[cfg(all(test, feature = "od7-read-trace"))]
+        if let Ok(result) = ROUTE_PROFILE
+            .try_with(|current| current.borrow().authorize(&call.principal, &call.tenant))
+        {
+            result?;
+        }
+        self.authorize(&call.principal, &call.tenant)?;
+        call.envelope.validate_protocol()?;
+        let partition = self.route_partition(&call.tenant, &call.envelope.request)?;
+        if !call.is_anonymous_put()
+            || self.owner.owner_only()
+            || partition != call.partition
+            || call.source != *self.local_member()
+            || admitted_epoch(view, &call.source) != Some(source_epoch)
+            || view.epoch < refused_epoch
+            || view.applied_index != view.commit_index
+            || view.primary_rebalance.as_ref().is_some_and(|wave| {
+                !wave.cancelled
+                    && wave
+                        .tasks
+                        .iter()
+                        .skip(wave.completed)
+                        .any(|task| task.partition == partition)
+            })
+        {
+            return Err(unavailable());
+        }
+        let (placement, _term) = self.placement_at(view, partition)?;
+        if !valid_roles(view, &placement) {
+            return Err(unavailable());
+        }
+        #[cfg(any(test, feature = "od7-p3"))]
+        if !crate::hc2::p3::matches_route(&placement, _term, self.event_scope(), &call.tenant) {
+            return Err(unavailable());
+        }
+        Ok(placement)
+    }
+
+    async fn wait_for_refreshed_view(
+        &self,
+        refused_epoch: ClusterEpoch,
+        wait_end: Instant,
+        deadline: Instant,
+    ) -> Result<(RaftPartitionSnapshot, usize, Instant), ClientErrorEnvelope> {
+        let mut drain = self.operations().map(IMapOps::drain_signal);
+        for (pauses, delay_ms) in std::iter::once(0).chain(OWNER_EPOCH_PAUSES_MS).enumerate() {
+            if delay_ms != 0 {
+                let wake = (Instant::now() + Duration::from_millis(delay_ms))
+                    .min(wait_end)
+                    .min(deadline);
+                let sleep = tokio::time::sleep_until(wake);
+                if let Some(drain) = &mut drain {
+                    tokio::select! {
+                        biased;
+                        _ = drain.wait_for(|draining| *draining) => return Err(owner_draining()),
+                        () = sleep => {}
+                    }
+                } else {
+                    sleep.await;
+                }
+            }
+            self.check_refresh_live(deadline)?;
+            if Instant::now() > wait_end {
+                break;
+            }
+            let view = self.owner.raft.partition_snapshot();
+            self.check_refresh_live(deadline)?;
+            let now = Instant::now();
+            if now <= wait_end {
+                if let Some(view) = view.filter(|view| {
+                    view.epoch >= refused_epoch && view.applied_index == view.commit_index
+                }) {
+                    return Ok((view, pauses, now));
+                }
+            }
+            if now >= wait_end {
+                break;
+            }
+        }
+        Err(unavailable())
+    }
+
+    fn check_refresh_live(&self, deadline: Instant) -> Result<(), ClientErrorEnvelope> {
+        if self.operations().is_some_and(IMapOps::is_draining) {
+            return Err(owner_draining());
+        }
+        if Instant::now() >= deadline {
+            return Err(deadline_error());
+        }
+        Ok(())
+    }
+
+    async fn execute_refreshed_put(
+        &self,
+        mut call: OwnerCall,
+        refused_epoch: ClusterEpoch,
+        source_epoch: ClusterEpoch,
+        first_fingerprint: [u8; 32],
+        deadline: Instant,
+    ) -> ClientBackendOutcome {
+        #[cfg(feature = "od7-read-trace")]
+        let trace = m3_reply::m3_writer_invocation().map(|_| OwnerFingerprint(first_fingerprint));
+        let started = Instant::now();
+        let wait_end = started + OWNER_EPOCH_WAIT;
+        let refreshed = async {
+            if Instant::now() >= deadline {
+                return Err(deadline_error());
+            }
+            let (view, pauses, observed_at) = self
+                .wait_for_refreshed_view(refused_epoch, wait_end, deadline)
+                .await?;
+            let placement =
+                self.validate_refreshed_route(&call, &view, refused_epoch, source_epoch)?;
+            if placement.primary == call.source {
+                #[cfg(test)]
+                let _ = BEFORE_REFRESH_ROUTE_WATCH.try_with(|before| before());
+                let (view, watch, leader) = self
+                    .owner
+                    .watch_initial_put_route(call.partition)
+                    .ok_or_else(unavailable)?;
+                let observed_at = Instant::now();
+                self.check_refresh_live(deadline)?;
+                if observed_at > wait_end {
+                    return Err(unavailable());
+                }
+                let placement =
+                    self.validate_refreshed_route(&call, &view, refused_epoch, source_epoch)?;
+                if placement.primary == call.source {
+                    let watch = watch.ok_or_else(unavailable)?;
+                    return Ok((
+                        placement,
+                        Some((watch, view.term, leader)),
+                        pauses,
+                        observed_at,
+                    ));
+                }
+                return Ok((placement, None, pauses, observed_at));
+            }
+            Ok((placement, None, pauses, observed_at))
+        }
+        .await;
+        let (placement, local, _pauses, _observed_at) = match refreshed.and_then(|route| {
+            self.check_refresh_live(deadline)?;
+            Ok(route)
+        }) {
+            Ok(route) => route,
+            Err(error) => {
+                #[cfg(feature = "od7-read-trace")]
+                if let Some(id) = trace {
+                    id.record(serde_json::json!({
+                        "stage":"refresh_stopped", "reason":refresh_stop_reason(&error),
+                    }));
+                }
+                return Err(error);
+            }
+        };
+        #[cfg(feature = "od7-read-trace")]
+        if let Some(id) = trace {
+            id.record(serde_json::json!({
+                "stage":"route_refreshed", "epoch":placement.epoch.value(),
+                "target":trace_role(&placement.primary),
+                "backups":placement.backups.iter().map(trace_role).collect::<Vec<_>>(),
+                "expires_at_ms":call.expires_at_ms, "pauses":_pauses,
+                "elapsed_ns":(_observed_at - started).as_nanos() as u64,
+                "remaining_ns":deadline.saturating_duration_since(_observed_at).as_nanos() as u64,
+                "local":local.is_some(),
+            }));
+        }
+        call.target = placement.primary;
+        call.epoch = placement.epoch;
+        if let Some((watch, term, leader)) = local {
+            self.check_refresh_live(deadline)?;
+            let execute = self.execute_direct_put(
+                &call,
+                &placement.backups,
+                term,
+                leader,
+                deadline,
+                Some(watch),
+            );
+            #[cfg(feature = "od7-read-trace")]
+            if let Some(id) = trace {
+                return m3_reply::REFRESHED_LOCAL_PUT.scope(id, execute).await;
+            }
+            return execute.await;
+        }
+        let fingerprint = hash(&call);
+        if fingerprint == first_fingerprint {
+            return Err(unavailable());
+        }
+        self.check_refresh_live(deadline)?;
+        let send = OwnerSend {
+            fingerprint,
+            #[cfg(feature = "od7-read-trace")]
+            source_epoch: Some(source_epoch),
+            #[cfg(feature = "od7-read-trace")]
+            parent: Some(first_fingerprint),
+        };
+        match self.send_owner_once(&call, send, deadline).await {
+            CheckedOwnerReply::Finished(outcome) => outcome,
+            CheckedOwnerReply::NotStarted { late: true, .. } => Err(deadline_error()),
+            CheckedOwnerReply::NotStarted { late: false, .. } => Err(unavailable()),
+        }
+    }
+}
+
 impl<S: RaftLogStore + 'static> ClientDataBackend for RoutedValueBackend<S> {
     fn execute<'a>(&'a self, request: VerifiedClientRequest<'a>) -> ClientBackendFuture<'a> {
         Box::pin(async move {
@@ -870,7 +1374,7 @@ impl<S: RaftLogStore + 'static> ClientDataBackend for RoutedValueBackend<S> {
             let tenant = request.identity().tenant().to_owned();
             self.authorize(&principal, &tenant)?;
             let confirmable = confirmable_put(request.envelope());
-            let ((placement, _term), watch, route_leader) = if confirmable {
+            let ((placement, _term), watch, route_leader, source_epoch) = if confirmable {
                 let partition = self.route_partition(&tenant, &request.envelope().request)?;
                 let (view, watch, leader) = self
                     .owner
@@ -893,12 +1397,17 @@ impl<S: RaftLogStore + 'static> ClientDataBackend for RoutedValueBackend<S> {
                 } else {
                     self.placement_at(&view, partition)?
                 };
-                (placement, watch, leader)
+                let source_epoch = (!self.owner.owner_only()
+                    && placement.0.primary != *self.local_member())
+                .then(|| admitted_epoch(&view, self.local_member()))
+                .flatten();
+                (placement, watch, leader, source_epoch)
             } else {
                 (
                     self.placement_with_term(&tenant, &request.envelope().request)?,
                     None,
                     0,
+                    None,
                 )
             };
             #[cfg(any(test, feature = "od7-p3"))]
@@ -911,6 +1420,9 @@ impl<S: RaftLogStore + 'static> ClientDataBackend for RoutedValueBackend<S> {
             if remaining == 0 {
                 return Err(deadline_error());
             }
+            let wall_ms = unix_time_ms();
+            #[cfg(test)]
+            let wall_ms = OWNER_CALL_WALL_MS.try_with(|ms| *ms).unwrap_or(wall_ms);
             let call = OwnerCall {
                 version: OWNER_CALL_VERSION,
                 target: placement.primary,
@@ -919,7 +1431,7 @@ impl<S: RaftLogStore + 'static> ClientDataBackend for RoutedValueBackend<S> {
                 partition: placement.partition,
                 principal,
                 tenant,
-                expires_at_ms: unix_time_ms().saturating_add(remaining),
+                expires_at_ms: wall_ms.saturating_add(remaining),
                 envelope: request.into_envelope(),
             };
             self.observe_route(call.target != call.source);
@@ -940,44 +1452,30 @@ impl<S: RaftLogStore + 'static> ClientDataBackend for RoutedValueBackend<S> {
             }
             drop(watch);
             let fingerprint = hash(&call);
-            let transport = self
-                .owner
-                .value_transport
-                .as_ref()
-                .ok_or_else(unavailable)?;
-            #[cfg(feature = "od7-read-trace")]
-            let forward_trace = m3_reply::m3_writer_invocation().and_then(|id| {
-                call.traced_put_value()
-                    .map(|value_sha256| (id, value_sha256))
-            });
-            #[cfg(feature = "od7-read-trace")]
-            if let Some(((generation, correlation), value_sha256)) = forward_trace {
-                OwnerFingerprint(fingerprint).record(serde_json::json!({
-                    "stage": "sent", "generation": generation, "correlation": correlation,
-                    "partition": call.partition.value(), "epoch": call.epoch.value(),
-                    "value_sha256": value_sha256,
-                }));
+            let send = OwnerSend {
+                fingerprint,
+                #[cfg(feature = "od7-read-trace")]
+                source_epoch,
+                #[cfg(feature = "od7-read-trace")]
+                parent: None,
+            };
+            match self.send_owner_once(&call, send, deadline).await {
+                CheckedOwnerReply::Finished(outcome) => outcome,
+                CheckedOwnerReply::NotStarted {
+                    epoch: refused_epoch,
+                    ..
+                } => {
+                    let source_epoch = source_epoch.ok_or_else(unavailable)?;
+                    self.execute_refreshed_put(
+                        call,
+                        refused_epoch,
+                        source_epoch,
+                        fingerprint,
+                        deadline,
+                    )
+                    .await
+                }
             }
-            let reply = timeout_at(deadline, transport.call_owner(&call))
-                .await
-                .map_err(|_| outcome_unknown())?
-                .map_err(|_| outcome_unknown())?;
-            if reply.fingerprint != fingerprint {
-                return Err(outcome_unknown());
-            }
-            let reply_expired = confirmable && reply.outcome.is_ok() && Instant::now() >= deadline;
-            #[cfg(feature = "od7-read-trace")]
-            if let Some(((generation, correlation), _)) = forward_trace {
-                OwnerFingerprint(reply.fingerprint).record(serde_json::json!({
-                    "stage": "ingress_reply", "generation": generation, "correlation": correlation,
-                    "kind": m3_reply::owner_reply_kind(&reply.outcome),
-                    "reply_expired": reply_expired,
-                }));
-            }
-            if reply_expired {
-                return Err(outcome_unknown());
-            }
-            reply.outcome
         })
     }
 }
@@ -1034,6 +1532,111 @@ fn deadline_error() -> ClientErrorEnvelope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn example_put() -> OwnerCall {
+        OwnerCall {
+            version: OWNER_CALL_VERSION,
+            target: PartitionMember {
+                node: hydracache::ClusterNodeId::new("owner"),
+                generation: hydracache::ClusterGeneration::new(1),
+            },
+            epoch: ClusterEpoch::new(17),
+            source: PartitionMember {
+                node: hydracache::ClusterNodeId::new("source"),
+                generation: hydracache::ClusterGeneration::new(1),
+            },
+            partition: PartitionId::new(1),
+            principal: "principal".into(),
+            tenant: "tenant".into(),
+            expires_at_ms: 100,
+            envelope: ClientRequestEnvelope::new(
+                "request",
+                ClientRequest::Put {
+                    ns: Namespace::new("orders").unwrap(),
+                    key: StructuredKey::new(vec!["01".into()]).unwrap(),
+                    dimensions: Vec::new(),
+                    value: vec![42],
+                    ttl_ms: None,
+                },
+            ),
+        }
+    }
+
+    #[test]
+    fn plan027_b33c_reserved_message_from_executor() {
+        let call = example_put();
+        let fingerprint = hash(&call);
+        let error = ClientErrorEnvelope::new(
+            ClientErrorCode::BackendUnavailable,
+            false,
+            "imap_owner_not_started_v1 18",
+        );
+        let reply = OwnerDecision::Finished(Err(error)).encode(fingerprint);
+        assert_eq!(reply.outcome, Err(outcome_unknown()));
+        assert!(matches!(
+            reply.check(&call, fingerprint),
+            CheckedOwnerReply::Finished(Err(_))
+        ));
+    }
+
+    #[test]
+    fn plan027_b33c_unexpected_success_is_unknown() {
+        let call = example_put();
+        let fingerprint = hash(&call);
+        let reply = OwnerReply {
+            fingerprint,
+            outcome: Ok(ClientResponse::Invalidated),
+        };
+        assert!(matches!(
+            reply.check(&call, fingerprint),
+            CheckedOwnerReply::Finished(Err(error)) if error == outcome_unknown()
+        ));
+    }
+
+    #[test]
+    fn plan027_b33c_refusal_requires_exact_epoch_and_fingerprint() {
+        let call = example_put();
+        let fingerprint = hash(&call);
+        let reply = |message| OwnerReply {
+            fingerprint,
+            outcome: Err(ClientErrorEnvelope::new(
+                ClientErrorCode::BackendUnavailable,
+                false,
+                message,
+            )),
+        };
+        let valid = "imap_owner_not_started_v1 18";
+        assert!(matches!(
+            reply(valid).check(&call, fingerprint),
+            CheckedOwnerReply::NotStarted { epoch, late: false } if epoch.value() == 18
+        ));
+        assert!(matches!(
+            reply(valid).check(&call, [0; 32]),
+            CheckedOwnerReply::Finished(Err(error)) if error == outcome_unknown()
+        ));
+        for invalid in [
+            "imap_owner_not_started_v1 17",
+            "imap_owner_not_started_v1 018",
+            "imap_owner_not_started_v1 +18",
+            "imap_owner_not_started_v1 -18",
+            "imap_owner_not_started_v1  18",
+            "imap_owner_not_started_v1 18 ",
+            " imap_owner_not_started_v1 18",
+            "imap_owner_not_started_v1 18446744073709551616",
+            "imap_owner_not_started_v2 18",
+        ] {
+            // Check the received diagnostic bytes, independently of constructor redaction.
+            let mut raw = reply(valid);
+            raw.outcome.as_mut().unwrap_err().message = invalid.into();
+            assert!(
+                matches!(
+                    raw.check(&call, fingerprint),
+                    CheckedOwnerReply::Finished(Err(error)) if error == outcome_unknown()
+                ),
+                "{invalid}"
+            );
+        }
+    }
 
     #[test]
     fn hc2_keys_are_canonical_binary_segments() {

@@ -13,6 +13,10 @@ PLAN-027.5a for continued authority and epoch changes before a certificate takes
 PLAN-027.5b1 for waiting for a synchronous backup within the original write deadline.
 PLAN-027.5b3.3 extends initial authority observation to eligible forwarded PUTs after admission
 at the exact call epoch.
+Amended on 31 December 2026 by PLAN-027.5b3.3-C to permit one ingress reroute after a
+terminal refusal before forwarded PUT execution.
+[Decision on C](../testing/imap/0.75/od7-local-plan027/027.5b/b3/c/claude.md#решение-по-c-31122026)
+[Final assessment of C](../testing/imap/0.75/od7-local-plan027/027.5b/b3/c/claude.md#оценка-задания-на-c-31122026)
 The 28 December M3 runs recorded seven confirmations after an epoch advance, with an error
 in every run under writes and all acknowledged writes preserved. M3, OD-7, W10i and I5 remain open.
 [Diagnostic runs](../testing/imap/0.75/od7-local-m3-20261228/README.md)
@@ -40,7 +44,8 @@ deadline. Identical anonymous writes can have distinct effects.
 
 ## Decision
 
-Track continuity from the first trusted owner route until the final decision. If a direct PUT
+Track continuity from the first trusted owner route accepted for execution until the final
+decision. If a direct PUT
 finishes a predecessor under PLAN-022, register the successor against the exact certified
 predecessor under the Raft apply lock after rechecking the route and authority. The eligible
 operation is a live unconditional anonymous point PUT without TTL that installed a fresh
@@ -137,8 +142,8 @@ A changed epoch or configuration requires
 confirmation of the exact effect through the live registration.
 
 The owner decides strictly before its original deadline. For a forwarded PUT, the ingress
-also decides strictly before its original deadline and verifies the fingerprint of its sole
-`OwnerCall`. The owner's `AppliedOutcome` carries the version and installation epoch of the
+also decides strictly before its original deadline and verifies each reply against the fingerprint
+of its own `OwnerCall`. The owner's `AppliedOutcome` carries the version and installation epoch of the
 effective certificate. `OwnerReply` v1 carries the call fingerprint and client outcome.
 Proof collection may repeat within the same owner deadline.
 Each attempt collects its own backup evidence and barrier. For the accepted image the owner
@@ -199,7 +204,8 @@ change. The source check also covers members outside the partition placement.
 PLAN-027.5b3.3-B allows a verified forwarded PUT with required synchronous backups to wait for
 the exact epoch of its original `OwnerCall` under the original owner deadline. The owner checks
 the authorization and envelope before waiting and requires a fully applied view at the call
-epoch. The owner refuses a call if its applied epoch has passed the call epoch. Owner admission
+epoch. A cut beyond the original call epoch can produce a terminal pre-execution refusal under
+PLAN-027.5b3.3-C. Owner admission
 is held during the wait and through execution. The wait holds no partition writer, storage lock,
 Raft lock, ReadIndex slot or earlier watch. Drain or expiry ends the wait. There are up to six
 pauses of 5, 10, 20, 20, 20 and 20 ms. The owner must obtain the matching snapshot at or
@@ -219,13 +225,35 @@ initial renewal, including when it starts PLAN-022 predecessor handling. After f
 predecessor, the forwarded successor must revalidate the route at its accepted execution epoch.
 Rearming the successor remains a direct PUT permission.
 
-The ingress sends one `OwnerCall` with the original epoch and verifies its fingerprint in the
-reply. The dedicated pooled client uses HTTP/1.1 over the direct TLS cluster channel with
+The ingress sends the first `OwnerCall` with the original routing epoch. The dedicated pooled
+client uses HTTP/1.1 over the direct TLS cluster channel with
 cluster authorization. Redirects, proxies and application retries are disabled and only HTTP
 200 carries an acknowledgement. These controls give at most one owner handler entry per call
 on the trusted cluster channel. The ingress reports an unknown outcome after loss of the reply.
 Anonymous calls have no durable identity for arbitrary duplicate deliveries. Missing evidence
 after installation means `outcome_unknown`.
+
+PLAN-027.5b3.3-C permits one ingress reroute of a live anonymous unconditional point PUT
+without TTL. The receiving member must verify the call and its source under a fully applied
+epoch F greater than the call epoch E. It terminates the handler before handing off to PUT
+execution, including initial proof, predecessor handling, installation, replication and proposal.
+The same boundary applies if B skips E. Ordinary refusals, cancellation, timeout and missing
+or ambiguous acknowledgements confer no reroute permission.
+
+The ingress consumes this permission once after checking the exact ACK and fingerprint of the
+live exchange. It can obtain a fully applied route at G ≥ F, recheck authorization, source
+admission, scope and placement, and execute locally if it now owns the partition. Otherwise it
+makes a second `OwnerCall` with the refreshed epoch and target. The original request, source,
+partition, serialized expiry and ingress deadline are preserved. Each transport call has one
+owner hop, and each `Stored` must belong to its own timely, verified exchange.
+
+The terminal refusal establishes zero execution. It permits the refreshed route to select a
+different owner, with continuity beginning when the executing route is accepted. No evidence
+from the refused call authorizes execution or confirmation on the refreshed route. The existing
+initial proof, installation, predecessor, confirmation and redelivery requirements apply on
+the executing route. An installed image still requires uninterrupted placement for confirmation.
+The second refusal is terminal. The owner-only path has no reroute permission.
+
 The internal confirmation gives the client no permission to resubmit the anonymous operation.
 Reused pending mutations, restarted invocations, identified, conditional, expiring and bulk
 writes are outside this rule. ADR-0024 governs authoritative reads.
@@ -242,6 +270,10 @@ CancelV2 are deferred beyond 0.75.
 The normal path retains its existing RPCs. The live watch adds local registration, configuration
 and placement transition checks, and cleanup. For an eligible forwarded PUT the installed
 path also checks the registration locally after installation and before each required backup.
+The ordinary forwarded PUT uses one `OwnerCall`. A qualifying refusal can add up to 95 ms
+of ingress waiting within the original deadline and at most one more `OwnerCall`. This guarantee
+depends on authenticated direct communication between trusted members, replies bound to the
+exchange, and at-most-once handler entry per transport call.
 Each confirmation attempt can add one probe per
 synchronous backup and one Safe ReadIndex. Each continuation attempt can add the same quorum
 round and predecessor probes, a full durable replica round, and one owner install and flush when

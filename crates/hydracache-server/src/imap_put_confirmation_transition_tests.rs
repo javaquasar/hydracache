@@ -832,7 +832,11 @@ impl ReplicaTransport for ForwardTo {
         panic!("only the receiver probes")
     }
 
-    async fn call_owner(&self, call: &OwnerCall) -> CacheResult<OwnerReply> {
+    async fn call_owner(
+        &self,
+        call: &OwnerCall,
+        _deadline: Option<tokio::time::Instant>,
+    ) -> Result<OwnerReply, OwnerCallError> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         let call = serde_json::from_slice::<OwnerCall>(&serde_json::to_vec(call).unwrap()).unwrap();
         Ok(self

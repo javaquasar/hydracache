@@ -1,4 +1,4 @@
-//! Join one SDK invocation to one owner call without comparing process clocks.
+//! Join an SDK invocation to its owner exchanges without comparing process clocks.
 
 use super::*;
 
@@ -10,6 +10,7 @@ const OWNER_CALL: &str = "owner_call ";
 enum ReplyKindAtHop {
     Stored,
     Refused,
+    NotStarted,
     Unexpected,
 }
 
@@ -31,6 +32,7 @@ pub(super) enum RouteRefusal {
     PlacementMissing,
     CallEpochBehind,
     CallEpochAhead,
+    RefreshUnavailable,
     PlacementOwnerMismatch,
     OwnerAppliedBehind,
     OwnerEpochWaitExhausted,
@@ -85,11 +87,62 @@ impl RouteRefusal {
             | Self::OwnerAppliedBehind
             | Self::OwnerIncompatibleRoster
             | Self::OwnerWatchUnavailable => outer == call && local == Some(call),
-            Self::OwnerEpochWaitExhausted => {
+            Self::OwnerEpochWaitExhausted | Self::Expired => {
                 outer == call && local.is_some_and(|epoch| epoch <= call)
             }
-            Self::Expired => outer == call && local.is_some_and(|epoch| epoch <= call),
+            Self::RefreshUnavailable => false,
             _ => outer == call && local.is_some(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Role {
+    node: u64,
+    generation: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Intent {
+    send_no: u8,
+    intent_sha256: [u8; 32],
+    scope: [u8; 32],
+    expires_at_ms: u64,
+    source: Role,
+    #[serde(deserialize_with = "required_nullable")]
+    source_admission_epoch: Option<u64>,
+    target: Role,
+    #[serde(deserialize_with = "required_nullable")]
+    parent_fingerprint: Option<String>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AcceptedRefusal {
+    epoch: u64,
+    remaining_ns: u64,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RefreshStop {
+    Unavailable,
+    Expired,
+    Unauthorized,
+    OwnerDraining,
+    OwnerSaturated,
+}
+
+impl RefreshStop {
+    fn refusal(self) -> RouteRefusal {
+        match self {
+            Self::Unavailable => RouteRefusal::RefreshUnavailable,
+            Self::Expired => RouteRefusal::Expired,
+            Self::Unauthorized => RouteRefusal::Unauthorized,
+            Self::OwnerDraining => RouteRefusal::OwnerDraining,
+            Self::OwnerSaturated => RouteRefusal::OwnerSaturated,
         }
     }
 }
@@ -103,6 +156,8 @@ enum HopEvent {
         partition: u32,
         epoch: u64,
         value_sha256: [u8; 32],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        intent: Option<Intent>,
     },
     Received {
         partition: u32,
@@ -126,6 +181,16 @@ enum HopEvent {
         #[serde(deserialize_with = "required_nullable")]
         local_epoch: Option<u64>,
     },
+    NotStarted {
+        call_epoch: u64,
+        outer_epoch: u64,
+        observed_epoch: u64,
+        applied: u64,
+        commit: u64,
+        remaining_ns: u64,
+        source_admission_epoch: u64,
+        wait_count: u8,
+    },
     OwnerReply {
         kind: ReplyKindAtHop,
     },
@@ -135,12 +200,38 @@ enum HopEvent {
         kind: ReplyKindAtHop,
         #[serde(skip_serializing_if = "Option::is_none")]
         reply_expired: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refusal: Option<AcceptedRefusal>,
+    },
+    RouteRefreshed {
+        epoch: u64,
+        target: Role,
+        backups: Vec<Role>,
+        expires_at_ms: u64,
+        pauses: u8,
+        elapsed_ns: u64,
+        remaining_ns: u64,
+        local: bool,
+    },
+    RefreshStopped {
+        reason: RefreshStop,
+    },
+    LocalPutEntered {
+        epoch: u64,
+        #[serde(deserialize_with = "required_nullable")]
+        reason: Option<RefreshStop>,
+    },
+    LocalAdmissionRefused {
+        epoch: u64,
+        reason: RefreshStop,
     },
 }
 
 pub(super) enum ForwardDisposition {
     Put { reply_expired: bool, waited: bool },
     Refused(RouteRefusal),
+    RefreshRefused(RouteRefusal),
+    Local,
 }
 
 #[derive(Serialize)]
@@ -150,9 +241,26 @@ pub(super) struct ForwardHop {
 }
 
 #[derive(Default)]
+pub(super) struct Counts {
+    pub(super) owner_calls: usize,
+    pub(super) not_started: usize,
+    pub(super) refreshed: usize,
+    pub(super) stopped: usize,
+    pub(super) resends: usize,
+    pub(super) local: usize,
+}
+
+#[derive(Default)]
 struct PendingHop {
     invocation: InvocationRows,
     events: Vec<ServerRow<HopEvent>>,
+}
+
+struct SendEvent<'a> {
+    row: &'a ServerRow<HopEvent>,
+    invocation: Invocation,
+    epoch: u64,
+    intent: Option<&'a Intent>,
 }
 
 #[derive(Default)]
@@ -222,11 +330,127 @@ impl ForwardTraces {
         }
     }
 
+    pub(super) fn bind_c(
+        self,
+        records: &mut OwnerRecords,
+        errors: &mut Vec<Value>,
+        placements: &BTreeMap<Invocation, u8>,
+    ) {
+        let mut groups = BTreeMap::<Invocation, Vec<(u8, ForwardHop, InvocationRows)>>::new();
+        for (fingerprint, pending) in self.0 {
+            let hop = ForwardHop {
+                fingerprint,
+                events: pending.events,
+            };
+            match hop.sent() {
+                Ok(SendEvent {
+                    invocation,
+                    intent: Some(intent),
+                    ..
+                }) => {
+                    groups.entry(invocation).or_default().push((
+                        intent.send_no,
+                        hop,
+                        pending.invocation,
+                    ));
+                }
+                Ok(_) => errors.push(
+                    json!({"error":"missing_forward_send_intent", "fingerprint":hop.fingerprint}),
+                ),
+                Err(error) => errors.push(json!({"error":error, "fingerprint":hop.fingerprint})),
+            }
+        }
+        for (id, mut group) in groups {
+            if let Err(error) =
+                Self::bind_chain(records, id, &mut group, placements.get(&id).copied())
+            {
+                errors.push(json!({"error":error, "generation":id.0, "correlation":id.1}));
+            }
+        }
+    }
+
+    fn bind_chain(
+        records: &mut OwnerRecords,
+        id: Invocation,
+        group: &mut Vec<(u8, ForwardHop, InvocationRows)>,
+        expected_slot: Option<u8>,
+    ) -> Result<(), &'static str> {
+        if group.len() > 2 {
+            return Err("too_many_forward_sends");
+        }
+        group.sort_by_key(|(send_no, _, _)| *send_no);
+        if group
+            .iter()
+            .enumerate()
+            .any(|(i, (send_no, _, _))| usize::from(*send_no) != i + 1)
+        {
+            return Err("invalid_forward_send_sequence");
+        }
+        let (_, last, mut remote) = group.pop().expect("group from sent event");
+        let first = if let Some((_, first, early)) = group.pop() {
+            if has_execution(&early) {
+                return Err("execution_after_forward_route_refusal");
+            }
+            Some(first)
+        } else {
+            None
+        };
+        let rows = records.entry(id).or_default();
+        let local = first.is_none()
+            && last
+                .events
+                .iter()
+                .any(|row| matches!(row.record, HopEvent::RouteRefreshed { local: true, .. }));
+        if local {
+            if has_execution(&remote) {
+                return Err("multiple_forward_executions");
+            }
+        } else {
+            if has_execution(rows) {
+                return Err(if first.is_some() {
+                    "multiple_forward_executions"
+                } else {
+                    "unexpected_forward_local_execution"
+                });
+            }
+            let epoch = last.sent()?.epoch;
+            for path in &mut remote.put_path {
+                path.record.forwarded_epoch = Some(epoch);
+            }
+            remote.reply = std::mem::take(&mut rows.reply);
+            *rows = remote;
+        }
+        rows.first_forward = first;
+        rows.forwarded = Some(last);
+        rows.forward_profile_c = true;
+        rows.expected_refresh_slot = expected_slot;
+        Ok(())
+    }
+
     fn bind_one(
         records: &mut OwnerRecords,
         fingerprint: &str,
         mut pending: PendingHop,
     ) -> Result<(), &'static str> {
+        if pending.events.iter().any(|row| {
+            matches!(
+                row.record,
+                HopEvent::Sent {
+                    intent: Some(_),
+                    ..
+                } | HopEvent::NotStarted { .. }
+                    | HopEvent::IngressReply {
+                        refusal: Some(_),
+                        ..
+                    }
+                    | HopEvent::RouteRefreshed { .. }
+                    | HopEvent::RefreshStopped { .. }
+                    | HopEvent::LocalPutEntered { .. }
+                    | HopEvent::LocalAdmissionRefused { .. }
+            )
+        }) {
+            return Err("unexpected_forward_profile");
+        }
         let mut sends = pending.events.iter().filter_map(|row| match row.record {
             HopEvent::Sent {
                 generation,
@@ -261,7 +485,75 @@ impl ForwardTraces {
     }
 }
 
+fn has_execution(rows: &InvocationRows) -> bool {
+    !rows.put_path.is_empty() || !rows.owner.is_empty() || !rows.redelivery.is_empty()
+}
+
 impl ForwardHop {
+    pub(super) fn count(&self, counts: &mut Counts) {
+        for event in &self.events {
+            match &event.record {
+                HopEvent::Sent { intent, .. } => {
+                    counts.owner_calls += 1;
+                    counts.resends +=
+                        usize::from(intent.as_ref().is_some_and(|intent| intent.send_no == 2));
+                }
+                HopEvent::NotStarted { .. } => counts.not_started += 1,
+                HopEvent::RouteRefreshed { .. } => counts.refreshed += 1,
+                HopEvent::LocalPutEntered { .. } => counts.local += 1,
+                HopEvent::RefreshStopped { .. } => counts.stopped += 1,
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn local_execution_at(&self) -> Option<(u8, usize)> {
+        self.events
+            .iter()
+            .find(|row| matches!(row.record, HopEvent::LocalPutEntered { .. }))
+            .map(|row| (row.member_slot, row.line))
+    }
+
+    pub(super) fn execution_at(&self) -> Option<(u8, usize)> {
+        self.local_execution_at().or_else(|| self.received_at())
+    }
+
+    fn sent(&self) -> Result<SendEvent<'_>, &'static str> {
+        let mut sends = self.events.iter().filter_map(|row| match &row.record {
+            HopEvent::Sent {
+                generation,
+                correlation,
+                epoch,
+                intent,
+                ..
+            } => Some(SendEvent {
+                row,
+                invocation: (*generation, *correlation),
+                epoch: *epoch,
+                intent: intent.as_ref(),
+            }),
+            _ => None,
+        });
+        let sent = sends.next().ok_or("unmatched_forward_fingerprint")?;
+        if sends.next().is_some() {
+            return Err("ambiguous_forward_fingerprint");
+        }
+        Ok(sent)
+    }
+
+    fn one(
+        &self,
+        matches: impl Fn(&HopEvent) -> bool,
+        missing: &'static str,
+    ) -> Result<&ServerRow<HopEvent>, &'static str> {
+        let mut matching = self.events.iter().filter(|row| matches(&row.record));
+        let row = matching.next().ok_or(missing)?;
+        if matching.next().is_some() {
+            return Err("repeated_forward_hop");
+        }
+        Ok(row)
+    }
+
     pub(super) fn received_at(&self) -> Option<(u8, usize)> {
         self.events.iter().find_map(|row| {
             matches!(row.record, HopEvent::Received { .. }).then_some((row.member_slot, row.line))
@@ -272,7 +564,9 @@ impl ForwardHop {
         self.events.iter().any(|row| {
             matches!(
                 row.record,
-                HopEvent::RouteRefused { .. } | HopEvent::AdmissionRefused { .. }
+                HopEvent::RouteRefused { .. }
+                    | HopEvent::AdmissionRefused { .. }
+                    | HopEvent::NotStarted { .. }
             )
         })
     }
@@ -290,19 +584,295 @@ impl ForwardHop {
         reply: &ServerRow<Reply>,
         rows: &InvocationRows,
     ) -> Result<ForwardDisposition, &'static str> {
-        let unique = |matches: fn(&HopEvent) -> bool, missing| {
-            let mut matching = self.events.iter().filter(|row| matches(&row.record));
-            let row = matching.next().ok_or(missing)?;
-            if matching.next().is_some() {
-                return Err("repeated_forward_hop");
+        self.validate_exchange(attempt, reply, rows, attempt.writer_slot, false)
+    }
+
+    pub(super) fn validate_c(
+        &self,
+        attempt: WriterAttempt<'_>,
+        reply: &ServerRow<Reply>,
+        rows: &InvocationRows,
+        nodes: Option<&[u64; 3]>,
+        backups: usize,
+    ) -> Result<ForwardDisposition, &'static str> {
+        let ingress = writer_ingress(attempt.writer_slot, true);
+        let execution_slot = rows.expected_refresh_slot.unwrap_or(attempt.writer_slot);
+        let first = rows.first_forward.as_ref().unwrap_or(self);
+        let initial_send = first.sent()?;
+        let original = initial_send.intent.ok_or("missing_forward_send_intent")?;
+        let nodes = nodes.ok_or("wrong_forward_roles")?;
+        if original.send_no != 1 || original.parent_fingerprint.is_some() {
+            return Err("invalid_forward_send_sequence");
+        }
+        if original.source.node != nodes[usize::from(ingress)]
+            || original.target.node != nodes[usize::from(attempt.writer_slot)]
+            || original.source.generation == 0
+            || original.target.generation == 0
+        {
+            return Err("wrong_forward_roles");
+        }
+        if original
+            .source_admission_epoch
+            .is_none_or(|epoch| epoch > initial_send.epoch)
+            || original.expires_at_ms == 0
+        {
+            return Err("forward_intent_mismatch");
+        }
+        let refreshes: Vec<_> = first
+            .events
+            .iter()
+            .filter(|row| {
+                matches!(
+                    row.record,
+                    HopEvent::RouteRefreshed { .. } | HopEvent::RefreshStopped { .. }
+                )
+            })
+            .collect();
+        if refreshes.len() > 1 {
+            return Err("repeated_forward_refresh");
+        }
+        let first_is_exact = first
+            .events
+            .iter()
+            .any(|row| matches!(row.record, HopEvent::NotStarted { .. }));
+        if !first_is_exact {
+            if rows.first_forward.is_some() || !refreshes.is_empty() {
+                return Err("forward_retry_without_not_started");
             }
-            Ok(row)
+            if first.events.iter().any(|row| {
+                matches!(
+                    row.record,
+                    HopEvent::LocalPutEntered { .. } | HopEvent::LocalAdmissionRefused { .. }
+                )
+            }) {
+                return Err("unexpected_forward_local_execution");
+            }
+            return self.validate_exchange(attempt, reply, rows, attempt.writer_slot, false);
+        }
+        let [refresh] = refreshes.as_slice() else {
+            return Err("missing_forward_refresh_decision");
         };
-        let sent = unique(
+        first.validate_exchange(
+            attempt,
+            reply,
+            &InvocationRows::default(),
+            attempt.writer_slot,
+            true,
+        )?;
+        let accepted = first.one(
+            |event| matches!(event, HopEvent::IngressReply { .. }),
+            "missing_forward_ingress_reply",
+        )?;
+        let HopEvent::IngressReply {
+            refusal: Some(refusal),
+            ..
+        } = accepted.record
+        else {
+            return Err("invalid_forward_not_started");
+        };
+        if refresh.member_slot != ingress
+            || !(accepted.line < refresh.line && refresh.line < reply.line)
+        {
+            return Err("invalid_forward_trace_order");
+        }
+        let refresh_local = first.events.iter().filter(|row| {
+            matches!(
+                row.record,
+                HopEvent::LocalPutEntered { .. } | HopEvent::LocalAdmissionRefused { .. }
+            )
+        });
+        if let HopEvent::RefreshStopped { reason } = refresh.record {
+            if rows.first_forward.is_some() {
+                return Err("invalid_forward_send_sequence");
+            }
+            if has_execution(rows) || refresh_local.count() != 0 {
+                return Err("execution_after_forward_route_refusal");
+            }
+            let reason = reason.refusal();
+            if (refusal.remaining_ns == 0 && reason != RouteRefusal::Expired)
+                || !matches!(reply.record.kind, ReplyKind::None)
+            {
+                return Err("invalid_forward_refresh_stop_reply");
+            }
+            return Ok(ForwardDisposition::RefreshRefused(reason));
+        }
+        let HopEvent::RouteRefreshed {
+            epoch,
+            target,
+            backups: ref roles,
+            expires_at_ms,
+            pauses,
+            elapsed_ns,
+            remaining_ns,
+            local,
+        } = refresh.record
+        else {
+            unreachable!("selected refresh decision");
+        };
+        if epoch < refusal.epoch {
+            return Err("invalid_forward_refresh_epoch");
+        }
+        if expires_at_ms != original.expires_at_ms {
+            return Err("forward_deadline_changed");
+        }
+        if refusal.remaining_ns == 0
+            || remaining_ns == 0
+            || elapsed_ns > 95_000_000
+            || elapsed_ns
+                .checked_add(remaining_ns)
+                .is_none_or(|total| total > refusal.remaining_ns)
+            || pauses > 6
+        {
+            return Err("forward_refresh_budget_exceeded");
+        }
+        let backup_slot = if execution_slot == ingress {
+            attempt.writer_slot
+        } else {
+            ingress
+        };
+        if target.node != nodes[usize::from(execution_slot)]
+            || roles.len() != backups
+            || roles
+                .iter()
+                .any(|role| role.node != nodes[usize::from(backup_slot)] || role.generation == 0)
+            || roles
+                .iter()
+                .map(|role| role.node)
+                .collect::<BTreeSet<_>>()
+                .len()
+                != roles.len()
+            || target.generation == 0
+            || (local && target != original.source)
+        {
+            return Err("wrong_forward_roles");
+        }
+        if rows
+            .put_path
+            .iter()
+            .filter_map(|path| path.record.replication.as_ref())
+            .any(|cut| {
+                cut.roles.owner.node != target.node
+                    || cut.roles.owner.generation != target.generation
+                    || !cut.roles.backups.iter().zip(roles).all(|(proof, role)| {
+                        proof.node == role.node && proof.generation == role.generation
+                    })
+            })
+        {
+            return Err("wrong_forward_roles");
+        }
+        if local {
+            if rows.first_forward.is_some() || execution_slot != ingress {
+                return Err("unexpected_forward_local_execution");
+            }
+            let mut local_rows = refresh_local;
+            let decision = local_rows.next().ok_or("missing_forward_local_decision")?;
+            if local_rows.next().is_some() {
+                return Err("multiple_forward_executions");
+            }
+            if decision.member_slot != ingress
+                || !(refresh.line < decision.line && decision.line < reply.line)
+            {
+                return Err("invalid_forward_trace_order");
+            }
+            match decision.record {
+                HopEvent::LocalPutEntered {
+                    epoch: local_epoch,
+                    reason: None,
+                } if local_epoch == epoch => {
+                    if rows.put_path.iter().any(|path| {
+                        path.record.direct_route_epoch != Some(epoch)
+                            || path.record.forwarded_epoch.is_some()
+                            || path.line <= decision.line
+                    }) || rows
+                        .owner
+                        .iter()
+                        .chain(&rows.redelivery)
+                        .any(|row| row.line <= decision.line)
+                    {
+                        return Err("invalid_forward_route");
+                    }
+                    return Ok(ForwardDisposition::Local);
+                }
+                HopEvent::LocalAdmissionRefused {
+                    epoch: local_epoch,
+                    reason,
+                } if local_epoch == epoch => {
+                    if has_execution(rows) || !matches!(reply.record.kind, ReplyKind::None) {
+                        return Err("invalid_forward_refresh_stop_reply");
+                    }
+                    return Ok(ForwardDisposition::RefreshRefused(reason.refusal()));
+                }
+                _ => return Err("invalid_forward_route"),
+            }
+        }
+        if refresh_local.count() != 0 {
+            return Err("multiple_forward_executions");
+        }
+        if rows.first_forward.is_none() {
+            return Err("invalid_forward_send_sequence");
+        }
+        if self.events.iter().any(|row| {
+            matches!(
+                row.record,
+                HopEvent::RouteRefreshed { .. }
+                    | HopEvent::RefreshStopped { .. }
+                    | HopEvent::LocalPutEntered { .. }
+                    | HopEvent::LocalAdmissionRefused { .. }
+            )
+        }) {
+            return Err("repeated_forward_refresh");
+        }
+        let sent = self.sent()?;
+        let intent = sent.intent.ok_or("missing_forward_send_intent")?;
+        if intent.parent_fingerprint.as_deref() != Some(&first.fingerprint)
+            || initial_send.invocation != sent.invocation
+        {
+            return Err("invalid_forward_retry_parent");
+        }
+        if intent.expires_at_ms != expires_at_ms {
+            return Err("forward_deadline_changed");
+        }
+        if intent.intent_sha256 != original.intent_sha256
+            || intent.scope != original.scope
+            || intent.source != original.source
+            || intent.source_admission_epoch != original.source_admission_epoch
+        {
+            return Err("forward_intent_mismatch");
+        }
+        if sent.epoch != epoch {
+            return Err("invalid_forward_refresh_epoch");
+        }
+        if intent.target != target || intent.send_no != 2 || sent.row.member_slot != ingress {
+            return Err("wrong_forward_roles");
+        }
+        if refresh.line >= sent.row.line {
+            return Err("invalid_forward_trace_order");
+        }
+        if let Some((slot, line)) = self.received_at() {
+            let returned = first.one(
+                |event| matches!(event, HopEvent::OwnerReply { .. }),
+                "missing_forward_owner_reply",
+            )?;
+            if returned.member_slot == slot && returned.line >= line {
+                return Err("invalid_forward_trace_order");
+            }
+        }
+        self.validate_exchange(attempt, reply, rows, execution_slot, false)
+    }
+
+    fn validate_exchange(
+        &self,
+        attempt: WriterAttempt<'_>,
+        reply: &ServerRow<Reply>,
+        rows: &InvocationRows,
+        owner_slot: u8,
+        intermediate: bool,
+    ) -> Result<ForwardDisposition, &'static str> {
+        let sent = self.one(
             |event| matches!(event, HopEvent::Sent { .. }),
             "missing_forward_send",
         )?;
-        let received = unique(
+        let received = self.one(
             |event| matches!(event, HopEvent::Received { .. }),
             "missing_forward_receive",
         )?;
@@ -312,6 +882,7 @@ impl ForwardHop {
                 HopEvent::PutEntered { .. }
                     | HopEvent::RouteRefused { .. }
                     | HopEvent::AdmissionRefused { .. }
+                    | HopEvent::NotStarted { .. }
             )
         });
         let decision = decisions.next().ok_or("missing_forward_route_decision")?;
@@ -325,11 +896,11 @@ impl ForwardHop {
         if repeated {
             return Err("repeated_forward_route_decision");
         }
-        let result = unique(
+        let result = self.one(
             |event| matches!(event, HopEvent::OwnerReply { .. }),
             "missing_forward_owner_reply",
         )?;
-        let returned = unique(
+        let returned = self.one(
             |event| matches!(event, HopEvent::IngressReply { .. }),
             "missing_forward_ingress_reply",
         )?;
@@ -339,6 +910,7 @@ impl ForwardHop {
             partition,
             epoch,
             value_sha256,
+            ref intent,
         } = sent.record
         else {
             unreachable!()
@@ -359,6 +931,7 @@ impl ForwardHop {
             correlation: returned_correlation,
             kind: returned_kind,
             reply_expired,
+            refusal: accepted_refusal,
         } = returned.record
         else {
             unreachable!()
@@ -368,9 +941,9 @@ impl ForwardHop {
             || (returned_generation, returned_correlation) != (generation, correlation)
             || sent.member_slot != ingress
             || returned.member_slot != ingress
-            || received.member_slot != attempt.writer_slot
-            || decision.member_slot != attempt.writer_slot
-            || result.member_slot != attempt.writer_slot
+            || received.member_slot != owner_slot
+            || decision.member_slot != owner_slot
+            || result.member_slot != owner_slot
         {
             return Err("wrong_forward_roles");
         }
@@ -392,6 +965,56 @@ impl ForwardHop {
             && decision.line < result.line)
         {
             return Err("invalid_forward_trace_order");
+        }
+        if let HopEvent::NotStarted {
+            call_epoch,
+            outer_epoch,
+            observed_epoch,
+            applied,
+            commit,
+            remaining_ns,
+            source_admission_epoch,
+            wait_count,
+        } = decision.record
+        {
+            let accepted = accepted_refusal.ok_or("invalid_forward_not_started")?;
+            if call_epoch != epoch
+                || outer_epoch != epoch
+                || observed_epoch <= epoch
+                || accepted.epoch != observed_epoch
+                || applied != commit
+                || applied == 0
+                || !(1..=2_000_000_000).contains(&remaining_ns)
+                || accepted.remaining_ns > 2_000_000_000
+                || source_admission_epoch > call_epoch
+                || intent
+                    .as_ref()
+                    .and_then(|intent| intent.source_admission_epoch)
+                    != Some(source_admission_epoch)
+                || wait_count > 6
+                || reply_expired == Some(true)
+                || owner_kind != ReplyKindAtHop::NotStarted
+                || returned_kind != owner_kind
+            {
+                return Err("invalid_forward_not_started");
+            }
+            if has_execution(rows) {
+                return Err("execution_after_forward_route_refusal");
+            }
+            let reason = if accepted.remaining_ns == 0 {
+                RouteRefusal::Expired
+            } else {
+                RouteRefusal::CallEpochBehind
+            };
+            if !intermediate
+                && (reply.record.kind != ReplyKind::None || reply.record.applied.is_some())
+            {
+                return Err("forward_reply_mismatch");
+            }
+            return Ok(ForwardDisposition::Refused(reason));
+        }
+        if intermediate || accepted_refusal.is_some() {
+            return Err("forward_retry_without_not_started");
         }
         let (refusal, waited) = match decision.record {
             HopEvent::PutEntered {
@@ -416,7 +1039,14 @@ impl ForwardHop {
                 local_epoch,
             } if call_epoch == epoch
                 && !reason.is_admission()
-                && reason.valid_epochs(call_epoch, outer_epoch, local_epoch) =>
+                && (reason.valid_epochs(call_epoch, outer_epoch, local_epoch)
+                    || (rows.forward_profile_c
+                        && outer_epoch == call_epoch
+                        && local_epoch.is_some()
+                        && matches!(
+                            reason,
+                            RouteRefusal::Expired | RouteRefusal::OwnerEpochWaitExhausted
+                        ))) =>
             {
                 (Some(reason), false)
             }
@@ -424,13 +1054,13 @@ impl ForwardHop {
         };
         if refusal.is_none()
             && (rows.put_path.iter().any(|path| {
-                path.member_slot == attempt.writer_slot
+                path.member_slot == owner_slot
                     && !(decision.line < path.line && path.line < result.line)
             }) || rows
                 .owner
                 .iter()
                 .chain(&rows.redelivery)
-                .any(|row| row.member_slot == attempt.writer_slot && row.line <= decision.line))
+                .any(|row| row.member_slot == owner_slot && row.line <= decision.line))
         {
             return Err("invalid_forward_trace_order");
         }
@@ -539,6 +1169,7 @@ mod tests {
                                 partition: PARTITION,
                                 epoch: EPOCH,
                                 value_sha256: DIGEST,
+                                intent: None,
                             },
                         ),
                         row(
@@ -574,6 +1205,7 @@ mod tests {
                                 correlation: CORRELATION,
                                 kind: ReplyKindAtHop::Stored,
                                 reply_expired: None,
+                                refusal: None,
                             },
                         ),
                     ],

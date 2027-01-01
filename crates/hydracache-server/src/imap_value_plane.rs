@@ -230,6 +230,14 @@ pub(crate) enum ReplicaMessage {
     Ready(ReplicaReady),
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum OwnerCallError {
+    #[error("owner HTTP deadline expired before send")]
+    DeadlineBeforeSend,
+    #[error(transparent)]
+    Transport(#[from] CacheError),
+}
+
 #[async_trait::async_trait]
 pub(crate) trait ReplicaTransport: Send + Sync {
     async fn apply(&self, request: ReplicaApply) -> CacheResult<ReplicaApplyAck>;
@@ -255,8 +263,14 @@ pub(crate) trait ReplicaTransport: Send + Sync {
 
     /// One call may enter the owner receive handler at most once.
     /// A transport failure can leave the outcome unknown.
-    async fn call_owner(&self, _request: &OwnerCall) -> CacheResult<OwnerReply> {
-        Err(transport_unavailable())
+    /// The send deadline applies to a single anonymous point PUT.
+    /// `DeadlineBeforeSend` proves that this call never reached HTTP send.
+    async fn call_owner(
+        &self,
+        _request: &OwnerCall,
+        _deadline: Option<tokio::time::Instant>,
+    ) -> Result<OwnerReply, OwnerCallError> {
+        Err(transport_unavailable().into())
     }
 
     async fn call_owner_batch(&self, _request: &OwnerBatchCall) -> CacheResult<OwnerBatchReply> {
