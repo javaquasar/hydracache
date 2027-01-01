@@ -7,6 +7,9 @@ use crate::imap_value_repair::{
 };
 use hydracache::PartitionReplicaRepair;
 
+/// One lost ReadIndex reply must not use up the transfer's whole deadline.
+const READ_ATTEMPT_WAIT: Duration = Duration::from_millis(500);
+
 impl ValueReplica {
     pub(crate) fn receive_repair<S: RaftLogStore>(
         &self,
@@ -192,9 +195,8 @@ impl ValueReplica {
         let started = Instant::now();
         let deadline = started + REPAIR_WAIT;
         let writer = acquire_writer(lane, deadline).await?;
-        let proof = request_read_index(raft, raft_transport, deadline)
-            .await
-            .map_err(|_| repair_error("owner Raft authority unavailable"))?;
+        // This read holds the writer lane. The caller retries a failed transfer.
+        let proof = read_attempt(raft, raft_transport, deadline).await?;
         let (plan, backups) = proof
             .with_snapshot(|snapshot, _| {
                 if !self.roster_compatible(&snapshot) {
@@ -426,6 +428,21 @@ pub(super) async fn acquire_writer(
         .map_err(|_| repair_error("owner writer lane closed"))
 }
 
+/// Ask for one ReadIndex. An expired deadline must not issue a request.
+pub(super) async fn read_attempt<'a, S: RaftLogStore>(
+    raft: &'a RaftMetadataRuntime<S>,
+    raft_transport: &Arc<dyn RaftMessageSink>,
+    deadline: Instant,
+) -> CacheResult<RaftReadIndexProof<'a, S>> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(repair_error("owner Raft read deadline expired"));
+    }
+    request_read_index(raft, raft_transport, deadline.min(now + READ_ATTEMPT_WAIT))
+        .await
+        .map_err(|_| repair_error("owner Raft authority unavailable"))
+}
+
 struct LiveRepair<'a, S: RaftLogStore> {
     raft: &'a RaftMetadataRuntime<S>,
     raft_transport: &'a Arc<dyn RaftMessageSink>,
@@ -437,9 +454,22 @@ struct LiveRepair<'a, S: RaftLogStore> {
 
 impl<S: RaftLogStore> LiveRepair<'_, S> {
     async fn certified(&self, deadline: Instant) -> CacheResult<Option<PartitionValuePrefix>> {
-        let proof = request_read_index(self.raft, self.raft_transport, deadline)
-            .await
-            .map_err(|_| repair_error("owner Raft authority unavailable during catch-up"))?;
+        // A new leader drops a read asked before its first commit and never
+        // answers it. Ask again with a new request; a failed transfer resumes
+        // from its staged image.
+        let deadline = deadline.min(Instant::now() + FINAL_CUT_WAIT);
+        let proof = loop {
+            if let Ok(proof) = read_attempt(self.raft, self.raft_transport, deadline).await {
+                break proof;
+            }
+            tokio::time::sleep_until(deadline.min(Instant::now() + Duration::from_millis(20)))
+                .await;
+            if Instant::now() >= deadline {
+                return Err(repair_error(
+                    "owner Raft authority unavailable during catch-up",
+                ));
+            }
+        };
         proof
             .with_snapshot(|snapshot, _| {
                 if !admits_transfer(&snapshot, &self.manifest.plan) {

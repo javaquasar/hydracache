@@ -356,6 +356,241 @@ async fn plan022_capture_before_and_after_install_has_one_delta() {
     }
 }
 
+/// Each read of a move in turn gets no answer.
+#[tokio::test(start_paused = true)]
+async fn plan027_transfer_survives_a_lost_read_index() {
+    // Read 0 starts the transfer, read 1 catches up, read 2 makes the final cut.
+    for lost in 0..3 {
+        let mut group = Group::new().await;
+        assert_eq!(
+            write(
+                &mut group,
+                ClientRequestEnvelope::new("seed", put(b"prior"))
+            )
+            .await
+            .unwrap()
+            .0,
+            ClientResponse::Stored
+        );
+        group.cluster.tick_node(1);
+        let required = prefix(&group);
+        assert!(required.is_some());
+        let owner = group.fixture.owner.clone();
+        let spare = target(&group);
+        let gate = InstallGate {
+            raft: group.cluster.node(1),
+            spare: replica(spare.clone(), owner.replication, scope),
+            installed: Semaphore::new(0),
+            resume: Semaphore::new(1),
+            steps: Mutex::default(),
+        };
+        let (sink, mut controls) = record_requests();
+        let raft = group.backend.raft.clone();
+        let started = Instant::now();
+        let mut repair = Box::pin(owner.repair_backup(
+            &raft,
+            &sink,
+            &gate,
+            group.fixture.partition,
+            group.fixture.transport.replicas[0].local.clone(),
+            spare,
+        ));
+        let mut reads = 0;
+        let result = loop {
+            tokio::select! {
+                biased;
+                result = &mut repair => break result,
+                message = controls.recv() => {
+                    let message = message.unwrap();
+                    if message.decode().unwrap().get_msg_type() == MessageType::MsgReadIndex {
+                        reads += 1;
+                        if reads == lost + 1 {
+                            continue;
+                        }
+                    }
+                    group.cluster.drain_until_idle([message]);
+                }
+            }
+        };
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= READ_ATTEMPT && elapsed < READ_ATTEMPT * 2,
+            "{lost}: {elapsed:?}"
+        );
+        if lost == 0 {
+            // The writer lane is released, so the owner keeps serving writes.
+            assert!(result.is_err());
+            assert_eq!(reads, 1);
+            assert!(owner
+                .lane(group.fixture.partition)
+                .unwrap()
+                .writer
+                .try_acquire()
+                .is_ok());
+        } else {
+            assert_eq!(result.unwrap().plan.required, required, "lost read {lost}");
+            assert_eq!(reads, 4);
+            assert!(gate
+                .spare
+                .journal
+                .peek(group.fixture.partition)
+                .unwrap()
+                .covers(required));
+        }
+    }
+}
+
+const READ_ATTEMPT: Duration = Duration::from_millis(500);
+
+/// The writer lane can be granted exactly at the transfer deadline.
+#[tokio::test(start_paused = true)]
+async fn plan027_transfer_issues_no_read_after_its_deadline() {
+    use crate::imap_value_plane::repair_owner::read_attempt;
+    let group = Group::new().await;
+    let raft = group.backend.raft.clone();
+    let (sink, mut controls) = record_requests();
+    for (left, requests) in [(Duration::ZERO, 0), (Duration::from_millis(5), 1)] {
+        let started = Instant::now();
+        let error = read_attempt(&raft, &sink, started + left)
+            .await
+            .err()
+            .unwrap();
+        // An expired request would register in Raft without reaching the network.
+        assert_eq!(
+            error.to_string().contains("read deadline expired"),
+            left.is_zero(),
+            "{error}"
+        );
+        assert_eq!(started.elapsed(), left);
+        let mut sent = 0;
+        while controls.try_recv().is_ok() {
+            sent += 1;
+        }
+        assert_eq!(sent, requests, "{left:?} left");
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfterInstall {
+    /// The owner won the election but has not committed in its own term.
+    UncommittedLeader,
+    /// The owner sees no leader at all.
+    NoLeader,
+}
+
+/// The live failure: the owner became the leader while the image was being
+/// installed and asked for a read before its first commit. Raft drops such a
+/// read without an answer, and the move waited for the whole drain budget.
+#[tokio::test(start_paused = true)]
+async fn plan027_transfer_recovers_from_an_election_after_install() {
+    for case in [AfterInstall::UncommittedLeader, AfterInstall::NoLeader] {
+        let mut group = Group::new().await;
+        assert_eq!(
+            write(
+                &mut group,
+                ClientRequestEnvelope::new("seed", put(b"prior"))
+            )
+            .await
+            .unwrap()
+            .0,
+            ClientResponse::Stored
+        );
+        group.cluster.tick_node(1);
+        let required = prefix(&group);
+        let owner = group.fixture.owner.clone();
+        let spare = target(&group);
+        let replaced = group.fixture.transport.replicas[0].local.clone();
+        let partition = group.fixture.partition;
+        let gate = InstallGate {
+            raft: group.cluster.node(1),
+            spare: replica(spare.clone(), owner.replication, scope),
+            installed: Semaphore::new(0),
+            resume: Semaphore::new(0),
+            steps: Mutex::default(),
+        };
+        let (sink, mut controls) = record_requests();
+        let raft = group.backend.raft.clone();
+        let mut repair = Box::pin(owner.repair_backup(
+            &raft,
+            &sink,
+            &gate,
+            partition,
+            replaced.clone(),
+            spare.clone(),
+        ));
+        let reached_install = async {
+            tokio::select! {
+                result = &mut repair => panic!("repair finished before Install: {result:?}"),
+                permit = gate.installed.acquire() => permit.unwrap().forget(),
+            }
+        };
+        drive(
+            &mut group.cluster,
+            &mut controls,
+            std::pin::pin!(reached_install),
+        )
+        .await;
+
+        let filters = group.cluster.filters();
+        if case == AfterInstall::UncommittedLeader {
+            filters.add_filter(
+                hydracache_cluster_testkit::RaftPacketFilter::new()
+                    .to(2)
+                    .message_type(MessageType::MsgAppendResponse)
+                    .action(hydracache_cluster_testkit::RaftFilterAction::Hold),
+            );
+        } else {
+            filters.isolate(2, [1, 3]);
+        }
+        group.cluster.campaign(2);
+        let leads = case == AfterInstall::UncommittedLeader;
+        assert_eq!(raft.leader_id() == Some(2), leads);
+        let started = Instant::now();
+        gate.resume.add_permits(1);
+        let mut held = leads;
+        let result = loop {
+            tokio::select! {
+                biased;
+                result = &mut repair => break result,
+                message = controls.recv() => group.cluster.drain_until_idle([message.unwrap()]),
+                () = tokio::time::sleep_until(started + READ_ATTEMPT / 2), if held => {
+                    held = false;
+                    let acks = filters.release_held();
+                    assert!(!acks.is_empty());
+                    filters.recover();
+                    group.cluster.drain_until_idle(acks);
+                }
+            }
+        };
+        let elapsed = started.elapsed();
+        drop(repair);
+        if leads {
+            assert!(
+                elapsed >= READ_ATTEMPT && elapsed < READ_ATTEMPT * 2,
+                "{elapsed:?}"
+            );
+            assert_eq!(result.unwrap().plan.required, required);
+            continue;
+        }
+        // The bound holds even when every attempt is refused at once.
+        assert!(result.is_err());
+        let bound = Duration::from_secs(2);
+        assert!(
+            elapsed >= bound && elapsed <= bound + Duration::from_millis(1),
+            "{elapsed:?}"
+        );
+        filters.recover();
+        group.cluster.campaign(2);
+        gate.resume.add_permits(1);
+        let retry = owner.repair_backup(&raft, &sink, &gate, partition, replaced, spare);
+        let retried = drive(&mut group.cluster, &mut controls, std::pin::pin!(retry))
+            .await
+            .unwrap();
+        assert_eq!(retried.resumed_from, retried.chunks);
+        assert_eq!(retried.plan.required, required);
+    }
+}
+
 fn encoded_len(mutation: &Mutation) -> usize {
     serde_json::to_vec(mutation).unwrap().len()
 }
