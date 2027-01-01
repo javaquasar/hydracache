@@ -66,6 +66,24 @@ pub(crate) fn od7_invocation_identity() -> Option<(u64, u64)> {
     OD7_INVOCATION.try_with(|identity| *identity).ok()
 }
 
+#[cfg(all(test, feature = "od7-read-trace"))]
+pub(crate) async fn capture_m3_put<T>(
+    correlation: u64,
+    put: impl std::future::Future<Output = T>,
+    response: impl FnOnce(&T) -> ClientResponseEnvelope,
+) -> T {
+    OD7_INVOCATION
+        .scope((75101, correlation), async {
+            let reply = m3_reply::Reply::begin(true);
+            let result = put.await;
+            if let Some(reply) = reply {
+                reply.finish(Some(&from_dispatch_response(response(&result))));
+            }
+            result
+        })
+        .await
+}
+
 #[cfg(feature = "od7-read-trace")]
 pub(crate) fn od7_invocation_stage(stage: &'static str, fields: std::fmt::Arguments<'_>) {
     let _ = OD7_INVOCATION.try_with(|&(generation, correlation)| {

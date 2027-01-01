@@ -637,18 +637,25 @@ fn preregister(
     let image = image_sha256(&digest);
     let [source, backup] = [0, 1].map(|slot| image_audit(cluster, slot, copy.partition, &image));
     let encoded_bytes = source.as_ref().map(|(bytes, _)| *bytes);
+    let storage_key_digest = |key: &[u8]| {
+        let (_, internal) = fixture_imap_scope().locate(key.to_vec()).unwrap();
+        sha256_hex(internal.as_bytes())
+    };
     evidence.record("clean_fixture", json!({
         "copy":{
             "partition":copy.partition,"slots":[0,1],"key_sha256":sha256_hex(&copy.key), "value_sha256":sha256_hex(&copy.value),
+            "key_bytes":copy.key.as_ref(),"storage_key_sha256":storage_key_digest(&copy.key),
             "value_bytes":SEED_BYTES,"ttl_ms":null,"image_sha256":image,"encoded_image_bytes":encoded_bytes,
             "checkpoint":checkpoint,"audit_lines":[source,backup]
         },
         "ranking":{
             "partition":ranking.partition,"slots":[1,2],"checkpoint":ranking.before,
+            "key_bytes":ranking.key.as_ref(),"storage_key_sha256":storage_key_digest(&ranking.key),
             "key_sha256":sha256_hex(&ranking.key),"value_sha256":sha256_hex(&ranking.initial_value),"ttl_ms":null
         },
         "writers":writers.iter().map(|writer| json!({
             "writer_slot":writer.slot,"slots":[writer.slot,3-writer.slot],"partition":writer.partition,
+            "key_bytes":writer.key.as_ref(),"storage_key_sha256":storage_key_digest(&writer.key),
             "key_sha256":sha256_hex(&writer.key),"value_sha256":sha256_hex(&writer.initial_value),
             "checkpoint":writer.before,"ttl_ms":null
         })).collect::<Vec<_>>()

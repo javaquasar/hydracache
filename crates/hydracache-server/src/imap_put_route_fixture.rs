@@ -6,6 +6,12 @@ use hydracache_cluster_raft::InMemoryRaftLogStore;
 use hydracache_cluster_testkit::RuntimeRaftCluster;
 use tokio::sync::mpsc::UnboundedReceiver;
 
+#[cfg(feature = "od7-read-trace")]
+pub(super) fn m3_voters() -> [u64; 3] {
+    ["a", "b", "c"]
+        .map(|name| crate::grid_host::raft_node_id(&hydracache::ClusterNodeId::new(name)))
+}
+
 pub(super) struct Group {
     pub(super) cluster: RuntimeRaftCluster,
     pub(super) fixture: Fixture,
@@ -29,14 +35,22 @@ impl Group {
         backups: usize,
         open: impl FnMut(PartitionMember, ReplicationConfig) -> Arc<ValueReplica>,
     ) -> Self {
-        let mut cluster = RuntimeRaftCluster::three_node();
-        cluster.campaign(1);
+        Self::with_voters([1, 2, 3], backups, open).await
+    }
+
+    pub(super) async fn with_voters(
+        voters: [u64; 3],
+        backups: usize,
+        open: impl FnMut(PartitionMember, ReplicationConfig) -> Arc<ValueReplica>,
+    ) -> Self {
+        let mut cluster = RuntimeRaftCluster::with_voters(voters);
+        cluster.campaign(voters[0]);
         for id in ["a", "b", "c"] {
-            cluster.join_member(1, id).await.unwrap();
+            cluster.join_member(voters[0], id).await.unwrap();
         }
         let partition = scope().locate(b"key".to_vec()).unwrap().0;
         let unrelated = PartitionId::new((partition.value() + 1) % 271);
-        let leader = cluster.node(1);
+        let leader = cluster.node(voters[0]);
         let epoch = leader.partition_snapshot().unwrap().epoch;
         // Only a control-plane seed is needed for the non-writer transfer.
         leader
@@ -49,13 +63,13 @@ impl Group {
             })
             .unwrap();
         cluster.drain_until_idle(leader.take_outbound_messages());
-        cluster.tick_node(1);
-        for id in 1..=3 {
+        cluster.tick_node(voters[0]);
+        for id in voters {
             let view = cluster.node(id).partition_snapshot().unwrap();
             assert!(!view.value_prefixes.contains_key(&partition));
             assert_eq!(view.value_prefixes[&unrelated].version, 1);
         }
-        Self::attach_with_backup_count(cluster, partition, unrelated, backups, open)
+        Self::attach_with_backup_count(cluster, voters, partition, unrelated, backups, open)
     }
 
     pub(super) fn pin_original_placement(&mut self) {
@@ -96,18 +110,19 @@ impl Group {
         unrelated: PartitionId,
         open: impl FnMut(PartitionMember, ReplicationConfig) -> Arc<ValueReplica>,
     ) -> Self {
-        Self::attach_with_backup_count(cluster, partition, unrelated, 1, open)
+        Self::attach_with_backup_count(cluster, [1, 2, 3], partition, unrelated, 1, open)
     }
 
     fn attach_with_backup_count(
         cluster: RuntimeRaftCluster,
+        voters: [u64; 3],
         partition: PartitionId,
         unrelated: PartitionId,
         backups: usize,
         mut open: impl FnMut(PartitionMember, ReplicationConfig) -> Arc<ValueReplica>,
     ) -> Self {
         // The owner uses voter 2 and each backup uses its own applied metadata.
-        let raft = cluster.node(2);
+        let raft = cluster.node(voters[1]);
         let replication = ReplicationConfig {
             replication_factor: backups + 1,
             sync_backups: backups,
@@ -125,11 +140,11 @@ impl Group {
         let replicas = roles
             .backups
             .into_iter()
-            .zip([3, 1])
+            .zip([voters[2], voters[0]])
             .map(|(role, voter)| (open(role, replication), cluster.node(voter)))
             .collect();
         let fixture = Fixture::assemble_with_replica_rafts(
-            cluster.node(3),
+            cluster.node(voters[2]),
             owner,
             replicas,
             partition,

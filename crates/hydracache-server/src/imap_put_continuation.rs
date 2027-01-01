@@ -318,8 +318,16 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 continue;
             };
             if let Some(pending) = pending {
+                #[cfg(feature = "od7-read-trace")]
+                if let Some(trace) = trace.as_deref_mut() {
+                    trace.installed("continuation", image, next, prior);
+                }
                 put_path!(trace, "continuation", "flush_started");
                 pending.flush().map_err(|_| {
+                    #[cfg(feature = "od7-read-trace")]
+                    if let Some(trace) = trace.as_deref_mut() {
+                        trace.installation_flush("failed");
+                    }
                     put_path!(trace, "continuation", "flush_failed");
                     ambiguous()
                 })?;
@@ -327,6 +335,7 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 put_path!(trace, "continuation", "durable");
                 #[cfg(feature = "od7-read-trace")]
                 if let Some(trace) = trace.as_deref_mut() {
+                    trace.installation_flush("durable");
                     trace.continuation_durable();
                 }
                 self.check_installed(image).inspect_err(|_| {

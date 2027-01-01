@@ -2235,10 +2235,22 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 } => {
                     let rewatch =
                         direct && watch.as_ref().is_some_and(|watch| watch.guard.intact());
+                    #[cfg(feature = "od7-read-trace")]
+                    if let Some(trace) = trace.as_deref_mut() {
+                        predecessor.trace_installation(trace);
+                    }
                     pending.flush().map_err(|_| {
+                        #[cfg(feature = "od7-read-trace")]
+                        if let Some(trace) = trace.as_deref_mut() {
+                            trace.installation_flush("failed");
+                        }
                         put_path!(trace, "prepare", "predecessor_failed");
                         before_apply()
                     })?;
+                    #[cfg(feature = "od7-read-trace")]
+                    if let Some(trace) = trace.as_deref_mut() {
+                        trace.installation_flush("durable");
+                    }
                     self.replica.owner_applies.fetch_add(1, Ordering::Relaxed);
                     self.check_installed(&predecessor.mutation).map_err(|_| {
                         put_path!(trace, "prepare", "predecessor_failed");
@@ -2303,6 +2315,15 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     continue;
                 }
             };
+            #[cfg(feature = "od7-read-trace")]
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.installed(
+                    "write",
+                    &installed.mutation,
+                    installed.prefix,
+                    installed.prior,
+                );
+            }
             if (reauthorize_initial || (observed_initial && !installed.mutation.backups.is_empty()))
                 && !installed.reused_pending
                 && !watching_install
@@ -2333,9 +2354,17 @@ impl<S: RaftLogStore> ValueBackend<S> {
             }
             put_path!(trace, "local_flush", "started");
             pending.flush().map_err(|_| {
+                #[cfg(feature = "od7-read-trace")]
+                if let Some(trace) = trace.as_deref_mut() {
+                    trace.installation_flush("failed");
+                }
                 put_path!(trace, "local_flush", "failed");
                 ambiguous()
             })?;
+            #[cfg(feature = "od7-read-trace")]
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.installation_flush("durable");
+            }
             put_path!(trace, "local_flush", "durable");
             #[cfg(feature = "od7-read-trace")]
             crate::imap_od7_lane_probe::prefix("h2_owner_durable", prefix, true);

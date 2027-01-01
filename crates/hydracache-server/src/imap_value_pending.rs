@@ -175,6 +175,11 @@ pub(super) fn retry_image(
 }
 
 impl Predecessor {
+    #[cfg(feature = "od7-read-trace")]
+    pub(super) fn trace_installation(&self, trace: &mut put_path::Trace) {
+        trace.installed("predecessor", &self.mutation, self.prefix, self.prior);
+    }
+
     fn admitted(&self, snapshot: &RaftPartitionSnapshot) -> bool {
         std::iter::once(&self.mutation.owner)
             .chain(&self.mutation.backups)
@@ -307,11 +312,22 @@ impl<S: RaftLogStore> ValueBackend<S> {
         fence: RaftValueWriteFence<'_, S>,
         next: &WriteInput<'_>,
         deadline: Instant,
-        #[cfg(feature = "od7-read-trace")] trace: Option<&mut put_path::Trace>,
+        #[cfg(feature = "od7-read-trace")] mut trace: Option<&mut put_path::Trace>,
     ) -> Result<(RaftReadIndexProof<'_, S>, Option<PromotionWriteCut>), ClientErrorEnvelope> {
-        self.finish_anonymous_pending(lane, predecessor, fence, deadline)
-            .await
-            .map_err(|_| before_apply())?;
+        #[cfg(feature = "od7-read-trace")]
+        let completion = trace.as_deref_mut().map(|trace| {
+            trace.start_predecessor(&predecessor.mutation, predecessor.prefix, predecessor.prior)
+        });
+        self.finish_anonymous_pending(
+            lane,
+            predecessor,
+            fence,
+            deadline,
+            #[cfg(feature = "od7-read-trace")]
+            completion,
+        )
+        .await
+        .map_err(|_| before_apply())?;
         if Instant::now() >= deadline {
             return Err(before_apply());
         }
@@ -355,10 +371,13 @@ impl<S: RaftLogStore> ValueBackend<S> {
         predecessor: &Predecessor,
         fence: RaftValueWriteFence<'_, S>,
         deadline: Instant,
+        #[cfg(feature = "od7-read-trace")] mut completion: Option<
+            &mut put_path::PredecessorCompletion,
+        >,
     ) -> Result<(), CompletionRefused> {
         let prefix = predecessor.prefix;
         let mutation = &predecessor.mutation;
-        timeout_at(deadline, async {
+        let finish = timeout_at(deadline, async {
             if predecessor.check(self, &fence, deadline)? {
                 return Ok(());
             }
@@ -368,6 +387,8 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     return Ok(());
                 }
                 let transport = self.value_transport.as_ref().ok_or(CompletionRefused)?;
+                #[cfg(feature = "od7-read-trace")]
+                let mut response = None;
                 let ack = apply_exact_replica(
                     transport.as_ref(),
                     target,
@@ -375,7 +396,9 @@ impl<S: RaftLogStore> ValueBackend<S> {
                     prefix,
                     version,
                     #[cfg(feature = "od7-read-trace")]
-                    None,
+                    completion
+                        .as_deref_mut()
+                        .map(|trace| (&mut trace.acks, &mut response)),
                 )
                 .await;
                 #[cfg(test)]
@@ -399,19 +422,31 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 }
                 self.check_installed(mutation)
                     .map_err(|_| CompletionRefused)?;
-                if fence
-                    .propose(prefix, predecessor.prior, |snapshot| {
-                        #[cfg(test)]
-                        if test_point::REFUSE_FIRST_PROPOSAL
-                            .try_with(|visited| !visited.swap(true, Ordering::AcqRel))
-                            .unwrap_or(false)
-                        {
-                            return false;
+                #[cfg(feature = "od7-read-trace")]
+                if let Some(trace) = completion.as_deref_mut() {
+                    trace.proposal = "entered";
+                }
+                let admission = fence.propose(prefix, predecessor.prior, |snapshot| {
+                    #[cfg(test)]
+                    if test_point::REFUSE_FIRST_PROPOSAL
+                        .try_with(|visited| !visited.swap(true, Ordering::AcqRel))
+                        .unwrap_or(false)
+                    {
+                        return false;
+                    }
+                    predecessor.still_pending(self, snapshot, deadline)
+                });
+                #[cfg(feature = "od7-read-trace")]
+                if let Some(trace) = completion.as_deref_mut() {
+                    trace.proposal = match &admission {
+                        Ok(()) => "admitted",
+                        Err(hydracache_cluster_raft::RaftReadIndexError::Runtime(_)) => {
+                            "runtime_unknown"
                         }
-                        predecessor.still_pending(self, snapshot, deadline)
-                    })
-                    .is_err()
-                {
+                        Err(_) => "refused",
+                    };
+                }
+                if admission.is_err() {
                     return predecessor.check_applied(self, deadline);
                 }
             }
@@ -438,9 +473,23 @@ impl<S: RaftLogStore> ValueBackend<S> {
                 }
                 sleep(Duration::from_millis(5)).await;
             }
-        })
-        .await
-        .map_err(|_| CompletionRefused)?
+        });
+        #[cfg(not(feature = "od7-read-trace"))]
+        {
+            finish.await.map_err(|_| CompletionRefused)?
+        }
+        #[cfg(feature = "od7-read-trace")]
+        {
+            let result = finish.await.map_err(|_| CompletionRefused)?;
+            if let Some(trace) = completion {
+                trace.outcome = match &result {
+                    Ok(()) => "certified",
+                    Err(_) if matches!(trace.proposal, "not_entered" | "refused") => "refused",
+                    Err(_) => "unknown",
+                };
+            }
+            result
+        }
     }
 
     async fn check_pending_backup_coverage(

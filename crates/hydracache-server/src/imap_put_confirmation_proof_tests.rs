@@ -128,7 +128,7 @@ pub(super) fn track_probes_with_gate(
 }
 
 pub(super) async fn next_probe(
-    mut operation: Pin<&mut impl Future<Output = Result<AppliedOutcome, ClientErrorEnvelope>>>,
+    mut operation: Pin<&mut impl Future<Output = impl std::fmt::Debug>>,
     probes: &mut UnboundedReceiver<Probe>,
     backup: &ValueReplica,
     prefix: PartitionValuePrefix,

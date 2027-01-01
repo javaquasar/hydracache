@@ -130,6 +130,10 @@ pub(super) struct Continuity {
     mutation: Option<InstalledImage>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     proposed_images: Vec<InstalledImage>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    installations: Vec<Installation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    predecessor: Option<PredecessorCompletion>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -137,6 +141,44 @@ struct InstalledImage {
     prefix: super::confirmation_trace::Prefix,
     key_sha256: [u8; 32],
     value_sha256: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Serialize)]
+struct Installation {
+    number: usize,
+    kind: &'static str,
+    attempt: u64,
+    prior: Option<super::confirmation_trace::Prefix>,
+    image: InstalledImage,
+    flush: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct PredecessorCompletion {
+    prefix: super::confirmation_trace::Prefix,
+    prior: Option<super::confirmation_trace::Prefix>,
+    proof_context: Option<String>,
+    attempt: u64,
+    roles: Roles,
+    pub(super) acks: Vec<Ack>,
+    pub(super) proposal: &'static str,
+    pub(super) outcome: &'static str,
+}
+
+impl InstalledImage {
+    fn new(mutation: &Mutation, prefix: PartitionValuePrefix) -> Self {
+        use crate::imap_value_repair::bytes_digest;
+        use hydracache::ReplicatedSlot;
+
+        Self {
+            prefix: prefix.into(),
+            key_sha256: bytes_digest(mutation.key.as_bytes()),
+            value_sha256: match &mutation.record.state {
+                ReplicatedSlot::Value { value, .. } => Some(bytes_digest(value)),
+                ReplicatedSlot::Tombstone { .. } => None,
+            },
+        }
+    }
 }
 
 pub(super) struct Trace {
@@ -452,10 +494,61 @@ impl Trace {
             .get_or_insert(reason);
     }
 
-    pub(super) fn track_image(&mut self, mutation: &Mutation, prefix: PartitionValuePrefix) {
-        use crate::imap_value_repair::bytes_digest;
-        use hydracache::ReplicatedSlot;
+    pub(super) fn installed(
+        &mut self,
+        kind: &'static str,
+        mutation: &Mutation,
+        prefix: PartitionValuePrefix,
+        prior: Option<PartitionValuePrefix>,
+    ) {
+        let path = self.path.as_mut().expect("active PUT path");
+        let installations = &mut path.continuity.installations;
+        installations.push(Installation {
+            number: installations.len() + 1,
+            kind,
+            attempt: path
+                .continuations
+                .last()
+                .map_or(0, |attempt| attempt.attempt),
+            prior: prior.map(Into::into),
+            image: InstalledImage::new(mutation, prefix),
+            flush: "not_started",
+        });
+    }
 
+    pub(super) fn installation_flush(&mut self, result: &'static str) {
+        if let Some(installation) = self
+            .path
+            .as_mut()
+            .expect("active PUT path")
+            .continuity
+            .installations
+            .last_mut()
+        {
+            installation.flush = result;
+        }
+    }
+
+    pub(super) fn start_predecessor(
+        &mut self,
+        mutation: &Mutation,
+        prefix: PartitionValuePrefix,
+        prior: Option<PartitionValuePrefix>,
+    ) -> &mut PredecessorCompletion {
+        let path = self.path.as_mut().expect("active PUT path");
+        path.continuity.predecessor.insert(PredecessorCompletion {
+            prefix: prefix.into(),
+            prior: prior.map(Into::into),
+            proof_context: path.proof_context.clone(),
+            attempt: 0,
+            roles: roles(&mutation.owner, &mutation.backups),
+            acks: Vec::new(),
+            proposal: "not_entered",
+            outcome: "unknown",
+        })
+    }
+
+    pub(super) fn track_image(&mut self, mutation: &Mutation, prefix: PartitionValuePrefix) {
         let continuity = &mut self.path.as_mut().expect("active PUT path").continuity;
         if continuity
             .mutation
@@ -464,14 +557,15 @@ impl Trace {
         {
             return;
         }
-        continuity.mutation = Some(InstalledImage {
-            prefix: prefix.into(),
-            key_sha256: bytes_digest(mutation.key.as_bytes()),
-            value_sha256: match &mutation.record.state {
-                ReplicatedSlot::Value { value, .. } => Some(bytes_digest(value)),
-                ReplicatedSlot::Tombstone { .. } => None,
-            },
-        });
+        let installed = continuity
+            .installations
+            .iter()
+            .rev()
+            .find(|row| row.image.prefix == prefix.into());
+        continuity.mutation = Some(installed.map_or_else(
+            || InstalledImage::new(mutation, prefix),
+            |row| row.image.clone(),
+        ));
     }
 
     pub(super) fn proposed_image(&mut self, mutation: &Mutation, prefix: PartitionValuePrefix) {

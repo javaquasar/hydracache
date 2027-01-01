@@ -604,6 +604,28 @@ async fn backup_certificate_lags_in_same_epoch(deliver: bool) {
     {
         let path = paths.try_recv().unwrap();
         if deliver {
+            let path = serde_json::to_value(path).unwrap();
+            let installs = path["continuity"]["installations"]
+                .as_array()
+                .expect("ordinary installation missing");
+            assert_eq!(installs.len(), 1);
+            assert_eq!(installs[0]["number"], 1, "ordinary installation number");
+            assert_eq!(installs[0]["kind"], "write");
+            assert_eq!(
+                installs[0]["flush"], "durable",
+                "ordinary installation flush"
+            );
+            assert_eq!(
+                installs[0]["image"]["prefix"],
+                path["replication"]["prefix"]
+            );
+            let ClientRequest::Put { value, .. } = &req.request else {
+                unreachable!("same-epoch schedule issues a PUT");
+            };
+            assert_eq!(
+                installs[0]["image"]["value_sha256"],
+                serde_json::json!(crate::imap_value_repair::bytes_digest(value))
+            );
             let reads: Vec<_> = std::iter::from_fn(|| reads.try_recv().ok()).collect();
             eprintln!(
                 "PLAN027_5A_M3 {}",

@@ -54,7 +54,8 @@ pub(super) struct Registration {
     pub(super) run: String,
     pub(super) forward: bool,
     pub(super) partitions: Vec<PartitionHistory>,
-    writer_attempts: [Option<u64>; 2],
+    pub(super) fixture: Value,
+    pub(super) writer_attempts: [Option<u64>; 2],
 }
 
 impl Registration {
@@ -186,6 +187,7 @@ impl Registration {
             run,
             forward,
             partitions,
+            fixture,
             writer_attempts,
         })
     }

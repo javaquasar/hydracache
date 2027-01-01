@@ -676,9 +676,18 @@ fn snapshot_logs() -> tempfile::TempDir {
         .retain(|row| matches!(row.record["index"].as_u64(), Some(1..=3 | 8 | 9)));
     fixture.effects.clear();
     fixture.partitions.clear();
-    for (index, partition) in (4..=7).zip([10, 20, 30, 40]) {
+    let keys = [
+        b"copy".to_vec(),
+        b"ranking".to_vec(),
+        b"writer-1".to_vec(),
+        b"writer-2".to_vec(),
+    ];
+    let locations = keys
+        .each_ref()
+        .map(|key| crate::fixture_imap_scope().locate(key.clone()).unwrap());
+    for (index, (partition, _)) in (4..=7).zip(&locations) {
         let seed = Prefix {
-            partition,
+            partition: partition.value(),
             ..template
         };
         fixture.push_prefix(index, seed, None, Some(seed), "unchanged", "effective");
@@ -708,7 +717,9 @@ fn snapshot_logs() -> tempfile::TempDir {
     let checkpoint = |prefix| json!({"digests":[{"prefix":prefix},{"prefix":prefix}]});
     let seed = |index: usize| {
         let prefix = fixture.partitions[index].seed;
-        json!({"partition":prefix.partition,"checkpoint":checkpoint(prefix)})
+        json!({"partition":prefix.partition,"checkpoint":checkpoint(prefix),
+            "key_bytes":keys[index], "key_sha256":crate::sha256_hex(&keys[index]),
+            "storage_key_sha256":crate::sha256_hex(locations[index].1.as_bytes())})
     };
     let mut timeline = vec![
         json!({"stage":"registration","data":HistoryProfile::V1.register(json!({

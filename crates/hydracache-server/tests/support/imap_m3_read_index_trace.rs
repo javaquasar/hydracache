@@ -23,6 +23,9 @@ use super::{
 mod forward;
 use forward::{ForwardHop, ForwardTraces, RouteRefusal};
 
+#[path = "imap_m3_put_history.rs"]
+mod put_history;
+
 #[path = "../../src/imap_put_confirmation_trace.rs"]
 pub(super) mod confirmation;
 
@@ -53,6 +56,8 @@ struct InvocationRows {
     forward_profile_c: bool,
     #[serde(skip)]
     expected_refresh_slot: Option<u8>,
+    #[serde(skip)]
+    history_v1: bool,
 }
 
 #[derive(Serialize)]
@@ -587,6 +592,9 @@ fn read_owner_records(
     } else {
         forwards.bind(&mut records, &mut errors);
     }
+    for invocation in records.values_mut() {
+        invocation.history_v1 = check_epoch_sequence;
+    }
     for (&(generation, correlation), invocation) in &records {
         if invocation.forwarded.is_none() {
             continue;
@@ -817,6 +825,16 @@ fn cluster_redelivery_errors(
     // A failed call can leave a traceable effect. Only successful calls claim
     // exclusive credit for the effect, keyed independently of the observer.
     let mut claimed_effects = BTreeMap::<_, Option<Invocation>>::new();
+    let failed_flushes: BTreeMap<_, _> = records
+        .iter()
+        .filter(|(_, invocation)| invocation.history_v1)
+        .flat_map(|(&id, invocation)| {
+            invocation.put_path.iter().filter_map(move |path| {
+                let position = put_history::failed_flush_installation(&path.record)?;
+                Some((position.0.digest, (id, position)))
+            })
+        })
+        .collect();
     for (&id, invocation) in records {
         let (generation, correlation) = id;
         let received = invocation
@@ -844,7 +862,32 @@ fn cluster_redelivery_errors(
             };
             let redelivered =
                 !deliveries.is_empty() || path.record.events.iter().any(is_redelivery_start);
-            if !check_own_effect && !redelivered && path.record.replication.is_none() {
+            // PLAN-022 certifies the predecessor before installing the writer's
+            // value. Its certificate is visible in Raft even if the second Q times out.
+            let predecessor = forwarded
+                .then(|| forwarded_predecessor_evidence(&path.record, &invocation.owner))
+                .flatten();
+            // A forwarded call that ended before its repeat read has only the
+            // record of the completion it started.
+            let completed_failed_flush = (invocation.history_v1 && predecessor.is_none())
+                .then(|| {
+                    put_history::predecessor_witness(&path.record, invocation)
+                        .ok()
+                        .flatten()
+                })
+                .flatten()
+                .filter(|witness| {
+                    witness.sent
+                        && matches!(witness.outcome, "certified" | "unknown")
+                        && failed_flushes.get(&witness.position.0.digest).is_some_and(
+                            |&(original, position)| original != id && position == witness.position,
+                        )
+                });
+            if !check_own_effect
+                && !redelivered
+                && path.record.replication.is_none()
+                && completed_failed_flush.is_none()
+            {
                 continue;
             }
             if !forwarded && redelivered && epochs.is_empty() && effect_rows.is_empty() {
@@ -917,17 +960,24 @@ fn cluster_redelivery_errors(
                     redelivery_hashes(prefix).1,
                 ));
             }
-            // PLAN-022 certifies the predecessor before installing the writer's
-            // value. Its certificate is visible in Raft even if the second Q times out.
-            let predecessor = forwarded
-                .then(|| forwarded_predecessor_evidence(&path.record, &invocation.owner))
-                .flatten();
             if let Some((prefix, _, _)) = &predecessor {
                 certificates.push((json!(prefix), None, redelivery_hashes(*prefix).1));
+            }
+            if let Some(witness) = &completed_failed_flush {
+                let (prefix, prior) = witness.position;
+                certificates.push((
+                    json!(prefix),
+                    Some(json!(prior)),
+                    redelivery_hashes(prefix).1,
+                ));
             }
             let mut invocation_effects = Vec::new();
             for (prefix, prior, expected_hash) in certificates {
                 let predecessor = predecessor.as_ref().filter(|_| prior.is_none());
+                let failed_flush = completed_failed_flush
+                    .as_ref()
+                    .filter(|witness| json!(witness.position.0) == prefix);
+                let predecessor_effect = predecessor.is_some() || failed_flush.is_some();
                 let mut effective = BTreeSet::new();
                 let mut valid = true;
                 for row in effect_rows {
@@ -950,6 +1000,7 @@ fn cluster_redelivery_errors(
                     };
                     let effect = data["after"] == prefix
                         && data["before"] != prefix
+                        && failed_flush.is_none_or(|witness| witness.lower < index)
                         && if let Some(prior) = &prior {
                             data.get("before") == Some(prior)
                         } else {
@@ -1027,7 +1078,7 @@ fn cluster_redelivery_errors(
                 if valid {
                     for &entry in &effective {
                         let claimant = claimed_effects.entry(entry).or_default();
-                        if success && predecessor.is_none() {
+                        if success && !predecessor_effect {
                             let first = *claimant.get_or_insert(id);
                             if first != id {
                                 errors.push(json!({"error":"raft_effect_claimed_by_multiple_successful_calls",
@@ -1037,7 +1088,7 @@ fn cluster_redelivery_errors(
                         }
                     }
                 }
-                if check_own_effect && predecessor.is_none() {
+                if check_own_effect && !predecessor_effect {
                     invocation_effects.extend(
                         effective
                             .into_iter()
@@ -3053,10 +3104,20 @@ fn valid_fence_refusal(
         }
 }
 
+#[cfg(test)]
 fn validate_put_path(
     path: &PutPath,
     read_outcome: Option<Outcome>,
     observed_initial: bool,
+) -> Result<(&str, PutStep<'_>), &'static str> {
+    validate_put_path_with_predecessor(path, read_outcome, observed_initial, false)
+}
+
+fn validate_put_path_with_predecessor(
+    path: &PutPath,
+    read_outcome: Option<Outcome>,
+    observed_initial: bool,
+    predecessor_cancellation: bool,
 ) -> Result<(&str, PutStep<'_>), &'static str> {
     let skipped = 5 * path.initial_fences.len();
     if skipped != 0
@@ -3173,7 +3234,10 @@ fn validate_put_path(
             last,
             ("backup", "failed") | ("continuation", "coverage_refused")
         );
-    if !cancelled_wait && !valid_put_decision(last, decision, path) {
+    let cancelled_predecessor = predecessor_cancellation
+        && last == ("prepare", "started")
+        && decision.outcome == "cancelled";
+    if !cancelled_wait && !cancelled_predecessor && !valid_put_decision(last, decision, path) {
         return Err("unexplained_put_decision");
     }
     let start = path.start_term.zip(path.start_epoch);
@@ -7299,7 +7363,33 @@ fn validate_server<'a>(
     } else {
         read.map(|read| read.outcome)
     };
-    let (decision, last) = validate_put_path(&path.record, read_outcome, observed_initial)?;
+    let predecessor_cancellation = rows.history_v1
+        && path
+            .record
+            .events
+            .last()
+            .is_some_and(|event| event.step() == ("decision", "cancelled"))
+        // The server does not wait between this event and its own installation.
+        && !path
+            .record
+            .events
+            .iter()
+            .any(|event| event.step() == ("prepare", "predecessor_finished"))
+        && put_history::predecessor_witness(&path.record, rows).is_ok_and(|witness| {
+            witness.is_some_and(|witness| {
+                // prepare stays started until the repeat read and coverage finish.
+                matches!(
+                    (witness.outcome, path.record.predecessor_read.is_some()),
+                    ("unknown", false) | ("certified", true)
+                )
+            })
+        });
+    let (decision, last) = validate_put_path_with_predecessor(
+        &path.record,
+        read_outcome,
+        observed_initial,
+        predecessor_cancellation,
+    )?;
     let stamp = path.record.start_term.zip(path.record.start_epoch);
     let proof = read.filter(|read| read.outcome == Outcome::Completed && stamp.is_some());
     if path.record.proof_context.as_deref() != proof.and_then(|read| read.context)
@@ -7976,13 +8066,18 @@ pub(super) fn replay_full_history(
     if let Some(error) = records.errors.first() {
         return Ok(Err(error.clone()));
     }
-    Ok(check_full_history(
-        &registration,
-        nodes,
-        &records,
-        &successes,
-        stores,
-    ))
+    Ok(
+        check_full_history(&registration, nodes, &records, &successes, stores).and_then(|report| {
+            put_history::validate(
+                root,
+                &registration,
+                nodes,
+                &records.calls,
+                &records.epochs,
+                report,
+            )
+        }),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -8027,6 +8122,8 @@ pub(super) fn save(
                     "member_slot":0, "source":"stopped_raft_store","kind":format!("{:?}", error.kind()),
                     "resolution":"stopped_history_replay"}))?;
             check_full_history(registration, fixture_nodes, &records, &successes, store.as_slice())
+                .and_then(|report| put_history::validate(
+                    &evidence.root, registration, fixture_nodes, &records.calls, &records.epochs, report))
         });
     let attempts = writers.iter().zip(results).flat_map(|(writer, result)| {
         result.attempts.iter().map(|attempt| WriterAttempt {

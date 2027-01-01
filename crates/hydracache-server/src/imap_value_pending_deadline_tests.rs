@@ -413,6 +413,635 @@ async fn plan022_deadline_waiting_for_p_to_apply() {
     }
 }
 
+#[cfg(feature = "od7-read-trace")]
+#[tokio::test(start_paused = true)]
+async fn plan027_6c_capture_anonymous_predecessor_completion() {
+    use crate::imap_owner_read::m3_read_trace;
+    use serde_json::{json, to_value};
+
+    for expire in [false, true] {
+        let mut group = Group::new().await;
+        write(&mut group, ClientRequestEnvelope::new("seed", put(b"seed")))
+            .await
+            .unwrap();
+        let prior = prefix(&group).unwrap();
+        let (capture, mut paths) = tokio::sync::mpsc::unbounded_channel();
+        let (capture_reads, mut reads) = tokio::sync::mpsc::unbounded_channel();
+        let link = &group.fixture.transport;
+        link.hold_ack.store(true, Ordering::Release);
+        let a = ClientRequestEnvelope::new("a", put(b"first"));
+        let mut op = Box::pin(put_path::CAPTURE.scope(
+            capture.clone(),
+            m3_read_trace::CAPTURE.scope(
+                capture_reads.clone(),
+                group.backend.write_at_proven(
+                    "tenant",
+                    &a,
+                    1024,
+                    Instant::now() + WRITE_WAIT,
+                    None,
+                ),
+            ),
+        ));
+        let packet = next_quorum(op.as_mut(), &mut group.messages).await;
+        group.cluster.drain_until_idle([packet]);
+        tokio::select! {
+            reply = &mut op => panic!("A completed before ACK: {reply:?}"),
+            permit = link.entered.acquire() => permit.unwrap().forget(),
+        }
+        let lane = group.fixture.owner.lane(group.fixture.partition).unwrap();
+        let storage = lane.storage.try_lock().unwrap();
+        let installed = link
+            .last
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .mutation
+            .certificate();
+        link.release.add_permits(1);
+        assert_eq!(op.as_mut().await, Err(ambiguous()));
+        drop(op);
+        drop(storage);
+        link.hold_ack.store(false, Ordering::Release);
+        assert_eq!(prefix(&group), Some(prior));
+        assert!(group.messages.try_recv().is_err());
+        let path_a = to_value(paths.try_recv().unwrap()).unwrap();
+        assert!(path_a["events"].as_array().unwrap().iter().any(|event| {
+            event["stage"] == "proposal" && event["outcome"] == "storage_unavailable"
+        }));
+        let read_a: Vec<_> = std::iter::from_fn(|| reads.try_recv().ok()).collect();
+
+        let b = ClientRequestEnvelope::new("b", put(b"second"));
+        let mut op = Box::pin(put_path::CAPTURE.scope(
+            capture,
+            m3_read_trace::CAPTURE.scope(
+                capture_reads,
+                group.backend.write_at_proven(
+                    "tenant",
+                    &b,
+                    1024,
+                    Instant::now() + WRITE_WAIT,
+                    None,
+                ),
+            ),
+        ));
+        let packet = next_quorum(op.as_mut(), &mut group.messages).await;
+        group.cluster.drain_until_idle([packet]);
+        let proposal = next_quorum(op.as_mut(), &mut group.messages).await;
+        assert_eq!(proposed_prefix(&proposal), installed);
+        let predecessor_index;
+        let result = if expire {
+            let result = op.as_mut().await;
+            assert_eq!(prefix(&group), Some(prior));
+            group.cluster.drain_until_idle([proposal]);
+            group.cluster.tick_node(1);
+            predecessor_index = group
+                .backend
+                .raft
+                .partition_snapshot()
+                .unwrap()
+                .applied_index;
+            assert_eq!(result, Err(before_apply()));
+            result
+        } else {
+            group.cluster.drain_until_idle([proposal]);
+            group.cluster.tick_node(1);
+            predecessor_index = group
+                .backend
+                .raft
+                .partition_snapshot()
+                .unwrap()
+                .applied_index;
+            let result = drive(&mut group.cluster, &mut group.messages, op.as_mut()).await;
+            assert!(matches!(result, Ok((ClientResponse::Stored, _))));
+            result
+        };
+        drop(op);
+        let path_b = to_value(paths.try_recv().unwrap()).unwrap();
+        let read_b: Vec<_> = std::iter::from_fn(|| reads.try_recv().ok()).collect();
+        let completion = &path_b["continuity"]["predecessor"];
+        assert_eq!(completion["attempt"], 0, "predecessor completion attempt");
+        assert_eq!(
+            completion["proof_context"], path_b["proof_context"],
+            "predecessor proof context"
+        );
+        assert_eq!(completion["prefix"], json!(installed));
+        assert_eq!(completion["prior"], json!(prior), "predecessor prior");
+        assert_eq!(
+            completion["acks"][0]["prefix"],
+            json!(installed),
+            "predecessor backup ACK"
+        );
+        assert_eq!(
+            completion["proposal"], "admitted",
+            "predecessor proposal outcome"
+        );
+        assert_eq!(
+            completion["outcome"],
+            if expire { "unknown" } else { "certified" },
+            "predecessor terminal outcome"
+        );
+        assert_eq!(
+            path_b["continuity"]["installations"][0]["kind"], "predecessor",
+            "predecessor installation kind"
+        );
+        assert_eq!(path_b["continuity"]["installations"][0]["flush"], "durable");
+        assert_eq!(
+            path_b["continuity"]["installations"][0]["image"],
+            path_a["continuity"]["installations"][0]["image"]
+        );
+        assert_eq!(
+            path_b["continuity"]["installations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            if expire { 1 } else { 2 }
+        );
+        let applied = prefix(&group).unwrap();
+        if expire {
+            assert_eq!(applied, installed);
+            assert!(path_b["predecessor_read"].is_null());
+        } else {
+            assert_eq!(applied.previous, installed.digest);
+        }
+        eprintln!(
+            "PLAN027_6C_M3 {}",
+            json!({
+                "case": if expire { "PredecessorDeadline" } else { "Predecessor" },
+                "a":path_a, "b":path_b, "a_reads":read_a, "b_reads":read_b,
+                "b_applied":result.is_ok(), "seed":prior, "applied":applied,
+                "predecessor_index":predecessor_index,
+                "applied_index":group.backend.raft.partition_snapshot().unwrap().applied_index,
+                "commands":group.backend.raft.command_envelopes().iter().filter_map(|envelope| {
+                    if let hydracache::RaftMetadataCommand::CommitValuePrefix(prefix) = envelope.command {
+                        (prefix.partition == applied.partition).then_some(prefix)
+                    } else {
+                        None
+                    }
+                }).collect::<Vec<_>>(),
+            })
+        );
+    }
+}
+
+#[cfg(feature = "od7-read-trace")]
+#[tokio::test(start_paused = true)]
+async fn plan027_6c_capture_direct_predecessor_logs() {
+    use super::super::super::super::route_fixture::{m3_voters, propose_wave};
+    use crate::hc2::capture_m3_put;
+    use hydracache_client_protocol::ClientResponseEnvelope;
+
+    let response = |result: &Result<AppliedOutcome, ClientErrorEnvelope>| match result {
+        Ok((reply, _)) => ClientResponseEnvelope::ok("put", reply.clone()),
+        Err(error) => ClientResponseEnvelope::error("put", error.clone()),
+    };
+    for case in [
+        "Flush",
+        "FlushChain",
+        "Foreign",
+        "Deadline",
+        "CancelAck",
+        "CancelAckLate",
+        "CancelRead",
+        "CancelCoverage",
+        "ReadDeadline",
+        "CoverageDeadline",
+        "CoverageRefused",
+    ] {
+        eprintln!("PLAN027_6C_BEGIN {case}");
+        let voters = m3_voters();
+        let mut group = Group::with_voters(voters, 1, |member, replication| {
+            replica(member, replication, scope)
+        })
+        .await;
+        write(&mut group, ClientRequestEnvelope::new("seed", put(b"seed")))
+            .await
+            .unwrap();
+        let seed = prefix(&group).unwrap();
+        let link = group.fixture.transport.clone();
+        let a = ClientRequestEnvelope::new("a", put(b"first"));
+        let mut a = Box::pin(capture_m3_put(
+            1,
+            group
+                .backend
+                .write_at_proven("tenant", &a, 1024, Instant::now() + WRITE_WAIT, None),
+            response,
+        ));
+        let a_proposal = match case {
+            "Flush" | "FlushChain" | "Foreign" => {
+                fail_flush(&group);
+                assert_eq!(
+                    drive(&mut group.cluster, &mut group.messages, a.as_mut()).await,
+                    Err(ambiguous())
+                );
+                None
+            }
+            "CancelAckLate" => {
+                let proof = next_quorum(a.as_mut(), &mut group.messages).await;
+                group.cluster.drain_until_idle([proof]);
+                Some(next_quorum(a.as_mut(), &mut group.messages).await)
+            }
+            _ => {
+                link.hold_ack.store(true, Ordering::Release);
+                let proof = next_quorum(a.as_mut(), &mut group.messages).await;
+                group.cluster.drain_until_idle([proof]);
+                tokio::select! {
+                    reply = &mut a => panic!("A completed before ACK: {reply:?}"),
+                    permit = link.entered.acquire() => permit.unwrap().forget(),
+                }
+                let lane = group.fixture.owner.lane(group.fixture.partition).unwrap();
+                let storage = lane.storage.try_lock().unwrap();
+                link.release.add_permits(1);
+                assert_eq!(a.as_mut().await, Err(ambiguous()));
+                drop(storage);
+                link.hold_ack.store(false, Ordering::Release);
+                None
+            }
+        };
+        drop(a);
+        assert_eq!(prefix(&group), Some(seed));
+        let b = ClientRequestEnvelope::new("b", put(b"second"));
+        let deadline = Instant::now() + WRITE_WAIT;
+        let mut probes = matches!(
+            case,
+            "CancelCoverage" | "CoverageDeadline" | "CoverageRefused"
+        )
+        .then(|| track_probes(&mut group));
+        let mut b = Box::pin(capture_m3_put(
+            2,
+            group
+                .backend
+                .write_at_proven("tenant", &b, 1024, deadline, None),
+            response,
+        ));
+        let cancel = matches!(case, "CancelAck" | "CancelAckLate");
+        link.hold_ack.store(cancel, Ordering::Release);
+        let proof = next_quorum(b.as_mut(), &mut group.messages).await;
+        group.cluster.drain_until_idle([proof]);
+        let mut cancelled_probe = None;
+        let delayed = if cancel {
+            tokio::select! {
+                reply = &mut b => panic!("B completed before predecessor ACK: {reply:?}"),
+                permit = link.entered.acquire() => permit.unwrap().forget(),
+            }
+            a_proposal
+        } else {
+            let proposal = next_quorum(b.as_mut(), &mut group.messages).await;
+            let a = proposed_prefix(&proposal);
+            assert_eq!(a.version, seed.version + 1);
+            if case == "Deadline" {
+                assert_eq!(b.as_mut().await, Err(before_apply()));
+                Some(proposal)
+            } else {
+                group.cluster.drain_until_idle([proposal]);
+                group.cluster.tick_node(voters[0]);
+                assert_eq!(prefix(&group), Some(a));
+                let read = next_quorum(b.as_mut(), &mut group.messages).await;
+                match case {
+                    "CancelRead" | "Foreign" => drop(read),
+                    "ReadDeadline" => {
+                        assert_eq!(
+                            b.as_mut().await.unwrap_err().code,
+                            ClientErrorCode::DeadlineExceeded
+                        );
+                    }
+                    "CancelCoverage" | "CoverageDeadline" | "CoverageRefused" => {
+                        group.cluster.drain_until_idle([read]);
+                        let probe = next_probe(
+                            b.as_mut(),
+                            probes.as_mut().unwrap(),
+                            &group.fixture.transport.replicas[0],
+                            a,
+                            a.epoch,
+                        )
+                        .await;
+                        match case {
+                            "CancelCoverage" => cancelled_probe = Some(probe.answer),
+                            "CoverageDeadline" => {
+                                advance_in_sync(deadline);
+                                probe.answer.send(ProbeAnswer::Exact).unwrap();
+                                assert_eq!(b.as_mut().await, Err(before_apply()));
+                            }
+                            _ => {
+                                probe.answer.send(ProbeAnswer::WrongEcho).unwrap();
+                                assert_eq!(b.as_mut().await, Err(before_apply()));
+                            }
+                        }
+                    }
+                    _ => {
+                        if case == "FlushChain" {
+                            fail_flush(&group);
+                        }
+                        group.cluster.drain_until_idle([read]);
+                        let result =
+                            drive(&mut group.cluster, &mut group.messages, b.as_mut()).await;
+                        if case == "FlushChain" {
+                            assert_eq!(result, Err(ambiguous()));
+                            assert_eq!(prefix(&group), Some(a));
+                        } else {
+                            assert!(matches!(result, Ok((ClientResponse::Stored, _))));
+                        }
+                    }
+                }
+                None
+            }
+        };
+        drop(b);
+        if let Some(answer) = cancelled_probe {
+            assert!(answer.send(ProbeAnswer::Exact).is_err());
+        }
+        if matches!(case, "FlushChain" | "Foreign") {
+            let value: &[u8] = if case == "Foreign" {
+                propose_wave(&mut group.cluster, &group.fixture.owner, group.unrelated);
+                group.cluster.tick_node(voters[0]);
+                b"second"
+            } else {
+                b"third"
+            };
+            let c = ClientRequestEnvelope::new("c", put(value));
+            let result = drive(
+                &mut group.cluster,
+                &mut group.messages,
+                std::pin::pin!(capture_m3_put(
+                    3,
+                    group.backend.write_at_proven(
+                        "tenant",
+                        &c,
+                        1024,
+                        Instant::now() + WRITE_WAIT,
+                        None,
+                    ),
+                    response,
+                )),
+            )
+            .await;
+            assert!(matches!(result, Ok((ClientResponse::Stored, _))));
+        }
+        if let Some(proposal) = delayed {
+            assert_eq!(prefix(&group), Some(seed));
+            group.cluster.drain_until_idle([proposal]);
+        }
+        group.cluster.tick_node(voters[0]);
+        let terminal = prefix(&group).unwrap();
+        assert_eq!(
+            terminal.version,
+            seed.version
+                + match case {
+                    "FlushChain" => 3,
+                    "Flush" | "Foreign" => 2,
+                    "Deadline" | "CancelAckLate" | "CancelRead" | "CancelCoverage"
+                    | "ReadDeadline" | "CoverageDeadline" | "CoverageRefused" => 1,
+                    _ => 0,
+                }
+        );
+        for id in voters {
+            assert_eq!(
+                group
+                    .cluster
+                    .node(id)
+                    .partition_snapshot()
+                    .unwrap()
+                    .value_prefixes[&seed.partition],
+                terminal
+            );
+        }
+        eprintln!("PLAN027_6C_END {case}");
+    }
+}
+
+#[cfg(feature = "od7-read-trace")]
+#[tokio::test(start_paused = true)]
+async fn plan027_6c_capture_direct_predecessor_matrix() {
+    capture_predecessor_matrix(false).await;
+}
+
+#[cfg(feature = "od7-read-trace")]
+#[tokio::test(start_paused = true)]
+async fn plan027_6c_capture_forwarded_predecessor_matrix() {
+    capture_predecessor_matrix(true).await;
+}
+
+/// A leaves its image uncertified. B completes A and ends at every wait
+/// between the completion and its own certificate.
+#[cfg(feature = "od7-read-trace")]
+async fn capture_predecessor_matrix(forwarded: bool) {
+    use super::super::super::{super::route_fixture::m3_voters, transitions::forwarder};
+    use crate::hc2::capture_m3_put;
+    use hydracache_client_protocol::ClientResponseEnvelope;
+
+    let response = |result: &Result<AppliedOutcome, ClientErrorEnvelope>| match result {
+        Ok((reply, _)) => ClientResponseEnvelope::ok("put", reply.clone()),
+        Err(error) => ClientResponseEnvelope::error("put", error.clone()),
+    };
+    let route = if forwarded { "forwarded" } else { "direct" };
+    for durable in [true, false] {
+        for end in [
+            "CancelAck",
+            "AckDeadline",
+            "CancelProposalLate",
+            "CancelProposalNever",
+            "DeadlineLate",
+            "DeadlineNever",
+            "CancelRead",
+            "ReadDeadline",
+            "CancelCoverage",
+            "CoverageDeadline",
+            "CoverageRefused",
+            "OwnFlush",
+            "Success",
+        ] {
+            let a_state = if durable { "durable" } else { "failed" };
+            let case = format!("M-{a_state}-{route}-{end}");
+            eprintln!("PLAN027_6C_BEGIN {case}");
+            let voters = m3_voters();
+            let mut group = Group::with_voters(voters, 1, |member, replication| {
+                replica(member, replication, scope)
+            })
+            .await;
+            write(&mut group, ClientRequestEnvelope::new("seed", put(b"seed")))
+                .await
+                .unwrap();
+            let seed = prefix(&group).unwrap();
+            let link = group.fixture.transport.clone();
+            let a = ClientRequestEnvelope::new("a", put(b"first"));
+            let mut a = Box::pin(capture_m3_put(
+                1,
+                group.backend.write_at_proven(
+                    "tenant",
+                    &a,
+                    1024,
+                    Instant::now() + WRITE_WAIT,
+                    None,
+                ),
+                response,
+            ));
+            if durable {
+                link.hold_ack.store(true, Ordering::Release);
+                let proof = next_quorum(a.as_mut(), &mut group.messages).await;
+                group.cluster.drain_until_idle([proof]);
+                tokio::select! {
+                    reply = &mut a => panic!("A completed before ACK: {reply:?}"),
+                    permit = link.entered.acquire() => permit.unwrap().forget(),
+                }
+                let lane = group.fixture.owner.lane(group.fixture.partition).unwrap();
+                let storage = lane.storage.try_lock().unwrap();
+                link.release.add_permits(1);
+                assert_eq!(a.as_mut().await, Err(ambiguous()));
+                drop(storage);
+            } else {
+                fail_flush(&group);
+                assert_eq!(
+                    drive(&mut group.cluster, &mut group.messages, a.as_mut()).await,
+                    Err(ambiguous())
+                );
+            }
+            drop(a);
+            assert_eq!(prefix(&group), Some(seed));
+
+            let waits_for_ack = matches!(end, "CancelAck" | "AckDeadline");
+            link.hold_ack.store(waits_for_ack, Ordering::Release);
+            let mut probes = end.contains("Coverage").then(|| track_probes(&mut group));
+            let deadline = Instant::now() + WRITE_WAIT;
+            let backend = &group.backend;
+            let owner = Arc::new(RoutedValueBackend::new(
+                Arc::new(ValueBackend {
+                    raft: backend.raft.clone(),
+                    raft_transport: backend.raft_transport.clone(),
+                    value_transport: backend.value_transport.clone(),
+                    replica: backend.replica.clone(),
+                    read: crate::imap_owner_read::RaftOwnerReadBackend::new(
+                        backend.raft.clone(),
+                        backend.raft_transport.clone(),
+                        backend.replica.clone(),
+                        backend.replica.local.clone(),
+                        D2_PARTITION_COUNT,
+                        backend.replica.replication,
+                    ),
+                }),
+                deadline_profile(),
+                1024,
+            ));
+            let entry = if forwarded {
+                let backup = group.fixture.transport.replicas[0].clone();
+                forwarder(group.cluster.node(voters[2]), backup, owner).0
+            } else {
+                owner
+            };
+            let dispatcher =
+                ClientSurfaceDispatcher::from_backend(Default::default(), entry).unwrap();
+            let profile = deadline_profile();
+            let identity = ClientIdentity::new(profile.principal(), &profile.tenant).unwrap();
+            let mut b = Box::pin(capture_m3_put(
+                2,
+                dispatcher.dispatch_verified_request_with_deadline(
+                    &identity,
+                    ClientRequestEnvelope::new("b", put(b"second")),
+                    Some(deadline),
+                ),
+                Clone::clone,
+            ));
+            let proof = next_quorum(b.as_mut(), &mut group.messages).await;
+            group.cluster.drain_until_idle([proof]);
+            let mut late = None;
+            let mut cancelled_probe = None;
+            if waits_for_ack {
+                tokio::select! {
+                    reply = &mut b => panic!("B completed before predecessor ACK: {reply:?}"),
+                    permit = link.entered.acquire() => permit.unwrap().forget(),
+                }
+                if end == "AckDeadline" {
+                    assert_eq!(b.as_mut().await.result, Err(before_apply()));
+                }
+            } else {
+                let proposal = next_quorum(b.as_mut(), &mut group.messages).await;
+                let a = proposed_prefix(&proposal);
+                assert_eq!(a.version, seed.version + 1);
+                if end.contains("Proposal")
+                    || end.starts_with("DeadlineL")
+                    || end == "DeadlineNever"
+                {
+                    if end.starts_with("Deadline") {
+                        assert_eq!(b.as_mut().await.result, Err(before_apply()));
+                    }
+                    late = end.ends_with("Late").then_some(proposal);
+                } else {
+                    group.cluster.drain_until_idle([proposal]);
+                    group.cluster.tick_node(voters[0]);
+                    assert_eq!(prefix(&group), Some(a));
+                    let read = next_quorum(b.as_mut(), &mut group.messages).await;
+                    match end {
+                        "CancelRead" => drop(read),
+                        "ReadDeadline" => assert_eq!(
+                            b.as_mut().await.result.unwrap_err().code,
+                            ClientErrorCode::DeadlineExceeded
+                        ),
+                        "OwnFlush" | "Success" => {
+                            if end == "OwnFlush" {
+                                fail_flush(&group);
+                            }
+                            group.cluster.drain_until_idle([read]);
+                            let reply =
+                                drive(&mut group.cluster, &mut group.messages, b.as_mut()).await;
+                            if end == "OwnFlush" {
+                                assert_eq!(reply.result, Err(ambiguous()));
+                            } else {
+                                assert_eq!(reply.result, Ok(ClientResponse::Stored));
+                            }
+                        }
+                        _ => {
+                            group.cluster.drain_until_idle([read]);
+                            let probe = next_probe(
+                                b.as_mut(),
+                                probes.as_mut().unwrap(),
+                                &group.fixture.transport.replicas[0],
+                                a,
+                                a.epoch,
+                            )
+                            .await;
+                            if end == "CancelCoverage" {
+                                cancelled_probe = Some(probe.answer);
+                            } else {
+                                probe
+                                    .answer
+                                    .send(if end == "CoverageDeadline" {
+                                        advance_in_sync(deadline);
+                                        ProbeAnswer::Exact
+                                    } else {
+                                        ProbeAnswer::WrongEcho
+                                    })
+                                    .unwrap();
+                                assert_eq!(b.as_mut().await.result, Err(before_apply()));
+                            }
+                        }
+                    }
+                }
+            }
+            drop(b);
+            drop(cancelled_probe);
+            if let Some(proposal) = late {
+                assert_eq!(prefix(&group), Some(seed));
+                group.cluster.drain_until_idle([proposal]);
+            }
+            group.cluster.tick_node(voters[0]);
+            let effects = match end {
+                "Success" => 2,
+                "CancelAck" | "AckDeadline" | "CancelProposalNever" | "DeadlineNever" => 0,
+                _ => 1,
+            };
+            for id in voters {
+                let view = group.cluster.node(id).partition_snapshot().unwrap();
+                assert_eq!(
+                    view.value_prefixes[&seed.partition].version,
+                    seed.version + effects,
+                    "{case}"
+                );
+            }
+            eprintln!("PLAN027_6C_END {case}");
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn plan022_deadline_and_cancellation_during_coverage() {
     for offset in [Some(-1), Some(0), Some(1), None] {

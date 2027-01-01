@@ -446,6 +446,24 @@ async fn plan027_redelivery_prioritizes_interruption_over_ready_storage() {
     proposed_leadership_transfer(ProposedSchedule::StorageAndInterruptReady).await;
 }
 
+#[cfg(feature = "od7-read-trace")]
+tokio::task_local! {
+    static CANCEL_PREPARING_REDELIVERY: ();
+}
+
+#[cfg(feature = "od7-read-trace")]
+#[tokio::test(start_paused = true)]
+async fn plan027_6c_capture_redelivery_cancelled_before_late_apply() {
+    eprintln!("PLAN027_6C_BEGIN CancelledRedelivery");
+    CANCEL_PREPARING_REDELIVERY
+        .scope(
+            (),
+            proposed_leadership_transfer(ProposedSchedule::EffectWhileStorage),
+        )
+        .await;
+    eprintln!("PLAN027_6C_END CancelledRedelivery");
+}
+
 #[tokio::test(start_paused = true)]
 async fn plan027_redelivery_then_foreign_epoch_reinstalls() {
     for lost in [false, true] {
@@ -495,6 +513,13 @@ async fn proposed_leadership_transfer_via(schedule: ProposedSchedule, forwarded:
     use std::cell::Cell;
     use ProposedSchedule::*;
 
+    let voters = [1, 2, 3];
+    #[cfg(feature = "od7-read-trace")]
+    let voters = if CANCEL_PREPARING_REDELIVERY.try_with(|_| ()).is_ok() {
+        super::super::route_fixture::m3_voters()
+    } else {
+        voters
+    };
     let backups = 1 + usize::from(matches!(schedule, TwoBackups | BadSecondAck));
     let Group {
         mut cluster,
@@ -502,7 +527,7 @@ async fn proposed_leadership_transfer_via(schedule: ProposedSchedule, forwarded:
         mut backend,
         mut messages,
         unrelated,
-    } = Group::with_backup_count(backups, |member, replication| {
+    } = Group::with_voters(voters, backups, |member, replication| {
         replica(member, replication, scope)
     })
     .await;
@@ -513,6 +538,19 @@ async fn proposed_leadership_transfer_via(schedule: ProposedSchedule, forwarded:
             started: dispatch,
         });
     }
+    #[cfg(feature = "od7-read-trace")]
+    let cancelled_seed = if CANCEL_PREPARING_REDELIVERY.try_with(|_| ()).is_ok() {
+        let seed = ClientRequestEnvelope::new("seed", put(b"seed"));
+        let seed =
+            backend.write_at_proven("tenant", &seed, 1024, Instant::now() + WRITE_WAIT, None);
+        assert!(drive(&mut cluster, &mut messages, std::pin::pin!(seed))
+            .await
+            .is_ok());
+        cluster.tick_node(voters[0]);
+        Some(backend.raft.partition_snapshot().unwrap().value_prefixes[&fixture.partition])
+    } else {
+        None
+    };
     let raft = backend.raft.clone();
     let profile = deadline_profile();
     let identity = ClientIdentity::new(profile.principal(), &profile.tenant).unwrap();
@@ -529,6 +567,14 @@ async fn proposed_leadership_transfer_via(schedule: ProposedSchedule, forwarded:
         ClientRequestEnvelope::new("proposed-leave-then-transfer", put(b"new")),
         Some(ingress_deadline),
     );
+    #[cfg(feature = "od7-read-trace")]
+    let attempt = async {
+        if cancelled_seed.is_some() {
+            crate::hc2::capture_m3_put(1, attempt, Clone::clone).await
+        } else {
+            attempt.await
+        }
+    };
     let owner_deadline = Arc::new(std::sync::OnceLock::new());
     let attempt = CAPTURE_PUT_DEADLINE.scope(owner_deadline.clone(), attempt);
     let write_cost = Cell::new(Cost::default());
@@ -550,6 +596,9 @@ async fn proposed_leadership_transfer_via(schedule: ProposedSchedule, forwarded:
         capture,
         crate::imap_owner_read::m3_read_trace::CAPTURE.scope(capture_reads, attempt),
     );
+    #[cfg(feature = "od7-read-trace")]
+    let mut attempt = Box::pin(attempt);
+    #[cfg(not(feature = "od7-read-trace"))]
     let mut attempt = std::pin::pin!(attempt);
     let (initial, replies) = hold_round(&mut cluster, attempt.as_mut(), &mut messages, false).await;
     cluster.drain_until_idle(replies);
@@ -578,9 +627,11 @@ async fn proposed_leadership_transfer_via(schedule: ProposedSchedule, forwarded:
     let mut late = raft.take_outbound_messages();
     assert!(!late.is_empty());
     let transfer = |cluster: &mut RuntimeRaftCluster| {
-        cluster.request_leadership_transfer(1, 3).unwrap();
-        cluster.tick_node(3);
-        assert_eq!(cluster.leader_id(), Some(3));
+        cluster
+            .request_leadership_transfer(voters[0], voters[2])
+            .unwrap();
+        cluster.tick_node(voters[2]);
+        assert_eq!(cluster.leader_id(), Some(voters[2]));
     };
     let redelivery = matches!(
         schedule,
@@ -634,7 +685,7 @@ async fn proposed_leadership_transfer_via(schedule: ProposedSchedule, forwarded:
         let [original]: [RaftWireMessage; 1] = late.try_into().unwrap();
         let mut old_message = original.decode().unwrap();
         assert_eq!(old_message.get_msg_type(), MessageType::MsgPropose);
-        old_message.to = 3;
+        old_message.to = voters[2];
         let original = RaftWireMessage::encode(&old_message).unwrap();
         if let SlowRead {
             delay,
@@ -797,6 +848,39 @@ async fn proposed_leadership_transfer_via(schedule: ProposedSchedule, forwarded:
             if storage.is_some() {
                 cluster.drain_until_idle(replies);
                 assert!(futures_util::poll!(attempt.as_mut()).is_pending());
+            }
+            #[cfg(feature = "od7-read-trace")]
+            if CANCEL_PREPARING_REDELIVERY.try_with(|_| ()).is_ok() {
+                assert!(storage.is_some());
+                assert_eq!(
+                    raft.partition_snapshot()
+                        .unwrap()
+                        .value_prefixes
+                        .get(&old.partition),
+                    cancelled_seed.as_ref()
+                );
+                drop(attempt);
+                let path = serde_json::to_value(paths.try_recv().unwrap()).unwrap();
+                let reads: Vec<_> = std::iter::from_fn(|| reads.try_recv().ok()).collect();
+                let events = path["events"].as_array().unwrap();
+                assert!(events
+                    .iter()
+                    .any(|row| row["stage"] == "redelivery" && row["outcome"] == "started"));
+                assert_eq!(events.last().unwrap()["outcome"], "cancelled");
+                assert!(path["continuity"]["effect_index"].is_null());
+                assert_eq!(path["continuity"]["installations"][0]["flush"], "durable");
+                drop(storage.take());
+                cluster.drain_until_idle([original]);
+                cluster.tick_node(voters[2]);
+                let applied = raft.partition_snapshot().unwrap().value_prefixes[&old.partition];
+                assert_eq!(applied, old);
+                eprintln!(
+                    "PLAN027_6C_M3 {}",
+                    serde_json::json!({
+                        "case":"CancelledRedelivery", "path":path, "reads":reads, "applied":applied
+                    })
+                );
+                return;
             }
             if schedule == StorageAndInterruptReady {
                 tokio::time::advance(deadline - Instant::now() - Duration::from_millis(1)).await;
@@ -1156,6 +1240,29 @@ async fn proposed_leadership_transfer_via(schedule: ProposedSchedule, forwarded:
     {
         let rows: Vec<_> = std::iter::from_fn(|| reads.try_recv().ok()).collect();
         let path = serde_json::to_value(paths.try_recv().unwrap()).unwrap();
+        let installs = path["continuity"]["installations"].as_array().unwrap();
+        assert_eq!(
+            installs.len(),
+            2 + usize::from(schedule == TwiceExpired),
+            "continuation installation count"
+        );
+        for (index, install) in installs.iter().enumerate() {
+            assert_eq!(install["number"], index + 1);
+            assert_eq!(
+                install["kind"],
+                if index == 0 { "write" } else { "continuation" }
+            );
+            assert_eq!(install["flush"], "durable");
+            assert_eq!(
+                install["image"]["value_sha256"],
+                serde_json::json!(crate::imap_value_repair::bytes_digest(b"new"))
+            );
+            assert_eq!(install["image"]["prefix"]["version"], old.version);
+            assert_eq!(
+                install["image"]["prefix"]["previous"],
+                serde_json::json!(old.previous)
+            );
+        }
         assert_eq!(
             path["continuity"]["proposals"].as_array().unwrap().len(),
             2 + usize::from(schedule == TwiceExpired)
