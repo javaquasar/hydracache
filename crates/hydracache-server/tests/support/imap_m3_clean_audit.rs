@@ -1,4 +1,152 @@
+use std::{future::Future, time::Duration};
+
+use bytes::Bytes;
+use hydracache_client_hc2::{CacheValue, ClientError};
 use hydracache_server::IMapReplicaDigest;
+use serde::{Deserialize, Serialize};
+use tokio::time::{error::Elapsed, sleep_until, timeout_at, Instant};
+
+use super::sha256_hex;
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, tag = "outcome", rename_all = "snake_case")]
+enum ReadResult {
+    Value {
+        value_sha256: String,
+        ttl_none: bool,
+    },
+    Missing {
+        missing: bool,
+    },
+    SdkError {
+        error_code: String,
+        error: String,
+    },
+    LocalTimeout {
+        error: String,
+    },
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(super) struct ReadObservation {
+    partition: u32,
+    ingress_slot: u8,
+    attempt: u32,
+    matches: bool,
+    result: ReadResult,
+}
+
+impl ReadObservation {
+    pub(super) fn new(
+        partition: u32,
+        ingress_slot: u8,
+        attempt: u32,
+        expected: &Bytes,
+        read: Result<Result<Option<CacheValue>, ClientError>, Elapsed>,
+    ) -> Self {
+        let (matches, result) = match read {
+            Ok(Ok(Some(entry))) => (
+                entry.value == *expected && entry.expires_at.is_none(),
+                ReadResult::Value {
+                    value_sha256: sha256_hex(&entry.value),
+                    ttl_none: entry.expires_at.is_none(),
+                },
+            ),
+            Ok(Ok(None)) => (false, ReadResult::Missing { missing: true }),
+            Ok(Err(error)) => (
+                false,
+                ReadResult::SdkError {
+                    error_code: format!("{:?}", error.code()),
+                    error: error.to_string(),
+                },
+            ),
+            Err(error) => (
+                false,
+                ReadResult::LocalTimeout {
+                    error: error.to_string(),
+                },
+            ),
+        };
+        Self {
+            partition,
+            ingress_slot,
+            attempt,
+            matches,
+            result,
+        }
+    }
+
+    pub(super) fn retryable(&self) -> bool {
+        matches!(&self.result, ReadResult::SdkError { error_code, .. }
+            if matches!(error_code.as_str(), "Unavailable" | "DeadlineExceeded"))
+    }
+}
+
+pub(super) fn reads_passed(
+    partition: u32,
+    slots: [u8; 2],
+    expected: &Bytes,
+    reads: &[ReadObservation],
+) -> bool {
+    if slots[0] == slots[1]
+        || reads
+            .iter()
+            .any(|read| read.partition != partition || !slots.contains(&read.ingress_slot))
+    {
+        return false;
+    }
+    let expected_sha256 = sha256_hex(expected);
+    slots.into_iter().all(|slot| {
+        let mut matched = false;
+        for (index, read) in reads
+            .iter()
+            .filter(|read| read.ingress_slot == slot)
+            .enumerate()
+        {
+            if read.attempt as usize != index + 1 {
+                return false;
+            }
+            let matches = read.matches
+                && matches!(&read.result, ReadResult::Value {
+                value_sha256, ttl_none: true,
+            } if *value_sha256 == expected_sha256);
+            if !matches && !read.retryable() {
+                return false;
+            }
+            matched |= matches;
+        }
+        matched
+    })
+}
+
+pub(super) async fn audit_reads<F>(
+    partition: u32,
+    slots: [u8; 2],
+    expected: &Bytes,
+    mut get: impl FnMut(u8) -> F,
+) -> (bool, Vec<ReadObservation>)
+where
+    F: Future<Output = Result<Option<CacheValue>, ClientError>>,
+{
+    let mut reads = Vec::new();
+    for slot in slots {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        for attempt in 1.. {
+            let read = timeout_at(deadline, get(slot)).await;
+            let observation = ReadObservation::new(partition, slot, attempt, expected, read);
+            let retryable = observation.retryable();
+            reads.push(observation);
+            if !retryable || Instant::now() >= deadline {
+                break;
+            }
+            sleep_until((Instant::now() + Duration::from_millis(70)).min(deadline)).await;
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+    }
+    (reads_passed(partition, slots, expected, &reads), reads)
+}
 
 pub(super) fn survivor_candidates(initial: [u8; 2], complete: bool) -> Vec<[u8; 2]> {
     let [owner, backup] = initial;
@@ -41,6 +189,178 @@ mod tests {
         ClusterEpoch, ClusterGeneration, ClusterNodeId, PartitionId, PartitionReplicaIdentity,
         PartitionValuePrefix,
     };
+    use hydracache_client_hc2::{ErrorCode, RetryAdvice};
+    use std::time::SystemTime;
+
+    const PARTITION: u32 = 78;
+    const SLOTS: [u8; 2] = [1, 2];
+
+    fn value(bytes: &'static [u8], expires_at: Option<SystemTime>) -> Option<CacheValue> {
+        Some(CacheValue {
+            value: Bytes::from_static(bytes),
+            expires_at,
+        })
+    }
+
+    fn reads_with_retry(first: Result<Option<CacheValue>, ClientError>) -> [ReadObservation; 3] {
+        let expected = Bytes::from_static(b"expected");
+        [
+            ReadObservation::new(PARTITION, 1, 1, &expected, Ok(first)),
+            ReadObservation::new(PARTITION, 1, 2, &expected, Ok(Ok(value(b"expected", None)))),
+            ReadObservation::new(PARTITION, 2, 1, &expected, Ok(Ok(value(b"expected", None)))),
+        ]
+    }
+
+    fn passes(reads: &[ReadObservation]) -> bool {
+        reads_passed(PARTITION, SLOTS, &Bytes::from_static(b"expected"), reads)
+    }
+
+    #[test]
+    fn plan027_wrong_successful_get_cannot_be_hidden_by_retry() {
+        let reads = reads_with_retry(Ok(value(b"wrong", None)));
+        assert!(!reads[0].retryable());
+        assert!(!passes(&reads));
+    }
+
+    #[test]
+    fn plan027_missing_successful_get_is_permanent_failure() {
+        let reads = reads_with_retry(Ok(None));
+        assert!(!reads[0].retryable());
+        assert!(!passes(&reads));
+    }
+
+    #[test]
+    fn plan027_unexpected_ttl_is_permanent_failure() {
+        let reads = reads_with_retry(Ok(value(b"expected", Some(SystemTime::UNIX_EPOCH))));
+        assert!(!reads[0].retryable());
+        assert!(!passes(&reads));
+    }
+
+    #[test]
+    fn plan027_transient_get_error_can_be_retried() {
+        let reads = reads_with_retry(Err(ClientError::new(
+            ErrorCode::Unavailable,
+            RetryAdvice::SameConnection,
+            "temporary",
+        )));
+        assert!(reads[0].retryable());
+        assert!(passes(&reads));
+        assert!(!passes(&reads[..2]));
+        assert!(!passes(&reads[1..]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn plan027_audit_continues_to_other_ingress_after_bad_get() {
+        use std::{collections::VecDeque, future::ready};
+
+        for (first, expected_pass) in [
+            (Ok(value(b"wrong", None)), false),
+            (Ok(None), false),
+            (Ok(value(b"expected", Some(SystemTime::UNIX_EPOCH))), false),
+            (
+                Err(ClientError::new(
+                    ErrorCode::Internal,
+                    RetryAdvice::Never,
+                    "bad response",
+                )),
+                false,
+            ),
+            (
+                Err(ClientError::new(
+                    ErrorCode::Unavailable,
+                    RetryAdvice::SameConnection,
+                    "temporary",
+                )),
+                true,
+            ),
+        ] {
+            let mut replies = VecDeque::from([(1, first)]);
+            if expected_pass {
+                replies.push_back((1, Ok(value(b"expected", None))));
+            }
+            replies.push_back((2, Ok(value(b"expected", None))));
+            let (passed, reads) =
+                audit_reads(PARTITION, SLOTS, &Bytes::from_static(b"expected"), |slot| {
+                    let (expected_slot, reply) = replies.pop_front().unwrap();
+                    assert_eq!(slot, expected_slot);
+                    ready(reply)
+                })
+                .await;
+            assert!(replies.is_empty());
+            assert_eq!(passed, expected_pass);
+            assert_eq!(reads.len(), if expected_pass { 3 } else { 2 });
+            assert_eq!(reads.last().unwrap().ingress_slot, 2);
+        }
+    }
+
+    #[test]
+    fn plan027_history_profile_requires_all_get_fields() {
+        let cases = [
+            (
+                Ok(value(b"expected", None)),
+                &["value_sha256", "ttl_none"][..],
+            ),
+            (Ok(None), &["missing"][..]),
+            (
+                Err(ClientError::new(
+                    ErrorCode::Unavailable,
+                    RetryAdvice::SameConnection,
+                    "temporary",
+                )),
+                &["error_code", "error"][..],
+            ),
+        ];
+        for (reply, result_fields) in cases {
+            let [observation, ..] = reads_with_retry(reply);
+            let record = serde_json::to_value(observation).unwrap();
+            assert!(serde_json::from_value::<ReadObservation>(record.clone()).is_ok());
+            for field in ["partition", "ingress_slot", "attempt", "matches", "result"] {
+                let mut missing = record.clone();
+                assert!(missing.as_object_mut().unwrap().remove(field).is_some());
+                assert!(
+                    serde_json::from_value::<ReadObservation>(missing).is_err(),
+                    "{field}"
+                );
+            }
+            for field in result_fields.iter().copied().chain(["outcome"]) {
+                let mut missing = record.clone();
+                assert!(missing["result"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(field)
+                    .is_some());
+                assert!(
+                    serde_json::from_value::<ReadObservation>(missing).is_err(),
+                    "{field}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn plan027_audit_never_reissues_get_at_the_deadline() {
+        let mut calls = Vec::new();
+        let (passed, reads) =
+            audit_reads(PARTITION, SLOTS, &Bytes::from_static(b"expected"), |slot| {
+                calls.push(slot);
+                async move {
+                    if slot == 1 {
+                        tokio::time::sleep(Duration::from_millis(7_950)).await;
+                        Err(ClientError::new(
+                            ErrorCode::Unavailable,
+                            RetryAdvice::SameConnection,
+                            "temporary",
+                        ))
+                    } else {
+                        Ok(value(b"expected", None))
+                    }
+                }
+            })
+            .await;
+        assert_eq!(calls, SLOTS);
+        assert_eq!(reads.len(), 2);
+        assert!(!passed);
+    }
 
     fn image(slot: u8, primary: bool) -> IMapReplicaDigest {
         IMapReplicaDigest {

@@ -1681,8 +1681,8 @@ flush владельца           = 1
 `clean` подключается только на Linux (`T/imap_m3.rs:10–12`), валидатор включается с `od7-read-trace` (`T/imap_m3_clean.rs:14–16`). Успешная Windows-сборка не подтверждает выполнение этих тестов.
 
 ```bash
-cargo +1.94.0 test --locked -p hydracache-server --test hc2_daemon_process -- imap_m3::clean:: --nocapture --test-threads=1
-cargo +1.94.0 test --locked -p hydracache-server --features od7-read-trace --test hc2_daemon_process -- imap_m3::clean:: --nocapture --test-threads=1
+cargo +1.94.0 test --locked -p hydracache-server --test hc2_daemon_process -- imap_m3:: --nocapture --test-threads=1
+cargo +1.94.0 test --locked -p hydracache-server --features od7-read-trace --test hc2_daemon_process -- imap_m3:: --nocapture --test-threads=1
 cargo +1.94.0 test --locked -p hydracache-server --features od7-read-trace --test hc2_daemon_process -- plan027_ --nocapture --test-threads=1
 cargo +1.94.0 clippy --locked -p hydracache-server --features od7-read-trace --test hc2_daemon_process -- -D warnings
 ```

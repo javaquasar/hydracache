@@ -7,6 +7,13 @@ use tokio::time::{sleep, Instant};
 use super::*;
 use imap_hc2_campaign::{observe_certified_pair, owner_checkpoint, ReplicaCheckpoint};
 
+#[path = "imap_m3_writer.rs"]
+mod writer;
+
+#[cfg(feature = "od7-read-trace")]
+#[path = "imap_m3_history.rs"]
+mod history;
+
 #[path = "imap_m3_clean_audit.rs"]
 mod clean_audit;
 
@@ -27,7 +34,6 @@ const DRAIN_MS: u64 = 30_000;
 const PORTS: [u16; 12] = [
     32610, 32929, 32502, 32613, 32614, 32615, 32616, 32617, 32618, 32619, 32620, 32621,
 ];
-#[cfg(any(target_os = "linux", feature = "od7-read-trace"))]
 const MAX_ATTEMPTS: u64 = 8_192;
 
 #[cfg(any(target_os = "linux", feature = "od7-read-trace"))]

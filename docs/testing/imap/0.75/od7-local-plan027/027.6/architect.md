@@ -863,7 +863,7 @@ cargo +1.94.0 test --locked -p hydracache-server \
 ```bash
 cargo +1.94.0 test --locked -p hydracache-server \
   --test hc2_daemon_process -- \
-  imap_m3::clean:: --nocapture --test-threads=1
+  imap_m3:: --nocapture --test-threads=1
 
 cargo +1.94.0 test --locked -p hydracache-server \
   --features od7-read-trace --test hc2_daemon_process -- \

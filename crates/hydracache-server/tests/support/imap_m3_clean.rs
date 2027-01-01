@@ -1,19 +1,24 @@
 use std::cell::Cell;
-use std::future::Future;
 use std::io::{BufWriter, Seek, SeekFrom};
 use std::panic::AssertUnwindSafe;
 use std::process::ExitStatus;
 
 use futures_util::FutureExt;
-use hydracache_client_hc2::{ClientError, MutationResult};
 use hydracache_server::IMapReplicaDigest;
 use tokio::time::{timeout, timeout_at};
 
-use super::clean_audit::{survivor_candidates, verified_image};
+use super::clean_audit::{audit_reads, survivor_candidates, verified_image};
+#[cfg(not(feature = "od7-read-trace"))]
+use super::writer::writer_passed;
+pub(super) use super::writer::WriterResult;
+use super::writer::{run_writer, PostState, StopReason, WriterFailure, ADMIN_TIMEOUT, PUT_TIMEOUT};
 use super::*;
+#[cfg(feature = "od7-read-trace")]
+use super::{
+    history::HistoryProfile,
+    writer::{PostIntervals, WriterProgress},
+};
 
-const ADMIN_TIMEOUT: Duration = Duration::from_secs(40);
-const PUT_TIMEOUT: Duration = Duration::from_secs(4);
 const LOG_INTERVAL: Duration = Duration::from_millis(25);
 const RESERVE_BYTES: u64 = 64 * 1024 * 1024;
 const IMAGE_WORK_BYTES: u64 = 8 * 1024 * 1024;
@@ -41,22 +46,6 @@ impl WriterSeed {
     }
 }
 
-pub(super) struct WriterResult {
-    pub(super) attempts: Vec<Value>,
-    acknowledged: u64,
-    last_acknowledged: Bytes,
-    hit_attempt_limit: bool,
-    #[cfg(feature = "od7-read-trace")]
-    hit_admin_timeout: bool,
-}
-
-#[derive(Clone, Copy)]
-struct WriterFailure {
-    slot: u8,
-    seq: u64,
-    finished_us: u128,
-}
-
 #[derive(Default)]
 struct AdminResponse {
     status: Option<u16>,
@@ -64,6 +53,7 @@ struct AdminResponse {
     finished_us: u128,
     bytes: Option<Bytes>,
     error: Option<String>,
+    timed_out: bool,
 }
 
 fn disk_checkpoint(evidence: &mut Evidence, stage: &str, paths: &[&Path]) {
@@ -171,13 +161,13 @@ async fn write_during_post(
     client: Option<&Hc2Client>,
     seed: &WriterSeed,
     posted: Instant,
-    post_done: &Cell<bool>,
+    post_state: &Cell<PostState>,
     failure: &Cell<Option<WriterFailure>>,
 ) -> WriterResult {
     run_writer(
         (seed.slot, seed.partition, &seed.initial_value),
         posted,
-        post_done,
+        post_state,
         failure,
         client.map(|client| {
             move |_seq, value| async move {
@@ -204,100 +194,12 @@ async fn write_during_post(
     .await
 }
 
-async fn run_writer<F>(
-    (slot, partition, initial_value): (u8, u32, &Bytes),
-    posted: Instant,
-    post_done: &Cell<bool>,
-    failure: &Cell<Option<WriterFailure>>,
-    put: Option<impl FnMut(u64, Bytes) -> F>,
-) -> WriterResult
-where
-    F: Future<Output = Result<MutationResult, ClientError>>,
-{
-    let mut result = WriterResult {
-        attempts: Vec::new(),
-        acknowledged: 0,
-        last_acknowledged: initial_value.clone(),
-        hit_attempt_limit: false,
-        #[cfg(feature = "od7-read-trace")]
-        hit_admin_timeout: false,
-    };
-    let Some(mut put) = put else { return result };
-    let stop = posted + ADMIN_TIMEOUT;
-    for seq in 1..=MAX_ATTEMPTS {
-        if post_done.get() || (!cfg!(feature = "od7-read-trace") && failure.get().is_some()) {
-            break;
-        }
-        if Instant::now() >= stop {
-            #[cfg(feature = "od7-read-trace")]
-            {
-                result.hit_admin_timeout = true;
-            }
-            break;
-        }
-        let value = Bytes::from(format!("m3-writer-{slot}-{seq}"));
-        let started = Instant::now();
-        let reply = timeout_at((started + PUT_TIMEOUT).min(stop), put(seq, value.clone())).await;
-        let finished_us = posted.elapsed().as_micros();
-        #[cfg(feature = "od7-read-trace")]
-        let sdk_peer_rejected = matches!(
-            &reply,
-            Ok(Err(error)) if matches!(
-                error.safe_detail(),
-                "peer rejected HC/2 operation" | "snapshot_capacity_exhausted"
-            )
-        );
-        let (outcome, error_code, retry, error) = match reply {
-            Ok(Ok(reply)) if reply.applied => {
-                result.acknowledged += 1;
-                result.last_acknowledged = value.clone();
-                ("applied", None, None, None)
-            }
-            Ok(Ok(_)) => ("rejected", None, None, None),
-            Ok(Err(error)) => (
-                "sdk_error",
-                Some(format!("{:?}", error.code())),
-                Some(format!("{:?}", error.retry_advice())),
-                Some(error.to_string()),
-            ),
-            Err(error) => ("local_timeout", None, None, Some(error.to_string())),
-        };
-        let attempt = json!({
-            "writer_slot":slot, "partition":partition, "seq":seq,
-            "started_us":started.duration_since(posted).as_micros(), "finished_us":finished_us,
-            "outcome":outcome, "error_code":error_code, "retry_advice":retry, "error":error,
-            "value_sha256":sha256_hex(&value)
-        });
-        #[cfg(feature = "od7-read-trace")]
-        let attempt = {
-            let mut attempt = attempt;
-            attempt["sdk_peer_rejected"] = json!(sdk_peer_rejected);
-            attempt
-        };
-        result.attempts.push(attempt);
-        if seq == MAX_ATTEMPTS {
-            result.hit_attempt_limit = !post_done.get();
-        }
-        if outcome != "applied" && failure.get().is_none() {
-            failure.set(Some(WriterFailure {
-                slot,
-                seq,
-                finished_us,
-            }));
-        }
-        // A disconnected SDK can return without yielding. Give the POST and
-        // the other writer a chance to run even in that case.
-        #[cfg(feature = "od7-read-trace")]
-        tokio::task::consume_budget().await;
-    }
-    result
-}
-
 fn save_writer(
     evidence: &mut Evidence,
     seed: &WriterSeed,
     result: &WriterResult,
-    response: &AdminResponse,
+    #[cfg(not(feature = "od7-read-trace"))] post_finished_us: u128,
+    #[cfg(feature = "od7-read-trace")] post_intervals: PostIntervals,
     #[cfg(feature = "od7-read-trace")] sdk: &hydracache_client_hc2::od7_pair::Capture,
     #[cfg(feature = "od7-read-trace")] ingress: SocketAddr,
 ) -> bool {
@@ -345,29 +247,39 @@ fn save_writer(
     };
     file.flush().unwrap();
     file.get_ref().sync_data().unwrap();
-    let applied_in_post = result
-        .attempts
-        .iter()
-        .filter(|attempt| {
-            attempt["outcome"] == "applied"
-                && u128::from(attempt["finished_us"].as_u64().unwrap()) <= response.finished_us
-        })
-        .count();
+    #[cfg(feature = "od7-read-trace")]
+    let progress = WriterProgress::new(result, post_intervals);
+    #[cfg(feature = "od7-read-trace")]
+    let applied_in_post = progress
+        .as_ref()
+        .map(|progress| progress.acknowledged.iter().sum::<u64>());
+    #[cfg(not(feature = "od7-read-trace"))]
+    let applied_in_post = result.applied_in_post(post_finished_us);
+    let completion = json!({
+        "writer_slot":seed.slot, "partition":seed.partition, "attempts":result.attempts.len(),
+        "acknowledged":result.acknowledged, "applied_in_post":applied_in_post,
+        "hit_attempt_limit":result.stop_reason == StopReason::AttemptLimit,
+        "stop_reason":result.stop_reason
+    });
+    #[cfg(feature = "od7-read-trace")]
+    let completion = {
+        let mut completion = completion;
+        completion["progress"] = json!(progress);
+        completion
+    };
+    evidence.record("writer_complete", completion);
+    #[cfg(feature = "od7-read-trace")]
     evidence.record(
-        "writer_complete",
+        "writer_attempt_checks",
         json!({
-            "writer_slot":seed.slot, "partition":seed.partition, "attempts":result.attempts.len(),
-            "acknowledged":result.acknowledged, "applied_in_post":applied_in_post,
-            "hit_attempt_limit":result.hit_attempt_limit
+            "writer_slot": seed.slot, "valid": attempts_valid,
+            "hit_admin_timeout": result.stop_reason == StopReason::AdminTimeout
         }),
     );
+    #[cfg(not(feature = "od7-read-trace"))]
+    let passed = writer_passed(result, post_finished_us);
     #[cfg(feature = "od7-read-trace")]
-    evidence.record("writer_attempt_checks", json!({
-        "writer_slot": seed.slot, "valid": attempts_valid, "hit_admin_timeout": result.hit_admin_timeout
-    }));
-    let passed = applied_in_post > 0 && !result.hit_attempt_limit;
-    #[cfg(feature = "od7-read-trace")]
-    let passed = passed && attempts_valid && !result.hit_admin_timeout;
+    let passed = progress.is_some_and(|progress| progress.passed()) && attempts_valid;
     passed
 }
 
@@ -385,10 +297,30 @@ async fn admin_post(http: &reqwest::Client, address: SocketAddr, posted: Instant
     observed.finished_us = posted.elapsed().as_micros();
     match reply {
         Ok(Ok(bytes)) => observed.bytes = Some(bytes),
-        Ok(Err(error)) => observed.error = Some(error.to_string()),
-        Err(error) => observed.error = Some(error.to_string()),
+        Ok(Err(error)) => {
+            // The HTTP client has the same limit and can report it first.
+            observed.timed_out = error.is_timeout();
+            observed.error = Some(error.to_string());
+        }
+        Err(error) => {
+            observed.timed_out = true;
+            observed.error = Some(error.to_string());
+        }
     }
     observed
+}
+
+#[tokio::test]
+async fn plan027_http_client_timeout_is_an_admin_timeout() {
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(50))
+        .build()
+        .unwrap();
+    let observed = admin_post(&http, silent.local_addr().unwrap(), Instant::now()).await;
+    assert!(observed.timed_out, "{:?}", observed.error);
+    assert!(observed.bytes.is_none());
 }
 
 struct LogTail {
@@ -568,48 +500,6 @@ async fn audit_pair(
     .map_err(|error| error.to_string())?
 }
 
-async fn audit_reads(
-    cluster: &MemberCluster,
-    slots: [u8; 2],
-    key: &Bytes,
-    expected: &Bytes,
-) -> (bool, Vec<Value>) {
-    let mut reads = Vec::new();
-    let mut matched = true;
-    for slot in slots {
-        let deadline = Instant::now() + Duration::from_secs(8);
-        loop {
-            let read = timeout_at(
-                deadline,
-                cluster.clients[usize::from(slot)].get(key.clone(), None),
-            )
-            .await;
-            let (matches, data) = match read {
-                Ok(Ok(Some(entry))) => (
-                    entry.value == *expected && entry.expires_at.is_none(),
-                    json!({"value_sha256":sha256_hex(&entry.value), "ttl_none":entry.expires_at.is_none()}),
-                ),
-                Ok(Ok(None)) => (false, json!({"missing":true})),
-                Ok(Err(error)) => (
-                    false,
-                    json!({"error_code":format!("{:?}",error.code()), "error":error.to_string()}),
-                ),
-                Err(error) => (false, json!({"error":error.to_string()})),
-            };
-            reads.push(json!({"ingress_slot":slot, "matches":matches, "result":data}));
-            if matches {
-                break;
-            }
-            if Instant::now() >= deadline {
-                matched = false;
-                break;
-            }
-            sleep(Duration::from_millis(70)).await;
-        }
-    }
-    (matched, reads)
-}
-
 async fn audit_seed(
     evidence: &mut Evidence,
     cluster: &MemberCluster,
@@ -635,7 +525,10 @@ async fn audit_seed(
     .await;
     let (slots, verified, receipt) = match check {
         Ok((slots, checkpoint)) => {
-            let reads = audit_reads(cluster, slots, &seed.key, expected).await;
+            let reads = audit_reads(seed.partition, slots, expected, |slot| {
+                cluster.clients[usize::from(slot)].get(seed.key.clone(), None)
+            })
+            .await;
             let verified = verified_image(
                 checkpoint.digests().each_ref().map(Some),
                 &seed.before.digests()[0],
@@ -694,7 +587,10 @@ async fn audit_after(
     let copy_audit = audit_pair(cluster, http, candidates, copy.partition, 1, copy_epoch).await;
     let (mut verified, mut role_changes) = match copy_audit {
         Ok((slots, checkpoint)) => {
-            let reads = audit_reads(cluster, slots, &copy.key, &copy.value).await;
+            let reads = audit_reads(copy.partition, slots, &copy.value, |slot| {
+                cluster.clients[usize::from(slot)].get(copy.key.clone(), None)
+            })
+            .await;
             let before = &copy.before.digests()[0];
             let verified = verified_image(
                 checkpoint.digests().each_ref().map(Some),
@@ -867,7 +763,7 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
         "invalid HYDRACACHE_M3_EPOCH label"
     );
     let roster = serde_json::from_value(json!({"ports":PORTS, "identities":names})).unwrap();
-    evidence.record("registration", json!({
+    let registration = json!({
         "mode":"clean", "writers":writer_count, "forward_writers":forward_writers,
         "forward_profile":if forward_writers { "plan027-b33c" } else { "direct" },
         "ports":PORTS, "members":names, "drain_ms":DRAIN_MS,
@@ -877,7 +773,10 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
         "expected_image_sha256":expected_image_sha256, "expected_image_bytes":expected_image_bytes,
         "daemon_sha256":imap_hc2_campaign::digest_file(Path::new(env!("CARGO_BIN_EXE_hydracache-server"))).unwrap(),
         "runner_sha256":imap_hc2_campaign::digest_file(&std::env::current_exe().unwrap()).unwrap()
-    }));
+    });
+    #[cfg(feature = "od7-read-trace")]
+    let registration = HistoryProfile::V1.register(registration);
+    evidence.record("registration", registration);
     let evidence_dir = evidence.root.clone();
     #[cfg(feature = "od7-read-trace")]
     evidence.record("raft_trace_run", json!({"run":raft_trace_run}));
@@ -1008,20 +907,24 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
         posted.into_std(),
         writer_count * MAX_ATTEMPTS as usize,
     );
-    let post_done = Cell::new(false);
+    let post_state = Cell::new(PostState::Running);
     let post_status = Cell::new(None);
     let writer_failure = Cell::new(None);
     let address = cluster.spec.addresses[6];
     let post = async {
         let response = admin_post(&http, address, posted).await;
-        post_done.set(true);
+        post_state.set(if response.timed_out {
+            PostState::TimedOut
+        } else {
+            PostState::Done
+        });
         post_status.set(Some(response.status.unwrap_or(0)));
         response
     };
     let (response, first, second, (samples, exit, observer_errors)) = tokio::join!(biased;
         post,
-        write_during_post(clients.first().map(|(_, client)| client), &writers[0], posted, &post_done, &writer_failure),
-        write_during_post(clients.get(1).map(|(_, client)| client), &writers[1], posted, &post_done, &writer_failure),
+        write_during_post(clients.first().map(|(_, client)| client), &writers[0], posted, &post_state, &writer_failure),
+        write_during_post(clients.get(1).map(|(_, client)| client), &writers[1], posted, &post_state, &writer_failure),
         watch_drain(&mut cluster.daemons[0].0, tails, posted, &post_status),
     );
     #[cfg(feature = "od7-read-trace")]
@@ -1040,17 +943,29 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
             }
         }
     });
-    evidence.record("admin_response", json!({
+    let admin_response = json!({
         "status":response.status,"headers_since_post_us":response.headers_us,"since_post_us":response.finished_us,
         "body":body,"error":response.error,"body_sha256":response.bytes.as_ref().map(|bytes| sha256_hex(bytes))
-    }));
+    });
+    #[cfg(feature = "od7-read-trace")]
+    let post_intervals = PostIntervals::new(response.finished_us);
+    #[cfg(feature = "od7-read-trace")]
+    let admin_response = {
+        let mut admin_response = admin_response;
+        admin_response["post_intervals_us"] = json!(post_intervals);
+        admin_response
+    };
+    evidence.record("admin_response", admin_response);
     let mut writers_overlapped = true;
     for ((writer, result), (_ingress, _)) in writers.iter().zip(&results).zip(&clients) {
         writers_overlapped &= save_writer(
             &mut evidence,
             writer,
             result,
-            &response,
+            #[cfg(not(feature = "od7-read-trace"))]
+            response.finished_us,
+            #[cfg(feature = "od7-read-trace")]
+            post_intervals,
             #[cfg(feature = "od7-read-trace")]
             &sdk_trace,
             #[cfg(feature = "od7-read-trace")]
@@ -1164,243 +1079,4 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
     evidence.preserve().unwrap();
     evidence.finished = true;
     println!("M3 evidence {}", evidence.root.display());
-}
-
-fn writer_test_error() -> ClientError {
-    ClientError::new(
-        ErrorCode::Unavailable,
-        hydracache_client_hc2::RetryAdvice::Never,
-        "injected writer failure",
-    )
-}
-
-#[cfg(not(feature = "od7-read-trace"))]
-#[tokio::test(start_paused = true)]
-async fn plan027_writers_stop_on_first_error_without_trace() {
-    let posted = Instant::now();
-    let post_done = Cell::new(false);
-    let failure = Cell::new(None);
-    let seed = Bytes::from_static(b"seed");
-    let second_started = &tokio::sync::Notify::new();
-    let first = run_writer(
-        (1, 149, &seed),
-        posted,
-        &post_done,
-        &failure,
-        Some(|seq, _| async move {
-            assert_eq!(seq, 1);
-            second_started.notified().await;
-            Err(writer_test_error())
-        }),
-    );
-    let failure = &failure;
-    let second = run_writer(
-        (2, 78, &seed),
-        posted,
-        &post_done,
-        failure,
-        Some(|seq, _| async move {
-            assert_eq!(seq, 1);
-            second_started.notify_one();
-            tokio::time::sleep(Duration::from_millis(1)).await;
-            assert!(failure.get().is_some());
-            Ok(MutationResult { applied: true })
-        }),
-    );
-    let (first, second) = tokio::join!(biased; first, second);
-    let failure = failure.get().unwrap();
-    assert_eq!((failure.slot, failure.seq), (1, 1));
-    assert_eq!(first.attempts.len(), 1);
-    assert_eq!(first.attempts[0]["outcome"], "sdk_error");
-    assert_eq!(second.attempts.len(), 1);
-    assert_eq!(second.attempts[0]["outcome"], "applied");
-    assert!(!post_done.get());
-}
-
-#[cfg(feature = "od7-read-trace")]
-async fn writer_attempt_limit(post_finishes_before_reply: bool) -> WriterResult {
-    let posted = Instant::now();
-    let post_done = &Cell::new(false);
-    let final_reply = &Cell::new(false);
-    let failure = Cell::new(None);
-    let seed = Bytes::from_static(b"seed");
-    let mut writer = std::pin::pin!(run_writer(
-        (1, 149, &seed),
-        posted,
-        post_done,
-        &failure,
-        Some(|seq, _| async move {
-            if seq == MAX_ATTEMPTS {
-                // Force the writer's next consume_budget to yield.
-                while tokio::task::coop::has_budget_remaining() {
-                    tokio::task::consume_budget().await;
-                }
-                if post_finishes_before_reply {
-                    post_done.set(true);
-                }
-                final_reply.set(true);
-            }
-            Ok(MutationResult { applied: true })
-        }),
-    ));
-    let result = std::future::poll_fn(|cx| {
-        let poll = writer.as_mut().poll(cx);
-        if final_reply.get() && !post_done.get() {
-            assert!(
-                poll.is_pending(),
-                "POST must finish at the final budget yield"
-            );
-            post_done.set(true);
-        }
-        poll
-    })
-    .await;
-    assert_eq!(result.acknowledged, MAX_ATTEMPTS);
-    assert_eq!(result.attempts.last().unwrap()["seq"], MAX_ATTEMPTS);
-    result
-}
-
-#[cfg(feature = "od7-read-trace")]
-#[tokio::test(start_paused = true)]
-async fn plan027_writers_latch_attempt_limit_before_yield() {
-    assert!(writer_attempt_limit(false).await.hit_attempt_limit);
-}
-
-#[cfg(feature = "od7-read-trace")]
-#[tokio::test(start_paused = true)]
-async fn plan027_writers_post_done_before_last_reply_does_not_hit_limit() {
-    assert!(!writer_attempt_limit(true).await.hit_attempt_limit);
-}
-
-#[cfg(feature = "od7-read-trace")]
-#[tokio::test(start_paused = true)]
-async fn plan027_writers_continue_after_unknown() {
-    let posted = Instant::now();
-    let post_done = Cell::new(false);
-    let failure = Cell::new(None);
-    let seed = Bytes::from_static(b"seed");
-    let each_retried = tokio::sync::Barrier::new(3);
-    let post_finished = tokio::sync::Barrier::new(3);
-    let writer = |slot| {
-        let each_retried = &each_retried;
-        let post_finished = &post_finished;
-        run_writer(
-            (slot, 149, &seed),
-            posted,
-            &post_done,
-            &failure,
-            Some(move |seq, value| async move {
-                assert_eq!(value, Bytes::from(format!("m3-writer-{slot}-{seq}")));
-                match (slot, seq) {
-                    (1, 1) => Err(writer_test_error()),
-                    (2, 1) => Ok(MutationResult { applied: true }),
-                    (_, 2) => {
-                        each_retried.wait().await;
-                        post_finished.wait().await;
-                        Ok(MutationResult { applied: true })
-                    }
-                    _ => panic!("writer issued another PUT after POST completed"),
-                }
-            }),
-        )
-    };
-    let (first, second, ()) = timeout(Duration::from_secs(2), async {
-        tokio::join!(biased; writer(1), writer(2), async {
-            each_retried.wait().await;
-            post_done.set(true);
-            post_finished.wait().await;
-        })
-    })
-    .await
-    .expect("both writers must issue seq=2 after writer 1 fails");
-    for (slot, result) in [(1, first), (2, second)] {
-        assert_eq!(result.attempts.len(), 2);
-        assert_eq!(result.attempts[1]["seq"], 2);
-        assert_eq!(result.attempts[1]["outcome"], "applied");
-        assert_eq!(
-            result.attempts[1]["value_sha256"],
-            sha256_hex(format!("m3-writer-{slot}-2").as_bytes())
-        );
-    }
-}
-
-#[cfg(feature = "od7-read-trace")]
-#[tokio::test(start_paused = true)]
-async fn plan027_writers_keep_first_error_and_inflight_at_post_completion() {
-    let posted = Instant::now();
-    let post_done = Cell::new(false);
-    let failure = Cell::new(None);
-    let seed = Bytes::from_static(b"seed");
-    let second_started = tokio::sync::Notify::new();
-    let first_retried = tokio::sync::Notify::new();
-    let post_finished = tokio::sync::Barrier::new(3);
-    let first_put = |seq, _| {
-        let second_started = &second_started;
-        let first_retried = &first_retried;
-        let post_finished = &post_finished;
-        async move {
-            match seq {
-                1 => {
-                    second_started.notified().await;
-                    Err(writer_test_error())
-                }
-                2 => {
-                    first_retried.notify_one();
-                    post_finished.wait().await;
-                    Ok(MutationResult { applied: true })
-                }
-                _ => panic!("first writer issued a PUT after POST completed"),
-            }
-        }
-    };
-    let second_put = |seq, _| {
-        let second_started = &second_started;
-        let post_finished = &post_finished;
-        async move {
-            assert_eq!(seq, 1);
-            second_started.notify_one();
-            post_finished.wait().await;
-            Err(writer_test_error())
-        }
-    };
-    let first = run_writer(
-        (1, 149, &seed),
-        posted,
-        &post_done,
-        &failure,
-        Some(first_put),
-    );
-    let second = run_writer(
-        (2, 78, &seed),
-        posted,
-        &post_done,
-        &failure,
-        Some(second_put),
-    );
-    let (first, second, post_finished_us) = timeout(Duration::from_secs(2), async {
-        tokio::join!(biased; first, second, async {
-            first_retried.notified().await;
-            let first = failure.get().expect("first PUT error recorded before retry");
-            assert_eq!((first.slot, first.seq), (1, 1));
-            tokio::time::advance(Duration::from_millis(1)).await;
-            post_done.set(true);
-            let finished_us = posted.elapsed().as_micros();
-            post_finished.wait().await;
-            finished_us
-        })
-    })
-    .await
-    .expect("POST waits until writer 1 has issued its next operation");
-    let first_failure = failure.get().unwrap();
-    assert_eq!((first_failure.slot, first_failure.seq), (1, 1));
-    assert!(first_failure.finished_us < post_finished_us);
-    assert_eq!(first.attempts.len(), 2);
-    assert_eq!(second.attempts.len(), 1);
-    assert_eq!(first.attempts[0]["outcome"], "sdk_error");
-    assert_eq!(first.attempts[1]["outcome"], "applied");
-    assert_eq!(second.attempts[0]["outcome"], "sdk_error");
-    for attempt in [&first.attempts[1], &second.attempts[0]] {
-        assert!(u128::from(attempt["started_us"].as_u64().unwrap()) < post_finished_us);
-        assert!(u128::from(attempt["finished_us"].as_u64().unwrap()) >= post_finished_us);
-    }
 }
