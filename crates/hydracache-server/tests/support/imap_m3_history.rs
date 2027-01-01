@@ -14,6 +14,8 @@ use super::read_index_trace::{confirmation::Prefix, prefix_follows, ServerRow};
 pub(super) enum HistoryProfile {
     #[serde(rename = "plan027-6-v1")]
     V1,
+    #[serde(rename = "plan027-6-v2")]
+    V2,
 }
 
 impl HistoryProfile {
@@ -60,7 +62,25 @@ pub(super) struct Registration {
 
 impl Registration {
     pub(super) fn read(root: &Path) -> io::Result<Self> {
+        let mut registration = Self::read_timeline(root)?;
+        if registration.profile == HistoryProfile::V2 {
+            registration.load_terminal_cuts(root)?;
+        }
+        Ok(registration)
+    }
+
+    pub(super) fn read_timeline(root: &Path) -> io::Result<Self> {
         Self::from_timeline(BufReader::new(File::open(root.join("timeline.jsonl"))?))
+    }
+
+    pub(super) fn load_terminal_cuts(&mut self, root: &Path) -> io::Result<()> {
+        let cuts = super::clean_audit::read_evidence::terminal_cuts(root)?;
+        for partition in &mut self.partitions {
+            partition.terminal = cuts
+                .get(&partition.seed.partition)
+                .and_then(|cut| checkpoint_prefix(cut, partition.seed.partition));
+        }
+        Ok(())
     }
 
     fn from_timeline(reader: impl BufRead) -> io::Result<Self> {
@@ -120,6 +140,9 @@ impl Registration {
                     format!("invalid M3 history_profile: {error}"),
                 )
             })?;
+        if profile == HistoryProfile::V2 && registration["mode"] != "clean" {
+            return Err(invalid("new M3 history requires a clean run"));
+        }
         let writers: usize = serde_json::from_value(registration["writers"].clone())?;
         if writers > writer_attempts.len()
             || writer_attempts
@@ -253,7 +276,7 @@ pub(super) struct SuccessfulPut {
     pub(super) value_sha256: String,
 }
 
-fn checkpoint_prefix(checkpoint: &Value, partition: u32) -> Option<Prefix> {
+pub(super) fn checkpoint_prefix(checkpoint: &Value, partition: u32) -> Option<Prefix> {
     let [first, second] = checkpoint["digests"].as_array()?.as_slice() else {
         return None;
     };
@@ -776,7 +799,15 @@ pub(super) fn validate(
     effect_rows: &[ServerRow<Value>],
     stores: &[super::epoch_store::StoreReport],
 ) -> Result<Value, Value> {
-    let HistoryProfile::V1 = profile;
+    if profile == HistoryProfile::V2
+        && (stores.len() != 3
+            || !stores
+                .iter()
+                .enumerate()
+                .all(|(slot, store)| store.slot == slot))
+    {
+        return Err(json!({"error":"history_missing_stopped_members"}));
+    }
     let partitions: BTreeMap<_, _> = input
         .partitions
         .iter()
@@ -794,7 +825,7 @@ pub(super) fn validate(
             "partition":partition.seed.partition}));
     }
     let indexed = index_applies(&input, epochs)?;
-    indexed.check_stores(stores)?;
+    indexed.check_stores(stores, profile)?;
     let effects = index_effects(&input, effect_rows, &indexed)?;
     let mut terminal = [BTreeMap::new(), BTreeMap::new(), BTreeMap::new()];
     let mut latest = BTreeMap::new();
@@ -882,8 +913,22 @@ pub(super) fn validate(
     }))
 }
 
+fn entry_type(kind: &Kind) -> &'static str {
+    match kind {
+        Kind::Conf => "EntryConfChange",
+        Kind::ConfV2 => "EntryConfChangeV2",
+        _ => "EntryNormal",
+    }
+}
+
 impl AppliedHistory {
-    fn check_stores(&self, stores: &[super::epoch_store::StoreReport]) -> Result<(), Value> {
+    fn check_stores(
+        &self,
+        stores: &[super::epoch_store::StoreReport],
+        profile: HistoryProfile,
+    ) -> Result<(), Value> {
+        // Raft allows one entry for an index and term, committed or not.
+        let mut entries = BTreeMap::new();
         for store in stores {
             let slot = store.slot as u8;
             let logged = self.tails[store.slot];
@@ -909,6 +954,80 @@ impl AppliedHistory {
                 return Err(json!({"error":"history_stopped_snapshot_term_mismatch",
                     "member_slot":slot, "index":store.snapshot_index,
                     "expected_term":expected_term, "term":store.snapshot_term}));
+            }
+            if profile == HistoryProfile::V2 {
+                let mut expected = store.snapshot_index + 1;
+                for entry in store.entries.iter().filter(|entry| {
+                    entry.index > store.snapshot_index && entry.index <= store.commit
+                }) {
+                    let row = self
+                        .canonical
+                        .get(&entry.index)
+                        .map(|key| &self.applies[key]);
+                    if entry.index != expected || row.is_none() {
+                        return Err(json!({"error":"history_stopped_commit_entry_missing",
+                            "member_slot":slot,"index":expected,"commit":store.commit}));
+                    }
+                    let row = row.unwrap();
+                    let kind = entry_type(&row.data.kind);
+                    if entry.term != row.data.entry.entry_term
+                        || entry.hash != super::super::hex_digest(&row.data.entry.entry_sha256)
+                        || entry.entry_type != kind
+                    {
+                        return Err(json!({"error":"history_stopped_commit_entry_mismatch",
+                            "member_slot":slot,"index":entry.index,"source_slot":row.member_slot,"line":row.line}));
+                    }
+                    expected += 1;
+                }
+                if expected <= store.commit {
+                    return Err(json!({"error":"history_stopped_commit_entry_missing",
+                        "member_slot":slot,"index":expected,"commit":store.commit}));
+                }
+                let mut previous = None;
+                for entry in &store.entries {
+                    let boundary = previous.or_else(|| {
+                        (entry.index > store.snapshot_index)
+                            .then_some((store.snapshot_index, store.snapshot_term))
+                    });
+                    if let Some((index, term)) = boundary {
+                        if index.checked_add(1) != Some(entry.index) {
+                            return Err(json!({"error":"history_stopped_tail_index_gap",
+                                "member_slot":slot,"previous":index,"index":entry.index}));
+                        }
+                        if entry.term < term {
+                            return Err(json!({"error":"history_stopped_tail_term_regressed",
+                                "member_slot":slot,"index":entry.index,"previous_term":term,"term":entry.term}));
+                        }
+                    }
+                    if entry.index == 0
+                        || entry.term == 0
+                        || !matches!(
+                            entry.entry_type.as_str(),
+                            "EntryNormal" | "EntryConfChange" | "EntryConfChangeV2"
+                        )
+                        || entry.hash.len() != 64
+                        || !entry
+                            .hash
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                    {
+                        return Err(json!({"error":"history_invalid_stopped_entry",
+                            "member_slot":slot,"index":entry.index}));
+                    }
+                    previous = Some((entry.index, entry.term));
+                    let applied = self.canonical.get(&entry.index).is_some_and(|key| {
+                        let data = &self.applies[key].data;
+                        data.entry.entry_term == entry.term
+                            && (super::super::hex_digest(&data.entry.entry_sha256) != entry.hash
+                                || entry_type(&data.kind) != entry.entry_type)
+                    });
+                    let content = (&entry.hash, &entry.entry_type);
+                    let known = entries.entry((entry.index, entry.term)).or_insert(content);
+                    if applied || *known != content {
+                        return Err(json!({"error":"history_stopped_tail_entry_conflict",
+                            "member_slot":slot,"index":entry.index,"term":entry.term}));
+                    }
+                }
             }
             for entry in store
                 .entries

@@ -237,9 +237,24 @@ struct Key {
 }
 
 impl Key {
-    fn read(seed: &Value) -> Result<Self, &'static str> {
+    fn read(
+        seed: &Value,
+        profile: super::history::HistoryProfile,
+        kind: &str,
+    ) -> Result<Self, &'static str> {
         let invalid = "history_invalid_fixture_key";
-        let raw: Vec<u8> = Vec::deserialize(&seed["key_bytes"]).map_err(|_| invalid)?;
+        let raw: Vec<u8> = match profile {
+            super::history::HistoryProfile::V1 => {
+                Vec::deserialize(&seed["key_bytes"]).map_err(|_| invalid)?
+            }
+            super::history::HistoryProfile::V2 => {
+                let index = seed["key_fixture_index"]
+                    .as_u64()
+                    .filter(|index| *index < 5000)
+                    .ok_or(invalid)?;
+                format!("m3/{kind}/{index}").into_bytes()
+            }
+        };
         let (partition, storage) = fixture_imap_scope()
             .locate(raw.clone())
             .map_err(|_| invalid)?;
@@ -881,20 +896,79 @@ pub(super) fn validate(
     mut report: Value,
 ) -> Result<Value, Value> {
     let fixture = &registration.fixture;
-    for seed in [&fixture["copy"], &fixture["ranking"]]
-        .into_iter()
-        .chain(array(&fixture["writers"]))
-    {
-        Key::read(seed).map_err(|reason| json!({"error":reason,"partition":seed["partition"]}))?;
+    let keys = [
+        (&fixture["copy"], "copy"),
+        (&fixture["ranking"], "ranking/1"),
+        (&fixture["writers"][0], "writer/1"),
+        (&fixture["writers"][1], "writer/2"),
+    ]
+    .map(|(seed, kind)| {
+        Key::read(seed, registration.profile, kind)
+            .map_err(|reason| json!({"error":reason,"partition":seed["partition"]}))
+    });
+    let [copy, ranking, first, second] = keys;
+    let copy = copy?;
+    let ranking = ranking?;
+    let first = first?;
+    let second = second?;
+    if registration.profile == super::history::HistoryProfile::V2 {
+        use super::super::super::{placement_members, RendezvousClusterOwnership};
+        use hydracache::ClusterReplicationStrategy;
+        let members = placement_members(&registration.members);
+        for (key, seed, slots, value) in [
+            (
+                &copy,
+                &fixture["copy"],
+                [0, 1],
+                vec![0x5a; super::super::SEED_BYTES],
+            ),
+            (
+                &ranking,
+                &fixture["ranking"],
+                [1, 2],
+                b"m3-ranking-1-seed".to_vec(),
+            ),
+            (
+                &first,
+                &fixture["writers"][0],
+                [1, 2],
+                b"m3-writer-1-seed".to_vec(),
+            ),
+            (
+                &second,
+                &fixture["writers"][1],
+                [2, 1],
+                b"m3-writer-2-seed".to_vec(),
+            ),
+        ] {
+            let placement = RendezvousClusterOwnership
+                .replicas_for_key(&format!("partition-{}", key.partition.value()), &members, 2)
+                .unwrap();
+            if seed["slots"] != json!(slots)
+                || seed["ttl_ms"] != Value::Null
+                || seed["value_sha256"] != sha256_hex(&value)
+                || placement.primary != members[slots[0]].node_id
+                || placement.backups != [members[slots[1]].node_id.clone()]
+            {
+                return Err(
+                    json!({"error":"history_invalid_fixture_placement","partition":key.partition.value()}),
+                );
+            }
+        }
+        if fixture["writers"][0]["writer_slot"] != 1 || fixture["writers"][1]["writer_slot"] != 2 {
+            return Err(json!({"error":"history_invalid_writer_slots"}));
+        }
     }
+    let mut keys = [Some(first), Some(second)];
     let mut ledger = Ledger::new(epochs);
     let (indexes, effects): (Vec<_>, Vec<_>) = ledger.read_effects(&report)?.into_iter().unzip();
     let mut calls = Vec::new();
+    let mut refused = Vec::new();
+    let mut order = BTreeMap::new();
     for (number, &attempts) in registration.writer_attempts.iter().enumerate() {
         let Some(attempts) = attempts else { continue };
         let slot = (number + 1) as u8;
-        let seed = &fixture["writers"][number];
-        let key = Key::read(seed).map_err(|reason| call_error(reason, slot, 0, None))?;
+        let key = keys[number].take().unwrap();
         let owner = usize::from(slot);
         let backup = usize::from(super::writer_ingress(slot, true));
         let role = |slot: usize| Role {
@@ -955,6 +1029,12 @@ pub(super) fn validate(
                 return Err(invalid());
             }
             let id = (generation, correlation);
+            if registration.profile == super::history::HistoryProfile::V2 {
+                if decoded.is_none() {
+                    return Err(invalid());
+                }
+                order.insert(id, (slot, rows));
+            }
             let error = |reason| call_error(reason, slot, rows, Some(id));
             let invalid_call = |detail| {
                 json!({
@@ -966,6 +1046,7 @@ pub(super) fn validate(
                 return Err(invalid_call("missing_sdk_response"));
             }
             let invocation = invocations.get(&id);
+            let mut definite_refusal = false;
             if !applied {
                 let attempt = WriterAttempt {
                     writer_slot: slot,
@@ -990,7 +1071,26 @@ pub(super) fn validate(
                             registration.forward,
                         )
                     };
-                result.map_err(invalid_call)?;
+                let validated = result.map_err(invalid_call)?;
+                definite_refusal = rejected
+                    && !attempt.expired_locally()
+                    && (matches!(validated, super::ServerValidation::RouteRefused(_))
+                        || invocation.is_some_and(|rows| {
+                            !rows
+                                .forwarded
+                                .as_ref()
+                                .is_some_and(|hop| hop.response_unknown())
+                                && rows
+                                    .put_path
+                                    .last()
+                                    .and_then(|path| path.record.events.last())
+                                    .is_some_and(|event| {
+                                        matches!(
+                                            event.step(),
+                                            ("decision", "before_apply" | "refused")
+                                        )
+                                    })
+                        }));
             }
             let mut call = Call {
                 id,
@@ -1017,6 +1117,9 @@ pub(super) fn validate(
             } else if applied {
                 return Err(error("history_missing_successful_owner_path"));
             }
+            if definite_refusal && call.submitted.is_empty() {
+                refused.push((slot, rows));
+            }
             calls.push(call);
         }
         if rows != attempts {
@@ -1033,11 +1136,32 @@ pub(super) fn validate(
         return Err(json!({"error":"history_call_without_writer_receipt","call":id}));
     }
     let origins = assign_effects(&calls, &effects).map_err(|reason| json!({"error":reason}))?;
+    if registration.profile == super::history::HistoryProfile::V2 {
+        let mut previous = [0; 2];
+        for (&index, origin) in indexes.iter().zip(&origins) {
+            let id = match origin {
+                EffectOrigin::OwnProposal(id)
+                | EffectOrigin::CompletedBySuccessor { original: id, .. } => id,
+            };
+            let (slot, seq) = order[id];
+            let prior = &mut previous[usize::from(slot - 1)];
+            if seq <= *prior {
+                return Err(
+                    json!({"error":"history_writer_effect_order","writer_slot":slot,
+                    "seq":seq,"previous_seq":*prior,"index":index}),
+                );
+            }
+            *prior = seq;
+        }
+    }
     report["put_effect_origins"] = json!(indexes
         .into_iter()
         .zip(origins)
         .map(|(index, origin)| json!({"index":index,"origin":origin}))
         .collect::<Vec<_>>());
+    if registration.profile == super::history::HistoryProfile::V2 {
+        report["definite_refusals"] = json!(refused);
+    }
     Ok(report)
 }
 

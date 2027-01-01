@@ -93,6 +93,14 @@ pub(super) struct WriterProgress {
 #[cfg(feature = "od7-read-trace")]
 impl WriterProgress {
     pub(super) fn new(result: &WriterResult, intervals: PostIntervals) -> Option<Self> {
+        Self::from_attempts(&result.attempts, result.stop_reason, intervals)
+    }
+
+    pub(super) fn from_attempts(
+        attempts: &[Value],
+        stop_reason: StopReason,
+        intervals: PostIntervals,
+    ) -> Option<Self> {
         let mut progress = Self {
             issued: [0; 3],
             acknowledged: [0; 3],
@@ -101,11 +109,11 @@ impl WriterProgress {
             last_finished_us: 0,
             max_issue_gap_us: 0,
             max_ack_gap_us: 0,
-            stop_reason: result.stop_reason,
+            stop_reason,
         };
         let mut previous_issue: Option<u64> = None;
         let mut previous_ack: Option<u64> = None;
-        for (index, attempt) in result.attempts.iter().enumerate() {
+        for (index, attempt) in attempts.iter().enumerate() {
             let started = attempt["started_us"].as_u64()?;
             let finished = attempt["finished_us"].as_u64()?;
             let finished_in_post = attempt["finished_in_post"].as_bool()?;

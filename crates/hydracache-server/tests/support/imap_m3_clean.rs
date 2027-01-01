@@ -1,5 +1,7 @@
 use std::cell::Cell;
-use std::io::{BufWriter, Seek, SeekFrom};
+use std::io::BufWriter;
+#[cfg(not(feature = "od7-read-trace"))]
+use std::io::{Seek, SeekFrom};
 use std::panic::AssertUnwindSafe;
 use std::process::ExitStatus;
 
@@ -7,7 +9,9 @@ use futures_util::FutureExt;
 use hydracache_server::IMapReplicaDigest;
 use tokio::time::{timeout, timeout_at};
 
-use super::clean_audit::{audit_reads, survivor_candidates, verified_image};
+use super::clean_audit::survivor_candidates;
+#[cfg(not(feature = "od7-read-trace"))]
+use super::clean_audit::{audit_reads, verified_image};
 #[cfg(not(feature = "od7-read-trace"))]
 use super::writer::writer_passed;
 pub(super) use super::writer::WriterResult;
@@ -15,22 +19,12 @@ use super::writer::{run_writer, PostState, StopReason, WriterFailure, ADMIN_TIME
 use super::*;
 #[cfg(feature = "od7-read-trace")]
 use super::{
+    clean_audit::{collect_reads, read_evidence},
     history::{HistoryProfile, Registration},
     writer::{PostIntervals, WriterProgress},
 };
 
 const LOG_INTERVAL: Duration = Duration::from_millis(25);
-const RESERVE_BYTES: u64 = 64 * 1024 * 1024;
-const IMAGE_WORK_BYTES: u64 = 8 * 1024 * 1024;
-const SEED_BYTES: usize = 96 * 1024;
-const STAGES: [&str; 5] = [
-    "ownership",
-    "hc2_resources",
-    "raft_leave",
-    "readiness",
-    "services",
-];
-
 pub(super) struct WriterSeed {
     pub(super) slot: u8,
     pub(super) partition: u32,
@@ -62,10 +56,6 @@ fn disk_checkpoint(evidence: &mut Evidence, stage: &str, paths: &[&Path]) {
         .all(|&bytes| bytes >= RESERVE_BYTES + IMAGE_WORK_BYTES));
 }
 
-fn checkpoint_digest(checkpoint: &Value) -> IMapReplicaDigest {
-    serde_json::from_value(checkpoint["digests"][0].clone()).expect("typed M3 digest")
-}
-
 fn image_sha256(digest: &IMapReplicaDigest) -> String {
     digest
         .image_sha256
@@ -74,29 +64,27 @@ fn image_sha256(digest: &IMapReplicaDigest) -> String {
         .collect()
 }
 
-fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    line.split_whitespace().find_map(|part| {
-        let (name, value) = part.split_once('=')?;
-        (name == key).then_some(value)
-    })
-}
-
 fn image_audit(
     cluster: &MemberCluster,
     slot: u8,
     partition: u32,
     image: &str,
-) -> Option<(u64, String)> {
+) -> Option<(u64, Value)> {
     let log =
         std::fs::read_to_string(cluster.spec.root.join(format!("member-{slot}.log"))).unwrap();
-    log.lines().rev().find_map(|line| {
+    let rows: Vec<_> = log.lines().enumerate().collect();
+    rows.into_iter().rev().find_map(|(_number, line)| {
         if !line.starts_with("HYDRACACHE_M3_AUDIT ")
             || field(line, "partition")?.parse().ok() != Some(partition)
             || field(line, "image")? != image
         {
             return None;
         }
-        Some((field(line, "bytes")?.parse().ok()?, line.to_owned()))
+        #[cfg(feature = "od7-read-trace")]
+        let source = json!({"file":bundle::RAFT,"member_slot":slot,"line":_number + 1});
+        #[cfg(not(feature = "od7-read-trace"))]
+        let source = json!(line);
+        Some((field(line, "bytes")?.parse().ok()?, source))
     })
 }
 
@@ -233,7 +221,7 @@ fn save_writer(
             }
             attempt["connection_generation"] = json!(generation);
             attempt["correlation"] = json!(row.map(|row| row.correlation));
-            #[cfg(feature = "od7-read-trace")]
+            attempt["sdk"] = json!(row.map(read_index_trace::sdk_record));
             if let Some(row) = row {
                 attempt["sdk_response_decoded"] = json!(row.grpc_decoded_response_ns.is_some());
             }
@@ -325,17 +313,38 @@ struct LogTail {
     file: File,
     previous_poll_us: u128,
     partial: Vec<u8>,
+    line: usize,
 }
 
 impl LogTail {
     fn new(root: &Path, slot: usize) -> Self {
         let mut file = File::open(root.join(format!("member-{slot}.log"))).unwrap();
+        #[cfg(not(feature = "od7-read-trace"))]
         file.seek(SeekFrom::End(0)).unwrap();
+        #[cfg(feature = "od7-read-trace")]
+        let (line, partial) = {
+            use std::io::{BufRead, BufReader};
+            let mut reader = BufReader::new(&mut file);
+            let mut partial = Vec::new();
+            let mut line = 0;
+            while reader.read_until(b'\n', &mut partial).unwrap() != 0 && partial.ends_with(b"\n") {
+                line += 1;
+                partial.clear();
+            }
+            (line, partial)
+        };
         Self {
             slot,
             file,
             previous_poll_us: 0,
+            #[cfg(feature = "od7-read-trace")]
+            partial,
+            #[cfg(not(feature = "od7-read-trace"))]
             partial: Vec::new(),
+            #[cfg(feature = "od7-read-trace")]
+            line,
+            #[cfg(not(feature = "od7-read-trace"))]
+            line: 0,
         }
     }
 
@@ -345,10 +354,11 @@ impl LogTail {
         if let Some(end) = self.partial.iter().rposition(|&byte| byte == b'\n') {
             let complete = self.partial.drain(..=end).collect::<Vec<_>>();
             for line in String::from_utf8_lossy(&complete).lines() {
+                self.line += 1;
                 if LOG_PREFIXES.iter().any(|prefix| line.starts_with(prefix)) {
                     samples.push(json!({
                         "slot":self.slot, "since_post_us":now_us,
-                        "previous_poll_us":self.previous_poll_us, "line":line
+                        "previous_poll_us":self.previous_poll_us, "line":line, "source_line":self.line
                     }));
                 }
             }
@@ -363,7 +373,12 @@ async fn watch_drain(
     mut tails: [LogTail; 3],
     posted: Instant,
     post_status: &Cell<Option<u16>>,
-) -> (Vec<Value>, Option<(ExitStatus, u128)>, Vec<String>) {
+) -> (
+    Vec<Value>,
+    Option<(ExitStatus, u128)>,
+    Vec<String>,
+    [usize; 3],
+) {
     let mut samples = Vec::new();
     let mut errors = Vec::new();
     let mut exit = None;
@@ -383,77 +398,15 @@ async fn watch_drain(
         if (post_status.get().is_some() && (post_status.get() != Some(200) || exit.is_some()))
             || posted.elapsed() >= ADMIN_TIMEOUT
         {
-            return (samples, exit, errors);
+            return (
+                samples,
+                exit,
+                errors,
+                tails.each_ref().map(|tail| tail.line),
+            );
         }
         sleep(LOG_INTERVAL).await;
     }
-}
-
-fn check_stages(
-    samples: &[Value],
-    copy: &CopySeed,
-    source_image: &str,
-    expected_bytes: u64,
-) -> Value {
-    let mut drain = Vec::new();
-    let mut snapshots = Vec::new();
-    let mut active_epoch = None;
-    let mut encoded_bytes = None;
-    let mut cursor = 0;
-    let mut cursor_regressed = false;
-    let mut image_mismatch = false;
-    let mut fault_hits = 0;
-    let mut moved_at_us = 0;
-    let mut max_observed_gap_us = 0;
-    for sample in samples {
-        let line = sample["line"].as_str().unwrap();
-        fault_hits += usize::from(line.starts_with("HYDRACACHE_TEST_RAFT_OUTBOUND_FAULT_HIT "));
-        if sample["slot"] != 0 {
-            continue;
-        }
-        let stage = field(line, "stage");
-        let mut movement = line.starts_with("HYDRACACHE_IMAP_DRAIN ");
-        if movement && field(line, "complete") == Some("true") {
-            drain.push(stage.unwrap());
-        }
-        if line.starts_with("HYDRACACHE_IMAP_SNAPSHOT ") {
-            image_mismatch |= field(line, "partition").and_then(|part| part.parse().ok())
-                != Some(copy.partition)
-                || field(line, "image") != Some(source_image);
-            let epoch = field(line, "epoch").and_then(|epoch| epoch.parse::<u64>().ok());
-            let bytes = field(line, "bytes").and_then(|bytes| bytes.parse::<u64>().ok());
-            image_mismatch |= active_epoch.is_some() && active_epoch != epoch;
-            image_mismatch |= bytes != Some(expected_bytes);
-            active_epoch = epoch;
-            encoded_bytes = bytes;
-            if let Some(next) = field(line, "next_chunk").and_then(|next| next.parse::<u64>().ok())
-            {
-                cursor_regressed |= next < cursor;
-                movement = next > cursor
-                    || stage.is_some_and(|stage| ["installed", "activated"].contains(&stage));
-                cursor = next;
-            }
-            if let Some(stage) = stage {
-                snapshots.push(stage);
-            }
-        }
-        if movement {
-            let observed_us = sample["since_post_us"].as_u64().unwrap();
-            max_observed_gap_us = max_observed_gap_us.max(observed_us.saturating_sub(moved_at_us));
-            moved_at_us = observed_us;
-        }
-    }
-    let mut sequence = snapshots.iter();
-    let ordered_snapshot = ["resume", "chunk_staged", "installed", "activated"]
-        .iter()
-        .all(|expected| sequence.any(|stage| stage == expected));
-    json!({
-        "drain_stages_completed":drain, "snapshot_stages":snapshots, "fault_hits":fault_hits,
-        "source_epoch":active_epoch,"encoded_image_bytes":encoded_bytes,"cursor_regressed":cursor_regressed,
-        "image_mismatch":image_mismatch,"observed_max_progress_gap_us":max_observed_gap_us,
-        "last_progress_observed_us":moved_at_us,
-        "passed":drain == STAGES && ordered_snapshot && !cursor_regressed && !image_mismatch && fault_hits == 0
-    })
 }
 
 async fn audit_pair(
@@ -497,6 +450,7 @@ async fn audit_pair(
     .map_err(|error| error.to_string())?
 }
 
+#[cfg(not(feature = "od7-read-trace"))]
 async fn audit_seed(
     evidence: &mut Evidence,
     cluster: &MemberCluster,
@@ -565,6 +519,7 @@ async fn audit_seed(
     (verified, usize::from(role_changed == Some(true)))
 }
 
+#[cfg(not(feature = "od7-read-trace"))]
 async fn audit_after(
     evidence: &mut Evidence,
     cluster: &MemberCluster,
@@ -627,6 +582,86 @@ async fn audit_after(
     (verified, role_changes)
 }
 
+#[cfg(feature = "od7-read-trace")]
+async fn capture_reads(
+    output: &mut File,
+    cluster: &MemberCluster,
+    http: &reqwest::Client,
+    candidates: &[[u8; 2]],
+    (partition, min_epoch): (u32, u64),
+    key: &Bytes,
+    mut writer_image: Option<&mut Evidence>,
+) {
+    use read_evidence::Row;
+
+    let before = audit_pair(cluster, http, candidates, partition, 1, min_epoch).await;
+    let slots = match before {
+        Ok((slots, checkpoint)) => {
+            let checkpoint = json!(checkpoint);
+            if let Some(evidence) = writer_image.as_deref_mut() {
+                evidence.record(
+                    "writer_image",
+                    read_evidence::image_observation(partition, true, &checkpoint),
+                );
+            }
+            bundle::json_line(
+                &mut *output,
+                &Row::Before {
+                    partition,
+                    slots,
+                    checkpoint,
+                },
+            )
+            .unwrap();
+            slots
+        }
+        Err(error) => {
+            bundle::json_line(
+                &mut *output,
+                &Row::CutUnavailable {
+                    partition,
+                    before: true,
+                    error,
+                },
+            )
+            .unwrap();
+            candidates[0]
+        }
+    };
+    collect_reads(
+        partition,
+        slots,
+        &Bytes::new(),
+        |slot| cluster.clients[usize::from(slot)].get(key.clone(), None),
+        |read| bundle::json_line(&mut *output, &Row::from(read)).unwrap(),
+    )
+    .await;
+    let after = audit_pair(cluster, http, candidates, partition, 1, min_epoch).await;
+    let row = match after {
+        Ok((slots, checkpoint)) => {
+            let checkpoint = json!(checkpoint);
+            if let Some(evidence) = writer_image {
+                evidence.record(
+                    "writer_image",
+                    read_evidence::image_observation(partition, false, &checkpoint),
+                );
+            }
+            Row::After {
+                partition,
+                slots,
+                checkpoint,
+            }
+        }
+        Err(error) => Row::CutUnavailable {
+            partition,
+            before: false,
+            error,
+        },
+    };
+    bundle::json_line(&mut *output, &row).unwrap();
+    output.sync_data().unwrap();
+}
+
 fn preregister(
     cluster: &MemberCluster,
     evidence: &mut Evidence,
@@ -637,15 +672,15 @@ fn preregister(
     expected_image_bytes: Option<u64>,
 ) -> (String, u64) {
     let checkpoint = json!(copy.before);
-    let digest = checkpoint_digest(&checkpoint);
-    let image = image_sha256(&digest);
+    let digest = &copy.before.digests()[0];
+    let image = image_sha256(digest);
     let [source, backup] = [0, 1].map(|slot| image_audit(cluster, slot, copy.partition, &image));
     let encoded_bytes = source.as_ref().map(|(bytes, _)| *bytes);
     let storage_key_digest = |key: &[u8]| {
         let (_, internal) = fixture_imap_scope().locate(key.to_vec()).unwrap();
         sha256_hex(internal.as_bytes())
     };
-    evidence.record("clean_fixture", json!({
+    let fixture = json!({
         "copy":{
             "partition":copy.partition,"slots":[0,1],"key_sha256":sha256_hex(&copy.key), "value_sha256":sha256_hex(&copy.value),
             "key_bytes":copy.key.as_ref(),"storage_key_sha256":storage_key_digest(&copy.key),
@@ -663,7 +698,30 @@ fn preregister(
             "key_sha256":sha256_hex(&writer.key),"value_sha256":sha256_hex(&writer.initial_value),
             "checkpoint":writer.before,"ttl_ms":null
         })).collect::<Vec<_>>()
-    }));
+    });
+    #[cfg(feature = "od7-read-trace")]
+    let fixture = {
+        fn keep_key_index(seed: &mut Value) {
+            let raw = seed.as_object_mut().unwrap().remove("key_bytes").unwrap();
+            let raw: Vec<u8> = serde_json::from_value(raw).unwrap();
+            let index: u32 = std::str::from_utf8(&raw)
+                .unwrap()
+                .rsplit('/')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            seed["key_fixture_index"] = json!(index);
+        }
+        let mut fixture = fixture;
+        keep_key_index(&mut fixture["copy"]);
+        keep_key_index(&mut fixture["ranking"]);
+        for writer in fixture["writers"].as_array_mut().unwrap() {
+            keep_key_index(writer);
+        }
+        fixture
+    };
+    evidence.record("clean_fixture", fixture);
     let encoded_bytes = encoded_bytes
         .expect("clean M3 requires the passive HYDRACACHE_M3_AUDIT marker in the source daemon");
     assert_eq!(
@@ -736,6 +794,13 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
         "HYDRACACHE_M3_FORWARD_WRITERS requires od7-read-trace"
     );
     let mut evidence = Evidence::new(root);
+    #[cfg(feature = "od7-read-trace")]
+    let process_root = {
+        evidence.bundled = true;
+        bundle::process_root(&evidence.root)
+    };
+    #[cfg(not(feature = "od7-read-trace"))]
+    let process_root = evidence.root.join("processes");
     let expected_image_sha256 = std::env::var("HYDRACACHE_M3_IMAGE_SHA256").ok();
     let expected_image_bytes = std::env::var("HYDRACACHE_M3_IMAGE_BYTES").ok().map(|raw| {
         raw.parse::<u64>()
@@ -779,7 +844,7 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
         "runner_sha256":imap_hc2_campaign::digest_file(&std::env::current_exe().unwrap()).unwrap()
     });
     #[cfg(feature = "od7-read-trace")]
-    let registration = HistoryProfile::V1.register(registration);
+    let registration = HistoryProfile::V2.register(registration);
     evidence.record("registration", registration);
     let evidence_dir = evidence.root.clone();
     #[cfg(feature = "od7-read-trace")]
@@ -791,7 +856,7 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
             "m3-clean",
             &pki(),
             MemberOptions {
-                artifact_root: Some(evidence.root.join("processes")),
+                artifact_root: Some(process_root.clone()),
                 fixed_owners: Some(roster),
                 drain_timeout_ms: Some(DRAIN_MS),
                 #[cfg(feature = "od7-read-trace")]
@@ -903,7 +968,8 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
     let tails = std::array::from_fn(|slot| LogTail::new(&cluster.spec.root, slot));
     evidence.record(
         "admin_post",
-        json!({"partition":partition,"since_post_us":0}),
+        json!({"partition":partition,"since_post_us":0,
+            "log_lines":if cfg!(feature = "od7-read-trace") { Some(tails.each_ref().map(|tail| tail.line)) } else { None }}),
     );
     let posted = Instant::now();
     #[cfg(feature = "od7-read-trace")]
@@ -925,7 +991,7 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
         post_status.set(Some(response.status.unwrap_or(0)));
         response
     };
-    let (response, first, second, (samples, exit, observer_errors)) = tokio::join!(biased;
+    let (response, first, second, (samples, exit, observer_errors, _end_lines)) = tokio::join!(biased;
         post,
         write_during_post(clients.first().map(|(_, client)| client), &writers[0], posted, &post_state, &writer_failure),
         write_during_post(clients.get(1).map(|(_, client)| client), &writers[1], posted, &post_state, &writer_failure),
@@ -934,8 +1000,18 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
     #[cfg(feature = "od7-read-trace")]
     let sdk_trace = sdk_trace.finish();
     let results = [first, second];
-    let body = response.bytes.as_ref().and_then(|bytes| {
-        std::fs::write(evidence.root.join("admin-response.body"), bytes).unwrap();
+    #[cfg(feature = "od7-read-trace")]
+    evidence.record(
+        "sdk_capture",
+        read_index_trace::capture_extras(
+            &sdk_trace,
+            results.each_ref().map(|result| result.attempts.len()),
+        ),
+    );
+    let _body = response.bytes.as_ref().and_then(|bytes| {
+        let mut file = File::create(evidence.root.join("admin-response.body")).unwrap();
+        file.write_all(bytes).unwrap();
+        file.sync_all().unwrap();
         match serde_json::from_slice::<Value>(bytes) {
             Ok(body) => Some(body),
             Err(error) => {
@@ -949,20 +1025,23 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
     });
     let admin_response = json!({
         "status":response.status,"headers_since_post_us":response.headers_us,"since_post_us":response.finished_us,
-        "body":body,"error":response.error,"body_sha256":response.bytes.as_ref().map(|bytes| sha256_hex(bytes))
+        "body":_body,"error":response.error,"body_sha256":response.bytes.as_ref().map(|bytes| sha256_hex(bytes))
     });
     #[cfg(feature = "od7-read-trace")]
     let post_intervals = PostIntervals::new(response.finished_us);
     #[cfg(feature = "od7-read-trace")]
     let admin_response = {
         let mut admin_response = admin_response;
+        admin_response.as_object_mut().unwrap().remove("body");
+        admin_response["timed_out"] = json!(response.timed_out);
+        admin_response["body_file"] = json!("admin-response.body");
         admin_response["post_intervals_us"] = json!(post_intervals);
         admin_response
     };
     evidence.record("admin_response", admin_response);
-    let mut writers_overlapped = true;
+    let mut _writers_overlapped = true;
     for ((writer, result), (_ingress, _)) in writers.iter().zip(&results).zip(&clients) {
-        writers_overlapped &= save_writer(
+        _writers_overlapped &= save_writer(
             &mut evidence,
             writer,
             result,
@@ -986,13 +1065,23 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
         );
     }
     for sample in &samples {
-        evidence.record("stage_observed", sample.clone());
+        let mut sample = sample.clone();
+        #[cfg(feature = "od7-read-trace")]
+        sample.as_object_mut().unwrap().remove("line");
+        #[cfg(feature = "od7-read-trace")]
+        {
+            sample["file"] = json!(bundle::RAFT);
+        }
+        #[cfg(not(feature = "od7-read-trace"))]
+        sample.as_object_mut().unwrap().remove("source_line");
+        evidence.record("stage_observed", sample);
     }
-    let stages = check_stages(&samples, &copy, &source_image, image_bytes);
+    let stages = check_stages(&samples, copy.partition, &source_image, image_bytes);
     evidence.record("stage_summary", stages.clone());
     evidence.record("departing_exit", json!({
         "status":exit.map(|(status, _)| status.to_string()),"success":exit.map(|(status, _)| status.success()),
-        "since_post_us":exit.map(|(_, at)| at),"observer_errors":observer_errors
+        "since_post_us":exit.map(|(_, at)| at),"observer_errors":observer_errors,
+        "log_lines":if cfg!(feature = "od7-read-trace") { Some(_end_lines) } else { None }
     }));
     let complete = response.status == Some(200);
     if !complete && exit.is_none() {
@@ -1011,77 +1100,146 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
         };
         evidence.record("failed_drain_roster", roster);
     }
-    let (replicas_verified, role_changes) = audit_after(
-        &mut evidence,
-        &cluster,
-        &http,
-        &copy,
-        &writers,
-        &results,
-        complete,
-    )
-    .await;
-    let (ranking_verified, ranking_role_changes) =
-        audit_seed(&mut evidence, &cluster, &http, &ranking, None, complete).await;
-    let replicas_verified = replicas_verified && ranking_verified;
-    let drain_body_ok = body
-        .is_some_and(|body| body["drain"]["timed_out"] == false && body["drain"]["remaining"] == 0);
-    let deadline_us = u128::from(DRAIN_MS) * 1_000;
-    let within_deadline = response.finished_us <= deadline_us
-        && exit.is_some_and(|(status, at)| status.success() && at <= deadline_us);
-    #[cfg(feature = "od7-read-trace")]
-    let (trace_complete, trace_run_passed) =
-        match Registration::read(&evidence.root).and_then(|registration| {
-            read_index_trace::save(
-                &mut evidence,
-                &cluster.spec.root,
-                &writers[..writer_count],
-                &results[..writer_count],
-                sdk_trace,
-                &registration,
-                exit.is_some(),
-            )
-        }) {
-            Ok(trace) => (trace.complete, trace.run_passed),
-            Err(error) => {
-                evidence.record(
-                    "m3_read_index",
-                    json!({"complete":false, "error":error.to_string()}),
-                );
-                (false, false)
-            }
-        };
-    drop(cluster);
     #[cfg(not(feature = "od7-read-trace"))]
-    let trace_run_passed = true;
-    let passed = complete
-        && drain_body_ok
-        && within_deadline
-        && writers_overlapped
-        && writer_failure.is_none()
-        && stages["passed"] == true
-        && observer_errors.is_empty()
-        && replicas_verified
-        && trace_run_passed;
-    let clean_result = json!({
-        "passed":passed,"within_deadline":within_deadline,"replicas_verified":replicas_verified,
-        "drain_body_ok":drain_body_ok,"writers_overlapped":writers_overlapped,"writers_ok":writer_failure.is_none(),
-        "stages_ok":stages["passed"], "role_changes":role_changes + ranking_role_changes
-    });
-    #[cfg(feature = "od7-read-trace")]
-    let clean_result = {
-        let mut result = clean_result;
-        result["trace_complete"] = json!(trace_complete);
-        result
+    let (replicas_verified, role_changes) = {
+        let (replicas_verified, role_changes) = audit_after(
+            &mut evidence,
+            &cluster,
+            &http,
+            &copy,
+            &writers,
+            &results,
+            complete,
+        )
+        .await;
+        let (ranking_verified, ranking_role_changes) =
+            audit_seed(&mut evidence, &cluster, &http, &ranking, None, complete).await;
+        (
+            replicas_verified && ranking_verified,
+            role_changes + ranking_role_changes,
+        )
     };
-    evidence.record("clean_result", clean_result);
+    #[cfg(feature = "od7-read-trace")]
+    {
+        let mut reads = File::create(evidence.root.join(read_evidence::FILE)).unwrap();
+        let candidates: &[[u8; 2]] = if complete {
+            &[[1, 2], [2, 1]]
+        } else {
+            &[[1, 2], [2, 1], [0, 1]]
+        };
+        capture_reads(
+            &mut reads,
+            &cluster,
+            &http,
+            candidates,
+            (copy.partition, copy.before.epoch() + u64::from(complete)),
+            &copy.key,
+            None,
+        )
+        .await;
+        for (index, seed) in writers.iter().chain(std::iter::once(&ranking)).enumerate() {
+            let candidates = survivor_candidates([seed.slot, 3 - seed.slot], complete);
+            capture_reads(
+                &mut reads,
+                &cluster,
+                &http,
+                &candidates,
+                (seed.partition, seed.before.epoch()),
+                &seed.key,
+                (index < writer_count).then_some(&mut evidence),
+            )
+            .await;
+        }
+        reads.sync_all().unwrap();
+    }
+    drop(cluster);
+    #[cfg(feature = "od7-read-trace")]
+    let passed =
+        finish_history(&mut evidence, &process_root).expect("close the M3 evidence bundle");
+
+    #[cfg(not(feature = "od7-read-trace"))]
+    let passed = {
+        let drain_body_ok = _body.is_some_and(|body| {
+            body["drain"]["timed_out"] == false && body["drain"]["remaining"] == 0
+        });
+        let deadline_us = u128::from(DRAIN_MS) * 1_000;
+        let within_deadline = response.finished_us <= deadline_us
+            && exit.is_some_and(|(status, at)| status.success() && at <= deadline_us);
+        let drain_valid = complete
+            && drain_body_ok
+            && within_deadline
+            && stages["passed"] == true
+            && observer_errors.is_empty();
+        let passed =
+            drain_valid && _writers_overlapped && writer_failure.is_none() && replicas_verified;
+        let mut clean_result = json!({
+            "http_ok":complete,"within_deadline":within_deadline,"drain_body_ok":drain_body_ok,
+            "writers_overlapped":_writers_overlapped,"writers_ok":writer_failure.is_none(),
+            "stages_ok":stages["passed"],"observers_ok":observer_errors.is_empty()
+        });
+        clean_result["passed"] = json!(passed);
+        clean_result["replicas_verified"] = json!(replicas_verified);
+        clean_result["role_changes"] = json!(role_changes);
+        if passed {
+            evidence
+                .finish_legacy_clean(clean_result, response.status)
+                .unwrap();
+        } else {
+            evidence.record("clean_result", clean_result);
+        }
+        passed
+    };
     assert!(
         passed,
         "clean M3 failed; evidence {}",
         evidence.root.display()
     );
-    evidence.record("complete", json!({"status":response.status}));
-    evidence.preserve().unwrap();
-    evidence.finished = true;
     println!("M3 evidence {}", evidence.root.display());
+}
+
+#[cfg(feature = "od7-read-trace")]
+fn finish_history(evidence: &mut Evidence, process_root: &Path) -> io::Result<bool> {
+    let mut registration = Registration::read_timeline(&evidence.root)?;
+    let nodes = read_index_trace::fixture_member_nodes(process_root, &registration.members);
+    bundle::export_logs(&evidence.root, process_root, nodes.as_ref().copied().ok())?;
+
+    let started = Instant::now();
+    let mut stores = Vec::new();
+    let mut unreadable = Vec::new();
+    match tempfile::tempdir() {
+        Ok(copies) => {
+            for (slot, report) in
+                epoch_store::read_stopped_stores(process_root, &registration.members, copies.path())
+            {
+                match report {
+                    Ok(report) => stores.push(report),
+                    Err(error) => unreadable.push(json!({"error":"stopped_store_unreadable",
+                        "member_slot":slot,"kind":format!("{:?}", error.kind())})),
+                }
+            }
+        }
+        Err(error) => unreadable.push(
+            json!({"error":"stopped_store_copy_unavailable","kind":format!("{:?}", error.kind())}),
+        ),
+    }
+    bundle::write_json(&evidence.root, bundle::STORES, &stores)?;
+    let sled_read_us = started.elapsed().as_micros();
+    if !unreadable.is_empty() {
+        evidence.record("stopped_store_errors", json!(unreadable));
+    }
+    let mut assessed = nodes.and_then(|_| registration.load_terminal_cuts(&evidence.root))
+        .and_then(|()| read_index_trace::evaluate(&evidence.root, &registration, &stores))
+        .inspect_err(|error| {
+            let _ = bundle::write_json(&evidence.root, bundle::VERDICT, &json!({
+                "passed":false,"reasons":[{"error":"evidence_invalid","detail":error.to_string()}]
+            }));
+        })?;
+    assessed.verdict["cost"]["sled_read_us"] = json!(sled_read_us);
+    assessed.verdict["cost"]["checker_peak_rss_bytes"] = json!(bundle::peak_rss_bytes());
+    bundle::write_history(&evidence.root, &assessed.history)?;
+    bundle::write_json(&evidence.root, "m3-read-index.json", &assessed.trace)?;
+    evidence.finish_bundle(
+        registration.writer_attempts.iter().flatten().count(),
+        assessed.verdict,
+    )
 }

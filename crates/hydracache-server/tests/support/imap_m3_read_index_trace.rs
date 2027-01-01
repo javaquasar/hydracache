@@ -9,12 +9,8 @@ use hydracache_cluster_raft::RaftFenceRefusal;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-#[cfg(target_os = "linux")]
 use super::{
-    clean::{WriterResult, WriterSeed},
-    Evidence,
-};
-use super::{
+    bundle::{self, invalid, Timeline},
     history::{self, HistoryInput, PutBounds},
     writer_generation, writer_ingress, MAX_ATTEMPTS,
 };
@@ -451,8 +447,41 @@ struct ReadRecords {
     effects: Vec<ServerRow<Value>>,
 }
 
+type LogLines = Box<dyn Iterator<Item = io::Result<(usize, String)>>>;
+
 fn read_owner_records(
     process_root: &Path,
+    seeds: &[confirmation::Prefix],
+    expected_nodes: Option<&[u64; 3]>,
+    expected_run: Option<&str>,
+    refreshed_slots: Option<&BTreeMap<Invocation, u8>>,
+    history_profile: Option<history::HistoryProfile>,
+) -> io::Result<ReadRecords> {
+    read_records(
+        |slot| {
+            let file = File::open(process_root.join(format!("member-{slot}.log")))?;
+            let mut reader = BufReader::new(file);
+            let mut line = 0;
+            Ok(Box::new(std::iter::from_fn(move || {
+                let mut buffer = String::new();
+                line += 1;
+                match reader.read_line(&mut buffer) {
+                    Ok(0) => None,
+                    Ok(_) => Some(Ok((line, buffer))),
+                    Err(error) => Some(Err(error)),
+                }
+            })))
+        },
+        seeds,
+        expected_nodes,
+        expected_run,
+        refreshed_slots,
+        history_profile,
+    )
+}
+
+fn read_records(
+    mut member_lines: impl FnMut(u8) -> io::Result<LogLines>,
     seeds: &[confirmation::Prefix],
     expected_nodes: Option<&[u64; 3]>,
     expected_run: Option<&str>,
@@ -463,33 +492,22 @@ fn read_owner_records(
     let mut forwards = ForwardTraces::default();
     let mut errors = Vec::new();
     let mut epoch_log_error = None;
-    let check_epoch_sequence = matches!(history_profile, Some(history::HistoryProfile::V1));
+    let check_epoch_sequence = history_profile.is_some();
     let mut epoch_rows = Vec::new();
     let mut snapshot_rows = Vec::new();
     let mut effect_rows = Vec::new();
     let mut watch_rows = BTreeMap::<_, Vec<_>>::new();
     for member_slot in 0..3 {
-        let file = File::open(process_root.join(format!("member-{member_slot}.log"))).map_err(
-            |error| io::Error::new(error.kind(), format!("member {member_slot} log: {error}")),
-        )?;
+        let rows = member_lines(member_slot).map_err(|error| {
+            io::Error::new(error.kind(), format!("member {member_slot} log: {error}"))
+        })?;
         let expected_node = expected_nodes.map(|nodes| nodes[usize::from(member_slot)]);
         let mut process_run = expected_run.map(str::to_owned);
-        let mut reader = BufReader::new(file);
-        let mut buffer = String::new();
-        let mut line_number = 0;
         let mut expected = 1u64;
-        loop {
-            buffer.clear();
-            line_number += 1;
-            let bytes = reader.read_line(&mut buffer).map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!("member {member_slot} log line {line_number}: {error}"),
-                )
+        for row in rows {
+            let (line_number, buffer) = row.map_err(|error| {
+                io::Error::new(error.kind(), format!("member {member_slot} log: {error}"))
             })?;
-            if bytes == 0 {
-                break;
-            }
             let terminated = buffer.strip_suffix('\n');
             let line = terminated.map_or(buffer.as_str(), |line| {
                 line.strip_suffix('\r').unwrap_or(line)
@@ -833,8 +851,31 @@ fn cluster_redelivery_errors(
         }
     }
     let mut effects = BTreeMap::new();
-    for row in effect_rows {
+    let mut by_prefix = BTreeMap::<_, Vec<usize>>::new();
+    let mut by_hash = BTreeMap::<_, Vec<usize>>::new();
+    let certificate_key = |prefix: &Value| {
+        let typed = confirmation::Prefix::deserialize(prefix).ok()?;
+        Some((
+            typed.partition,
+            typed.epoch,
+            typed.version,
+            typed.previous,
+            typed.digest,
+        ))
+    };
+    for (position, row) in effect_rows.iter().enumerate() {
         let data = &row.record["data"];
+        if let Some(hash) = data["entry_sha256"].as_str() {
+            by_hash.entry(hash).or_default().push(position);
+        }
+        if let Some(key) = certificate_key(&data["proposal"]) {
+            by_prefix.entry(key).or_default().push(position);
+        }
+        if data["before"] != data["after"] && data["proposal"] != data["after"] {
+            if let Some(key) = certificate_key(&data["after"]) {
+                by_prefix.entry(key).or_default().push(position);
+            }
+        }
         let Some(((run, index, term, hash), node)) = effect_entry(row).zip(data["node"].as_u64())
         else {
             continue;
@@ -1026,7 +1067,15 @@ fn cluster_redelivery_errors(
                 let predecessor_effect = predecessor.is_some() || failed_flush.is_some();
                 let mut effective = BTreeSet::new();
                 let mut valid = true;
-                for row in effect_rows {
+                let candidates = certificate_key(&prefix)
+                    .and_then(|key| by_prefix.get(&key))
+                    .into_iter()
+                    .flatten()
+                    .chain(by_hash.get(expected_hash.as_str()).into_iter().flatten())
+                    .copied()
+                    .collect::<BTreeSet<_>>();
+                for position in candidates {
+                    let row = &effect_rows[position];
                     let data = &row.record["data"];
                     // One applied entry fills all of these fields, so a row that
                     // names this certificate anywhere must name it everywhere.
@@ -1235,7 +1284,10 @@ fn cluster_redelivery_errors(
     errors
 }
 
-fn fixture_member_nodes(process_root: &Path, names: &[String; 3]) -> io::Result<[u64; 3]> {
+pub(super) fn fixture_member_nodes(
+    process_root: &Path,
+    names: &[String; 3],
+) -> io::Result<[u64; 3]> {
     #[derive(Deserialize)]
     struct Identity {
         node_id: String,
@@ -7961,12 +8013,34 @@ fn validate_proposed_value_digest(
     Ok(())
 }
 
-fn sdk_record(row: &RequestStages) -> Value {
+pub(super) fn sdk_record(row: &RequestStages) -> Value {
     json!({
         "generation":row.generation, "correlation":row.correlation,
         "invoke_submit_ns":row.invoke_submit_ns, "grpc_send_poll_ns":row.grpc_send_poll_ns,
         "grpc_decoded_response_ns":row.grpc_decoded_response_ns, "invoke_done_ns":row.invoke_done_ns,
     })
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn capture_extras(sdk: &Capture, attempts: [usize; 2]) -> Value {
+    let extras: Vec<_> = sdk
+        .rows
+        .iter()
+        .enumerate()
+        .filter(|(index, row)| {
+            let writer = index / MAX_ATTEMPTS as usize;
+            let seq = index % MAX_ATTEMPTS as usize;
+            (seq >= attempts[writer] || row.invoke_submit_ns.is_none())
+                && (row.generation != 0
+                    || row.correlation != 0
+                    || row.invoke_submit_ns.is_some()
+                    || row.grpc_send_poll_ns.is_some()
+                    || row.grpc_decoded_response_ns.is_some()
+                    || row.invoke_done_ns.is_some())
+        })
+        .map(|(index, row)| json!({"capture_slot":index,"sdk":sdk_record(row)}))
+        .collect();
+    json!({"repeated_stages":sdk.repeated_stages,"extras":extras})
 }
 
 fn reconcile<'a>(
@@ -8101,10 +8175,10 @@ fn reconcile<'a>(
 /// The clean fixture keeps one backup of each partition.
 const CLEAN_BACKUPS: usize = 1;
 
-#[cfg(target_os = "linux")]
-pub(super) struct TraceResult {
-    pub(super) complete: bool,
-    pub(super) run_passed: bool,
+pub(super) struct Assessment {
+    pub(super) history: Value,
+    pub(super) trace: Value,
+    pub(super) verdict: Value,
 }
 
 fn successful_put_bounds(
@@ -8220,21 +8294,27 @@ pub(super) fn replay_full_history(
 ) -> io::Result<Result<Value, Value>> {
     let registration = history::Registration::read(root)?;
     let process_root = root.join("processes");
-    let nodes = fixture_member_nodes(&process_root, &registration.members)?;
     let seeds: Vec<_> = registration
         .partitions
         .iter()
         .map(|partition| partition.seed)
         .collect();
     let refreshed_slots = BTreeMap::new();
-    let records = read_owner_records(
-        &process_root,
-        &seeds,
-        Some(&nodes),
-        Some(&registration.run),
-        registration.forward.then_some(&refreshed_slots),
-        Some(registration.profile),
-    )?;
+    let refreshed = registration.forward.then_some(&refreshed_slots);
+    let (nodes, records) = if registration.profile == history::HistoryProfile::V2 {
+        read_bundle_records(root, &registration, &seeds)?
+    } else {
+        let nodes = fixture_member_nodes(&process_root, &registration.members)?;
+        let records = read_owner_records(
+            &process_root,
+            &seeds,
+            Some(&nodes),
+            Some(&registration.run),
+            refreshed,
+            Some(registration.profile),
+        )?;
+        (nodes, records)
+    };
     let successes = registration.successful_puts(root)?;
     if let Some(error) = records.errors.first() {
         return Ok(Err(error.clone()));
@@ -8253,84 +8333,517 @@ pub(super) fn replay_full_history(
     )
 }
 
-#[cfg(target_os = "linux")]
-pub(super) fn save(
-    evidence: &mut Evidence,
-    process_root: &Path,
-    writers: &[WriterSeed],
-    results: &[WriterResult],
-    sdk: Capture,
+fn read_bundle_records(
+    root: &Path,
     registration: &history::Registration,
-    departed: bool,
-) -> io::Result<TraceResult> {
-    let fixture_nodes = fixture_member_nodes(process_root, &registration.members)?;
+    seeds: &[confirmation::Prefix],
+) -> io::Result<([u64; 3], ReadRecords)> {
+    let (nodes, members) = bundle::read_logs(root)?;
+    Ok((
+        nodes,
+        decode_bundle_records(nodes, members, registration, seeds)?,
+    ))
+}
+
+fn decode_bundle_records(
+    nodes: [u64; 3],
+    mut members: bundle::MemberLines,
+    registration: &history::Registration,
+    seeds: &[confirmation::Prefix],
+) -> io::Result<ReadRecords> {
+    let refreshed_slots = BTreeMap::new();
+    read_records(
+        |slot| {
+            Ok(Box::new(
+                std::mem::take(&mut members[usize::from(slot)])
+                    .into_iter()
+                    .map(Ok),
+            ))
+        },
+        seeds,
+        Some(&nodes),
+        Some(&registration.run),
+        registration.forward.then_some(&refreshed_slots),
+        Some(registration.profile),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedSdk {
+    generation: u64,
+    correlation: u64,
+    #[serde(deserialize_with = "required_nullable")]
+    invoke_submit_ns: Option<u64>,
+    #[serde(deserialize_with = "required_nullable")]
+    grpc_send_poll_ns: Option<u64>,
+    #[serde(deserialize_with = "required_nullable")]
+    grpc_decoded_response_ns: Option<u64>,
+    #[serde(deserialize_with = "required_nullable")]
+    invoke_done_ns: Option<u64>,
+}
+
+impl From<SavedSdk> for RequestStages {
+    fn from(row: SavedSdk) -> Self {
+        Self {
+            generation: row.generation,
+            correlation: row.correlation,
+            invoke_submit_ns: row.invoke_submit_ns,
+            grpc_send_poll_ns: row.grpc_send_poll_ns,
+            grpc_decoded_response_ns: row.grpc_decoded_response_ns,
+            invoke_done_ns: row.invoke_done_ns,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct WriterSdk {
+    #[serde(deserialize_with = "required_nullable")]
+    sdk: Option<SavedSdk>,
+}
+
+struct WriterEvidence {
+    sdk: Capture,
+    rows: [Vec<Value>; 2],
+    progress: bool,
+    all_applied: bool,
+}
+
+fn writer_attempt(row: &Value) -> WriterAttempt<'_> {
+    WriterAttempt {
+        writer_slot: row["writer_slot"].as_u64().unwrap() as u8,
+        partition: row["partition"].as_u64().unwrap() as u32,
+        seq: row["seq"].as_u64().unwrap(),
+        outcome: row["outcome"].as_str().unwrap(),
+        error_code: row["error_code"].as_str(),
+        retry_advice: row["retry_advice"].as_str(),
+        peer_rejected: row["sdk_peer_rejected"] == true,
+        value_sha256: row["value_sha256"].as_str(),
+    }
+}
+
+fn writer_evidence(
+    root: &Path,
+    registration: &history::Registration,
+    timeline: &Timeline,
+) -> io::Result<WriterEvidence> {
+    use super::writer::{PostIntervals, StopReason, WriterProgress};
+
+    let capture = timeline.one("sdk_capture")?;
+    if capture["repeated_stages"] != 0 {
+        return Err(invalid("repeated_sdk_stage"));
+    }
+    if capture["extras"] != json!([]) {
+        return Err(invalid("unmatched_sdk_event"));
+    }
+    let admin = timeline.one("admin_response")?;
+    let post_us = admin["since_post_us"]
+        .as_u64()
+        .ok_or_else(|| invalid("invalid_admin_response_time"))?;
+    let intervals = PostIntervals::new(u128::from(post_us));
+    if admin["post_intervals_us"] != json!(intervals) {
+        return Err(invalid("post_intervals_mismatch"));
+    }
+    let active = registration.writer_attempts.iter().flatten().count();
+    let mut result = WriterEvidence {
+        sdk: Capture {
+            rows: vec![RequestStages::default(); active * MAX_ATTEMPTS as usize],
+            repeated_stages: 0,
+        },
+        rows: std::array::from_fn(|_| Vec::new()),
+        progress: true,
+        all_applied: true,
+    };
+    let completions = timeline.rows("writer_complete");
+    let checks = timeline.rows("writer_attempt_checks");
+    let connects = timeline.rows("writer_connect");
+    if completions.len() != active || checks.len() != active || connects.len() != active {
+        return Err(invalid("unexpected_writer_timeline_rows"));
+    }
+    let mut first_failed = None;
+    for (number, count) in registration.writer_attempts.iter().enumerate() {
+        let Some(count) = count else { continue };
+        if *count > MAX_ATTEMPTS {
+            return Err(invalid("writer_attempt_limit"));
+        }
+        let slot = (number + 1) as u8;
+        let partition = registration.partitions[2 + number].seed.partition;
+        let ingress_slot = writer_ingress(slot, registration.forward);
+        let port = super::PORTS[9 + usize::from(ingress_slot)];
+        let connect = &connects[number];
+        if connect["writer_slot"] != slot
+            || connect["ingress_slot"] != ingress_slot
+            || connect["ingress_port"] != port
+        {
+            return Err(invalid("writer_ingress_mismatch"));
+        }
+        let mut previous_finished = 0;
+        let mut correlations = BTreeSet::new();
+        let mut acknowledged = 0;
+        let rows = &mut result.rows[number];
+        let file = File::open(root.join(format!("writer-{slot}.jsonl")))?;
+        for (index, line) in BufReader::new(file).lines().enumerate() {
+            let line = line?;
+            let row: Value = serde_json::from_str(&line)?;
+            let seq = index as u64 + 1;
+            let bad = || invalid("invalid_writer_attempt");
+            let started = row["started_us"].as_u64().ok_or_else(bad)?;
+            let finished = row["finished_us"].as_u64().ok_or_else(bad)?;
+            let in_post = row["finished_in_post"].as_bool().ok_or_else(bad)?;
+            let outcome = row["outcome"].as_str().ok_or_else(bad)?;
+            let endpoint: std::net::SocketAddr =
+                Deserialize::deserialize(&row["ingress"]).map_err(|_| bad())?;
+            if row["seq"] != seq
+                || seq > *count
+                || row["writer_slot"] != slot
+                || row["partition"] != partition
+                || row["value_sha256"]
+                    != super::sha256_hex(format!("m3-writer-{slot}-{seq}").as_bytes())
+                || row["connection_generation"] != writer_generation(slot)
+                || endpoint.port() != port
+                || endpoint.ip() != std::net::Ipv4Addr::LOCALHOST
+                || started < previous_finished
+                || started > finished
+                || started > post_us
+                || (if in_post {
+                    finished > post_us
+                } else {
+                    finished < post_us || seq != *count
+                })
+                || row["sdk_peer_rejected"].as_bool().is_none()
+                || !matches!(
+                    outcome,
+                    "applied" | "rejected" | "local_timeout" | "sdk_error"
+                )
+                || ["error_code", "retry_advice", "error"].iter().any(|field| {
+                    !row.get(field)
+                        .is_some_and(|value| value.is_null() || value.is_string())
+                })
+                || ["error_code", "retry_advice"].iter().any(|field| {
+                    if outcome == "sdk_error" {
+                        row[field].as_str().is_none_or(str::is_empty)
+                    } else {
+                        !row[field].is_null()
+                    }
+                })
+                || (outcome != "sdk_error" && row["sdk_peer_rejected"] == true)
+                || (matches!(outcome, "local_timeout" | "sdk_error") != row["error"].is_string())
+            {
+                return Err(bad());
+            }
+            previous_finished = finished;
+            let WriterSdk { sdk } =
+                serde_json::from_str(&line).map_err(|_| invalid("invalid_sdk_record"))?;
+            if let Some(sdk) = sdk {
+                let sdk: RequestStages = sdk.into();
+                let (_, correlation) = sdk_request(&sdk, slot).map_err(invalid)?;
+                let submit = sdk.invoke_submit_ns.unwrap() / 1_000;
+                if row["correlation"] != correlation
+                    || !correlations.insert(correlation)
+                    || row["sdk_response_decoded"] != sdk.grpc_decoded_response_ns.is_some()
+                    || submit < started
+                    || submit > finished
+                    || sdk
+                        .invoke_done_ns
+                        .is_some_and(|time| time / 1_000 > finished)
+                {
+                    return Err(invalid("sdk_receipt_mismatch"));
+                }
+                result.sdk.rows[sdk_slot(slot, seq)] = sdk;
+            } else if row.get("correlation") != Some(&Value::Null)
+                || row.get("sdk_response_decoded").is_some()
+            {
+                return Err(invalid("sdk_receipt_mismatch"));
+            }
+            if outcome == "applied" {
+                acknowledged += 1;
+            } else if first_failed.is_none_or(|(time, _, _)| finished < time) {
+                first_failed = Some((finished, slot, seq));
+            }
+            rows.push(row);
+        }
+        if rows.len() as u64 != *count {
+            return Err(invalid("writer_attempt_count_mismatch"));
+        }
+        result.all_applied &= acknowledged == *count;
+        let completion = &completions[number];
+        let stop: StopReason = Deserialize::deserialize(&completion["stop_reason"])?;
+        let hit_admin = stop == StopReason::AdminTimeout;
+        let hit_attempt_limit = stop == StopReason::AttemptLimit;
+        let completed_in_post = rows
+            .last()
+            .is_none_or(|row| row["finished_in_post"] == true);
+        let normal_stop = if completed_in_post {
+            StopReason::PostDone
+        } else {
+            StopReason::InFlightAtPostDone
+        };
+        let observed_admin_timeout = admin["timed_out"] == true
+            || post_us >= super::writer::ADMIN_TIMEOUT.as_micros() as u64
+            || previous_finished >= super::writer::ADMIN_TIMEOUT.as_micros() as u64;
+        if stop != normal_stop
+            && !(hit_attempt_limit && *count == MAX_ATTEMPTS && completed_in_post)
+            && !(hit_admin && observed_admin_timeout)
+            || stop == normal_stop && admin["timed_out"] == true
+            || stop == StopReason::PostDone && *count == MAX_ATTEMPTS
+        {
+            return Err(invalid("writer_stop_reason_mismatch"));
+        }
+        let progress = WriterProgress::from_attempts(rows, stop, intervals)
+            .ok_or_else(|| invalid("invalid_writer_progress"))?;
+        if *completion
+            != json!({
+                "writer_slot":slot,"partition":partition,"attempts":count,"acknowledged":acknowledged,
+                "applied_in_post":progress.acknowledged.iter().sum::<u64>(),
+                "hit_attempt_limit":hit_attempt_limit,"stop_reason":stop,"progress":progress
+            })
+            || checks[number]
+                != json!({"writer_slot":slot,"valid":true,"hit_admin_timeout":hit_admin})
+        {
+            return Err(invalid("writer_completion_mismatch"));
+        }
+        result.progress &= progress.passed();
+    }
+    match (first_failed, timeline.rows("writer_failed")) {
+        (None, []) => {}
+        (Some((time, _, _)), [failure]) if result.rows.iter().flatten().any(|row|
+            row["finished_us"] == time && row["outcome"] != "applied"
+            && failure == &json!({"writer_slot":row["writer_slot"], "seq":row["seq"], "since_post_us":time})
+        ) => {}
+        _ => return Err(invalid("writer_failure_mismatch")),
+    }
+    Ok(result)
+}
+
+pub(super) fn evaluate(
+    root: &Path,
+    registration: &history::Registration,
+    stores: &[super::epoch_store::StoreReport],
+) -> io::Result<Assessment> {
+    use super::clean_audit::read_evidence;
+    use std::time::Instant;
+
+    let started = Instant::now();
+    let timeline = Timeline::read(root)?;
+    let (nodes, members) = bundle::read_logs(root)?;
+    if nodes
+        != registration
+            .members
+            .each_ref()
+            .map(|name| hydracache::fnv1a64_bytes(name.as_bytes()).max(1))
+    {
+        return Err(invalid("invalid_bundle_raft_nodes"));
+    }
+    let mut checks = bundle::drain_checks(root, &timeline, &members, registration)?;
+    let writers = writer_evidence(root, registration, &timeline)?;
+    checks["writers_overlapped"] = json!(writers.progress);
+    checks["writers_ok"] = json!(writers.all_applied);
     let seeds: Vec<_> = registration
         .partitions
         .iter()
         .map(|partition| partition.seed)
         .collect();
-    let refreshed_slots = BTreeMap::new();
-    let forward_writers = registration.forward;
-    let mut records = read_owner_records(
-        process_root,
-        &seeds,
-        Some(&fixture_nodes),
-        Some(&registration.run),
-        forward_writers.then_some(&refreshed_slots),
-        Some(registration.profile),
-    )?;
-    if !departed {
-        records
-            .errors
-            .push(json!({"error":"history_departing_boundary_unverified",
-            "member_slot":0, "resolution":"stopped_history_replay"}));
-    }
-    let stores = departed
-        .then(|| super::epoch_store::departed_store(process_root, &registration.members[0]));
-    let history = registration.successful_puts(&evidence.root)
-        .map_err(|error| json!({"error":"history_invalid_writer_receipts","kind":format!("{:?}", error.kind())}))
-        .and_then(|successes| {
-            let store = stores.transpose()
-                .map_err(|error| json!({"error":"history_departing_boundary_unverified",
-                    "member_slot":0, "source":"stopped_raft_store","kind":format!("{:?}", error.kind()),
-                    "resolution":"stopped_history_replay"}))?;
-            check_full_history(registration, fixture_nodes, &records, &successes, store.as_slice())
-                .and_then(|report| put_history::validate(
-                    &evidence.root, registration, fixture_nodes, &records.calls, &records.epochs, report))
-        });
-    let attempts = writers.iter().zip(results).flat_map(|(writer, result)| {
-        result.attempts.iter().map(|attempt| WriterAttempt {
-            writer_slot: writer.slot,
-            partition: writer.partition,
-            seq: attempt["seq"].as_u64().unwrap(),
-            outcome: attempt["outcome"].as_str().unwrap(),
-            error_code: attempt["error_code"].as_str(),
-            retry_advice: attempt["retry_advice"].as_str(),
-            peer_rejected: attempt["sdk_peer_rejected"] == true,
-            value_sha256: attempt["value_sha256"].as_str(),
+    let records = decode_bundle_records(nodes, members, registration, &seeds)?;
+    let parse_us = started.elapsed().as_micros();
+
+    let started = Instant::now();
+    let cancelled = records
+        .calls
+        .values()
+        .filter(|call| call.reply.iter().any(|reply| reply.record.cancelled))
+        .count();
+    let physical_redeliveries: usize = records
+        .calls
+        .values()
+        .flat_map(|call| &call.put_path)
+        .filter_map(|path| {
+            path.record
+                .continuity
+                .as_ref()?
+                .get("redeliveries")?
+                .as_array()
         })
-    });
-    let report = trace_report(sdk, attempts, records, fixture_nodes, registration, history);
-    let result = TraceResult {
-        complete: report["complete"] == true,
-        run_passed: report["run_passed"] == true,
+        .map(Vec::len)
+        .sum();
+    let successes = registration.successful_puts(root)?;
+    let proof = if let Some(error) = records.errors.first() {
+        Err(error.clone())
+    } else {
+        check_full_history(registration, nodes, &records, &successes, stores)
     };
-    write_trace_report(&evidence.root, &report)?;
-    evidence.record(
-        "m3_read_index",
-        json!({
-            "complete":result.complete,
-            "run_passed":result.run_passed,
-            "calls":report["calls"].as_array().unwrap().len(),
-            "errors":report["errors"].as_array().unwrap().len(),
-            "forwarded_puts":report["forwarded_puts"],
-            "route_refusals":report["route_refusals"],
-        }),
+    let raft_check_us = started.elapsed().as_micros();
+    let started = Instant::now();
+    let proof = proof.and_then(|report| {
+        put_history::validate(
+            root,
+            registration,
+            nodes,
+            &records.calls,
+            &records.epochs,
+            report,
+        )
+    });
+    let mut trace = reconcile(
+        writers.sdk,
+        writers.rows.iter().flatten().map(writer_attempt),
+        records.calls,
+        records.errors,
+        Some(nodes),
+        CLEAN_BACKUPS,
+        registration.forward,
     );
-    Ok(result)
+    let calls_us = parse_us + started.elapsed().as_micros();
+    let mut reasons = match timeline.rows("stopped_store_errors") {
+        [] => Vec::new(),
+        [errors] if stores.len() < 3 => errors
+            .as_array()
+            .filter(|errors| !errors.is_empty())
+            .cloned()
+            .ok_or_else(|| invalid("invalid_stopped_store_errors"))?,
+        _ => return Err(invalid("unexpected_stopped_store_errors")),
+    };
+    reasons.extend(proof.as_ref().err().cloned());
+    let history = proof.unwrap_or(Value::Null);
+    let history_valid = !history.is_null();
+    let (trace_complete, run_passed) = trace_results(&trace, history_valid);
+    for error in trace["errors"].as_array().unwrap() {
+        let mut reference = json!({"file":"m3-read-index.json","error":error["error"]});
+        for field in ["writer_slot", "seq", "member_slot", "line"] {
+            if let Some(value) = error.get(field) {
+                reference[field] = value.clone();
+            }
+        }
+        reasons.push(reference);
+    }
+    trace["complete"] = json!(trace_complete);
+    trace["run_passed"] = json!(run_passed);
+    trace["history_profile"] = json!(registration.profile);
+    trace["raft_history"] = json!({"file":bundle::HISTORY});
+    trace["forward_profile"] = json!(if registration.forward {
+        "plan027-b33c"
+    } else {
+        "direct"
+    });
+    compact_trace(&mut trace);
+
+    let (values, puts) = read_evidence::writer_values(root, registration, &history)?;
+    let audit = read_evidence::verify(root, registration, &history, &values, &timeline)?;
+    let copies_valid = audit.copies && audit.gets;
+    let drain_valid = [
+        "http_ok",
+        "within_deadline",
+        "drain_body_ok",
+        "stages_ok",
+        "observers_ok",
+    ]
+    .into_iter()
+    .all(|name| checks[name] == true);
+    let results = json!({
+        "history_valid":history_valid, "copies_valid":copies_valid, "trace_complete":trace_complete,
+        "writers_progress":writers.progress, "zero_unknown":puts.unknown == 0,
+        "all_writes_applied":puts.lossless(), "drain_valid":drain_valid
+    });
+    let passed = results
+        .as_object()
+        .unwrap()
+        .values()
+        .all(|value| *value == true)
+        && writers.all_applied;
+    reasons.extend(audit.reasons);
+    for group in [&checks, &results] {
+        reasons.extend(
+            group
+                .as_object()
+                .unwrap()
+                .iter()
+                .filter(|(_, value)| **value != true)
+                .map(|(name, _)| json!({"error":name})),
+        );
+    }
+    let verdict = json!({
+        "history_profile":registration.profile,"passed":passed,"results":results,
+        "lossless_responses":puts.lossless(),"checks":checks,"reasons":reasons,
+        "counts":{"puts":puts,"get_attempts":audit.attempts,"role_changes":audit.role_changes,
+            "effective_entries":history["effective_entries"],"duplicate_entries":history["duplicate_entries"],
+            "ineffective_entries":history["ineffective_entries"],"cancelled":cancelled,
+            "physical_redeliveries":physical_redeliveries},
+        "cost":{"post_us":timeline.one("admin_response")?["since_post_us"],"calls_us":calls_us,"raft_check_us":raft_check_us}
+    });
+    Ok(Assessment {
+        history,
+        trace,
+        verdict,
+    })
 }
 
-#[cfg(any(test, target_os = "linux"))]
+/// A refused or unknown PUT can have a complete trace. It fails other results.
+fn trace_results(trace: &Value, history_valid: bool) -> (bool, bool) {
+    (
+        trace["complete"] == true && history_valid,
+        trace["run_passed"] == true && history_valid,
+    )
+}
+
+pub(super) fn verify_call_report(expected: &Value, saved: &Value) -> io::Result<()> {
+    let rows = saved["calls"]
+        .as_array()
+        .ok_or_else(|| invalid("invalid_call_rows"))?;
+    let calls = expected["calls"].as_array().unwrap();
+    if rows.len() != calls.len() {
+        return Err(invalid("call_count_mismatch"));
+    }
+    for (row, call) in rows.iter().zip(calls) {
+        for field in ["writer_slot", "seq", "generation", "correlation"] {
+            if row[field] != call[field] {
+                return Err(invalid("call_identity_mismatch"));
+            }
+        }
+        for field in [
+            "sdk",
+            "owner",
+            "redelivery",
+            "put_path",
+            "reply",
+            "forwarded",
+            "first_forward",
+        ] {
+            if row.get(field) != call.get(field) {
+                return Err(invalid(&format!("call_source_mismatch: {field}")));
+            }
+        }
+    }
+    if expected != saved {
+        return Err(invalid("call_report_mismatch"));
+    }
+    Ok(())
+}
+
+fn compact_trace(report: &mut Value) {
+    fn references(rows: &mut Value) {
+        for row in rows.as_array_mut().into_iter().flatten() {
+            *row = json!({"file":super::bundle::RAFT,"member_slot":row["member_slot"],"line":row["line"]});
+        }
+    }
+    for field in ["calls", "errors"] {
+        for call in report[field].as_array_mut().into_iter().flatten() {
+            if field == "calls" && !call["sdk"].is_null() {
+                call["sdk"] = json!({"file":format!("writer-{}.jsonl",call["writer_slot"]), "line":call["seq"]});
+            }
+            for name in ["owner", "redelivery", "put_path", "reply"] {
+                if let Some(rows) = call.get_mut(name) {
+                    references(rows);
+                }
+            }
+            for name in ["forwarded", "first_forward"] {
+                if let Some(hop) = call.get_mut(name) {
+                    references(&mut hop["events"]);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 fn trace_report<'a>(
     sdk: Capture,
     attempts: impl IntoIterator<Item = WriterAttempt<'a>>,
@@ -9843,6 +10356,8 @@ mod tests {
             eprintln!("{case}: {}", report["errors"]);
             assert_eq!(report["complete"], expected.is_none(), "{case}: {report}");
             assert_eq!(report["run_passed"], false, "{case}: {report}");
+            assert_eq!(trace_results(&report, true), (expected.is_none(), false));
+            assert_eq!(trace_results(&report, false), (false, false));
             assert_eq!(
                 report["forwarded_puts"],
                 usize::from(case == "late-refusal")

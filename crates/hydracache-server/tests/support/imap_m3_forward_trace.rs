@@ -308,6 +308,23 @@ pub(super) struct ForwardHop {
     events: Vec<ServerRow<HopEvent>>,
 }
 
+impl ForwardHop {
+    pub(super) fn response_unknown(&self) -> bool {
+        self.events.iter().any(|row| {
+            matches!(
+                row.record,
+                HopEvent::SendStopped {
+                    reason: SendStoppedReason::TransportUnknown,
+                    ..
+                } | HopEvent::IngressReply {
+                    reply_expired: Some(true),
+                    ..
+                }
+            )
+        })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Counts {
     pub(super) owner_calls: usize,

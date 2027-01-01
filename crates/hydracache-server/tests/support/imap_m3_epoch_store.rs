@@ -9,7 +9,8 @@ use serde_json::Value;
 
 use super::super::sha256_hex;
 
-#[derive(Serialize)]
+#[derive(serde::Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct StoreReport {
     pub(super) slot: usize,
     pub(super) commit: u64,
@@ -19,7 +20,8 @@ pub(super) struct StoreReport {
     pub(super) entries: Vec<EntryReport>,
 }
 
-#[derive(Serialize)]
+#[derive(serde::Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct EntryReport {
     pub(super) index: u64,
     pub(super) term: u64,
@@ -124,27 +126,29 @@ fn copy_stopped_store(slot: usize, source: &Path, copies: &Path) -> io::Result<S
     read_store(slot, &copy)
 }
 
-#[cfg(target_os = "linux")]
-pub(super) fn departed_store(process_root: &Path, member: &str) -> io::Result<StoreReport> {
-    let copies = tempfile::tempdir()?;
-    copy_stopped_store(
-        0,
-        &process_root.join(member).join("raft-log"),
-        copies.path(),
-    )
+pub(super) fn read_stopped_stores<'a>(
+    process_root: &'a Path,
+    members: &'a [String; 3],
+    copies: &'a Path,
+) -> impl Iterator<Item = (usize, io::Result<StoreReport>)> + 'a {
+    members.iter().enumerate().map(move |(slot, member)| {
+        let source = process_root.join(member).join("raft-log");
+        (slot, copy_stopped_store(slot, &source, copies))
+    })
 }
 
 fn copy_stopped_stores(root: &Path, copies: &Path) -> Vec<StoreReport> {
-    stopped_clean_members(root)
-        .iter()
-        .enumerate()
-        .map(|(slot, member)| {
-            let source = root.join("processes").join(member).join("raft-log");
-            copy_stopped_store(slot, &source, copies).unwrap_or_else(|error| {
-                panic!("cannot read stopped Raft store for M3 slot {slot}: {error}")
-            })
+    read_stopped_stores(
+        &root.join("processes"),
+        &stopped_clean_members(root),
+        copies,
+    )
+    .map(|(slot, report)| {
+        report.unwrap_or_else(|error| {
+            panic!("cannot read stopped Raft store for M3 slot {slot}: {error}")
         })
-        .collect()
+    })
+    .collect()
 }
 
 fn run_root() -> PathBuf {
@@ -173,13 +177,100 @@ fn plan014_epoch_store() {
 }
 
 #[test]
-#[ignore = "requires a stopped clean M3 run registered with plan027-6-v1"]
+#[ignore = "requires a stopped clean M3 run with a registered history profile"]
 fn plan027_history_stopped_members() {
+    use super::{
+        bundle,
+        history::{HistoryProfile, Registration},
+    };
+
     let root = run_root();
     let copies = tempfile::tempdir().expect("create temporary M3 Raft log copies");
-    let reports = copy_stopped_stores(&root, copies.path());
-    let history = super::read_index_trace::replay_full_history(&root, &reports)
-        .expect("read stopped M3 history inputs")
-        .unwrap_or_else(|error| panic!("{error}"));
-    println!("{history}");
+    let registration = Registration::read(&root).expect("read stopped M3 registration");
+    if registration.profile == HistoryProfile::V2 {
+        let (assessment, reports) = replay_bundle(&root).unwrap_or_else(|error| panic!("{error}"));
+        let process_root = bundle::process_root(&root);
+        if process_root.is_dir() {
+            let fresh: Vec<_> =
+                read_stopped_stores(&process_root, &registration.members, copies.path())
+                    .map(|(_, report)| report.expect("reread a stopped M3 Raft store"))
+                    .collect();
+            assert!(
+                reports == fresh,
+                "stored M3 report differs from the stopped Raft stores"
+            );
+        }
+        assert_eq!(assessment.verdict["passed"], true, "{}", assessment.verdict);
+        println!("{}", assessment.history);
+    } else {
+        assert!(
+            !root.join(bundle::RAFT).exists(),
+            "bundled M3 evidence requires the new history profile"
+        );
+        let reports = copy_stopped_stores(&root, copies.path());
+        let history = super::read_index_trace::replay_full_history(&root, &reports)
+            .expect("read stopped M3 history inputs")
+            .unwrap_or_else(|error| panic!("{error}"));
+        println!("{history}");
+    }
+}
+
+pub(super) fn replay_bundle(
+    root: &Path,
+) -> io::Result<(super::read_index_trace::Assessment, Vec<StoreReport>)> {
+    use super::{
+        bundle,
+        history::{HistoryProfile, Registration},
+    };
+    let registration = Registration::read(root)?;
+    if registration.profile != HistoryProfile::V2 {
+        return Err(bundle::invalid("invalid_bundle_profile"));
+    }
+    let writers = registration.writer_attempts.iter().flatten().count();
+    bundle::verify_manifest(root, writers)?;
+    let timeline = bundle::Timeline::read(root)?;
+    if timeline.one("clean_result")? != &serde_json::json!({"verdict":bundle::VERDICT})
+        || timeline.one("complete")? != &serde_json::json!({"verdict":bundle::VERDICT})
+        || !timeline.rows("incomplete").is_empty()
+    {
+        return Err(bundle::invalid("invalid_clean_result_reference"));
+    }
+    let reports: Vec<StoreReport> =
+        serde_json::from_value(bundle::read_json(root, bundle::STORES)?)?;
+    let assessment = super::read_index_trace::evaluate(root, &registration, &reports)?;
+    let verdict = bundle::read_json(root, bundle::VERDICT)?;
+    // Report the recomputed failure before comparing stale summaries.
+    let saved_reasons = verdict["reasons"].as_array().map_or(&[][..], Vec::as_slice);
+    if let Some(reason) = assessment.verdict["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|reason| !saved_reasons.contains(reason))
+    {
+        return Err(bundle::invalid(
+            reason["error"].as_str().unwrap_or("clean_failed"),
+        ));
+    }
+    bundle::verify_history_file(root, &assessment.history)?;
+    super::read_index_trace::verify_call_report(
+        &assessment.trace,
+        &bundle::read_json(root, "m3-read-index.json")?,
+    )?;
+    for field in [
+        "history_profile",
+        "passed",
+        "results",
+        "lossless_responses",
+        "checks",
+        "reasons",
+        "counts",
+    ] {
+        if verdict[field] != assessment.verdict[field] {
+            return Err(bundle::invalid(&format!("verdict_mismatch: {field}")));
+        }
+    }
+    if verdict["cost"]["post_us"] != assessment.verdict["cost"]["post_us"] {
+        return Err(bundle::invalid("verdict_mismatch: post_us"));
+    }
+    Ok((assessment, reports))
 }

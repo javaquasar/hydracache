@@ -29,8 +29,12 @@ mod read_index_trace;
 #[path = "imap_m3_epoch_store.rs"]
 mod epoch_store;
 
+#[cfg(feature = "od7-read-trace")]
+#[path = "imap_m3_bundle.rs"]
+mod bundle;
+
 const DRAIN_MS: u64 = 30_000;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "od7-read-trace"))]
 const PORTS: [u16; 12] = [
     32610, 32929, 32502, 32613, 32614, 32615, 32616, 32617, 32618, 32619, 32620, 32621,
 ];
@@ -71,6 +75,8 @@ struct Evidence {
     trace: File,
     started: Instant,
     finished: bool,
+    #[cfg(feature = "od7-read-trace")]
+    bundled: bool,
 }
 
 impl Evidence {
@@ -87,20 +93,44 @@ impl Evidence {
             trace,
             started: Instant::now(),
             finished: false,
+            #[cfg(feature = "od7-read-trace")]
+            bundled: false,
         }
     }
 
     fn record(&mut self, stage: &str, data: Value) {
+        self.try_record(stage, data).unwrap();
+    }
+
+    fn try_record(&mut self, stage: &str, data: Value) -> io::Result<()> {
         writeln!(
             self.trace,
             "{}",
             json!({"elapsed_ms": self.started.elapsed().as_millis(), "stage": stage, "data": data})
-        )
-        .unwrap();
-        self.trace.sync_data().unwrap();
+        )?;
+        self.trace.sync_data()
+    }
+
+    #[cfg(feature = "od7-read-trace")]
+    fn finish_bundle(&mut self, writers: usize, verdict: Value) -> io::Result<bool> {
+        let link = json!({"verdict":bundle::VERDICT});
+        self.try_record("clean_result", link.clone())?;
+        self.try_record("complete", link)?;
+        let passed = verdict["passed"] == true;
+        bundle::seal(&self.root, writers, verdict)?;
+        self.finished = true;
+        Ok(passed)
     }
 
     fn preserve(&self) -> io::Result<()> {
+        #[cfg(feature = "od7-read-trace")]
+        if self.bundled {
+            return bundle::preserve_partial(&self.root);
+        }
+        self.preserve_legacy(&self.root.join("timeline.jsonl"))
+    }
+
+    fn preserve_legacy(&self, timeline: &Path) -> io::Result<()> {
         let mut files = vec![String::from("timeline.jsonl")];
         for name in [
             "writer-1.jsonl",
@@ -129,10 +159,37 @@ impl Evidence {
         }
         let mut manifest = String::new();
         for name in files {
-            let data = std::fs::read(self.root.join(&name))?;
+            let data = if name == "timeline.jsonl" {
+                std::fs::read(timeline)?
+            } else {
+                std::fs::read(self.root.join(&name))?
+            };
             manifest.push_str(&format!("{}  {name}\n", sha256_hex(&data)));
         }
         std::fs::write(self.root.join("SHA256SUMS"), manifest)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[cfg(not(feature = "od7-read-trace"))]
+    fn finish_legacy_clean(&mut self, result: Value, status: Option<u16>) -> io::Result<()> {
+        let timeline = self.root.join("timeline.jsonl");
+        let mut pending = tempfile::NamedTempFile::new_in(&self.root)?;
+        io::copy(&mut File::open(&timeline)?, &mut pending)?;
+        for (stage, data) in [
+            ("clean_result", result),
+            ("complete", json!({"status":status})),
+        ] {
+            writeln!(
+                pending,
+                "{}",
+                json!({"stage":stage, "elapsed_ms":self.started.elapsed().as_millis(), "data":data})
+            )?;
+        }
+        pending.as_file().sync_all()?;
+        self.preserve_legacy(pending.path())?;
+        pending.persist(timeline).map_err(|error| error.error)?;
+        self.finished = true;
+        Ok(())
     }
 }
 
@@ -148,6 +205,13 @@ impl Drop for Evidence {
             json!({"stage":"incomplete","elapsed_ms":self.started.elapsed().as_millis()})
         );
         let _ = self.trace.sync_data();
+        #[cfg(feature = "od7-read-trace")]
+        if self.bundled {
+            if !self.root.join(bundle::RAFT).exists() {
+                let _ = bundle::export_logs(&self.root, &bundle::process_root(&self.root), None);
+            }
+            let _ = bundle::mark_incomplete(&self.root);
+        }
         if let Err(error) = self.preserve() {
             eprintln!("M3 incomplete evidence collection: {error}");
         }
@@ -184,6 +248,133 @@ fn snapshot_stage(line: &str, stage: &str, partition: u32) -> bool {
     line.starts_with(&format!(
         "HYDRACACHE_IMAP_SNAPSHOT stage={stage} partition={partition} "
     ))
+}
+
+#[cfg(any(target_os = "linux", feature = "od7-read-trace"))]
+const RESERVE_BYTES: u64 = 64 * 1024 * 1024;
+#[cfg(any(target_os = "linux", feature = "od7-read-trace"))]
+const IMAGE_WORK_BYTES: u64 = 8 * 1024 * 1024;
+#[cfg(any(target_os = "linux", feature = "od7-read-trace"))]
+const SEED_BYTES: usize = 96 * 1024;
+#[cfg(any(target_os = "linux", feature = "od7-read-trace"))]
+const STAGES: [&str; 5] = [
+    "ownership",
+    "hc2_resources",
+    "raft_leave",
+    "readiness",
+    "services",
+];
+
+#[cfg(any(target_os = "linux", feature = "od7-read-trace"))]
+fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    line.split_whitespace().find_map(|part| {
+        let (name, value) = part.split_once('=')?;
+        (name == key).then_some(value)
+    })
+}
+
+#[cfg(any(target_os = "linux", feature = "od7-read-trace"))]
+fn check_stages(
+    samples: &[Value],
+    partition: u32,
+    source_image: &str,
+    expected_bytes: u64,
+) -> Value {
+    let mut drain = Vec::new();
+    let mut snapshots = Vec::new();
+    let mut active_epoch = None;
+    let mut encoded_bytes = None;
+    let mut cursor = 0;
+    let mut cursor_regressed = false;
+    let mut cursor_missing = false;
+    let mut image_mismatch = false;
+    let mut fault_hits = 0;
+    let mut moved_at_us = 0;
+    let mut max_observed_gap_us = 0;
+    for sample in samples {
+        let line = sample["line"].as_str().unwrap();
+        fault_hits += usize::from(line.starts_with("HYDRACACHE_TEST_RAFT_OUTBOUND_FAULT_HIT "));
+        if sample["slot"] != 0 {
+            continue;
+        }
+        let stage = field(line, "stage");
+        let mut movement = line.starts_with("HYDRACACHE_IMAP_DRAIN ");
+        if movement && field(line, "complete") == Some("true") {
+            drain.push(stage.unwrap_or_default());
+        }
+        if line.starts_with("HYDRACACHE_IMAP_SNAPSHOT ") {
+            image_mismatch |= field(line, "partition").and_then(|part| part.parse().ok())
+                != Some(partition)
+                || field(line, "image") != Some(source_image);
+            let epoch = field(line, "epoch").and_then(|epoch| epoch.parse::<u64>().ok());
+            let bytes = field(line, "bytes").and_then(|bytes| bytes.parse::<u64>().ok());
+            image_mismatch |= epoch.is_none() || active_epoch.is_some() && active_epoch != epoch;
+            image_mismatch |= bytes != Some(expected_bytes);
+            active_epoch = epoch;
+            encoded_bytes = bytes;
+            let next = field(line, "next_chunk").and_then(|next| next.parse::<u64>().ok());
+            cursor_missing |= next.is_none();
+            if let Some(next) = next {
+                cursor_regressed |= next < cursor;
+                movement = next > cursor
+                    || stage.is_some_and(|stage| ["installed", "activated"].contains(&stage));
+                cursor = next;
+            }
+            if let Some(stage) = stage {
+                snapshots.push(stage);
+            }
+        }
+        if movement {
+            let observed_us = sample["since_post_us"].as_u64().unwrap();
+            max_observed_gap_us = max_observed_gap_us.max(observed_us.saturating_sub(moved_at_us));
+            moved_at_us = observed_us;
+        }
+    }
+    let mut sequence = snapshots.iter();
+    let ordered_snapshot = ["resume", "chunk_staged", "installed", "activated"]
+        .iter()
+        .all(|expected| sequence.any(|stage| stage == expected));
+    json!({
+        "drain_stages_completed":drain, "snapshot_stages":snapshots, "fault_hits":fault_hits,
+        "source_epoch":active_epoch,"encoded_image_bytes":encoded_bytes,"cursor_regressed":cursor_regressed,
+        "cursor_missing":cursor_missing,
+        "image_mismatch":image_mismatch,"observed_max_progress_gap_us":max_observed_gap_us,
+        "last_progress_observed_us":moved_at_us,
+        "passed":drain == STAGES && ordered_snapshot && !cursor_regressed && !cursor_missing
+            && !image_mismatch && fault_hits == 0
+    })
+}
+
+#[cfg(feature = "od7-read-trace")]
+#[test]
+fn plan027_6e_review2_every_snapshot_row_needs_its_cursor() {
+    let report = |changed: &str, cursor: &str| {
+        let drain =
+            STAGES.map(|stage| format!("HYDRACACHE_IMAP_DRAIN stage={stage} complete=true"));
+        let copy = ["resume", "chunk_staged", "installed", "activated"].map(|stage| {
+            let cursor = if stage == changed { cursor } else { "next_chunk=1" };
+            let cursor = if stage == "resume" && stage != changed {
+                "next_chunk=0"
+            } else {
+                cursor
+            };
+            format!("HYDRACACHE_IMAP_SNAPSHOT stage={stage} partition=7 epoch=5 {cursor} bytes=9 image=ab")
+        });
+        let samples: Vec<_> = drain
+            .iter()
+            .chain(&copy)
+            .map(|line| json!({"slot":0,"since_post_us":1,"line":line}))
+            .collect();
+        check_stages(&samples, 7, "ab", 9)
+    };
+    assert_eq!(report("", "")["passed"], true);
+    for stage in ["resume", "chunk_staged", "installed", "activated"] {
+        for cursor in ["", "next_chunk=x"] {
+            let changed = report(stage, cursor);
+            assert_eq!(changed["passed"], false, "{stage} {cursor}");
+            assert_eq!(changed["cursor_missing"], true, "{stage} {cursor}");
+        }
+    }
 }
 
 fn assert_completed_resume(log: &str, release_offset: usize, partition: u32) {

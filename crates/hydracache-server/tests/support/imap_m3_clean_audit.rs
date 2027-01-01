@@ -8,9 +8,13 @@ use tokio::time::{error::Elapsed, sleep_until, timeout_at, Instant};
 
 use super::sha256_hex;
 
+#[cfg(feature = "od7-read-trace")]
+#[path = "imap_m3_read_evidence.rs"]
+pub(super) mod read_evidence;
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, tag = "outcome", rename_all = "snake_case")]
-enum ReadResult {
+pub(super) enum ReadResult {
     Value {
         value_sha256: String,
         ttl_none: bool,
@@ -106,8 +110,7 @@ pub(super) fn reads_passed(
             if read.attempt as usize != index + 1 {
                 return false;
             }
-            let matches = read.matches
-                && matches!(&read.result, ReadResult::Value {
+            let matches = matches!(&read.result, ReadResult::Value {
                 value_sha256, ttl_none: true,
             } if *value_sha256 == expected_sha256);
             if !matches && !read.retryable() {
@@ -123,19 +126,32 @@ pub(super) async fn audit_reads<F>(
     partition: u32,
     slots: [u8; 2],
     expected: &Bytes,
-    mut get: impl FnMut(u8) -> F,
+    get: impl FnMut(u8) -> F,
 ) -> (bool, Vec<ReadObservation>)
 where
     F: Future<Output = Result<Option<CacheValue>, ClientError>>,
 {
     let mut reads = Vec::new();
+    collect_reads(partition, slots, expected, get, |read| reads.push(read)).await;
+    (reads_passed(partition, slots, expected, &reads), reads)
+}
+
+pub(super) async fn collect_reads<F>(
+    partition: u32,
+    slots: [u8; 2],
+    expected: &Bytes,
+    mut get: impl FnMut(u8) -> F,
+    mut record: impl FnMut(ReadObservation),
+) where
+    F: Future<Output = Result<Option<CacheValue>, ClientError>>,
+{
     for slot in slots {
         let deadline = Instant::now() + Duration::from_secs(8);
         for attempt in 1.. {
             let read = timeout_at(deadline, get(slot)).await;
             let observation = ReadObservation::new(partition, slot, attempt, expected, read);
             let retryable = observation.retryable();
-            reads.push(observation);
+            record(observation);
             if !retryable || Instant::now() >= deadline {
                 break;
             }
@@ -145,7 +161,6 @@ where
             }
         }
     }
-    (reads_passed(partition, slots, expected, &reads), reads)
 }
 
 pub(super) fn survivor_candidates(initial: [u8; 2], complete: bool) -> Vec<[u8; 2]> {
@@ -168,6 +183,9 @@ pub(super) fn verified_image(
     };
     owner.primary
         && !backup.primary
+        && owner.schema_version == 1
+        && backup.schema_version == owner.schema_version
+        && owner.prefix.partition == before.prefix.partition
         && owner.member != backup.member
         && owner.topology_epoch == backup.topology_epoch
         // Ownership may move only under a newer epoch.
@@ -382,6 +400,36 @@ mod tests {
             rows: 1,
             retained_outcomes: 1,
         }
+    }
+
+    #[test]
+    fn plan027_6e_proven_value_supersedes_provisional_value() {
+        let [.., second] = reads_with_retry(Ok(value(b"expected", None)));
+        let first = ReadObservation::new(
+            PARTITION,
+            1,
+            1,
+            &Bytes::from_static(b"last acknowledgement"),
+            Ok(Ok(value(b"expected", None))),
+        );
+        assert!(passes(&[first, second]));
+    }
+
+    #[test]
+    fn plan027_6e_active_copies_must_certify_the_registered_partition() {
+        let before = image(1, true);
+        let mut owner = image(1, true);
+        let mut backup = image(2, false);
+        for copy in [&mut owner, &mut backup] {
+            copy.prefix.partition = PartitionId::new(PARTITION + 1);
+            copy.prefix.version = 2;
+        }
+        assert!(!verified_image(
+            [Some(&owner), Some(&backup)],
+            &before,
+            2,
+            false
+        ));
     }
 
     fn decide(

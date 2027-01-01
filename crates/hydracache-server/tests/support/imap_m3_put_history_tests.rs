@@ -4,6 +4,25 @@ use super::super::{
     validate_traced_attempt, HistoryInput, ReadRecords, WriterAttempt,
 };
 use super::*;
+
+#[test]
+fn plan027_6e_replays_fixture_keys_without_storing_the_key_bytes() {
+    let raw = b"m3/writer/1/13".to_vec();
+    let (partition, storage) = fixture_imap_scope().locate(raw.clone()).unwrap();
+    let mut seed = json!({
+        "key_fixture_index":13,"partition":partition.value(),
+        "key_sha256":sha256_hex(&raw),"storage_key_sha256":sha256_hex(storage.as_bytes()),
+    });
+    let profile = HistoryProfile::V2;
+    assert_eq!(Key::read(&seed, profile, "writer/1").unwrap().raw, raw);
+    seed["key_fixture_index"] = json!(14);
+    assert_eq!(
+        Key::read(&seed, profile, "writer/1").err(),
+        Some("history_invalid_fixture_key")
+    );
+    seed["key_fixture_index"] = json!(5000);
+    assert!(Key::read(&seed, profile, "writer/1").is_err());
+}
 use hydracache_client_hc2::od7_pair::{Capture, RequestStages};
 use serde_json::json;
 

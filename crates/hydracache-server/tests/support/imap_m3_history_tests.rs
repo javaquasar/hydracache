@@ -511,7 +511,134 @@ fn check_stopped_logs(
     epochs: &[ServerRow<Value>],
     stores: &[super::super::epoch_store::StoreReport],
 ) -> Result<(), Value> {
-    index_applies(input, epochs)?.check_stores(stores)
+    index_applies(input, epochs)?.check_stores(stores, HistoryProfile::V1)
+}
+
+#[test]
+fn plan027_6e_checks_every_stopped_store_and_its_committed_tail() {
+    use super::super::epoch_store::{EntryReport, StoreReport};
+
+    let fixture = Fixture::new();
+    let input = || HistoryInput {
+        run: RUN,
+        nodes: NODES,
+        partitions: &fixture.partitions,
+        successful_puts: &fixture.puts,
+    };
+    let indexed = index_applies(&input(), &fixture.epochs).unwrap();
+    let mut stores: Vec<_> = (0..3)
+        .map(|slot| {
+            let applied = indexed.tails[slot];
+            let entries = (1..=applied)
+                .map(|index| {
+                    let row = &indexed.applies[&indexed.canonical[&index]].data;
+                    EntryReport {
+                        index,
+                        term: row.entry.entry_term,
+                        hash: super::super::super::hex_digest(&row.entry.entry_sha256),
+                        entry_type: if row.kind == Kind::Conf {
+                            "EntryConfChange"
+                        } else {
+                            "EntryNormal"
+                        }
+                        .into(),
+                    }
+                })
+                .collect();
+            StoreReport {
+                slot,
+                applied,
+                commit: applied,
+                snapshot_index: 0,
+                snapshot_term: 0,
+                entries,
+            }
+        })
+        .collect();
+    assert_eq!(
+        validate(
+            HistoryProfile::V2,
+            input(),
+            &fixture.epochs,
+            &fixture.effects,
+            &stores[..2]
+        )
+        .unwrap_err()["error"],
+        "history_missing_stopped_members"
+    );
+    validate(
+        HistoryProfile::V2,
+        input(),
+        &fixture.epochs,
+        &fixture.effects,
+        &stores,
+    )
+    .unwrap();
+    let tail = &mut stores[2];
+    let index = tail.applied + 1;
+    let term = tail.entries.last().unwrap().term;
+    tail.entries.push(EntryReport {
+        index: index + 1,
+        term,
+        hash: hash(index + 1),
+        entry_type: "EntryNormal".into(),
+    });
+    assert_eq!(
+        indexed
+            .check_stores(&stores, HistoryProfile::V2)
+            .unwrap_err()["error"],
+        "history_stopped_tail_index_gap"
+    );
+    stores[2].entries.last_mut().unwrap().index = index;
+    indexed.check_stores(&stores, HistoryProfile::V2).unwrap();
+    // Two members can hold different uncommitted entries only in different terms.
+    let boundary = stores[1].entries.last().unwrap().index + 1;
+    assert_eq!(boundary, index);
+    stores[1].entries.push(EntryReport {
+        index,
+        term: term + 1,
+        hash: hash(index),
+        entry_type: "EntryNormal".into(),
+    });
+    indexed.check_stores(&stores, HistoryProfile::V2).unwrap();
+    stores[1].entries.last_mut().unwrap().term = term;
+    assert_eq!(
+        indexed
+            .check_stores(&stores, HistoryProfile::V2)
+            .unwrap_err()["error"],
+        "history_stopped_tail_entry_conflict"
+    );
+    let other = stores[1].entries.last_mut().unwrap();
+    other.hash = hash(index + 1);
+    indexed.check_stores(&stores, HistoryProfile::V2).unwrap();
+    stores[1].entries.last_mut().unwrap().entry_type = "EntryConfChange".into();
+    assert_eq!(
+        indexed
+            .check_stores(&stores, HistoryProfile::V2)
+            .unwrap_err()["error"],
+        "history_stopped_tail_entry_conflict"
+    );
+    stores[1].entries.pop();
+    stores[2].entries.last_mut().unwrap().term = term - 1;
+    assert_eq!(
+        indexed
+            .check_stores(&stores, HistoryProfile::V2)
+            .unwrap_err()["error"],
+        "history_stopped_tail_term_regressed"
+    );
+    stores[2].entries.pop();
+    stores[2].entries.remove(6);
+    assert_eq!(
+        validate(
+            HistoryProfile::V2,
+            input(),
+            &fixture.epochs,
+            &fixture.effects,
+            &stores
+        )
+        .unwrap_err()["error"],
+        "history_stopped_commit_entry_missing"
+    );
 }
 
 #[test]
@@ -1063,4 +1190,549 @@ fn saved_history_uses_the_registered_profile_and_original_writer_receipts() {
         .unwrap_err()
         .to_string()
         .contains("attempt count"));
+}
+fn review1_bundle(root: &Path, active: bool) {
+    use crate::imap_m3::{
+        self as m3, bundle,
+        clean_audit::read_evidence,
+        epoch_store::{EntryReport, StoreReport},
+        read_index_trace::{evaluate, redelivery_hashes},
+        writer::{PostIntervals, StopReason, WriterProgress},
+    };
+    use hydracache::ClusterReplicationStrategy;
+    use std::fs;
+
+    let mut evidence = m3::Evidence::new(root.to_path_buf());
+    let names = m3::PORTS[..3]
+        .iter()
+        .map(|port| format!("member-127-0-0-1-{port}"))
+        .collect::<Vec<_>>();
+    let nodes: [u64; 3] =
+        std::array::from_fn(|slot| hydracache::fnv1a64_bytes(names[slot].as_bytes()));
+    let roster = m3::placement_members(&names);
+    let mut fixture = Fixture::new();
+    fixture
+        .epochs
+        .retain(|row| row.record["index"].as_u64().unwrap() <= 3);
+    fixture.effects.clear();
+    let mut fixture_keys = Vec::new();
+    let mut audit = Vec::new();
+    let mut partitions = BTreeSet::new();
+    for (number, (kind, slots, value)) in [
+        ("copy", [0, 1], vec![0x5a; m3::SEED_BYTES]),
+        ("ranking/1", [1, 2], b"m3-ranking-1-seed".to_vec()),
+        ("writer/1", [1, 2], b"m3-writer-1-seed".to_vec()),
+        ("writer/2", [2, 1], b"m3-writer-2-seed".to_vec()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (index, key, storage, partition) = (0..5000)
+            .find_map(|index| {
+                let key = format!("m3/{kind}/{index}").into_bytes();
+                let (partition, storage) = m3::fixture_imap_scope().locate(key.clone()).ok()?;
+                let partition = partition.value();
+                let placement = m3::RendezvousClusterOwnership
+                    .replicas_for_key(&format!("partition-{partition}"), &roster, 2)
+                    .unwrap();
+                (placement.primary == roster[slots[0]].node_id
+                    && placement.backups == [roster[slots[1]].node_id.clone()]
+                    && partitions.insert(partition))
+                .then_some((index, key, storage, partition))
+            })
+            .unwrap();
+        let prefix = Prefix {
+            partition,
+            version: 1,
+            epoch: 5,
+            previous: [0; 32],
+            digest: [number as u8 + 1; 32],
+        };
+        fixture.push_prefix(
+            number as u64 + 4,
+            prefix,
+            None,
+            Some(prefix),
+            "unchanged",
+            "effective",
+        );
+        let checkpoint = |slots: [usize; 2], epoch| {
+            let placement = slots.map(|slot| {
+                json!({"member_slot":slot,"epoch":epoch,"certified_version":1,
+                "primary":slot==slots[0],"backup":slot==slots[1]})
+            });
+            let digests = slots.map(|slot| json!({"schema_version":1,"member":{"node":names[slot],"generation":1},
+                "topology_epoch":epoch,"primary":slot==slots[0],"prefix":prefix,"image_sha256":([15;32]),
+                "rows":1,"retained_outcomes":1}));
+            json!({"placement":placement,"digests":digests})
+        };
+        let value_sha256 = m3::sha256_hex(&value);
+        let mut seed = json!({"partition":partition,"slots":slots,"key_fixture_index":index,
+            "key_sha256":m3::sha256_hex(&key),"storage_key_sha256":m3::sha256_hex(storage.as_bytes()),
+            "value_sha256":value_sha256,"ttl_ms":null,"checkpoint":checkpoint(slots, 5)});
+        if number >= 2 {
+            seed["writer_slot"] = json!(number - 1);
+        }
+        let (after_slots, epoch) = if number == 0 { ([2, 1], 6) } else { (slots, 5) };
+        let final_checkpoint = checkpoint(after_slots, epoch);
+        audit.push(json!({"event":"before","partition":partition,"slots":after_slots,"checkpoint":final_checkpoint}));
+        for ingress in after_slots {
+            audit.push(
+                json!({"event":"get","partition":partition,"ingress_slot":ingress,"attempt":1,
+                "result":{"outcome":"value","value_sha256":value_sha256,"ttl_none":true}}),
+            );
+        }
+        audit.push(json!({"event":"after","partition":partition,"slots":after_slots,"checkpoint":final_checkpoint}));
+        fixture_keys.push(seed);
+    }
+    let bytes = m3::SEED_BYTES;
+    let image = m3::hex_digest(&[15; 32]);
+    let partition = fixture_keys[0]["partition"].as_u64().unwrap() as u32;
+    fixture_keys[0]["encoded_image_bytes"] = json!(bytes);
+    fixture_keys[0]["value_bytes"] = json!(bytes);
+    fixture_keys[0]["image_sha256"] = json!(image);
+    fixture_keys[0]["audit_lines"] = json!([0, 1].map(|slot| (
+        bytes,
+        json!({"file":bundle::RAFT,"member_slot":slot,"line":30})
+    )));
+    let mut witness = Vec::new();
+    bundle::json_line(&mut witness, &json!({"member_raft_nodes":nodes})).unwrap();
+    let mut stores = Vec::new();
+    let mut samples = Vec::new();
+    for (slot, node) in nodes.into_iter().enumerate() {
+        let mut entries = Vec::new();
+        let mut rows = Vec::new();
+        for row in fixture
+            .epochs
+            .iter()
+            .filter(|row| usize::from(row.member_slot) == slot)
+        {
+            let mut record = row.record.clone();
+            let index = record["index"].as_u64().unwrap();
+            record["seq"] = json!(index);
+            record["node"] = json!(node);
+            record["leader"] = json!(nodes[0]);
+            let entry_hash = if index >= 4 {
+                redelivery_hashes(
+                    checkpoint_prefix(
+                        &fixture_keys[index as usize - 4]["checkpoint"],
+                        fixture_keys[index as usize - 4]["partition"]
+                            .as_u64()
+                            .unwrap() as u32,
+                    )
+                    .unwrap(),
+                )
+                .1
+            } else {
+                hash(index)
+            };
+            record["hash"] = json!(entry_hash);
+            entries.push(EntryReport {
+                index,
+                term: 1,
+                hash: entry_hash.clone(),
+                entry_type: if index == 3 {
+                    "EntryConfChange"
+                } else {
+                    "EntryNormal"
+                }
+                .to_owned(),
+            });
+            rows.push((row.line, format!("HYDRACACHE_M3_EPOCH {record}\n")));
+            if index >= 4 {
+                let row = fixture
+                    .effects
+                    .iter()
+                    .find(|row| {
+                        usize::from(row.member_slot) == slot && row.record["data"]["index"] == index
+                    })
+                    .unwrap();
+                let mut record = row.record.clone();
+                record["data"]["node"] = json!(node);
+                record["data"]["leader"] = json!(nodes[0]);
+                record["data"]["entry_sha256"] = json!(entry_hash);
+                rows.push((row.line, format!("HYDRACACHE_M3_PUT_RAFT {record}\n")));
+            }
+        }
+        stores.push(StoreReport {
+            slot,
+            commit: 7,
+            applied: 7,
+            snapshot_index: 0,
+            snapshot_term: 0,
+            entries,
+        });
+        if slot < 2 {
+            rows.push((
+                30,
+                format!("HYDRACACHE_M3_AUDIT partition={partition} image={image} bytes={bytes}\n"),
+            ));
+        }
+        if slot == 0 {
+            let timeline_rows = m3::STAGES.iter().map(|stage| format!("HYDRACACHE_IMAP_DRAIN stage={stage} complete=true"))
+                .chain(["resume","chunk_staged","installed","activated"].into_iter().enumerate()
+                    .map(|(cursor, stage)| format!("HYDRACACHE_IMAP_SNAPSHOT stage={stage} partition={partition} epoch=5 image={image} bytes={bytes} next_chunk={cursor}")));
+            for (index, line) in timeline_rows.enumerate() {
+                let source_line = 31 + index;
+                samples.push(json!({"file":bundle::RAFT,"slot":0,"source_line":source_line,"since_post_us":10,"previous_poll_us":0,"line":line}));
+                rows.push((source_line, format!("{line}\n")));
+            }
+        }
+        if slot == 1 && active {
+            rows.push((31, "HYDRACACHE_M3_REPLY 75101 1 {\"error\":null,\"retry\":null,\"applied\":null,\"kind\":\"cancelled\",\"cancelled\":true}\n".to_owned()));
+        }
+        rows.sort_by_key(|row| row.0);
+        for (line, text) in rows {
+            bundle::json_line(
+                &mut witness,
+                &json!({"member_slot":slot,"line":line,"text":text}),
+            )
+            .unwrap();
+        }
+    }
+
+    let post = 30u64;
+    let intervals = PostIntervals::new(u128::from(post));
+    evidence.record("registration", HistoryProfile::V2.register(json!({"mode":"clean","writers":usize::from(active),"members":names,
+        "forward_profile":"direct","forward_writers":false,"ports":m3::PORTS,"drain_ms":m3::DRAIN_MS,
+        "max_writer_attempts":m3::MAX_ATTEMPTS,"put_timeout_ms":4000,"admin_timeout_ms":40000})));
+    evidence.record("raft_trace_run", json!({"run":RUN}));
+    for (stage, count) in [("pre_start_disk", 1), ("pre_post_disk", 3)] {
+        evidence.record(
+            stage,
+            json!({"available_bytes":vec![m3::RESERVE_BYTES + m3::IMAGE_WORK_BYTES;count],
+            "reserve_bytes":m3::RESERVE_BYTES,"image_work_bytes":m3::IMAGE_WORK_BYTES}),
+        );
+    }
+    evidence.record(
+        "clean_fixture",
+        json!({"copy":fixture_keys[0],"ranking":fixture_keys[1],"writers":fixture_keys[2..]}),
+    );
+    evidence.record(
+        "admin_post",
+        json!({"partition":partition,"since_post_us":0,"log_lines":[30,30,30]}),
+    );
+    evidence.record("sdk_capture", json!({"repeated_stages":0,"extras":[]}));
+    let body = br#"{"drain":{"timed_out":false,"remaining":0}}"#;
+    evidence.record("admin_response", json!({"status":200,"timed_out":false,"since_post_us":post,
+        "headers_since_post_us":22,"body_file":"admin-response.body","body_sha256":m3::sha256_hex(body),
+        "post_intervals_us":intervals}));
+    if active {
+        let writer = fixture_keys[2]["partition"].clone();
+        let attempt = json!({"writer_slot":1,"seq":1,"partition":writer,"started_us":1,"finished_us":2,"finished_in_post":true,
+            "outcome":"local_timeout","error":"fixture timeout","error_code":null,"retry_advice":null,"sdk_peer_rejected":false,
+            "value_sha256":m3::sha256_hex(b"m3-writer-1-1"),"ingress":format!("127.0.0.1:{}",m3::PORTS[10]),
+            "connection_generation":75101,"correlation":1,"sdk_response_decoded":false,"sdk":{"generation":75101,
+                "correlation":1,"invoke_submit_ns":1200,"grpc_send_poll_ns":1300,"grpc_decoded_response_ns":null,"invoke_done_ns":null}});
+        let progress = WriterProgress::from_attempts(
+            std::slice::from_ref(&attempt),
+            StopReason::PostDone,
+            intervals,
+        )
+        .unwrap();
+        evidence.record(
+            "writer_connect",
+            json!({"writer_slot":1,"ingress_slot":1,"ingress_port":m3::PORTS[10]}),
+        );
+        evidence.record("writer_complete", json!({"writer_slot":1,"partition":writer,"attempts":1,"acknowledged":0,
+            "applied_in_post":0,"hit_attempt_limit":false,"stop_reason":"post_done","progress":progress}));
+        evidence.record(
+            "writer_attempt_checks",
+            json!({"writer_slot":1,"valid":true,"hit_admin_timeout":false}),
+        );
+        evidence.record(
+            "writer_failed",
+            json!({"writer_slot":1,"seq":1,"since_post_us":2}),
+        );
+        bundle::write_json(root, "writer-1.jsonl", &attempt).unwrap();
+        for row in [&audit[8], &audit[11]] {
+            let partition = writer.as_u64().unwrap() as u32;
+            evidence.record(
+                "writer_image",
+                read_evidence::image_observation(
+                    partition,
+                    row["event"] == "before",
+                    &row["checkpoint"],
+                ),
+            );
+        }
+    }
+    let summary = m3::check_stages(&samples, partition, &image, bytes as u64);
+    for mut sample in samples {
+        sample.as_object_mut().unwrap().remove("line");
+        evidence.record("stage_observed", sample);
+    }
+    evidence.record("stage_summary", summary);
+    evidence.record(
+        "departing_exit",
+        json!({"status":"exit status: 0","success":true,"since_post_us":30,
+        "observer_errors":[],"log_lines":[39,if active {31} else {30},30]}),
+    );
+    let mut reads = Vec::new();
+    for row in audit {
+        bundle::json_line(&mut reads, &row).unwrap();
+    }
+    fs::write(root.join(read_evidence::FILE), reads).unwrap();
+    fs::write(root.join(bundle::RAFT), witness).unwrap();
+    fs::write(root.join("admin-response.body"), body).unwrap();
+    bundle::write_json(root, bundle::STORES, &stores).unwrap();
+    let registration = Registration::read(root).unwrap();
+    let assessment = evaluate(root, &registration, &stores).unwrap();
+    assert_eq!(
+        assessment.verdict["passed"], !active,
+        "{}",
+        assessment.verdict
+    );
+    if active {
+        assert!(
+            assessment.trace["calls"][0]["reply"][0]["line"].is_number(),
+            "{}",
+            assessment.trace
+        );
+    }
+    bundle::write_history(root, &assessment.history).unwrap();
+    bundle::write_json(root, "m3-read-index.json", &assessment.trace).unwrap();
+    evidence.bundled = true;
+    evidence
+        .finish_bundle(usize::from(active), assessment.verdict)
+        .unwrap();
+}
+
+#[test]
+fn plan027_6e_review1_replays_each_required_file_after_rehash() {
+    use crate::imap_m3::{bundle, clean_audit::read_evidence, epoch_store::replay_bundle};
+    use std::fs;
+
+    type Mutation = (&'static str, bool, fn(&mut Vec<Value>), &'static str);
+    let mutations: &[Mutation] = &[
+        (
+            "timeline.jsonl",
+            false,
+            |rows| {
+                rows.retain(|row| row["stage"] != "stage_observed");
+            },
+            "missing_stage_observation",
+        ),
+        (
+            "timeline.jsonl",
+            false,
+            |rows| {
+                rows.iter_mut()
+                    .find(|row| row["stage"] == "departing_exit")
+                    .unwrap()["data"]["observer_errors"] = json!(["watch failed"])
+            },
+            "observers_ok",
+        ),
+        (
+            "timeline.jsonl",
+            false,
+            |rows| {
+                rows.iter_mut()
+                    .find(|row| row["stage"] == "stage_observed")
+                    .unwrap()["data"]["source_line"] = json!(1000)
+            },
+            "invalid_stage_observation",
+        ),
+        (
+            "timeline.jsonl",
+            false,
+            |rows| {
+                rows.iter_mut()
+                    .find(|row| row["stage"] == "clean_fixture")
+                    .unwrap()["data"]["ranking"]["checkpoint"]["digests"][1]["image_sha256"] =
+                    json!(([77; 32]))
+            },
+            "seed_copy_mismatch",
+        ),
+        (
+            "timeline.jsonl",
+            false,
+            |rows| {
+                let fixture = rows
+                    .iter_mut()
+                    .find(|row| row["stage"] == "clean_fixture")
+                    .unwrap();
+                let member = fixture["data"]["copy"]["checkpoint"]["digests"][0]["member"].clone();
+                let other =
+                    fixture["data"]["ranking"]["checkpoint"]["digests"][0]["member"].clone();
+                assert_ne!(member, other);
+                fixture["data"]["ranking"]["checkpoint"]["digests"][1]["member"] = member;
+            },
+            "seed_copy_mismatch",
+        ),
+        (
+            "admin-response.body",
+            false,
+            |rows| rows[0]["drain"]["remaining"] = json!(1),
+            "drain_body_ok",
+        ),
+        (
+            "writer-1.jsonl",
+            true,
+            |rows| rows[0]["started_us"] = json!(3),
+            "invalid_writer_attempt",
+        ),
+        (
+            "writer-1.jsonl",
+            true,
+            |rows| rows[0]["error_code"] = json!("Unavailable"),
+            "invalid_writer_attempt",
+        ),
+        (
+            "writer-1.jsonl",
+            true,
+            |rows| rows[0]["sdk"] = json!({}),
+            "invalid_sdk_record",
+        ),
+        (
+            "writer-1.jsonl",
+            true,
+            |rows| rows[0]["sdk"]["correlation"] = json!(2),
+            "sdk_receipt_mismatch",
+        ),
+        (
+            "writer-1.jsonl",
+            true,
+            |rows| rows.push(rows[0].clone()),
+            "invalid_writer_attempt",
+        ),
+        (
+            "timeline.jsonl",
+            true,
+            |rows| {
+                rows.iter_mut()
+                    .find(|row| row["stage"] == "sdk_capture")
+                    .unwrap()["data"]["repeated_stages"] = json!(1)
+            },
+            "repeated_sdk_stage",
+        ),
+        (
+            "timeline.jsonl",
+            true,
+            |rows| {
+                rows.iter_mut()
+                    .find(|row| row["stage"] == "sdk_capture")
+                    .unwrap()["data"]["extras"] =
+                    json!([{"capture_slot":1,"sdk":{"grpc_send_poll_ns":12}}])
+            },
+            "unmatched_sdk_event",
+        ),
+        (
+            "m3-read-index.json",
+            true,
+            |rows| rows[0]["calls"][0] = json!({}),
+            "call_identity_mismatch",
+        ),
+        (
+            "m3-read-index.json",
+            true,
+            |rows| rows[0]["calls"][0]["reply"][0]["line"] = json!(10_000),
+            "call_source_mismatch: reply",
+        ),
+        (
+            "m3-read-index.json",
+            true,
+            |rows| rows[0]["calls"][0]["reply"][0]["line"] = json!(30),
+            "call_source_mismatch: reply",
+        ),
+        (
+            "m3-read-index.json",
+            true,
+            |rows| {
+                let calls = rows[0]["calls"].as_array_mut().unwrap();
+                calls.push(calls[0].clone());
+            },
+            "call_count_mismatch",
+        ),
+        (
+            "m3-read-index.json",
+            true,
+            |rows| rows[0]["calls"][0]["sdk"]["line"] = json!(2),
+            "call_source_mismatch: sdk",
+        ),
+        (
+            read_evidence::FILE,
+            false,
+            |rows| rows[1]["result"]["ttl_none"] = json!(false),
+            "unexpected_get_ttl",
+        ),
+        (
+            read_evidence::FILE,
+            true,
+            |rows| {
+                for cut in [8, 11] {
+                    for digest in rows[cut]["checkpoint"]["digests"].as_array_mut().unwrap() {
+                        digest["image_sha256"] = json!(([77; 32]));
+                    }
+                }
+            },
+            "writer_image_digest_mismatch",
+        ),
+        (
+            bundle::RAFT,
+            false,
+            |rows| rows[1]["line"] = json!(0),
+            "invalid M3 Raft evidence provenance",
+        ),
+        (
+            bundle::HISTORY,
+            false,
+            |rows| rows[1]["members"][0]["epoch_line"] = json!(12345),
+            "M3 history report differs from replay",
+        ),
+        (
+            bundle::STORES,
+            false,
+            |rows| {
+                rows[0][2]["entries"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"index":9,"term":1,"hash":hash(9),"entry_type":"EntryNormal"}));
+            },
+            "history_stopped_tail_index_gap",
+        ),
+        (
+            bundle::VERDICT,
+            false,
+            |rows| rows[0]["results"]["drain_valid"] = json!(false),
+            "verdict_mismatch: results",
+        ),
+    ];
+    let temp = tempfile::tempdir().unwrap();
+    for (index, (file, active, mutate, reason)) in mutations.iter().enumerate() {
+        let root = temp.path().join(index.to_string());
+        review1_bundle(&root, *active);
+        let (before, _) = replay_bundle(&root).unwrap();
+        assert_eq!(before.verdict["passed"], !active);
+        let path = root.join(file);
+        let mut rows: Vec<Value> = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        mutate(&mut rows);
+        let mut output = Vec::new();
+        for row in rows {
+            bundle::json_line(&mut output, &row).unwrap();
+        }
+        fs::write(&path, &output).unwrap();
+        if *file == "admin-response.body" {
+            let timeline = root.join("timeline.jsonl");
+            let mut adjusted = Vec::new();
+            for line in fs::read_to_string(&timeline).unwrap().lines() {
+                let mut row: Value = serde_json::from_str(line).unwrap();
+                if row["stage"] == "admin_response" {
+                    row["data"]["body_sha256"] = json!(crate::imap_m3::sha256_hex(&output));
+                }
+                bundle::json_line(&mut adjusted, &row).unwrap();
+            }
+            fs::write(timeline, adjusted).unwrap();
+        }
+        bundle::preserve_partial(&root).unwrap();
+        assert_eq!(
+            replay_bundle(&root).err().unwrap().to_string(),
+            *reason,
+            "{file}, case {index}"
+        );
+    }
 }
