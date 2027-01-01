@@ -562,6 +562,7 @@ fn read_owner_records(
                             data["watch"].as_u64()
                         }
                         Some("epoch_transition") => data[0].as_u64(),
+                        Some("proposal") if check_epoch_sequence => data[0].as_u64(),
                         _ => None,
                     };
                     if let Some(watch) = watch {
@@ -574,7 +575,7 @@ fn read_owner_records(
                 continue;
             }
             let parsed = forwards
-                .parse(member_slot, line_number, line)
+                .parse(member_slot, line_number, line, check_epoch_sequence)
                 .and_then(|parsed| {
                     if parsed {
                         Ok(())
@@ -595,10 +596,15 @@ fn read_owner_records(
     for invocation in records.values_mut() {
         invocation.history_v1 = check_epoch_sequence;
     }
+    let effect_positions: BTreeMap<_, _> = effect_rows
+        .iter()
+        .filter(|row| check_epoch_sequence && row.record["data"]["result"] == "effective")
+        .filter_map(|row| {
+            let prefix = confirmation::Prefix::deserialize(&row.record["data"]["after"]).ok()?;
+            Some(((row.member_slot, prefix.digest), (prefix, row.line)))
+        })
+        .collect();
     for (&(generation, correlation), invocation) in &records {
-        if invocation.forwarded.is_none() {
-            continue;
-        }
         for path in &invocation.put_path {
             let Some(watch) = path.record.continuity.as_ref() else {
                 continue;
@@ -609,12 +615,21 @@ fn read_owner_records(
             let witnesses = watch_rows.get(&(path.member_slot, id));
             let registration = &watch["registration"];
             let epoch = &watch["last_epoch_transition"];
+            if let Some((error, line)) = proposal_error(
+                witnesses.map(Vec::as_slice),
+                &effect_positions,
+                path.member_slot,
+            ) {
+                errors.push(json!({"error":error, "generation":generation,
+                    "correlation":correlation, "member_slot":path.member_slot, "line":line}));
+            }
             // Fixtures can omit the separate watch stream. When the owner
             // records it, join by watch ID and compare the reported cuts.
             let owner_records_watches = watch_rows
                 .range((path.member_slot, 0)..=(path.member_slot, u64::MAX))
                 .any(|(_, rows)| rows.iter().any(|row| row.record["event"] == "registration"));
-            if owner_records_watches
+            if invocation.forwarded.is_some()
+                && owner_records_watches
                 && registration["initial_joint"].is_boolean()
                 && witnesses.is_none_or(|rows| {
                     !rows.iter().any(|row| {
@@ -647,6 +662,37 @@ fn read_owner_records(
         epoch_log_error,
         epochs: epoch_rows,
         effects: effect_rows,
+    })
+}
+
+type EffectPositions = BTreeMap<(u8, [u8; 32]), (confirmation::Prefix, usize)>;
+
+fn proposal_error(
+    witnesses: Option<&[ServerRow<Value>]>,
+    effects: &EffectPositions,
+    member: u8,
+) -> Option<(&'static str, usize)> {
+    let mut submissions = witnesses?.iter().filter(|row| {
+        row.record["event"] == "proposal" && row.record["data"][1]["entered"] == true
+    });
+    let mut earliest_effect = None;
+    let mut submissions_by_prefix = BTreeSet::new();
+    submissions.find_map(|row| {
+        if earliest_effect.is_some_and(|line| line < row.line) {
+            return Some(("history_proposal_after_effect", row.line));
+        }
+        let proposal = confirmation::Prefix::deserialize(&row.record["data"][1]["prefix"]).ok()?;
+        if !submissions_by_prefix.insert(proposal.digest) {
+            return Some(("history_repeated_proposal", row.line));
+        }
+        if let Some(&(_, effect_line)) = effects
+            .get(&(member, proposal.digest))
+            .filter(|(prefix, _)| *prefix == proposal)
+        {
+            earliest_effect =
+                Some(earliest_effect.map_or(effect_line, |line: usize| line.min(effect_line)));
+        }
+        None
     })
 }
 
@@ -2552,6 +2598,17 @@ struct WriterAttempt<'a> {
     value_sha256: Option<&'a str>,
 }
 
+impl WriterAttempt<'_> {
+    /// The SDK and the stand use equal timers, so either one can stop the wait.
+    fn expired_locally(&self) -> bool {
+        self.outcome == "local_timeout"
+            || self.outcome == "sdk_error"
+                && !self.peer_rejected
+                && self.error_code == Some("DeadlineExceeded")
+                && self.retry_advice == Some("Never")
+    }
+}
+
 fn sdk_request(row: &RequestStages, writer_slot: u8) -> Result<Invocation, &'static str> {
     if row.invoke_submit_ns.is_none() || row.grpc_send_poll_ns.is_none() {
         return Err("missing_sdk_submit_or_send");
@@ -2567,10 +2624,10 @@ fn sdk_completion(row: &RequestStages, attempt: WriterAttempt<'_>) -> Result<(),
         "applied" | "rejected" => {
             row.grpc_decoded_response_ns.is_some() && row.invoke_done_ns.is_some()
         }
+        _ if attempt.expired_locally() => row.invoke_done_ns.is_none(),
         // The SDK propagates a refusal before reaching invoke_done.
         "sdk_error" if !attempt.peer_rejected => return Err("sdk_error_without_peer_refusal"),
         "sdk_error" => row.grpc_decoded_response_ns.is_some() && row.invoke_done_ns.is_none(),
-        "local_timeout" => row.invoke_done_ns.is_none(),
         _ => return Err("unknown_sdk_outcome"),
     };
     if !response_recorded {
@@ -3415,7 +3472,6 @@ fn validate_reply(
     decision: &str,
     (peer_error, sdk_error_code): (StableErrorCode, &str),
     reply: &Reply,
-    row: &RequestStages,
     attempt: WriterAttempt<'_>,
 ) -> Result<(), &'static str> {
     let never = Some(RetryDirective::Never as i32);
@@ -3458,8 +3514,8 @@ fn validate_reply(
         {
             Ok(())
         }
-        // A dispatch decision can precede a local timeout without SDK receipt.
-        ("local_timeout", _) if row.grpc_decoded_response_ns.is_none() => Ok(()),
+        // The reply can be lost or decoded after the writer stopped waiting.
+        _ if attempt.expired_locally() => Ok(()),
         _ => Err("hc2_sdk_outcome_mismatch"),
     }
 }
@@ -5795,6 +5851,7 @@ fn validate_writer_replica_roles(
     writer_slot: u8,
     nodes: &[u64; 3],
     backups: usize,
+    history_v1: bool,
 ) -> Result<(), &'static str> {
     let owner = nodes[usize::from(writer_slot)];
     let backup = nodes[usize::from(writer_ingress(writer_slot, true))];
@@ -5814,7 +5871,8 @@ fn validate_writer_replica_roles(
         );
     for (roles, error) in roles {
         if !valid_replica_roles(roles, owner, backups, Some(nodes))
-            || roles.backups.iter().any(|role| role.node != backup)
+            || (!(history_v1 && backups == 2)
+                && roles.backups.iter().any(|role| role.node != backup))
         {
             return Err(error);
         }
@@ -6949,8 +7007,8 @@ fn validate_forwarded_registration(
     if !valid_replica_roles(&roles, cut.node, backups, fixture_nodes)
         || fixture_nodes.is_some_and(|nodes| {
             roles.owner.node != nodes[usize::from(attempt.writer_slot)]
-                || roles.backups.iter().any(|role| {
-                    role.node != nodes[usize::from(writer_ingress(attempt.writer_slot, true))]
+                || !roles.backups.iter().any(|role| {
+                    role.node == nodes[usize::from(writer_ingress(attempt.writer_slot, true))]
                 })
         })
         || prior.is_some_and(|prior| {
@@ -7117,6 +7175,7 @@ enum ServerValidation<'a> {
         execution_index: Option<u64>,
     },
     RouteRefused(RouteRefusal),
+    ForwardUnknown,
 }
 
 fn required_put_path<'a>(
@@ -7132,9 +7191,105 @@ fn required_put_path<'a>(
     Ok(path)
 }
 
+fn validate_server_history<'a>(
+    attempt: WriterAttempt<'_>,
+    rows: &'a InvocationRows,
+    fixture_nodes: Option<&[u64; 3]>,
+    backups: usize,
+) -> Result<ServerValidation<'a>, &'static str> {
+    let checked = validate_server(attempt, rows, fixture_nodes, backups)?;
+    if let (true, ServerValidation::Put { contexts, .. }, [path]) =
+        (rows.history_v1, &checked, rows.put_path.as_slice())
+    {
+        let distinct: BTreeSet<_> = contexts.iter().collect();
+        if distinct.len() != contexts.len() {
+            return Err("repeated_raft_context");
+        }
+        let (decision, last) = match path.record.events.as_slice() {
+            [.., last, decision] => (decision, last),
+            _ => return Err("missing_put_decision"),
+        };
+        let path = &path.record;
+        if path
+            .confirmations
+            .iter()
+            .any(|attempt| attempt.configuration_index.is_none())
+        {
+            return Err("history_missing_candidate_configuration");
+        }
+        if decision.outcome == "success"
+            && path.decision_remaining_ns.is_none_or(|ns| {
+                ns == 0 || ns / 1000 != decision.remaining_us || ns / 1000 > last.remaining_us
+            })
+        {
+            return Err("history_invalid_decision_deadline");
+        }
+        let watch = path.continuity.as_ref().unwrap_or(&Value::Null);
+        let reused_installation = decision.outcome == "success"
+            && path.direct_route_epoch.is_some()
+            && path.first_read_context.is_some()
+            && path.predecessor_read.is_none()
+            && path
+                .certificate_cut
+                .as_ref()
+                .is_some_and(|cut| cut.generation.is_none())
+            && watch["registration"].is_object()
+            && watch["phase"] == "watching"
+            && watch["fresh_install"].is_null()
+            && watch["proposal"].is_null();
+        let valid_reason = match (last.step(), decision.outcome.as_str()) {
+            (_, _) if reused_installation => watch["candidate_refusal"] == "reused_pending",
+            (
+                ("certificate", "epoch_changed_exact" | "configuration_changed_exact"),
+                "ambiguous",
+            ) if path.confirmations.is_empty() => {
+                (watch["candidate_refusal"] == "deadline_expired" && decision.remaining_us == 0)
+                    || (watch["candidate_refusal"] == "revoked" && watch["phase"] == "revoked")
+                    || (watch["candidate_refusal"] == "missing_watch"
+                        && watch["proposal"].is_null())
+            }
+            _ => true,
+        };
+        if !valid_reason {
+            return Err("history_missing_candidate_refusal");
+        }
+        let mut initial = path
+            .events
+            .iter()
+            .take_while(|event| !is_continuation_start(event));
+        if initial.any(|event| event.step() == ("proposal", "started"))
+            && path.replication.as_ref().is_none_or(|cut| {
+                let acks = path
+                    .continuations
+                    .first()
+                    .map_or(path.replica_acks.as_slice(), |attempt| {
+                        attempt.previous_acks.as_slice()
+                    });
+                !exact_continuation_acks(acks, &cut.roles.backups, cut.prefix)
+            })
+        {
+            return Err("history_initial_ack_mismatch");
+        }
+    }
+    Ok(checked)
+}
+
+fn validate_traced_attempt<'a>(
+    attempt: WriterAttempt<'_>,
+    rows: &'a InvocationRows,
+    nodes: Option<&[u64; 3]>,
+    backups: usize,
+    forward: bool,
+) -> Result<ServerValidation<'a>, &'static str> {
+    match (forward, rows.forwarded.is_some()) {
+        (true, false) => Err("missing_forward_hop"),
+        (false, true) => Err("unexpected_forward_hop"),
+        _ => validate_server_history(attempt, rows, nodes, backups),
+    }
+}
+
 fn validate_server<'a>(
     attempt: WriterAttempt<'_>,
-    sdk: &RequestStages,
     rows: &'a InvocationRows,
     fixture_nodes: Option<&[u64; 3]>,
     backups: usize,
@@ -7167,6 +7322,7 @@ fn validate_server<'a>(
             "wrong_owner"
         });
     }
+    let mut unknown_owner = None;
     let (path, reply_expired, waited, forwarded) = if let Some(hop) = &rows.forwarded {
         let checked = if rows.forward_profile_c {
             hop.validate_c(attempt, reply, rows, fixture_nodes, backups)?
@@ -7179,6 +7335,24 @@ fn validate_server<'a>(
                 waited,
             } => (reply_expired, waited, true),
             forward::ForwardDisposition::Local => (false, false, false),
+            forward::ForwardDisposition::SendRefused(reason) => {
+                validate_reply("refused", reason.reply(), &reply.record, attempt)?;
+                return Ok(ServerValidation::RouteRefused(reason));
+            }
+            forward::ForwardDisposition::Unknown { dropped, owner } => {
+                validate_reply(
+                    if dropped { "cancelled" } else { "ambiguous" },
+                    (StableErrorCode::StableErrorUnavailable, "Unavailable"),
+                    &reply.record,
+                    attempt,
+                )?;
+                let Some(owner) = owner else {
+                    return Ok(ServerValidation::ForwardUnknown);
+                };
+                let waited = owner.waited;
+                unknown_owner = Some(owner);
+                (false, waited, true)
+            }
             forward::ForwardDisposition::Refused(reason)
             | forward::ForwardDisposition::RefreshRefused(reason) => {
                 if !rows.put_path.is_empty()
@@ -7187,25 +7361,22 @@ fn validate_server<'a>(
                 {
                     return Err("execution_after_forward_route_refusal");
                 }
-                let (wire_error, sdk_error) = reason.reply();
-                if reply.record.error != Some(wire_error as i32)
-                    || reply.record.retry != Some(RetryDirective::Never as i32)
-                    || reply.record.cancelled
-                {
-                    return Err(
-                        if matches!(checked, forward::ForwardDisposition::RefreshRefused(_)) {
+                validate_reply("refused", reason.reply(), &reply.record, attempt).map_err(
+                    |error| match error {
+                        "invalid_hc2_reply" | "put_decision_reply_mismatch"
+                            if matches!(
+                                checked,
+                                forward::ForwardDisposition::RefreshRefused(_)
+                            ) =>
+                        {
                             "invalid_forward_refresh_stop_reply"
-                        } else {
+                        }
+                        "invalid_hc2_reply" | "put_decision_reply_mismatch" => {
                             "invalid_forward_route_refusal_reply"
-                        },
-                    );
-                }
-                if attempt.outcome != "sdk_error"
-                    || attempt.error_code != Some(sdk_error)
-                    || attempt.retry_advice != Some("Never")
-                {
-                    return Err("hc2_sdk_outcome_mismatch");
-                }
+                        }
+                        _ => error,
+                    },
+                )?;
                 return Ok(ServerValidation::RouteRefused(reason));
             }
         };
@@ -7437,9 +7608,19 @@ fn validate_server<'a>(
             put_reply_error(last, read_outcome, predecessor_expired),
         )
     };
-    validate_reply(reply_decision, expected_error, &reply.record, sdk, attempt)?;
+    if let Some(owner) = unknown_owner {
+        owner.check_decision(decision)?;
+    } else {
+        validate_reply(reply_decision, expected_error, &reply.record, attempt)?;
+    }
     if let Some(nodes) = fixture_nodes.filter(|_| forwarded) {
-        validate_writer_replica_roles(&path.record, attempt.writer_slot, nodes, backups)?;
+        validate_writer_replica_roles(
+            &path.record,
+            attempt.writer_slot,
+            nodes,
+            backups,
+            rows.history_v1,
+        )?;
     }
     let (continuations, confirmation) = validate_continuations(
         &path.record,
@@ -7467,7 +7648,13 @@ fn validate_server<'a>(
     let redelivered = validate_redelivery_reads(&path.record, &rows.redelivery)?;
     // Keep direct trace diagnostics ahead of the fixture-specific placement check.
     if let Some(nodes) = fixture_nodes.filter(|_| !forwarded) {
-        validate_writer_replica_roles(&path.record, attempt.writer_slot, nodes, backups)?;
+        validate_writer_replica_roles(
+            &path.record,
+            attempt.writer_slot,
+            nodes,
+            backups,
+            rows.history_v1,
+        )?;
     }
     let execution_index = continuations
         .last()
@@ -7823,15 +8010,13 @@ fn reconcile<'a>(
                 if let Some(error) = sdk_error {
                     errors.push(json!({"error":error, "writer_slot":writer_slot, "seq":seq}));
                 }
-                let checked = if forward_writers != rows.forwarded.is_some() {
-                    Err(if forward_writers {
-                        "missing_forward_hop"
-                    } else {
-                        "unexpected_forward_hop"
-                    })
-                } else {
-                    validate_server(attempt, row, &rows, fixture_nodes.as_ref(), backups)
-                };
+                let checked = validate_traced_attempt(
+                    attempt,
+                    &rows,
+                    fixture_nodes.as_ref(),
+                    backups,
+                    forward_writers,
+                );
                 let error = match checked {
                     Ok(ServerValidation::Put {
                         contexts: read_contexts,
@@ -7850,6 +8035,7 @@ fn reconcile<'a>(
                         }
                         None
                     }
+                    Ok(ServerValidation::ForwardUnknown) => None,
                     Err(error) => Some(error),
                 };
                 (Some(id), rows, error)
@@ -7935,13 +8121,6 @@ fn successful_put_bounds(
         json!({"error":"history_invalid_successful_put", "detail":detail,
         "generation":generation, "correlation":correlation, "writer_slot":receipt.slot, "seq":receipt.seq})
     };
-    if forward != invocation.forwarded.is_some() {
-        return Err(invalid(if forward {
-            "missing_forward_hop"
-        } else {
-            "unexpected_forward_hop"
-        }));
-    }
     let attempt = WriterAttempt {
         writer_slot: receipt.slot,
         partition: receipt.partition,
@@ -7954,14 +8133,8 @@ fn successful_put_bounds(
     };
     // The writer receipt already records the SDK outcome. Recheck the server's
     // full per-call trace, including the executing ReadIndex and its reply.
-    let checked = validate_server(
-        attempt,
-        &RequestStages::default(),
-        invocation,
-        nodes,
-        backups,
-    )
-    .map_err(invalid)?;
+    let checked =
+        validate_traced_attempt(attempt, invocation, nodes, backups, forward).map_err(invalid)?;
     let ServerValidation::Put {
         execution_index: Some(proof),
         ..
@@ -10824,13 +10997,7 @@ mod tests {
                 .backups
                 .truncate(listed);
             assert_eq!(
-                validate_server(
-                    CALLS[0],
-                    &capture(0).rows[sdk_slot(1, 1)],
-                    rows,
-                    None,
-                    backups
-                ),
+                validate_server(CALLS[0], rows, None, backups),
                 Err("invalid_replication_cut"),
                 "{listed} of {backups} backups"
             );
@@ -11137,6 +11304,16 @@ mod tests {
         sdk_outcome: &'static str,
         error: Option<StableErrorCode>,
     ) -> Result<(), &'static str> {
+        replay_captured_reply_with_history(row, backups, sdk_outcome, error, false)
+    }
+
+    fn replay_captured_reply_with_history(
+        row: &Value,
+        backups: usize,
+        sdk_outcome: &'static str,
+        error: Option<StableErrorCode>,
+        history_v1: bool,
+    ) -> Result<(), &'static str> {
         let path = captured_path(row)?;
         let owner = captured_owner_rows(row, &path);
         let mut writer = attempt(1, sdk_outcome);
@@ -11187,9 +11364,10 @@ mod tests {
                 record: reply,
             }],
             owner,
+            history_v1,
             ..Default::default()
         };
-        validate_server(writer, &RequestStages::default(), &rows, None, backups).map(|_| ())
+        validate_server_history(writer, &rows, None, backups).map(drop)
     }
 
     fn initial_server_row(case: &str) -> Value {
@@ -11875,6 +12053,63 @@ mod tests {
     }
 
     #[test]
+    fn plan027_6d_captured_confirmation_rejects_changed_attempts() {
+        let captured = election_server_row("CancelledTransferAfterProof");
+        let validate =
+            |row: &Value| replay_captured_reply_with_history(row, 1, "applied", None, true);
+        assert_eq!(validate(&captured), Ok(()));
+        for (pointer, replacement, expected) in [
+            (
+                "/path/confirmations/1/acks/0/prefix/version",
+                json!(99),
+                "invalid_confirmation_ack",
+            ),
+            (
+                "/path/confirmations/1/decision/configuration_index",
+                json!(1),
+                "confirmation_authority_mismatch",
+            ),
+            (
+                "/path/confirmations/1/configuration_index",
+                Value::Null,
+                "history_missing_candidate_configuration",
+            ),
+            (
+                "/path/confirmations/1/decision/remaining_ns",
+                json!(0),
+                "invalid_confirmation_deadline",
+            ),
+        ] {
+            let mut altered = captured.clone();
+            let field = altered.pointer_mut(pointer).unwrap();
+            assert_ne!(*field, replacement);
+            *field = replacement;
+            assert_eq!(validate(&altered), Err(expected), "{pointer}");
+        }
+        let mut missing = captured.clone();
+        missing["path"]["confirmations"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+        assert_eq!(validate(&missing), Err("invalid_confirmation_outcome"));
+
+        let mut missing = captured.clone();
+        assert_eq!(
+            missing["reads"].as_array_mut().unwrap().pop().unwrap()["stage"],
+            "finished"
+        );
+        assert_eq!(validate(&missing), Err("missing_confirmation_read"));
+
+        let mut duplicate = captured;
+        let context = duplicate["path"]["confirmations"][1]["context"].clone();
+        assert_ne!(duplicate["reads"][4]["context"], context);
+        duplicate["path"]["confirmations"][0]["context"] = context.clone();
+        duplicate["reads"][4]["context"] = context.clone();
+        duplicate["reads"][5]["context"] = context;
+        assert_eq!(validate(&duplicate), Err("repeated_raft_context"));
+    }
+
+    #[test]
     fn plan027_m3_refuses_regressing_authority_cuts() {
         for (case, outcome) in [
             ("AppliedTermOnly", "observed"),
@@ -12541,6 +12776,28 @@ mod tests {
     }
 
     #[test]
+    fn plan027_6d_requires_reason_for_reused_installation() {
+        let captured = observed_initial_server_row("InitialReusedPending");
+        let validate = |row: &Value| {
+            replay_captured_reply_with_history(
+                &normalize_initial_row(row)?,
+                1,
+                "applied",
+                None,
+                true,
+            )
+        };
+        assert_eq!(validate(&captured), Ok(()));
+        let mut missing = captured;
+        assert!(missing["path"]["continuity"]
+            .as_object_mut()
+            .unwrap()
+            .remove("candidate_refusal")
+            .is_some());
+        assert_eq!(validate(&missing), Err("missing_continuation_effect"));
+    }
+
+    #[test]
     fn plan027_m3_round3_reused_pending_cannot_claim_a_watched_certificate() {
         let row = observed_initial_server_row("InitialReusedPending");
         let mut damaged = row.clone();
@@ -13047,7 +13304,7 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(
-                validate_server(writer, &RequestStages::default(), &rows, None, 1).map(|_| ()),
+                validate_server(writer, &rows, None, 1).map(|_| ()),
                 expected,
                 "{case}"
             );

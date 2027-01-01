@@ -188,8 +188,16 @@ tokio::task_local! {
     pub(crate) static BEFORE_FORWARDED_PUT_SNAPSHOT: Box<dyn Fn() + Send>;
     pub(crate) static BEFORE_REFRESH_ROUTE_WATCH: Box<dyn Fn() + Send>;
     pub(crate) static AFTER_OWNER_SEND_TRACE: Box<dyn Fn() + Send>;
+    #[cfg(feature = "od7-read-trace")]
+    pub(crate) static BEFORE_OWNER_CALL_BUDGET: Box<dyn Fn() + Send>;
+    pub(crate) static BEFORE_OWNER_SEND_CHECK: Box<dyn Fn() + Send>;
     pub(crate) static OWNER_CALL_WALL_MS: u64;
     pub(crate) static SAVED_SOURCE_EPOCH: ClusterEpoch;
+}
+
+#[cfg(all(test, feature = "od7-read-trace"))]
+tokio::task_local! {
+    pub(crate) static AFTER_REFRESH_TRACE: Box<dyn Fn() + Send>;
 }
 
 pub(crate) struct RoutedValueBackend<S: RaftLogStore> {
@@ -767,96 +775,127 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
         let mut waited_deadline = None;
         let mut wait_count = 0;
         let caught;
-        let (snapshot, watch) =
-            if confirmable && self.owner.has_sync_backups() && snapshot.epoch < call.epoch {
-                let mut observed_epoch = snapshot.epoch;
-                if incompatible_source_generation(snapshot, &call.source) {
+        let (snapshot, watch) = if confirmable
+            && self.owner.has_sync_backups()
+            && snapshot.epoch < call.epoch
+        {
+            let mut observed_epoch = snapshot.epoch;
+            if incompatible_source_generation(snapshot, &call.source) {
+                stale!("source_generation_mismatch", observed_epoch);
+            }
+            // The registration from the lagging view cannot authorize this call.
+            drop(watch);
+            let deadline = original_deadline(observed_epoch)?;
+            admission = Some(self.admit_forwarded_put(call.epoch)?);
+            waited_deadline = Some(deadline);
+            let wait_end = Instant::now() + OWNER_EPOCH_WAIT;
+            let mut drain = self.operations().map(IMapOps::drain_signal);
+            let mut matched = None;
+            #[cfg(feature = "od7-read-trace")]
+            let mut observed_progress = (snapshot.applied_index, snapshot.commit_index);
+            for delay_ms in OWNER_EPOCH_PAUSES_MS {
+                let wake = (Instant::now() + Duration::from_millis(delay_ms))
+                    .min(wait_end)
+                    .min(deadline);
+                let sleep = tokio::time::sleep_until(wake);
+                #[cfg(feature = "od7-read-trace")]
+                let mut wait_trace = RouteWaitTrace(
+                    ACCEPTED_OWNER_CALL
+                        .try_with(|id| {
+                            (
+                                *id,
+                                RouteWait::Owner {
+                                    call_epoch: call.epoch.value(),
+                                    observed_epoch: observed_epoch.value(),
+                                    applied: observed_progress.0,
+                                    commit: observed_progress.1,
+                                },
+                            )
+                        })
+                        .ok(),
+                );
+                if let Some(drain) = &mut drain {
+                    tokio::select! {
+                        biased;
+                        _ = drain.wait_for(|draining| *draining) => {
+                            #[cfg(feature = "od7-read-trace")]
+                            {
+                                wait_trace.0 = None;
+                                m3_reply::record_admission_refusal(call.epoch, "owner_draining");
+                            }
+                            return Err(owner_draining());
+                        }
+                        () = sleep => {}
+                    }
+                } else {
+                    sleep.await;
+                }
+                #[cfg(feature = "od7-read-trace")]
+                {
+                    wait_trace.0 = None;
+                }
+                wait_count += 1;
+                let now = Instant::now();
+                if now >= deadline {
+                    #[cfg(feature = "od7-read-trace")]
+                    record_refusal("expired", Some(observed_epoch));
+                    return Err(deadline_error());
+                }
+                if now > wait_end {
+                    break;
+                }
+                #[cfg(test)]
+                let _ = BEFORE_FORWARDED_PUT_SNAPSHOT.try_with(|before| before());
+                let (view, registration) = checked!(
+                    self.owner
+                        .watch_forwarded_put_route(partition)
+                        .ok_or_else(unavailable),
+                    "snapshot_missing",
+                    None
+                );
+                observed_epoch = view.epoch;
+                #[cfg(feature = "od7-read-trace")]
+                {
+                    observed_progress = (view.applied_index, view.commit_index);
+                }
+                // The synchronous Raft snapshot can take longer than the wait budget.
+                let now = Instant::now();
+                if now >= deadline {
+                    #[cfg(feature = "od7-read-trace")]
+                    record_refusal("expired", Some(observed_epoch));
+                    return Err(deadline_error());
+                }
+                if now > wait_end {
+                    stale!("owner_epoch_wait_exhausted", observed_epoch);
+                }
+                if incompatible_source_generation(&view, &call.source) {
                     stale!("source_generation_mismatch", observed_epoch);
                 }
-                // The registration from the lagging view cannot authorize this call.
-                drop(watch);
-                let deadline = original_deadline(observed_epoch)?;
-                admission = Some(self.admit_forwarded_put(call.epoch)?);
-                waited_deadline = Some(deadline);
-                let wait_end = Instant::now() + OWNER_EPOCH_WAIT;
-                let mut drain = self.operations().map(IMapOps::drain_signal);
-                let mut matched = None;
-                for delay_ms in OWNER_EPOCH_PAUSES_MS {
-                    let wake = (Instant::now() + Duration::from_millis(delay_ms))
-                        .min(wait_end)
-                        .min(deadline);
-                    let sleep = tokio::time::sleep_until(wake);
-                    if let Some(drain) = &mut drain {
-                        tokio::select! {
-                            biased;
-                            _ = drain.wait_for(|draining| *draining) => {
-                                #[cfg(feature = "od7-read-trace")]
-                                m3_reply::record_admission_refusal(call.epoch, "owner_draining");
-                                return Err(owner_draining());
-                            }
-                            () = sleep => {}
-                        }
-                    } else {
-                        sleep.await;
-                    }
-                    wait_count += 1;
-                    let now = Instant::now();
-                    if now >= deadline {
-                        #[cfg(feature = "od7-read-trace")]
-                        record_refusal("expired", Some(observed_epoch));
-                        return Err(deadline_error());
-                    }
-                    if now > wait_end {
-                        break;
-                    }
-                    #[cfg(test)]
-                    let _ = BEFORE_FORWARDED_PUT_SNAPSHOT.try_with(|before| before());
-                    let (view, registration) = checked!(
-                        self.owner
-                            .watch_forwarded_put_route(partition)
-                            .ok_or_else(unavailable),
-                        "snapshot_missing",
-                        None
-                    );
-                    observed_epoch = view.epoch;
-                    // The synchronous Raft snapshot can take longer than the wait budget.
-                    let now = Instant::now();
-                    if now >= deadline {
-                        #[cfg(feature = "od7-read-trace")]
-                        record_refusal("expired", Some(observed_epoch));
-                        return Err(deadline_error());
-                    }
-                    if now > wait_end {
-                        stale!("owner_epoch_wait_exhausted", observed_epoch);
-                    }
-                    if incompatible_source_generation(&view, &call.source) {
-                        stale!("source_generation_mismatch", observed_epoch);
-                    }
-                    if observed_epoch > call.epoch
-                        || (observed_epoch == call.epoch && view.applied_index == view.commit_index)
-                    {
-                        matched = Some((view, registration));
-                        break;
-                    }
-                    if now >= wait_end {
-                        break;
-                    }
+                if observed_epoch > call.epoch
+                    || (observed_epoch == call.epoch && view.applied_index == view.commit_index)
+                {
+                    matched = Some((view, registration));
+                    break;
                 }
-                let Some((view, registration)) = matched else {
-                    stale!(
-                        if observed_epoch < call.epoch {
-                            "call_epoch_ahead"
-                        } else {
-                            "owner_applied_behind"
-                        },
-                        observed_epoch
-                    );
-                };
-                caught = view;
-                (caught.as_ref(), registration)
-            } else {
-                (snapshot, watch)
+                if now >= wait_end {
+                    break;
+                }
+            }
+            let Some((view, registration)) = matched else {
+                stale!(
+                    if observed_epoch < call.epoch {
+                        "call_epoch_ahead"
+                    } else {
+                        "owner_applied_behind"
+                    },
+                    observed_epoch
+                );
             };
+            caught = view;
+            (caught.as_ref(), registration)
+        } else {
+            (snapshot, watch)
+        };
         if confirmable && self.owner.has_sync_backups() && snapshot.epoch == call.epoch {
             if snapshot.applied_index != snapshot.commit_index {
                 stale!("owner_applied_behind", snapshot.epoch);
@@ -1043,6 +1082,13 @@ fn refresh_stop_reason(error: &ClientErrorEnvelope) -> &'static str {
 }
 
 #[cfg(feature = "od7-read-trace")]
+fn record_refresh_dispatch_refusal(id: Option<OwnerFingerprint>, reason: &'static str) {
+    if let Some(id) = id {
+        id.record(serde_json::json!({"stage": "refresh_dispatch_refused", "reason": reason}));
+    }
+}
+
+#[cfg(feature = "od7-read-trace")]
 fn trace_role(role: &PartitionMember) -> serde_json::Value {
     serde_json::json!({
         "node": crate::grid_host::raft_node_id(&role.node),
@@ -1058,6 +1104,95 @@ struct OwnerSend {
     parent: Option<[u8; 32]>,
 }
 
+#[cfg(feature = "od7-read-trace")]
+impl OwnerSend {
+    fn record_before_send_refusal(&self, call: &OwnerCall, reason: &'static str) {
+        if self.parent.is_some() {
+            return;
+        }
+        if let (Some((generation, correlation)), Some(value_sha256)) =
+            (m3_reply::m3_writer_invocation(), call.traced_put_value())
+        {
+            OwnerFingerprint(self.fingerprint).record(serde_json::json!({
+                "stage": "send_refused", "generation": generation, "correlation": correlation,
+                "reason": reason, "partition": call.partition.value(), "epoch": call.epoch.value(),
+                "value_sha256": value_sha256, "source": trace_role(&call.source),
+                "target": trace_role(&call.target),
+            }));
+        }
+    }
+}
+
+#[cfg(feature = "od7-read-trace")]
+struct RouteWaitTrace(Option<(OwnerFingerprint, RouteWait)>);
+
+#[cfg(feature = "od7-read-trace")]
+enum RouteWait {
+    Owner {
+        call_epoch: u64,
+        observed_epoch: u64,
+        applied: u64,
+        commit: u64,
+    },
+    Ingress,
+}
+
+#[cfg(feature = "od7-read-trace")]
+impl Drop for RouteWaitTrace {
+    fn drop(&mut self) {
+        if let Some((id, wait)) = self.0.take() {
+            id.record(match wait {
+                RouteWait::Owner {
+                    call_epoch,
+                    observed_epoch,
+                    applied,
+                    commit,
+                } => serde_json::json!({
+                    "stage": "owner_wait_cancelled", "call_epoch": call_epoch,
+                    "observed_epoch": observed_epoch, "applied": applied, "commit": commit,
+                }),
+                RouteWait::Ingress => serde_json::json!({"stage": "refresh_cancelled"}),
+            });
+        }
+    }
+}
+
+#[cfg(feature = "od7-read-trace")]
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SendStoppedReason {
+    DrainingBeforeSend,
+    DeadlineBeforeSend,
+    TransportUnknown,
+}
+
+#[cfg(feature = "od7-read-trace")]
+struct SendTrace {
+    fingerprint: OwnerFingerprint,
+    invocation: Option<(u64, u64)>,
+    send_no: u8,
+}
+
+#[cfg(feature = "od7-read-trace")]
+impl SendTrace {
+    fn stop(&mut self, reason: SendStoppedReason, dropped: bool) {
+        if let Some((generation, correlation)) = self.invocation.take() {
+            self.fingerprint.record(serde_json::json!({
+                "stage": "send_stopped", "generation": generation, "correlation": correlation,
+                "send_no": self.send_no, "reason": reason, "dropped": dropped,
+            }));
+        }
+    }
+}
+
+#[cfg(feature = "od7-read-trace")]
+impl Drop for SendTrace {
+    fn drop(&mut self) {
+        // A dropped transport future may already have handed off the call.
+        self.stop(SendStoppedReason::TransportUnknown, true);
+    }
+}
+
 impl<S: RaftLogStore> RoutedValueBackend<S> {
     async fn send_owner_once(
         &self,
@@ -1065,11 +1200,24 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
         send: OwnerSend,
         deadline: Instant,
     ) -> CheckedOwnerReply {
+        #[cfg(all(test, feature = "od7-read-trace"))]
+        let _ = BEFORE_OWNER_SEND_CHECK.try_with(|before| before());
+        #[cfg(feature = "od7-read-trace")]
+        let refresh = send
+            .parent
+            .and_then(|parent| m3_reply::m3_writer_invocation().map(|_| OwnerFingerprint(parent)));
         let Some(transport) = &self.owner.value_transport else {
+            #[cfg(feature = "od7-read-trace")]
+            send.record_before_send_refusal(call, "no_transport");
             return CheckedOwnerReply::Finished(Err(unavailable()));
         };
         let anonymous_put = call.is_anonymous_put();
         if anonymous_put && Instant::now() >= deadline {
+            #[cfg(feature = "od7-read-trace")]
+            {
+                send.record_before_send_refusal(call, "expired");
+                record_refresh_dispatch_refusal(refresh, "expired");
+            }
             return CheckedOwnerReply::Finished(Err(deadline_error()));
         }
         #[cfg(feature = "od7-read-trace")]
@@ -1078,13 +1226,19 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
                 .map(|value_sha256| (id, value_sha256))
         });
         #[cfg(feature = "od7-read-trace")]
+        let mut terminal = SendTrace {
+            fingerprint: OwnerFingerprint(send.fingerprint),
+            invocation: forward_trace.map(|(id, _)| id),
+            send_no: if send.parent.is_some() { 2 } else { 1 },
+        };
+        #[cfg(feature = "od7-read-trace")]
         if let Some(((generation, correlation), value_sha256)) = forward_trace {
             OwnerFingerprint(send.fingerprint).record(serde_json::json!({
                 "stage": "sent", "generation": generation, "correlation": correlation,
                 "partition": call.partition.value(), "epoch": call.epoch.value(),
                 "value_sha256": value_sha256,
                 "intent": {
-                    "send_no": if send.parent.is_some() { 2 } else { 1 },
+                    "send_no": terminal.send_no,
                     "intent_sha256": call.trace_intent(),
                     "scope": self.event_scope(),
                     "expires_at_ms": call.expires_at_ms,
@@ -1100,6 +1254,15 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
         // A drain during diagnostic recording still precedes transport handoff.
         if anonymous_put {
             if let Err(error) = self.check_refresh_live(deadline) {
+                #[cfg(feature = "od7-read-trace")]
+                terminal.stop(
+                    if error.code == ClientErrorCode::DeadlineExceeded {
+                        SendStoppedReason::DeadlineBeforeSend
+                    } else {
+                        SendStoppedReason::DrainingBeforeSend
+                    },
+                    false,
+                );
                 return CheckedOwnerReply::Finished(Err(error));
             }
         }
@@ -1111,9 +1274,13 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
         {
             Ok(Ok(reply)) => reply,
             Ok(Err(OwnerCallError::DeadlineBeforeSend)) => {
+                #[cfg(feature = "od7-read-trace")]
+                terminal.stop(SendStoppedReason::DeadlineBeforeSend, false);
                 return CheckedOwnerReply::Finished(Err(deadline_error()));
             }
             Ok(Err(OwnerCallError::Transport(_))) | Err(_) => {
+                #[cfg(feature = "od7-read-trace")]
+                terminal.stop(SendStoppedReason::TransportUnknown, false);
                 return CheckedOwnerReply::Finished(Err(outcome_unknown()));
             }
         };
@@ -1126,7 +1293,7 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
             && matches!(checked, CheckedOwnerReply::Finished(Ok(_)))
             && decision_at >= deadline;
         #[cfg(feature = "od7-read-trace")]
-        if let Some(((generation, correlation), _)) = forward_trace {
+        if let Some((generation, correlation)) = terminal.invocation.take() {
             OwnerFingerprint(send.fingerprint).record(serde_json::json!({
                 "stage": "ingress_reply", "generation": generation, "correlation": correlation,
                 "kind": match &checked {
@@ -1258,6 +1425,8 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
     ) -> ClientBackendOutcome {
         #[cfg(feature = "od7-read-trace")]
         let trace = m3_reply::m3_writer_invocation().map(|_| OwnerFingerprint(first_fingerprint));
+        #[cfg(feature = "od7-read-trace")]
+        let mut wait_trace = RouteWaitTrace(trace.map(|id| (id, RouteWait::Ingress)));
         let started = Instant::now();
         let wait_end = started + OWNER_EPOCH_WAIT;
         let refreshed = async {
@@ -1297,6 +1466,10 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
             Ok((placement, None, pauses, observed_at))
         }
         .await;
+        #[cfg(feature = "od7-read-trace")]
+        {
+            wait_trace.0 = None;
+        }
         let (placement, local, _pauses, _observed_at) = match refreshed.and_then(|route| {
             self.check_refresh_live(deadline)?;
             Ok(route)
@@ -1324,10 +1497,17 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
                 "local":local.is_some(),
             }));
         }
+        #[cfg(all(test, feature = "od7-read-trace"))]
+        let _ = AFTER_REFRESH_TRACE.try_with(|after| after());
         call.target = placement.primary;
         call.epoch = placement.epoch;
         if let Some((watch, term, leader)) = local {
+            #[cfg(not(feature = "od7-read-trace"))]
             self.check_refresh_live(deadline)?;
+            #[cfg(feature = "od7-read-trace")]
+            self.check_refresh_live(deadline).inspect_err(|error| {
+                record_refresh_dispatch_refusal(trace, refresh_stop_reason(error));
+            })?;
             let execute = self.execute_direct_put(
                 &call,
                 &placement.backups,
@@ -1346,7 +1526,12 @@ impl<S: RaftLogStore> RoutedValueBackend<S> {
         if fingerprint == first_fingerprint {
             return Err(unavailable());
         }
+        #[cfg(not(feature = "od7-read-trace"))]
         self.check_refresh_live(deadline)?;
+        #[cfg(feature = "od7-read-trace")]
+        self.check_refresh_live(deadline).inspect_err(|error| {
+            record_refresh_dispatch_refusal(trace, refresh_stop_reason(error));
+        })?;
         let send = OwnerSend {
             fingerprint,
             #[cfg(feature = "od7-read-trace")]
@@ -1414,9 +1599,12 @@ impl<S: RaftLogStore + 'static> ClientDataBackend for RoutedValueBackend<S> {
             if !crate::hc2::p3::matches_route(&placement, _term, self.event_scope(), &tenant) {
                 return Err(unavailable());
             }
+            #[cfg(all(test, feature = "od7-read-trace"))]
+            let _ = BEFORE_OWNER_CALL_BUDGET.try_with(|before| before());
             let remaining = deadline
                 .saturating_duration_since(Instant::now())
                 .as_millis() as u64;
+            #[cfg(not(feature = "od7-read-trace"))]
             if remaining == 0 {
                 return Err(deadline_error());
             }
@@ -1434,6 +1622,19 @@ impl<S: RaftLogStore + 'static> ClientDataBackend for RoutedValueBackend<S> {
                 expires_at_ms: wall_ms.saturating_add(remaining),
                 envelope: request.into_envelope(),
             };
+            // The refusal names the route, so the diagnostic build needs the call.
+            #[cfg(feature = "od7-read-trace")]
+            if remaining == 0 {
+                if call.target != call.source {
+                    let send = OwnerSend {
+                        fingerprint: hash(&call),
+                        source_epoch,
+                        parent: None,
+                    };
+                    send.record_before_send_refusal(&call, "expired");
+                }
+                return Err(deadline_error());
+            }
             self.observe_route(call.target != call.source);
             if call.target == call.source {
                 if confirmable {

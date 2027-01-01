@@ -76,6 +76,24 @@ enum RefreshCase {
     DrainAfterRefusal,
     DrainAfterSendTrace,
     DrainInTransport,
+    #[cfg(feature = "od7-read-trace")]
+    LoseStoredReply,
+    #[cfg(feature = "od7-read-trace")]
+    CancelRefresh,
+    #[cfg(feature = "od7-read-trace")]
+    CancelOwnerWait,
+    #[cfg(feature = "od7-read-trace")]
+    DrainBeforeDispatch,
+    #[cfg(feature = "od7-read-trace")]
+    DeadlineBeforeFirstSend,
+    #[cfg(feature = "od7-read-trace")]
+    DeadlineBeforeOwnerCall,
+    #[cfg(feature = "od7-read-trace")]
+    NoOwnerTransport,
+    #[cfg(feature = "od7-read-trace")]
+    RouteRefused,
+    #[cfg(feature = "od7-read-trace")]
+    IngressRefused,
     HttpDeadline {
         send_no: usize,
         offset_ms: i8,
@@ -152,13 +170,25 @@ impl ReplicaTransport for RefreshLink {
             .iter()
             .find(|owner| owner.local_member() == &call.target)
             .expect("an OwnerCall must select a configured receiver");
+        let peer = self.ingress.node.as_str();
+        #[cfg(feature = "od7-read-trace")]
+        let peer = if self.case == RefreshCase::RouteRefused {
+            "wrong-peer"
+        } else {
+            peer
+        };
         let reply = owner
             .receive(
-                self.ingress.node.as_str(),
+                peer,
                 call.epoch.value(),
                 serde_json::from_value(payload).unwrap(),
             )
             .await;
+        #[cfg(feature = "od7-read-trace")]
+        if call_no == 2 && self.case == RefreshCase::LoseStoredReply {
+            assert_eq!(reply.outcome, Ok(ClientResponse::Stored));
+            return Err(crate::imap_hc2_route::transport_unavailable().into());
+        }
         if call_no == 1 {
             if let RefreshCase::MalformedRefusal { field, variant } = self.case {
                 let bytes = serde_json::json!({
@@ -206,6 +236,307 @@ impl ReplicaTransport for RefreshLink {
             Ok(reply)
         }
     }
+}
+
+#[cfg(feature = "od7-read-trace")]
+tokio::task_local! { static CAPTURE_FORWARD_REFRESH: (); }
+
+#[cfg(feature = "od7-read-trace")]
+#[tokio::test(start_paused = true)]
+async fn plan027_6d_capture_refresh() {
+    for (name, case) in [
+        ("Remote", RefreshCase::Remote),
+        ("Local", RefreshCase::Local),
+        ("SameOwner", RefreshCase::WaitUntilApplied),
+        (
+            "SecondCallWaitsThenReauthorizes",
+            RefreshCase::SecondCallWaitsThenReauthorizes,
+        ),
+        ("RefreshRefused", RefreshCase::WaitBudgetStops),
+        ("SecondNotStarted", RefreshCase::SecondRefusal),
+        (
+            "DeadlineBeforeFirstSend",
+            RefreshCase::DeadlineBeforeFirstSend,
+        ),
+        (
+            "DeadlineBeforeOwnerCall",
+            RefreshCase::DeadlineBeforeOwnerCall,
+        ),
+        ("NoOwnerTransport", RefreshCase::NoOwnerTransport),
+        ("RouteRefused", RefreshCase::RouteRefused),
+        ("IngressRefused", RefreshCase::IngressRefused),
+        ("DrainBeforeSecond", RefreshCase::DrainAfterSendTrace),
+        ("DrainAfterTransfer", RefreshCase::DrainInTransport),
+        ("LostRefusal", RefreshCase::LostRefusal),
+        ("LostStored", RefreshCase::LoseStoredReply),
+        ("CancelRefresh", RefreshCase::CancelRefresh),
+        ("CancelOwnerWait", RefreshCase::CancelOwnerWait),
+        ("DrainBeforeDispatch", RefreshCase::DrainBeforeDispatch),
+    ] {
+        eprintln!("PLAN027_6D_BEGIN {name}");
+        CAPTURE_FORWARD_REFRESH.scope((), refresh_case(case)).await;
+        eprintln!("PLAN027_6D_END {name}");
+    }
+    for (name, send_no, offset) in [
+        ("FirstDeadline", 1, 0),
+        ("SecondDeadline", 2, 0),
+        ("SecondLost", 2, -1),
+    ] {
+        eprintln!("PLAN027_6D_BEGIN {name}");
+        CAPTURE_FORWARD_REFRESH
+            .scope(
+                (),
+                check_http_deadline_after_request_preparation(send_no, offset),
+            )
+            .await;
+        eprintln!("PLAN027_6D_END {name}");
+    }
+}
+
+#[cfg(feature = "od7-read-trace")]
+#[tokio::test(start_paused = true)]
+async fn plan027_6d_capture_stopped_replay() {
+    for (name, case) in [
+        ("StoppedStored", RefreshCase::WaitUntilApplied),
+        ("StoppedRefused", RefreshCase::IngressRefused),
+        ("StoppedLostStored", RefreshCase::LoseStoredReply),
+    ] {
+        eprintln!("PLAN027_6D_BEGIN {name}");
+        capture_stopped_replay(case).await;
+        eprintln!("PLAN027_6D_END {name}");
+    }
+}
+
+#[cfg(feature = "od7-read-trace")]
+async fn capture_stopped_replay(case: RefreshCase) {
+    use crate::imap_hc2_route::BEFORE_FORWARDED_PUT_SNAPSHOT;
+    use crate::imap_owner_read::initial_put_read_index_tests::record_requests;
+
+    fn clean_scope() -> ReplicaReadScope {
+        ReplicaReadScope::new(
+            "w10i".into(),
+            Namespace::new("hc2").unwrap(),
+            NonZeroU64::MIN,
+            crate::imap_hc2_route::decode_key,
+        )
+    }
+
+    let names = ["member-0", "member-1", "member-2"];
+    let voters = names.map(|name| crate::grid_host::raft_node_id(&ClusterNodeId::new(name)));
+    let leader_id = voters[0];
+    let mut cluster = RuntimeRaftCluster::with_voters(voters);
+    cluster.campaign(leader_id);
+    for name in names {
+        cluster.join_member(leader_id, name).await.unwrap();
+    }
+    let leader = cluster.node(leader_id);
+    let before = leader.partition_snapshot().unwrap();
+    let replication = ReplicationConfig {
+        replication_factor: 2,
+        sync_backups: 1,
+        ..ReplicationConfig::local_first()
+    };
+    let topology =
+        PartitionTopology::from_snapshot(before.clone(), D2_PARTITION_COUNT, replication).unwrap();
+    let mut keys = (0u32..4096).map(|key| {
+        let raw = key.to_be_bytes().to_vec();
+        let (partition, storage) = clean_scope().locate(raw.clone()).unwrap();
+        (raw, partition, storage)
+    });
+    let (writer_key, partition, storage) = keys
+        .find(|(_, partition, _)| {
+            let roles = topology.placement(*partition).unwrap();
+            roles.primary.node.as_str() != names[0]
+        })
+        .unwrap();
+    let roles = topology.placement(partition).unwrap();
+    let owner_name = roles.primary.node.to_string();
+    let ingress_name = roles.backups[0].node.to_string();
+    let other = names
+        .into_iter()
+        .find(|&name| name != owner_name && name != ingress_name)
+        .unwrap();
+    let owner_id = crate::grid_host::raft_node_id(&roles.primary.node);
+    let ingress_id = crate::grid_host::raft_node_id(&roles.backups[0].node);
+    let owner = replica(roles.primary, replication, clean_scope);
+    let ingress = replica(roles.backups[0].clone(), replication, clean_scope);
+    let owner_raft = cluster.node(owner_id);
+    let ingress_raft = cluster.node(ingress_id);
+    let fixture = Fixture::assemble_with_replica_rafts(
+        owner_raft.clone(),
+        owner.clone(),
+        vec![(ingress.clone(), ingress_raft.clone())],
+        partition,
+        Arc::new(ManualClock::default()),
+    );
+    let (raft_transport, mut messages) = record_requests();
+    let backend = Arc::new(ValueBackend {
+        raft: owner_raft.clone(),
+        raft_transport: raft_transport.clone(),
+        value_transport: Some(fixture.transport.clone()),
+        replica: owner.clone(),
+        read: RaftOwnerReadBackend::new(
+            owner_raft,
+            raft_transport.clone(),
+            owner.clone(),
+            owner.local.clone(),
+            D2_PARTITION_COUNT,
+            replication,
+        ),
+    });
+    let mut profile = deadline_profile();
+    profile.tenant = "w10i".into();
+    let request = |value: &[u8]| {
+        ClientRequestEnvelope::new(
+            "stopped-replay",
+            ClientRequest::Put {
+                ns: Namespace::new("hc2").unwrap(),
+                key: StructuredKey::new(vec![format!(
+                    "{:08x}",
+                    u32::from_be_bytes(writer_key.as_slice().try_into().unwrap())
+                )])
+                .unwrap(),
+                value: value.to_vec(),
+                ttl_ms: None,
+                dimensions: vec![],
+            },
+        )
+    };
+    let seed_request = request(b"seed");
+    let seed = backend.write_at_proven(
+        "w10i",
+        &seed_request,
+        1024,
+        Instant::now() + WRITE_WAIT,
+        None,
+    );
+    assert_eq!(
+        drive(&mut cluster, &mut messages, std::pin::pin!(seed))
+            .await
+            .unwrap()
+            .0,
+        ClientResponse::Stored
+    );
+    let mut selected = vec![(writer_key.clone(), partition, storage)];
+    for entry in keys {
+        if selected
+            .iter()
+            .any(|(_, partition, _)| *partition == entry.1)
+        {
+            continue;
+        }
+        leader
+            .propose_value_prefix(PartitionValuePrefix {
+                partition: entry.1,
+                epoch: before.epoch,
+                version: 1,
+                previous: [0; 32],
+                digest: [7; 32],
+            })
+            .unwrap();
+        cluster.drain_until_idle(leader.take_outbound_messages());
+        cluster.tick_node(leader_id);
+        selected.push(entry);
+        if selected.len() == 4 {
+            break;
+        }
+    }
+    let seeds = leader.partition_snapshot().unwrap();
+    fixture
+        .transport
+        .corrupt_ack
+        .store(case == RefreshCase::IngressRefused, Ordering::Release);
+    let owner_route = Arc::new(RoutedValueBackend::new(
+        backend.clone(),
+        profile.clone(),
+        1024,
+    ));
+    let link = Arc::new(RefreshLink {
+        receivers: vec![owner_route],
+        replicas: fixture.transport.clone(),
+        ingress: ingress.local.clone(),
+        calls: Mutex::default(),
+        lose_reply: false,
+        resume_first: None,
+        case,
+        operations: Arc::new(IMapOps::new(Default::default())),
+    });
+    let ingress_backend = Arc::new(ValueBackend {
+        raft: ingress_raft.clone(),
+        raft_transport: raft_transport.clone(),
+        value_transport: Some(link.clone()),
+        replica: ingress.clone(),
+        read: RaftOwnerReadBackend::new(
+            ingress_raft,
+            raft_transport,
+            ingress.clone(),
+            ingress.local.clone(),
+            D2_PARTITION_COUNT,
+            replication,
+        ),
+    });
+    let identity = ClientIdentity::new(profile.principal(), &profile.tenant).unwrap();
+    let routed = Arc::new(RoutedValueBackend::new(ingress_backend, profile, 1024));
+    let dispatcher = ClientSurfaceDispatcher::from_backend(Default::default(), routed).unwrap();
+    let put = dispatcher.dispatch_verified_request_with_deadline(
+        &identity,
+        request(b"m3-writer-1-1"),
+        Some(Instant::now() + WRITE_WAIT),
+    );
+    let mut put = std::pin::pin!(crate::hc2::capture_m3_put(1, put, Clone::clone));
+    let cluster = Arc::new(Mutex::new(cluster));
+    let during_receive = cluster.clone();
+    let unrelated = selected[1].1;
+    let advanced = AtomicBool::new(false);
+    let first = BEFORE_FORWARDED_PUT_SNAPSHOT.sync_scope(
+        Box::new(move || {
+            if case == RefreshCase::LoseStoredReply && !advanced.swap(true, Ordering::Relaxed) {
+                let mut cluster = during_receive.lock().unwrap();
+                super::super::route_fixture::propose_wave(&mut cluster, &owner, unrelated);
+                cluster.tick_node(leader_id);
+            }
+        }),
+        || {
+            put.as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        },
+    );
+    assert!(first.is_pending());
+    let mut cluster = Arc::try_unwrap(cluster).ok().unwrap().into_inner().unwrap();
+    let response = drive(&mut cluster, &mut messages, put.as_mut()).await;
+    let terminal = leader.partition_snapshot().unwrap();
+    if case == RefreshCase::WaitUntilApplied {
+        assert_eq!(response.result, Ok(ClientResponse::Stored));
+    } else {
+        assert_eq!(
+            response.result.unwrap_err().code,
+            ClientErrorCode::BackendUnavailable
+        );
+    }
+    assert_eq!(
+        terminal.value_prefixes[&partition].version,
+        if case == RefreshCase::IngressRefused {
+            1
+        } else {
+            2
+        }
+    );
+    let checkpoints: Vec<_> = selected
+        .into_iter()
+        .map(|(raw, partition, storage)| {
+            serde_json::json!({
+                "key": raw, "storage": storage, "seed": seeds.value_prefixes[&partition],
+                "terminal": terminal.value_prefixes[&partition],
+            })
+        })
+        .collect();
+    eprintln!(
+        "PLAN027_6D_TOPOLOGY {}",
+        serde_json::json!({
+        "members": [other, &owner_name, &ingress_name], "owner": owner_name, "execution": owner_name, "ingress": ingress_name,
+            "checkpoints": checkpoints,
+        })
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -554,18 +885,39 @@ async fn refresh_case(case: RefreshCase) {
     };
     use hydracache::PrimaryRebalanceCommand;
 
+    #[cfg(feature = "od7-read-trace")]
+    let capture = CAPTURE_FORWARD_REFRESH.try_with(|_| ()).is_ok();
+    #[cfg(not(feature = "od7-read-trace"))]
+    let capture = false;
+    #[cfg(feature = "od7-read-trace")]
+    let voters = if capture {
+        super::super::route_fixture::m3_voters()
+    } else {
+        [1, 2, 3]
+    };
+    #[cfg(not(feature = "od7-read-trace"))]
+    let voters = [1, 2, 3];
+    let [leader_id, owner_id, ingress_id] = voters;
+    #[cfg(feature = "od7-read-trace")]
+    let cancel_refresh = case == RefreshCase::CancelRefresh;
+    #[cfg(not(feature = "od7-read-trace"))]
+    let cancel_refresh = false;
+    #[cfg(feature = "od7-read-trace")]
+    let cancel_owner_wait = case == RefreshCase::CancelOwnerWait;
+    #[cfg(not(feature = "od7-read-trace"))]
+    let cancel_owner_wait = false;
     let operations = Arc::new(IMapOps::new(crate::config::IMapOperationalConfig {
         max_inflight: 1,
         ..Default::default()
     }));
     let mut slot = 0;
     let Group {
-        cluster,
+        mut cluster,
         fixture,
         backend,
         mut messages,
         unrelated,
-    } = Group::with_backup_count(2, |member, replication| {
+    } = Group::with_voters(voters, 2, |member, replication| {
         let mut value = replica(member, replication, scope);
         if slot == 1 {
             Arc::get_mut(&mut value).unwrap().operations = Some(operations.clone());
@@ -574,10 +926,10 @@ async fn refresh_case(case: RefreshCase) {
         value
     })
     .await;
-    let before = backend.raft.partition_snapshot().unwrap();
+    let bootstrap = backend.raft.partition_snapshot().unwrap();
     operations.record_compatible(
-        &before,
-        before
+        &bootstrap,
+        bootstrap
             .members
             .iter()
             .map(|member| PartitionMember {
@@ -586,10 +938,31 @@ async fn refresh_case(case: RefreshCase) {
             })
             .collect(),
     );
+    if capture {
+        let request = ClientRequestEnvelope::new("seed", put(b"seed"));
+        let seed =
+            backend.write_at_proven("tenant", &request, 1024, Instant::now() + WRITE_WAIT, None);
+        drive(&mut cluster, &mut messages, std::pin::pin!(seed))
+            .await
+            .unwrap();
+    }
+    let initial_applies = fixture.owner.owner_applies();
+    #[cfg(feature = "od7-read-trace")]
+    if case == RefreshCase::IngressRefused {
+        fixture.transport.corrupt_ack.store(true, Ordering::Release);
+    }
+    let before = backend.raft.partition_snapshot().unwrap();
+    let seed = before.value_prefixes.get(&fixture.partition).copied();
     let replica_nodes = [
-        (fixture.owner.clone(), cluster.node(2)),
-        (fixture.transport.replicas[0].clone(), cluster.node(3)),
-        (fixture.transport.replicas[1].clone(), cluster.node(1)),
+        (fixture.owner.clone(), cluster.node(owner_id)),
+        (
+            fixture.transport.replicas[0].clone(),
+            cluster.node(ingress_id),
+        ),
+        (
+            fixture.transport.replicas[1].clone(),
+            cluster.node(leader_id),
+        ),
     ];
     let make_fixture = |slot: usize| {
         let (owner, raft) = &replica_nodes[slot];
@@ -634,13 +1007,14 @@ async fn refresh_case(case: RefreshCase) {
         deadline_profile(),
         1024,
     ));
-    let resume_first = matches!(
-        case,
-        RefreshCase::InterveningWrite
-            | RefreshCase::SourceReadmission
-            | RefreshCase::DrainAfterRefusal
-            | RefreshCase::SecondCallWaitsThenReauthorizes
-    )
+    let resume_first = (cancel_owner_wait
+        || matches!(
+            case,
+            RefreshCase::InterveningWrite
+                | RefreshCase::SourceReadmission
+                | RefreshCase::DrainAfterRefusal
+                | RefreshCase::SecondCallWaitsThenReauthorizes
+        ))
     .then(|| Arc::new(tokio::sync::Notify::new()));
     let link = Arc::new(RefreshLink {
         receivers: vec![old, new],
@@ -653,6 +1027,10 @@ async fn refresh_case(case: RefreshCase) {
         operations: operations.clone(),
     });
     ingress.value_transport = Some(link.clone());
+    #[cfg(feature = "od7-read-trace")]
+    if case == RefreshCase::NoOwnerTransport {
+        ingress.value_transport = None;
+    }
     let ingress = Arc::new(ingress);
     let route = Arc::new(RoutedValueBackend::new(
         ingress.clone(),
@@ -661,21 +1039,41 @@ async fn refresh_case(case: RefreshCase) {
     ));
     let dispatcher = ClientSurfaceDispatcher::from_backend(Default::default(), route).unwrap();
     let cluster = Arc::new(Mutex::new(cluster));
-    if matches!(
-        case,
-        RefreshCase::WaitUntilApplied
-            | RefreshCase::WaitBudgetStops
-            | RefreshCase::Identical { .. }
-    ) {
+    if cancel_refresh
+        || matches!(
+            case,
+            RefreshCase::WaitUntilApplied
+                | RefreshCase::WaitBudgetStops
+                | RefreshCase::Identical { .. }
+        )
+    {
         cluster.lock().unwrap().filters().add_filter(
             RaftPacketFilter::new()
-                .recv(3)
+                .recv(ingress_id)
                 .message_type(MessageType::MsgAppend)
                 .action(RaftFilterAction::Hold),
         );
     }
     let observed_cluster = cluster.clone();
     let partition = fixture.partition;
+    #[cfg(feature = "od7-read-trace")]
+    let capture_topology = |view: &RaftPartitionSnapshot| {
+        let placement = fixture.owner.placement(view, partition).unwrap();
+        let initial = fixture.owner.placement(&before, partition).unwrap();
+        eprintln!(
+            "PLAN027_6D_TOPOLOGY {}",
+            serde_json::json!({
+                "seed": seed,
+                "terminal": view.value_prefixes.get(&partition),
+            "unrelated_seed": before.value_prefixes.get(&unrelated),
+            "unrelated_terminal": view.value_prefixes.get(&unrelated),
+                "owner": initial.primary.node.as_str(),
+                "ingress": ingress_fixture.owner.local.node.as_str(),
+                "execution": placement.primary.node.as_str(),
+                "backups": placement.backups.iter().map(|member| member.node.as_str()).collect::<Vec<_>>(),
+            })
+        );
+    };
     let original_owner = fixture.owner.clone();
     let promotion_target = match case {
         RefreshCase::Remote => Some(replica_nodes[2].0.local.clone()),
@@ -687,27 +1085,38 @@ async fn refresh_case(case: RefreshCase) {
     let deliveries = AtomicU64::new(0);
     let advance = Box::new(move || {
         let mut cluster = observed_cluster.lock().unwrap();
-        let leader = cluster.node(1);
+        let leader = cluster.node(leader_id);
         match deliveries.fetch_add(1, Ordering::Relaxed) {
             0 => {
                 if let Some(target) = &promotion_target {
                     propose_refresh_promotion(&mut cluster, &original_owner, partition, target);
                     return;
-                } else if matches!(
-                    case,
-                    RefreshCase::WaitUntilApplied
-                        | RefreshCase::WaitBudgetStops
-                        | RefreshCase::Identical { .. }
-                ) {
+                } else if cancel_refresh
+                    || matches!(
+                        case,
+                        RefreshCase::WaitUntilApplied
+                            | RefreshCase::WaitBudgetStops
+                            | RefreshCase::Identical { .. }
+                    )
+                {
                     super::super::route_fixture::propose_wave(
                         &mut cluster,
                         &original_owner,
                         unrelated,
                     );
-                    cluster.tick_node(1);
+                    cluster.tick_node(leader_id);
                     return;
                 } else {
-                    start_wave(&mut cluster, &original_owner, unrelated);
+                    if capture {
+                        super::super::route_fixture::propose_wave(
+                            &mut cluster,
+                            &original_owner,
+                            unrelated,
+                        );
+                        cluster.tick_node(leader_id);
+                    } else {
+                        start_wave(&mut cluster, &original_owner, unrelated);
+                    }
                     return;
                 }
             }
@@ -723,7 +1132,7 @@ async fn refresh_case(case: RefreshCase) {
             _ => return,
         }
         cluster.drain_until_idle(leader.take_outbound_messages());
-        cluster.tick_node(1);
+        cluster.tick_node(leader_id);
     });
     let _ingress_permit = operations.enter(false).unwrap();
     let started = Instant::now();
@@ -731,15 +1140,22 @@ async fn refresh_case(case: RefreshCase) {
     let response_meta = Cell::new(None);
     let attempt = || {
         OWNER_CALL_WALL_MS.scope(wall_ms, async {
-            let response =
-                forward_response(&dispatcher, b"after refusal", started + WRITE_WAIT).await;
+            let response = forward_response(&dispatcher, b"after refusal", started + WRITE_WAIT);
+            #[cfg(feature = "od7-read-trace")]
+            let response = if capture {
+                crate::hc2::capture_m3_put(1, response, Clone::clone).await
+            } else {
+                response.await
+            };
+            #[cfg(not(feature = "od7-read-trace"))]
+            let response = response.await;
             if matches!(case, RefreshCase::HttpDeadline { .. }) {
                 response_meta.set(crate::hc2::from_dispatch_response(response.clone()).meta);
             }
             response.result
         })
     };
-    let mut put = std::pin::pin!(attempt());
+    let mut put = Box::pin(attempt());
     let poll_first = || {
         BEFORE_FORWARDED_PUT_SNAPSHOT.sync_scope(advance, || {
             put.as_mut()
@@ -747,6 +1163,27 @@ async fn refresh_case(case: RefreshCase) {
         })
     };
     let first = match case {
+        #[cfg(feature = "od7-read-trace")]
+        RefreshCase::DeadlineBeforeFirstSend => crate::imap_hc2_route::BEFORE_OWNER_SEND_CHECK
+            .sync_scope(
+                Box::new(move || advance_paused_clock(WRITE_WAIT.as_millis() as u64)),
+                poll_first,
+            ),
+        #[cfg(feature = "od7-read-trace")]
+        RefreshCase::DeadlineBeforeOwnerCall => crate::imap_hc2_route::BEFORE_OWNER_CALL_BUDGET
+            .sync_scope(
+                // Less than one millisecond of the budget is left.
+                Box::new(move || {
+                    advance_paused_clock_by(WRITE_WAIT - Duration::from_micros(500));
+                }),
+                poll_first,
+            ),
+        #[cfg(feature = "od7-read-trace")]
+        RefreshCase::DrainBeforeDispatch => {
+            let operations = operations.clone();
+            crate::imap_hc2_route::AFTER_REFRESH_TRACE
+                .sync_scope(Box::new(move || operations.begin_drain()), poll_first)
+        }
         RefreshCase::FinalSnapshot { millis, remote } => {
             let cluster = cluster.clone();
             let local = ingress_fixture.owner.clone();
@@ -776,6 +1213,15 @@ async fn refresh_case(case: RefreshCase) {
         _ => poll_first(),
     };
     let mut cluster = Arc::try_unwrap(cluster).ok().unwrap().into_inner().unwrap();
+    #[cfg(feature = "od7-read-trace")]
+    if cancel_refresh {
+        assert!(first.is_pending());
+        assert_eq!(link.calls.lock().unwrap().len(), 1);
+        drop(put);
+        assert_eq!(fixture.owner.owner_applies(), initial_applies);
+        capture_topology(&cluster.node(leader_id).partition_snapshot().unwrap());
+        return;
+    }
     let mut identical = std::pin::pin!(attempt());
     if let RefreshCase::Identical { lose_second } = case {
         assert!(first.is_pending());
@@ -800,7 +1246,7 @@ async fn refresh_case(case: RefreshCase) {
         cluster.filters().recover();
         let held = cluster.filters().release_held();
         cluster.drain_until_idle(held);
-        cluster.tick_node(1);
+        cluster.tick_node(leader_id);
         tokio::time::advance(Duration::from_millis(5)).await;
     }
     if matches!(
@@ -819,14 +1265,14 @@ async fn refresh_case(case: RefreshCase) {
             cluster.filters().recover();
             let held = cluster.filters().release_held();
             cluster.drain_until_idle(held);
-            cluster.tick_node(1);
+            cluster.tick_node(leader_id);
         }
         tokio::time::advance(Duration::from_millis(20)).await;
         assert_eq!(Instant::now() - started, Duration::from_millis(95));
     }
     if let Some(resume) = resume_first {
         assert!(first.is_pending());
-        assert_eq!(fixture.owner.owner_applies(), 0);
+        assert_eq!(fixture.owner.owner_applies(), initial_applies);
         match case {
             RefreshCase::InterveningWrite => {
                 let envelope =
@@ -856,7 +1302,7 @@ async fn refresh_case(case: RefreshCase) {
                     false,
                 )
                 .await;
-                let updated = cluster.node(3).partition_snapshot().unwrap();
+                let updated = cluster.node(ingress_id).partition_snapshot().unwrap();
                 operations.record_compatible(
                     &updated,
                     updated
@@ -870,12 +1316,12 @@ async fn refresh_case(case: RefreshCase) {
                 );
             }
             RefreshCase::DrainAfterRefusal => operations.begin_drain(),
-            RefreshCase::SecondCallWaitsThenReauthorizes => {
-                let leader = cluster.node(1);
+            _ if cancel_owner_wait || case == RefreshCase::SecondCallWaitsThenReauthorizes => {
+                let leader = cluster.node(leader_id);
                 let epoch = leader.partition_snapshot().unwrap().epoch;
                 cluster.filters().add_filter(
                     RaftPacketFilter::new()
-                        .recv(2)
+                        .recv(owner_id)
                         .message_type(MessageType::MsgAppend)
                         .action(RaftFilterAction::Hold),
                 );
@@ -886,7 +1332,7 @@ async fn refresh_case(case: RefreshCase) {
                     })
                     .unwrap();
                 cluster.drain_until_idle(leader.take_outbound_messages());
-                cluster.tick_node(1);
+                cluster.tick_node(leader_id);
                 assert!(ingress.raft.partition_snapshot().unwrap().epoch > epoch);
                 assert_eq!(original.raft.partition_snapshot().unwrap().epoch, epoch);
             }
@@ -894,10 +1340,19 @@ async fn refresh_case(case: RefreshCase) {
         }
         resume.notify_one();
     }
+    #[cfg(feature = "od7-read-trace")]
+    if cancel_owner_wait {
+        assert!(futures_util::poll!(put.as_mut()).is_pending());
+        assert_eq!(link.calls.lock().unwrap().len(), 2);
+        drop(put);
+        assert_eq!(fixture.owner.owner_applies(), initial_applies);
+        capture_topology(&cluster.node(leader_id).partition_snapshot().unwrap());
+        return;
+    }
     if case == RefreshCase::SecondCallWaitsThenReauthorizes {
         assert!(futures_util::poll!(put.as_mut()).is_pending());
         assert_eq!(link.calls.lock().unwrap().len(), 2);
-        assert_eq!(fixture.owner.owner_applies(), 0);
+        assert_eq!(fixture.owner.owner_applies(), initial_applies);
         assert!(
             messages.try_recv().is_err(),
             "issued ReadIndex before B caught up"
@@ -905,10 +1360,15 @@ async fn refresh_case(case: RefreshCase) {
         cluster.filters().recover();
         let held = cluster.filters().release_held();
         cluster.drain_until_idle(held);
-        cluster.tick_node(1);
+        cluster.tick_node(leader_id);
         tokio::time::advance(Duration::from_millis(5)).await;
         let (old, old_reply) = hold_round(&mut cluster, put.as_mut(), &mut messages, false).await;
-        start_wave(&mut cluster, &fixture.owner, unrelated);
+        if capture {
+            super::super::route_fixture::propose_wave(&mut cluster, &fixture.owner, unrelated);
+            cluster.tick_node(leader_id);
+        } else {
+            start_wave(&mut cluster, &fixture.owner, unrelated);
+        }
         let (new, new_reply) = hold_round(&mut cluster, put.as_mut(), &mut messages, false).await;
         assert_ne!(old, new, "A must issue fresh authority under the new epoch");
         cluster.drain_until_idle(old_reply.into_iter().chain(new_reply));
@@ -916,7 +1376,7 @@ async fn refresh_case(case: RefreshCase) {
     if case == RefreshCase::DrainInTransport {
         let (proposed, release) = fixture.owner.pause_put_reply();
         let prefix = until_proposed(&mut cluster, &mut messages, put.as_mut(), proposed).await;
-        assert_eq!(prefix.version, 1);
+        assert_eq!(prefix.version, 1 + u64::from(capture));
         assert_eq!(link.calls.lock().unwrap().len(), 2);
         operations.begin_drain();
         assert_eq!(operations.inflight(), 1);
@@ -937,6 +1397,12 @@ async fn refresh_case(case: RefreshCase) {
         assert_eq!(
             calls.len(),
             match case {
+                #[cfg(feature = "od7-read-trace")]
+                RefreshCase::DeadlineBeforeFirstSend
+                | RefreshCase::DeadlineBeforeOwnerCall
+                | RefreshCase::NoOwnerTransport => 0,
+                #[cfg(feature = "od7-read-trace")]
+                RefreshCase::LoseStoredReply | RefreshCase::IngressRefused => 2,
                 RefreshCase::Identical { lose_second: true } => 3,
                 RefreshCase::Identical { lose_second: false } => 4,
                 RefreshCase::Remote
@@ -963,8 +1429,10 @@ async fn refresh_case(case: RefreshCase) {
     }
     assert_eq!(operations.inflight(), 1);
     assert_eq!(
-        fixture.owner.owner_applies(),
+        fixture.owner.owner_applies() - initial_applies,
         match case {
+            #[cfg(feature = "od7-read-trace")]
+            RefreshCase::LoseStoredReply | RefreshCase::IngressRefused => 1,
             RefreshCase::InterveningWrite => 2,
             RefreshCase::WaitUntilApplied => 1,
             RefreshCase::DrainInTransport
@@ -974,8 +1442,35 @@ async fn refresh_case(case: RefreshCase) {
             _ => 0,
         }
     );
-    let view = cluster.node(1).partition_snapshot().unwrap();
+    let view = cluster.node(leader_id).partition_snapshot().unwrap();
+    #[cfg(feature = "od7-read-trace")]
+    if capture {
+        capture_topology(&view);
+    }
     match case {
+        #[cfg(feature = "od7-read-trace")]
+        RefreshCase::RouteRefused => {
+            assert_eq!(result, Err(crate::imap_owner_read::unavailable()));
+            assert_eq!(view.value_prefixes.get(&partition).copied(), seed);
+        }
+        #[cfg(feature = "od7-read-trace")]
+        RefreshCase::IngressRefused => {
+            assert_eq!(
+                result.unwrap_err().code,
+                ClientErrorCode::BackendUnavailable
+            );
+            assert_eq!(view.value_prefixes.get(&partition).copied(), seed);
+        }
+        #[cfg(feature = "od7-read-trace")]
+        RefreshCase::DeadlineBeforeFirstSend | RefreshCase::DeadlineBeforeOwnerCall => {
+            assert_eq!(result.unwrap_err().code, ClientErrorCode::DeadlineExceeded);
+            assert_eq!(view.value_prefixes.get(&partition).copied(), seed);
+        }
+        #[cfg(feature = "od7-read-trace")]
+        RefreshCase::NoOwnerTransport => {
+            assert_eq!(result, Err(crate::imap_owner_read::unavailable()));
+            assert_eq!(view.value_prefixes.get(&partition).copied(), seed);
+        }
         RefreshCase::Remote
         | RefreshCase::Local
         | RefreshCase::FinalSnapshot { millis: 95, .. }
@@ -992,6 +1487,9 @@ async fn refresh_case(case: RefreshCase) {
             }
             if case == (RefreshCase::Identical { lose_second: false }) {
                 expected_history.push(b"after refusal");
+            }
+            if capture {
+                expected_history.insert(0, b"seed");
             }
             assert_eq!(prefix.version, expected_history.len() as u64);
             assert_eq!(prefix.epoch, view.epoch);
@@ -1021,15 +1519,31 @@ async fn refresh_case(case: RefreshCase) {
         }
         RefreshCase::LostRefusal | RefreshCase::MalformedRefusal { .. } => {
             assert_eq!(result.unwrap_err().message, "HC/2 owner outcome unknown");
-            assert!(!view.value_prefixes.contains_key(&partition));
+            assert_eq!(view.value_prefixes.get(&partition).copied(), seed);
+        }
+        #[cfg(feature = "od7-read-trace")]
+        RefreshCase::CancelRefresh | RefreshCase::CancelOwnerWait => {
+            unreachable!("stopped during a wait")
+        }
+        #[cfg(feature = "od7-read-trace")]
+        RefreshCase::LoseStoredReply => {
+            assert_eq!(result.unwrap_err().message, "HC/2 owner outcome unknown");
+            let prefix = view.value_prefixes[&partition];
+            assert_eq!(prefix.version, 2);
+            assert_single_prefix_proposal(&cluster, prefix);
         }
         RefreshCase::HttpDeadline { offset_ms, .. } => {
             use hydracache_client_hc2::wire::{RetryDirective, StableErrorCode};
 
-            assert!(!view.value_prefixes.contains_key(&partition));
+            assert_eq!(view.value_prefixes.get(&partition).copied(), seed);
             assert!(replica_nodes
                 .iter()
-                .all(|(replica, _)| replica.owner_applies() == 0));
+                .all(|(replica, _)| replica.owner_applies()
+                    == if replica.local == fixture.owner.local {
+                        initial_applies
+                    } else {
+                        0
+                    }));
             assert!(
                 messages.try_recv().is_err(),
                 "issued a ReadIndex or proposal"
@@ -1051,21 +1565,26 @@ async fn refresh_case(case: RefreshCase) {
         }
         RefreshCase::SecondRefusal | RefreshCase::SourceReadmission => {
             assert_eq!(result, Err(crate::imap_owner_read::unavailable()));
-            assert!(!view.value_prefixes.contains_key(&partition));
+            assert_eq!(view.value_prefixes.get(&partition).copied(), seed);
         }
         RefreshCase::DrainAfterRefusal | RefreshCase::DrainAfterSendTrace => {
             assert_eq!(result.unwrap_err().message, "IMap owner is draining");
-            assert!(!view.value_prefixes.contains_key(&partition));
+            assert_eq!(view.value_prefixes.get(&partition).copied(), seed);
+        }
+        #[cfg(feature = "od7-read-trace")]
+        RefreshCase::DrainBeforeDispatch => {
+            assert_eq!(result.unwrap_err().message, "IMap owner is draining");
+            assert_eq!(view.value_prefixes.get(&partition).copied(), seed);
         }
         RefreshCase::WaitBudgetStops => {
             assert_eq!(result, Err(crate::imap_owner_read::unavailable()));
             assert_eq!(Instant::now() - started, Duration::from_millis(95));
-            assert!(!view.value_prefixes.contains_key(&partition));
+            assert_eq!(view.value_prefixes.get(&partition).copied(), seed);
         }
         RefreshCase::FinalSnapshot { millis, remote } => {
             assert_eq!(result, Err(crate::imap_owner_read::unavailable()));
             assert_eq!(Instant::now() - started, Duration::from_millis(millis));
-            assert!(!view.value_prefixes.contains_key(&partition));
+            assert_eq!(view.value_prefixes.get(&partition).copied(), seed);
             assert!(
                 messages.try_recv().is_err(),
                 "issued a ReadIndex or proposal"
@@ -1090,7 +1609,8 @@ fn propose_refresh_promotion(
     partition: PartitionId,
     target: &PartitionMember,
 ) {
-    let leader = cluster.node(1);
+    let leader_id = cluster.leader_id().unwrap();
+    let leader = cluster.node(leader_id);
     let view = leader.partition_snapshot().unwrap();
     let placement = owner.placement(&view, partition).unwrap();
     let mut backups = placement.backups;
@@ -1103,17 +1623,21 @@ fn propose_refresh_promotion(
             old_owner: placement.primary,
             new_owner: target.clone(),
             backups,
-            required: None,
+            required: view.value_prefixes.get(&partition).copied(),
             wave: None,
         })
         .unwrap();
     cluster.drain_until_idle(leader.take_outbound_messages());
-    cluster.tick_node(1);
+    cluster.tick_node(leader_id);
 }
 
 fn advance_paused_clock(millis: u64) {
+    advance_paused_clock_by(Duration::from_millis(millis));
+}
+
+fn advance_paused_clock_by(duration: Duration) {
     // Tokio advances its paused clock before the future's first yield.
-    let advance = tokio::time::advance(Duration::from_millis(millis));
+    let advance = tokio::time::advance(duration);
     assert!(std::pin::pin!(advance)
         .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
         .is_pending());

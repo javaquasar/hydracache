@@ -14,8 +14,9 @@ use sha2::{Digest, Sha256};
 use super::{
     confirmation::{Prefix, Role, Roles},
     history::Registration,
-    physical_redeliveries, prefix_follows, redelivery_hashes, Event, Invocation, InvocationRows,
-    Outcome, OwnerRecords, PutPath, ServerRow, Value,
+    physical_redeliveries, prefix_follows, redelivery_hashes, validate_traced_attempt, Event,
+    Invocation, InvocationRows, Outcome, OwnerRecords, PutPath, ServerRow, Value, WriterAttempt,
+    CLEAN_BACKUPS,
 };
 use crate::{fixture_imap_scope, hex_digest, sha256_hex};
 
@@ -260,7 +261,7 @@ struct Writer<'a> {
     slot: u8,
     key: Key,
     owner: &'a str,
-    backup: &'a str,
+    backups: Vec<&'a str>,
     roles: Roles,
 }
 
@@ -305,8 +306,11 @@ impl Writer<'_> {
             let backups = array(&registration["backups"]);
             if registration["partition"] != self.key.partition.value()
                 || !member_matches(&registration["owner"], self.owner, self.roles.owner)
-                || backups.len() != 1
-                || !member_matches(&backups[0], self.backup, self.roles.backups[0])
+                || backups.len() != self.backups.len()
+                || backups
+                    .iter()
+                    .zip(self.backups.iter().zip(&self.roles.backups))
+                    .any(|(row, (&name, &role))| !member_matches(row, name, role))
             {
                 return Err("history_registration_roles_mismatch");
             }
@@ -335,7 +339,7 @@ impl Writer<'_> {
         #[derive(Serialize)]
         struct Mutation<'a> {
             owner: PartitionReplicaIdentity,
-            backups: [PartitionReplicaIdentity; 1],
+            backups: Vec<PartitionReplicaIdentity>,
             previous: [u8; 32],
             key: &'a str,
             identity: Option<String>,
@@ -359,7 +363,7 @@ impl Writer<'_> {
         let previous = prior.map_or([0; 32], |prior| prior.digest);
         let mutation = Mutation {
             owner: member(self.owner),
-            backups: [member(self.backup)],
+            backups: self.backups.iter().map(|name| member(name)).collect(),
             previous,
             key: &self.key.storage,
             identity: None,
@@ -901,7 +905,7 @@ pub(super) fn validate(
             slot,
             key,
             owner: &registration.members[owner],
-            backup: &registration.members[backup],
+            backups: vec![&registration.members[backup]],
             roles: Roles {
                 owner: role(owner),
                 backups: vec![role(backup)],
@@ -931,8 +935,18 @@ pub(super) fn validate(
                 Some("rejected" | "sdk_error" | "local_timeout") => false,
                 _ => return Err(invalid()),
             };
+            let rejected = row["sdk_peer_rejected"] == true;
+            let decoded = row
+                .get("sdk_response_decoded")
+                .map(|value| value.as_bool().ok_or_else(invalid))
+                .transpose()?;
             let Some(correlation) = row["correlation"].as_u64() else {
-                if applied || !row["correlation"].is_null() {
+                if applied
+                    || rejected
+                    || decoded == Some(true)
+                    || row["outcome"] == "rejected"
+                    || !row["correlation"].is_null()
+                {
                     return Err(invalid());
                 }
                 continue;
@@ -942,6 +956,42 @@ pub(super) fn validate(
             }
             let id = (generation, correlation);
             let error = |reason| call_error(reason, slot, rows, Some(id));
+            let invalid_call = |detail| {
+                json!({
+                    "error":"history_invalid_writer_call","detail":detail,
+                    "writer_slot":slot,"seq":rows,"call":id
+                })
+            };
+            if decoded == Some(false) && (applied || rejected || row["outcome"] == "rejected") {
+                return Err(invalid_call("missing_sdk_response"));
+            }
+            let invocation = invocations.get(&id);
+            if !applied {
+                let attempt = WriterAttempt {
+                    writer_slot: slot,
+                    partition: writer.key.partition.value(),
+                    seq: rows,
+                    outcome: row["outcome"].as_str().ok_or_else(invalid)?,
+                    error_code: row["error_code"].as_str(),
+                    retry_advice: row["retry_advice"].as_str(),
+                    peer_rejected: rejected,
+                    value_sha256: row["value_sha256"].as_str(),
+                };
+                let empty = InvocationRows::default();
+                let result =
+                    if attempt.outcome == "sdk_error" && !rejected && !attempt.expired_locally() {
+                        Err("sdk_error_without_peer_refusal")
+                    } else {
+                        validate_traced_attempt(
+                            attempt,
+                            invocation.unwrap_or(&empty),
+                            Some(&nodes),
+                            CLEAN_BACKUPS,
+                            registration.forward,
+                        )
+                    };
+                result.map_err(invalid_call)?;
+            }
             let mut call = Call {
                 id,
                 applied,
@@ -950,7 +1000,7 @@ pub(super) fn validate(
                 invalidated: Vec::new(),
                 predecessor: None,
             };
-            if let Some(invocation) = invocations.get(&id) {
+            if let Some(invocation) = invocation {
                 match invocation.put_path.as_slice() {
                     [path] => path_evidence(
                         path,

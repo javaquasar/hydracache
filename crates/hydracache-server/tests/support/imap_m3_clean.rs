@@ -233,6 +233,10 @@ fn save_writer(
             }
             attempt["connection_generation"] = json!(generation);
             attempt["correlation"] = json!(row.map(|row| row.correlation));
+            #[cfg(feature = "od7-read-trace")]
+            if let Some(row) = row {
+                attempt["sdk_response_decoded"] = json!(row.grpc_decoded_response_ns.is_some());
+            }
             attempt["ingress"] = json!(ingress);
             writeln!(file, "{attempt}").unwrap();
         }

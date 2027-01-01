@@ -795,6 +795,76 @@ fn replay_snapshot(root: &Path) -> Result<Value, Value> {
 }
 
 #[test]
+fn plan027_6d_review1_stopped_history_checks_send_stop() {
+    use std::fs;
+
+    let fixture = snapshot_logs();
+    let root = fixture.path();
+    let timeline = root.join("timeline.jsonl");
+    let mut rows = fs::read_to_string(&timeline).unwrap();
+    rows = rows.replace(
+        r#""forward_profile":"direct""#,
+        r#""forward_profile":"plan027-b33c""#,
+    );
+    rows = rows.replace(r#""writers":0"#, r#""writers":1"#);
+    rows.push('\n');
+    rows.push_str(
+        &json!({"stage":"writer_complete","data":{"writer_slot":1,"attempts":1}}).to_string(),
+    );
+    fs::write(&timeline, rows).unwrap();
+    let registration = Registration::read(root).unwrap();
+    let partition = registration.partitions[2].seed.partition;
+    let value = b"m3-writer-1-1";
+    fs::write(
+        root.join("writer-1.jsonl"),
+        json!({
+            "writer_slot":1,"seq":1,"partition":partition,"outcome":"sdk_error",
+            "connection_generation":75101,"correlation":1,"value_sha256":crate::sha256_hex(value),
+            "error_code":"DeadlineExceeded","retry_advice":"Never","sdk_peer_rejected":true
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let role = |slot| json!({"node":hydracache::fnv1a64_bytes(format!("member-{slot}").as_bytes()),"generation":1});
+    let fingerprint = "a".repeat(64);
+    let row = |event: Value| format!("HYDRACACHE_M3_OWNER_CALL {fingerprint} {event}\n");
+    let sent = row(json!({
+        "stage":"sent","generation":75101,"correlation":1,"partition":partition,"epoch":5,
+        "value_sha256":<sha2::Sha256 as sha2::Digest>::digest(value).to_vec(),
+        "intent":{"send_no":1,"intent_sha256":vec![0; 32],"scope":vec![0; 32],"expires_at_ms":2000,
+            "source":role(2),"target":role(1),"source_admission_epoch":3,"parent_fingerprint":null}
+    }));
+    let terminal = row(
+        json!({"stage":"send_stopped","generation":75101,"correlation":1,
+        "send_no":1,"reason":"deadline_before_send","dropped":false}),
+    );
+    let reply = r#"HYDRACACHE_M3_REPLY 75101 1 {"applied":null,"cancelled":false,"error":7,"kind":"none","retry":1}"#;
+    let ingress = root.join("processes/member-2.log");
+    let original = fs::read_to_string(&ingress).unwrap();
+    for (count, expected) in [
+        (1, None),
+        (0, Some("missing_forward_receive")),
+        (2, Some("repeated_forward_hop")),
+    ] {
+        fs::write(
+            &ingress,
+            format!("{original}{sent}{}{reply}\n", terminal.repeat(count)),
+        )
+        .unwrap();
+        let report = replay_snapshot(root);
+        assert_eq!(
+            report
+                .as_ref()
+                .err()
+                .and_then(|error| error["detail"].as_str()),
+            expected,
+            "{report:?}"
+        );
+    }
+}
+
+#[test]
 fn review2_rejects_applies_and_effects_removed_before_snapshot() {
     let directory = snapshot_logs();
     let root = directory.path();

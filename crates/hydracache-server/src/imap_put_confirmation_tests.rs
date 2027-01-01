@@ -37,7 +37,7 @@ async fn drive<F: Future>(
 fn assert_single_prefix_proposal(cluster: &RuntimeRaftCluster, prefix: PartitionValuePrefix) {
     let command = hydracache::RaftMetadataCommand::CommitValuePrefix(prefix);
     let mut proposals = Vec::new();
-    for voter in 1..=3 {
+    for voter in cluster.node_ids() {
         let raft = cluster.node(voter);
         let envelopes = raft.command_envelopes();
         let mut applied = envelopes.iter().filter(|entry| entry.command == command);

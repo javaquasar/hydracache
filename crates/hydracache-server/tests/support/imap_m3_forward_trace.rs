@@ -14,6 +14,21 @@ enum ReplyKindAtHop {
     Unexpected,
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum SendStoppedReason {
+    DrainingBeforeSend,
+    DeadlineBeforeSend,
+    TransportUnknown,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SendRefusedReason {
+    Expired,
+    NoTransport,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum RouteRefusal {
@@ -21,6 +36,7 @@ pub(super) enum RouteRefusal {
     InvalidProtocol,
     PartitionUnroutable,
     SnapshotMissing,
+    NoTransport,
     OwnerCallVersion,
     OuterEpochMismatch,
     SourcePeerMismatch,
@@ -90,7 +106,7 @@ impl RouteRefusal {
             Self::OwnerEpochWaitExhausted | Self::Expired => {
                 outer == call && local.is_some_and(|epoch| epoch <= call)
             }
-            Self::RefreshUnavailable => false,
+            Self::RefreshUnavailable | Self::NoTransport => false,
             _ => outer == call && local.is_some(),
         }
     }
@@ -159,10 +175,33 @@ enum HopEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         intent: Option<Intent>,
     },
+    SendRefused {
+        generation: u64,
+        correlation: u64,
+        partition: u32,
+        epoch: u64,
+        value_sha256: [u8; 32],
+        source: Role,
+        target: Role,
+        reason: SendRefusedReason,
+    },
+    SendStopped {
+        generation: u64,
+        correlation: u64,
+        send_no: u8,
+        reason: SendStoppedReason,
+        dropped: bool,
+    },
     Received {
         partition: u32,
         epoch: u64,
         value_sha256: [u8; 32],
+    },
+    OwnerWaitCancelled {
+        call_epoch: u64,
+        observed_epoch: u64,
+        applied: u64,
+        commit: u64,
     },
     PutEntered {
         call_epoch: u64,
@@ -216,6 +255,10 @@ enum HopEvent {
     RefreshStopped {
         reason: RefreshStop,
     },
+    RefreshCancelled,
+    RefreshDispatchRefused {
+        reason: RefreshStop,
+    },
     LocalPutEntered {
         epoch: u64,
         #[serde(deserialize_with = "required_nullable")]
@@ -228,10 +271,35 @@ enum HopEvent {
 }
 
 pub(super) enum ForwardDisposition {
-    Put { reply_expired: bool, waited: bool },
+    Put {
+        reply_expired: bool,
+        waited: bool,
+    },
     Refused(RouteRefusal),
     RefreshRefused(RouteRefusal),
+    SendRefused(RouteRefusal),
     Local,
+    Unknown {
+        dropped: bool,
+        owner: Option<UnknownOwner>,
+    },
+}
+
+pub(super) struct UnknownOwner {
+    pub(super) waited: bool,
+    reply: Option<ReplyKindAtHop>,
+}
+
+impl UnknownOwner {
+    pub(super) fn check_decision(&self, decision: &str) -> Result<(), &'static str> {
+        match (decision, self.reply) {
+            ("success", Some(ReplyKindAtHop::Stored))
+            | ("before_apply" | "refused" | "ambiguous", Some(ReplyKindAtHop::Refused))
+            | ("cancelled", None) => Ok(()),
+            (_, None) => Err("missing_forward_owner_reply"),
+            _ => Err("forward_reply_mismatch"),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -272,6 +340,7 @@ impl ForwardTraces {
         member_slot: u8,
         line: usize,
         text: &str,
+        history_v1: bool,
     ) -> Result<bool, &'static str> {
         let Some((prefix, record)) =
             [HOP_PREFIX, PREFIX, PUT_PATH_PREFIX]
@@ -299,11 +368,26 @@ impl ForwardTraces {
         let pending = self.0.entry(fingerprint.to_owned()).or_default();
         let invalid = "malformed_forward_row";
         match prefix {
-            HOP_PREFIX => pending.events.push(ServerRow {
-                member_slot,
-                line,
-                record: serde_json::from_str(payload).map_err(|_| invalid)?,
-            }),
+            HOP_PREFIX => {
+                let record = serde_json::from_str(payload).map_err(|_| invalid)?;
+                if !history_v1
+                    && matches!(
+                        record,
+                        HopEvent::SendRefused { .. }
+                            | HopEvent::SendStopped { .. }
+                            | HopEvent::OwnerWaitCancelled { .. }
+                            | HopEvent::RefreshCancelled
+                            | HopEvent::RefreshDispatchRefused { .. }
+                    )
+                {
+                    return Err(invalid);
+                }
+                pending.events.push(ServerRow {
+                    member_slot,
+                    line,
+                    record,
+                });
+            }
             PREFIX => add_read_row(
                 &mut pending.invocation,
                 OwnerRow {
@@ -342,6 +426,13 @@ impl ForwardTraces {
                 fingerprint,
                 events: pending.events,
             };
+            if let Some((_, id)) = hop.before_send_refusal() {
+                groups
+                    .entry(id)
+                    .or_default()
+                    .push((1, hop, pending.invocation));
+                continue;
+            }
             match hop.sent() {
                 Ok(SendEvent {
                     invocation,
@@ -413,9 +504,11 @@ impl ForwardTraces {
                     "unexpected_forward_local_execution"
                 });
             }
-            let epoch = last.sent()?.epoch;
-            for path in &mut remote.put_path {
-                path.record.forwarded_epoch = Some(epoch);
+            if last.before_send_refusal().is_none() {
+                let epoch = last.sent()?.epoch;
+                for path in &mut remote.put_path {
+                    path.record.forwarded_epoch = Some(epoch);
+                }
             }
             remote.reply = std::mem::take(&mut rows.reply);
             *rows = remote;
@@ -443,8 +536,13 @@ impl ForwardTraces {
                         refusal: Some(_),
                         ..
                     }
+                    | HopEvent::SendRefused { .. }
+                    | HopEvent::SendStopped { .. }
+                    | HopEvent::OwnerWaitCancelled { .. }
                     | HopEvent::RouteRefreshed { .. }
                     | HopEvent::RefreshStopped { .. }
+                    | HopEvent::RefreshCancelled
+                    | HopEvent::RefreshDispatchRefused { .. }
                     | HopEvent::LocalPutEntered { .. }
                     | HopEvent::LocalAdmissionRefused { .. }
             )
@@ -490,6 +588,23 @@ fn has_execution(rows: &InvocationRows) -> bool {
 }
 
 impl ForwardHop {
+    fn before_send_refusal(&self) -> Option<(&ServerRow<HopEvent>, Invocation)> {
+        self.events.iter().find_map(|row| match row.record {
+            HopEvent::SendRefused {
+                generation,
+                correlation,
+                ..
+            } => Some((row, (generation, correlation))),
+            _ => None,
+        })
+    }
+
+    fn was_stopped(&self) -> bool {
+        self.events
+            .iter()
+            .any(|row| matches!(row.record, HopEvent::SendStopped { .. }))
+    }
+
     pub(super) fn count(&self, counts: &mut Counts) {
         for event in &self.events {
             match &event.record {
@@ -598,6 +713,76 @@ impl ForwardHop {
         let ingress = writer_ingress(attempt.writer_slot, true);
         let execution_slot = rows.expected_refresh_slot.unwrap_or(attempt.writer_slot);
         let first = rows.first_forward.as_ref().unwrap_or(self);
+        if let Some((stop, _)) = first.before_send_refusal() {
+            if rows.first_forward.is_some() {
+                return Err("forward_retry_without_not_started");
+            }
+            if first
+                .events
+                .iter()
+                .filter(|row| matches!(row.record, HopEvent::SendRefused { .. }))
+                .count()
+                != 1
+            {
+                return Err("repeated_forward_hop");
+            }
+            if first.events.len() != 1 || has_execution(rows) {
+                return Err("conflicting_forward_ingress_result");
+            }
+            let HopEvent::SendRefused {
+                generation,
+                correlation,
+                partition,
+                epoch,
+                value_sha256,
+                source,
+                target,
+                reason,
+            } = stop.record
+            else {
+                unreachable!()
+            };
+            let nodes = nodes.ok_or("wrong_forward_roles")?;
+            if generation != writer_generation(attempt.writer_slot)
+                || correlation == 0
+                || stop.member_slot != ingress
+                || source.node != nodes[usize::from(ingress)]
+                || target.node != nodes[usize::from(attempt.writer_slot)]
+                || source.generation == 0
+                || target.generation == 0
+            {
+                return Err("wrong_forward_roles");
+            }
+            if partition != attempt.partition || epoch == 0 {
+                return Err("invalid_forward_route");
+            }
+            if attempt.value_sha256 != Some(crate::hex_digest(&value_sha256).as_str()) {
+                return Err("wrong_forward_value");
+            }
+            if stop.line >= reply.line {
+                return Err("invalid_forward_trace_order");
+            }
+            return Ok(ForwardDisposition::SendRefused(match reason {
+                SendRefusedReason::Expired => RouteRefusal::Expired,
+                SendRefusedReason::NoTransport => RouteRefusal::NoTransport,
+            }));
+        }
+        if first.was_stopped()
+            && (rows.first_forward.is_some()
+                || first.events.iter().any(|row| {
+                    matches!(
+                        row.record,
+                        HopEvent::RouteRefreshed { .. }
+                            | HopEvent::RefreshStopped { .. }
+                            | HopEvent::RefreshCancelled
+                            | HopEvent::RefreshDispatchRefused { .. }
+                            | HopEvent::LocalPutEntered { .. }
+                            | HopEvent::LocalAdmissionRefused { .. }
+                    )
+                }))
+        {
+            return Err("forward_retry_without_not_started");
+        }
         let initial_send = first.sent()?;
         let original = initial_send.intent.ok_or("missing_forward_send_intent")?;
         let nodes = nodes.ok_or("wrong_forward_roles")?;
@@ -624,10 +809,23 @@ impl ForwardHop {
             .filter(|row| {
                 matches!(
                     row.record,
-                    HopEvent::RouteRefreshed { .. } | HopEvent::RefreshStopped { .. }
+                    HopEvent::RouteRefreshed { .. }
+                        | HopEvent::RefreshStopped { .. }
+                        | HopEvent::RefreshCancelled
                 )
             })
             .collect();
+        let mut dispatch_refusals = first
+            .events
+            .iter()
+            .filter(|row| matches!(row.record, HopEvent::RefreshDispatchRefused { .. }));
+        let dispatch_refusal = dispatch_refusals.next();
+        if dispatch_refusals.next().is_some()
+            || (dispatch_refusal.is_some()
+                && !matches!(refreshes.as_slice(), [row] if matches!(row.record, HopEvent::RouteRefreshed { .. })))
+        {
+            return Err("invalid_forward_refresh_dispatch_refusal");
+        }
         if refreshes.len() > 1 {
             return Err("repeated_forward_refresh");
         }
@@ -647,6 +845,9 @@ impl ForwardHop {
             }) {
                 return Err("unexpected_forward_local_execution");
             }
+            return self.validate_exchange(attempt, reply, rows, attempt.writer_slot, false);
+        }
+        if first.was_stopped() {
             return self.validate_exchange(attempt, reply, rows, attempt.writer_slot, false);
         }
         let [refresh] = refreshes.as_slice() else {
@@ -681,6 +882,20 @@ impl ForwardHop {
                 HopEvent::LocalPutEntered { .. } | HopEvent::LocalAdmissionRefused { .. }
             )
         });
+        if matches!(refresh.record, HopEvent::RefreshCancelled) {
+            if !rows.history_v1
+                || refusal.remaining_ns == 0
+                || rows.first_forward.is_some()
+                || has_execution(rows)
+                || refresh_local.count() != 0
+            {
+                return Err("invalid_forward_refresh_stop_reply");
+            }
+            return Ok(ForwardDisposition::Unknown {
+                dropped: true,
+                owner: None,
+            });
+        }
         if let HopEvent::RefreshStopped { reason } = refresh.record {
             if rows.first_forward.is_some() {
                 return Err("invalid_forward_send_sequence");
@@ -732,9 +947,14 @@ impl ForwardHop {
         };
         if target.node != nodes[usize::from(execution_slot)]
             || roles.len() != backups
-            || roles
-                .iter()
-                .any(|role| role.node != nodes[usize::from(backup_slot)] || role.generation == 0)
+            || roles.iter().any(|role| {
+                role.generation == 0
+                    || if rows.history_v1 && backups == 2 {
+                        role.node == target.node || !nodes.contains(&role.node)
+                    } else {
+                        role.node != nodes[usize::from(backup_slot)]
+                    }
+            })
             || roles
                 .iter()
                 .map(|role| role.node)
@@ -759,6 +979,21 @@ impl ForwardHop {
             })
         {
             return Err("wrong_forward_roles");
+        }
+        if let Some(dispatch) = dispatch_refusal {
+            let HopEvent::RefreshDispatchRefused { reason } = dispatch.record else {
+                unreachable!()
+            };
+            if rows.first_forward.is_some()
+                || has_execution(rows)
+                || refresh_local.count() != 0
+                || dispatch.member_slot != ingress
+                || !(refresh.line < dispatch.line && dispatch.line < reply.line)
+                || !matches!(reason, RefreshStop::OwnerDraining | RefreshStop::Expired)
+            {
+                return Err("invalid_forward_refresh_dispatch_refusal");
+            }
+            return Ok(ForwardDisposition::SendRefused(reason.refusal()));
         }
         if local {
             if rows.first_forward.is_some() || execution_slot != ingress {
@@ -816,6 +1051,8 @@ impl ForwardHop {
                 row.record,
                 HopEvent::RouteRefreshed { .. }
                     | HopEvent::RefreshStopped { .. }
+                    | HopEvent::RefreshCancelled
+                    | HopEvent::RefreshDispatchRefused { .. }
                     | HopEvent::LocalPutEntered { .. }
                     | HopEvent::LocalAdmissionRefused { .. }
             )
@@ -860,6 +1097,289 @@ impl ForwardHop {
         self.validate_exchange(attempt, reply, rows, execution_slot, false)
     }
 
+    fn validate_not_started(
+        decision: &HopEvent,
+        epoch: u64,
+        intent: Option<&Intent>,
+    ) -> Result<u64, &'static str> {
+        let HopEvent::NotStarted {
+            call_epoch,
+            outer_epoch,
+            observed_epoch,
+            applied,
+            commit,
+            remaining_ns,
+            source_admission_epoch,
+            wait_count,
+        } = *decision
+        else {
+            return Err("invalid_forward_not_started");
+        };
+        if call_epoch != epoch
+            || outer_epoch != epoch
+            || observed_epoch <= epoch
+            || applied != commit
+            || applied == 0
+            || !(1..=2_000_000_000).contains(&remaining_ns)
+            || source_admission_epoch > call_epoch
+            || intent.and_then(|intent| intent.source_admission_epoch)
+                != Some(source_admission_epoch)
+            || wait_count > 6
+        {
+            return Err("invalid_forward_not_started");
+        }
+        Ok(observed_epoch)
+    }
+
+    fn route_decision(
+        decision: &HopEvent,
+        epoch: u64,
+        profile_c: bool,
+    ) -> Result<(Option<RouteRefusal>, bool), &'static str> {
+        Ok(match *decision {
+            HopEvent::PutEntered {
+                call_epoch,
+                local_epoch,
+                wait_count,
+            } if call_epoch == epoch
+                && local_epoch == epoch
+                && wait_count.is_none_or(|count| (1..=6).contains(&count)) =>
+            {
+                (None, wait_count.is_some())
+            }
+            HopEvent::AdmissionRefused { reason, call_epoch }
+                if call_epoch == epoch && reason.is_admission() =>
+            {
+                (Some(reason), false)
+            }
+            HopEvent::RouteRefused {
+                reason,
+                call_epoch,
+                outer_epoch,
+                local_epoch,
+            } if call_epoch == epoch
+                && !reason.is_admission()
+                && (reason.valid_epochs(call_epoch, outer_epoch, local_epoch)
+                    || (profile_c
+                        && outer_epoch == call_epoch
+                        && local_epoch.is_some()
+                        && matches!(
+                            reason,
+                            RouteRefusal::Expired | RouteRefusal::OwnerEpochWaitExhausted
+                        ))) =>
+            {
+                (Some(reason), false)
+            }
+            _ => return Err("invalid_forward_route_decision"),
+        })
+    }
+
+    fn validate_stopped(
+        &self,
+        attempt: WriterAttempt<'_>,
+        reply: &ServerRow<Reply>,
+        rows: &InvocationRows,
+        owner_slot: u8,
+    ) -> Result<ForwardDisposition, &'static str> {
+        let sent = self.sent()?;
+        let stop = self.one(
+            |event| matches!(event, HopEvent::SendStopped { .. }),
+            "missing_forward_send_stop",
+        )?;
+        let HopEvent::SendStopped {
+            generation,
+            correlation,
+            send_no,
+            reason,
+            dropped,
+        } = stop.record
+        else {
+            unreachable!()
+        };
+        let HopEvent::Sent {
+            partition,
+            value_sha256,
+            ..
+        } = sent.row.record
+        else {
+            unreachable!()
+        };
+        let ingress = writer_ingress(attempt.writer_slot, true);
+        if (generation, correlation) != sent.invocation
+            || generation != writer_generation(attempt.writer_slot)
+            || send_no != sent.intent.map_or(1, |intent| intent.send_no)
+            || stop.member_slot != ingress
+            || sent.row.member_slot != ingress
+        {
+            return Err("invalid_forward_send_stop");
+        }
+        if !(sent.row.line < stop.line && stop.line < reply.line) {
+            return Err("invalid_forward_trace_order");
+        }
+        if attempt.value_sha256 != Some(crate::hex_digest(&value_sha256).as_str()) {
+            return Err("wrong_forward_value");
+        }
+        if partition != attempt.partition || sent.epoch == 0 {
+            return Err("invalid_forward_route");
+        }
+        if self
+            .events
+            .iter()
+            .any(|row| matches!(row.record, HopEvent::IngressReply { .. }))
+        {
+            return Err("conflicting_forward_ingress_result");
+        }
+        let has_owner_rows = has_execution(rows)
+            || self.events.iter().any(|row| {
+                matches!(
+                    row.record,
+                    HopEvent::Received { .. }
+                        | HopEvent::PutEntered { .. }
+                        | HopEvent::OwnerWaitCancelled { .. }
+                        | HopEvent::AdmissionRefused { .. }
+                        | HopEvent::RouteRefused { .. }
+                        | HopEvent::NotStarted { .. }
+                        | HopEvent::OwnerReply { .. }
+                )
+            });
+        if reason != SendStoppedReason::TransportUnknown {
+            if has_owner_rows {
+                return Err("receive_after_forward_send_stop");
+            }
+            if dropped {
+                return Err("invalid_forward_send_stop");
+            }
+            let refusal = match reason {
+                SendStoppedReason::DrainingBeforeSend => RouteRefusal::OwnerDraining,
+                SendStoppedReason::DeadlineBeforeSend => RouteRefusal::Expired,
+                SendStoppedReason::TransportUnknown => unreachable!(),
+            };
+            return Ok(ForwardDisposition::SendRefused(refusal));
+        }
+        let owner = if has_owner_rows {
+            self.validate_unknown_owner(rows, owner_slot, &sent, partition, value_sha256)?
+        } else {
+            None
+        };
+        Ok(ForwardDisposition::Unknown { dropped, owner })
+    }
+
+    fn validate_unknown_owner(
+        &self,
+        rows: &InvocationRows,
+        owner_slot: u8,
+        sent: &SendEvent<'_>,
+        partition: u32,
+        value_sha256: [u8; 32],
+    ) -> Result<Option<UnknownOwner>, &'static str> {
+        let received = self.one(
+            |event| matches!(event, HopEvent::Received { .. }),
+            "missing_forward_receive",
+        )?;
+        let decision = self.one(
+            |event| {
+                matches!(
+                    event,
+                    HopEvent::PutEntered { .. }
+                        | HopEvent::RouteRefused { .. }
+                        | HopEvent::AdmissionRefused { .. }
+                        | HopEvent::NotStarted { .. }
+                        | HopEvent::OwnerWaitCancelled { .. }
+                )
+            },
+            "missing_forward_route_decision",
+        )?;
+        let result = match self.one(
+            |event| matches!(event, HopEvent::OwnerReply { .. }),
+            "missing_forward_owner_reply",
+        ) {
+            Ok(result) => Some(result),
+            Err("missing_forward_owner_reply") => None,
+            Err(error) => return Err(error),
+        };
+        let HopEvent::Received {
+            partition: accepted_partition,
+            epoch,
+            value_sha256: accepted_sha,
+        } = received.record
+        else {
+            unreachable!()
+        };
+        if accepted_sha != value_sha256 {
+            return Err("wrong_forward_value");
+        }
+        if epoch != sent.epoch || accepted_partition != partition {
+            return Err("invalid_forward_route");
+        }
+        if received.member_slot != owner_slot
+            || decision.member_slot != owner_slot
+            || result.is_some_and(|row| row.member_slot != owner_slot)
+        {
+            return Err("wrong_forward_roles");
+        }
+        if received.line >= decision.line || result.is_some_and(|row| row.line <= decision.line) {
+            return Err("invalid_forward_trace_order");
+        }
+        let kind = result.map(|row| match row.record {
+            HopEvent::OwnerReply { kind } => kind,
+            _ => unreachable!(),
+        });
+        if let HopEvent::OwnerWaitCancelled {
+            call_epoch,
+            observed_epoch,
+            applied,
+            commit,
+        } = decision.record
+        {
+            if kind.is_some()
+                || has_execution(rows)
+                || call_epoch != epoch
+                || observed_epoch > epoch
+                || applied > commit
+                || (observed_epoch == epoch && applied == commit)
+            {
+                return Err("invalid_forward_route_decision");
+            }
+            return Ok(None);
+        }
+        if matches!(decision.record, HopEvent::NotStarted { .. }) {
+            Self::validate_not_started(&decision.record, epoch, sent.intent)?;
+            if has_execution(rows) || kind != Some(ReplyKindAtHop::NotStarted) {
+                return Err("invalid_forward_not_started");
+            }
+            return Ok(None);
+        }
+        let (refusal, waited) =
+            Self::route_decision(&decision.record, epoch, rows.forward_profile_c)?;
+        if refusal.is_some() {
+            if has_execution(rows) {
+                return Err("execution_after_forward_route_refusal");
+            }
+            if kind != Some(ReplyKindAtHop::Refused) {
+                return Err(if kind.is_none() {
+                    "missing_forward_owner_reply"
+                } else {
+                    "forward_reply_mismatch"
+                });
+            }
+            return Ok(None);
+        }
+        if rows.put_path.iter().any(|path| {
+            path.line <= decision.line || result.is_some_and(|result| path.line >= result.line)
+        }) || rows
+            .owner
+            .iter()
+            .chain(&rows.redelivery)
+            .any(|row| row.line <= decision.line)
+        {
+            return Err("invalid_forward_trace_order");
+        }
+        Ok(Some(UnknownOwner {
+            waited,
+            reply: kind,
+        }))
+    }
+
     fn validate_exchange(
         &self,
         attempt: WriterAttempt<'_>,
@@ -868,6 +1388,22 @@ impl ForwardHop {
         owner_slot: u8,
         intermediate: bool,
     ) -> Result<ForwardDisposition, &'static str> {
+        if self.was_stopped() {
+            if !rows.history_v1 {
+                return Err("unexpected_forward_profile");
+            }
+            if intermediate {
+                return Err("forward_retry_without_not_started");
+            }
+            return self.validate_stopped(attempt, reply, rows, owner_slot);
+        }
+        if self
+            .events
+            .iter()
+            .any(|row| matches!(row.record, HopEvent::OwnerWaitCancelled { .. }))
+        {
+            return Err("conflicting_forward_route_decision");
+        }
         let sent = self.one(
             |event| matches!(event, HopEvent::Sent { .. }),
             "missing_forward_send",
@@ -966,32 +1502,11 @@ impl ForwardHop {
         {
             return Err("invalid_forward_trace_order");
         }
-        if let HopEvent::NotStarted {
-            call_epoch,
-            outer_epoch,
-            observed_epoch,
-            applied,
-            commit,
-            remaining_ns,
-            source_admission_epoch,
-            wait_count,
-        } = decision.record
-        {
+        if matches!(decision.record, HopEvent::NotStarted { .. }) {
             let accepted = accepted_refusal.ok_or("invalid_forward_not_started")?;
-            if call_epoch != epoch
-                || outer_epoch != epoch
-                || observed_epoch <= epoch
-                || accepted.epoch != observed_epoch
-                || applied != commit
-                || applied == 0
-                || !(1..=2_000_000_000).contains(&remaining_ns)
+            let observed = Self::validate_not_started(&decision.record, epoch, intent.as_ref())?;
+            if accepted.epoch != observed
                 || accepted.remaining_ns > 2_000_000_000
-                || source_admission_epoch > call_epoch
-                || intent
-                    .as_ref()
-                    .and_then(|intent| intent.source_admission_epoch)
-                    != Some(source_admission_epoch)
-                || wait_count > 6
                 || reply_expired == Some(true)
                 || owner_kind != ReplyKindAtHop::NotStarted
                 || returned_kind != owner_kind
@@ -1016,42 +1531,8 @@ impl ForwardHop {
         if intermediate || accepted_refusal.is_some() {
             return Err("forward_retry_without_not_started");
         }
-        let (refusal, waited) = match decision.record {
-            HopEvent::PutEntered {
-                call_epoch,
-                local_epoch,
-                wait_count,
-            } if call_epoch == epoch
-                && local_epoch == epoch
-                && wait_count.is_none_or(|count| (1..=6).contains(&count)) =>
-            {
-                (None, wait_count.is_some())
-            }
-            HopEvent::AdmissionRefused { reason, call_epoch }
-                if call_epoch == epoch && reason.is_admission() =>
-            {
-                (Some(reason), false)
-            }
-            HopEvent::RouteRefused {
-                reason,
-                call_epoch,
-                outer_epoch,
-                local_epoch,
-            } if call_epoch == epoch
-                && !reason.is_admission()
-                && (reason.valid_epochs(call_epoch, outer_epoch, local_epoch)
-                    || (rows.forward_profile_c
-                        && outer_epoch == call_epoch
-                        && local_epoch.is_some()
-                        && matches!(
-                            reason,
-                            RouteRefusal::Expired | RouteRefusal::OwnerEpochWaitExhausted
-                        ))) =>
-            {
-                (Some(reason), false)
-            }
-            _ => return Err("invalid_forward_route_decision"),
-        };
+        let (refusal, waited) =
+            Self::route_decision(&decision.record, epoch, rows.forward_profile_c)?;
         if refusal.is_none()
             && (rows.put_path.iter().any(|path| {
                 path.member_slot == owner_slot
