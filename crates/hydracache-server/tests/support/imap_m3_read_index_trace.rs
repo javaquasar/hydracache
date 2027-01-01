@@ -12,16 +12,19 @@ use serde_json::{json, Value};
 #[cfg(target_os = "linux")]
 use super::{
     clean::{WriterResult, WriterSeed},
-    Evidence, PORTS,
+    Evidence,
 };
-use super::{writer_generation, writer_ingress, MAX_ATTEMPTS};
+use super::{
+    history::{self, HistoryInput, PutBounds},
+    writer_generation, writer_ingress, MAX_ATTEMPTS,
+};
 
 #[path = "imap_m3_forward_trace.rs"]
 mod forward;
 use forward::{ForwardHop, ForwardTraces, RouteRefusal};
 
 #[path = "../../src/imap_put_confirmation_trace.rs"]
-mod confirmation;
+pub(super) mod confirmation;
 
 use confirmation::{
     ApplyError, ConfirmationAttempt, ContinuationAttempt, LocalImage,
@@ -53,11 +56,11 @@ struct InvocationRows {
 }
 
 #[derive(Serialize)]
-struct ServerRow<T> {
-    member_slot: u8,
-    line: usize,
+pub(super) struct ServerRow<T> {
+    pub(super) member_slot: u8,
+    pub(super) line: usize,
     #[serde(flatten)]
-    record: T,
+    pub(super) record: T,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -416,6 +419,7 @@ fn owner_records_with_seeds(
     owner_records_with_profile(process_root, seeds, expected_nodes, expected_run, None)
 }
 
+#[cfg(test)]
 fn owner_records_with_profile(
     process_root: &Path,
     seeds: &[confirmation::Prefix],
@@ -423,19 +427,68 @@ fn owner_records_with_profile(
     expected_run: Option<&str>,
     refreshed_slots: Option<&BTreeMap<Invocation, u8>>,
 ) -> io::Result<(OwnerRecords, Vec<Value>)> {
+    let records = read_owner_records(
+        process_root,
+        seeds,
+        expected_nodes,
+        expected_run,
+        refreshed_slots,
+        None,
+    )?;
+    Ok((records.calls, records.errors))
+}
+
+struct ReadRecords {
+    calls: OwnerRecords,
+    errors: Vec<Value>,
+    epoch_log_error: Option<Value>,
+    epochs: Vec<ServerRow<Value>>,
+    effects: Vec<ServerRow<Value>>,
+}
+
+fn read_owner_records(
+    process_root: &Path,
+    seeds: &[confirmation::Prefix],
+    expected_nodes: Option<&[u64; 3]>,
+    expected_run: Option<&str>,
+    refreshed_slots: Option<&BTreeMap<Invocation, u8>>,
+    history_profile: Option<history::HistoryProfile>,
+) -> io::Result<ReadRecords> {
     let mut records = OwnerRecords::new();
     let mut forwards = ForwardTraces::default();
     let mut errors = Vec::new();
+    let mut epoch_log_error = None;
+    let check_epoch_sequence = matches!(history_profile, Some(history::HistoryProfile::V1));
     let mut epoch_rows = Vec::new();
+    let mut snapshot_rows = Vec::new();
     let mut effect_rows = Vec::new();
     let mut watch_rows = BTreeMap::<_, Vec<_>>::new();
     for member_slot in 0..3 {
-        let file = File::open(process_root.join(format!("member-{member_slot}.log")))?;
+        let file = File::open(process_root.join(format!("member-{member_slot}.log"))).map_err(
+            |error| io::Error::new(error.kind(), format!("member {member_slot} log: {error}")),
+        )?;
         let expected_node = expected_nodes.map(|nodes| nodes[usize::from(member_slot)]);
         let mut process_run = expected_run.map(str::to_owned);
-        for (line_number, line) in BufReader::new(file).lines().enumerate() {
-            let line = line?;
-            let line_number = line_number + 1;
+        let mut reader = BufReader::new(file);
+        let mut buffer = String::new();
+        let mut line_number = 0;
+        let mut expected = 1u64;
+        loop {
+            buffer.clear();
+            line_number += 1;
+            let bytes = reader.read_line(&mut buffer).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("member {member_slot} log line {line_number}: {error}"),
+                )
+            })?;
+            if bytes == 0 {
+                break;
+            }
+            let terminated = buffer.strip_suffix('\n');
+            let line = terminated.map_or(buffer.as_str(), |line| {
+                line.strip_suffix('\r').unwrap_or(line)
+            });
             let raft_row = line
                 .strip_prefix("HYDRACACHE_M3_EPOCH ")
                 .map(|payload| (true, payload))
@@ -444,11 +497,37 @@ fn owner_records_with_profile(
                         .map(|payload| (false, payload))
                 });
             if let Some((epoch, payload)) = raft_row {
-                let parsed = serde_json::from_str::<Value>(payload);
-                let Ok(record) = parsed else {
-                    errors.push(json!({"error":"malformed_raft_trace_row", "member_slot":member_slot, "line":line_number}));
-                    continue;
+                let record = match serde_json::from_str::<Value>(payload) {
+                    Ok(record) => record,
+                    // A process can stop during its final write. An earlier
+                    // malformed row or a complete JSON record still counts.
+                    Err(error)
+                        if check_epoch_sequence && terminated.is_none() && error.is_eof() =>
+                    {
+                        break;
+                    }
+                    Err(_) => {
+                        let error = json!({"error":"malformed_raft_trace_row",
+                            "member_slot":member_slot, "line":line_number});
+                        if epoch && check_epoch_sequence {
+                            epoch_log_error.get_or_insert(error);
+                        } else {
+                            errors.push(error);
+                        }
+                        continue;
+                    }
                 };
+                if epoch && check_epoch_sequence {
+                    // The counter also covers events that never reach the history validator.
+                    if record["seq"].as_u64() != Some(expected) {
+                        epoch_log_error.get_or_insert_with(|| {
+                            json!({"error":"history_epoch_sequence_gap", "member_slot":member_slot,
+                                "line":line_number, "index":record["index"], "seq":record["seq"],
+                                "expected_seq":expected})
+                        });
+                    }
+                    expected += 1;
+                }
                 let apply = if epoch {
                     record["event"] == "apply"
                 } else {
@@ -463,6 +542,8 @@ fn owner_records_with_profile(
                     validate_raft_origin(&row, epoch, expected_node, &mut process_run)
                 {
                     errors.push(error);
+                } else if epoch && row.record["event"] == "snapshot" {
+                    snapshot_rows.push(row);
                 } else if apply {
                     if epoch {
                         epoch_rows.push(row);
@@ -488,12 +569,12 @@ fn owner_records_with_profile(
                 continue;
             }
             let parsed = forwards
-                .parse(member_slot, line_number, &line)
+                .parse(member_slot, line_number, line)
                 .and_then(|parsed| {
                     if parsed {
                         Ok(())
                     } else {
-                        add_log_row(&mut records, member_slot, line_number, &line)
+                        add_log_row(&mut records, member_slot, line_number, line)
                     }
                 });
             if let Err(error) = parsed {
@@ -550,7 +631,15 @@ fn owner_records_with_profile(
         &effect_rows,
         seeds,
     ));
-    Ok((records, errors))
+    epoch_rows.extend(snapshot_rows);
+    epoch_rows.sort_unstable_by_key(|row| (row.member_slot, row.line));
+    Ok(ReadRecords {
+        calls: records,
+        errors,
+        epoch_log_error,
+        epochs: epoch_rows,
+        effects: effect_rows,
+    })
 }
 
 fn validate_raft_origin(
@@ -1049,8 +1138,7 @@ fn cluster_redelivery_errors(
     errors
 }
 
-#[cfg(target_os = "linux")]
-fn fixture_member_nodes(process_root: &Path) -> io::Result<[u64; 3]> {
+fn fixture_member_nodes(process_root: &Path, names: &[String; 3]) -> io::Result<[u64; 3]> {
     #[derive(Deserialize)]
     struct Identity {
         node_id: String,
@@ -1060,11 +1148,10 @@ fn fixture_member_nodes(process_root: &Path) -> io::Result<[u64; 3]> {
     // The clean fixture registers these names in slot order and uses each name
     // as both the configured member ID and the directory for its durable identity.
     let mut nodes = [0; 3];
-    for (node, port) in nodes.iter_mut().zip(PORTS) {
-        let name = format!("member-127-0-0-1-{port}");
-        let file = File::open(process_root.join(&name).join("node-identity.json"))?;
+    for (node, name) in nodes.iter_mut().zip(names) {
+        let file = File::open(process_root.join(name).join("node-identity.json"))?;
         let identity: Identity = serde_json::from_reader(BufReader::new(file))?;
-        if identity.node_id != name
+        if identity.node_id != *name
             || identity.raft_node_id != hydracache::fnv1a64_bytes(name.as_bytes()).max(1)
         {
             return Err(io::Error::new(
@@ -4100,7 +4187,10 @@ fn validate_replication(
     Ok(())
 }
 
-fn prefix_follows(prefix: confirmation::Prefix, prior: Option<confirmation::Prefix>) -> bool {
+pub(super) fn prefix_follows(
+    prefix: confirmation::Prefix,
+    prior: Option<confirmation::Prefix>,
+) -> bool {
     prior.map_or(prefix.version == 1 && prefix.previous == [0; 32], |prior| {
         prior.partition == prefix.partition
             && prior.epoch <= prefix.epoch
@@ -4937,7 +5027,7 @@ struct PhysicalRedelivery {
     result: String,
 }
 
-fn redelivery_hashes(prefix: confirmation::Prefix) -> (String, String) {
+pub(super) fn redelivery_hashes(prefix: confirmation::Prefix) -> (String, String) {
     use hydracache::{ClusterEpoch, PartitionId, PartitionValuePrefix, RaftMetadataCommand};
     use hydracache_cluster_raft::RaftMetadataCommandEnvelope;
     use sha2::{Digest, Sha256};
@@ -6958,7 +7048,10 @@ fn validate_forwarded_registration(
 
 #[derive(Debug, PartialEq)]
 enum ServerValidation<'a> {
-    Put(Vec<&'a str>),
+    Put {
+        contexts: Vec<&'a str>,
+        execution_index: Option<u64>,
+    },
     RouteRefused(RouteRefusal),
 }
 
@@ -7286,8 +7379,15 @@ fn validate_server<'a>(
     if let Some(nodes) = fixture_nodes.filter(|_| !forwarded) {
         validate_writer_replica_roles(&path.record, attempt.writer_slot, nodes, backups)?;
     }
-    Ok(ServerValidation::Put(
-        reads
+    let execution_index = continuations
+        .last()
+        .or(predecessor.as_ref())
+        .or(read)
+        .filter(|read| read.outcome == Outcome::Completed)
+        .and_then(|read| read.index);
+    Ok(ServerValidation::Put {
+        execution_index,
+        contexts: reads
             .into_iter()
             .filter_map(|read| read.context)
             .chain(predecessor.and_then(|read| read.context))
@@ -7295,7 +7395,7 @@ fn validate_server<'a>(
             .chain(confirmations)
             .chain(redelivered)
             .collect(),
-    ))
+    })
 }
 
 fn is_redelivery_start(event: &PutEvent) -> bool {
@@ -7643,7 +7743,10 @@ fn reconcile<'a>(
                     validate_server(attempt, row, &rows, fixture_nodes.as_ref(), backups)
                 };
                 let error = match checked {
-                    Ok(ServerValidation::Put(read_contexts)) => {
+                    Ok(ServerValidation::Put {
+                        contexts: read_contexts,
+                        ..
+                    }) => {
                         forwarded_puts += usize::from(rows.forwarded.is_some());
                         let mut repeated = false;
                         for context in read_contexts {
@@ -7728,6 +7831,160 @@ pub(super) struct TraceResult {
     pub(super) run_passed: bool,
 }
 
+fn successful_put_bounds(
+    receipt: &history::SuccessfulPut,
+    rows: &OwnerRecords,
+    nodes: Option<&[u64; 3]>,
+    backups: usize,
+    forward: bool,
+) -> Result<PutBounds, Value> {
+    let (generation, correlation) = receipt.id;
+    let missing = || json!({"error":"history_missing_put_bounds", "generation":generation, "correlation":correlation});
+    let invocation = rows.get(&receipt.id).ok_or_else(missing)?;
+    let invalid = |detail| {
+        json!({"error":"history_invalid_successful_put", "detail":detail,
+        "generation":generation, "correlation":correlation, "writer_slot":receipt.slot, "seq":receipt.seq})
+    };
+    if forward != invocation.forwarded.is_some() {
+        return Err(invalid(if forward {
+            "missing_forward_hop"
+        } else {
+            "unexpected_forward_hop"
+        }));
+    }
+    let attempt = WriterAttempt {
+        writer_slot: receipt.slot,
+        partition: receipt.partition,
+        seq: receipt.seq,
+        outcome: "applied",
+        error_code: None,
+        retry_advice: None,
+        peer_rejected: false,
+        value_sha256: Some(&receipt.value_sha256),
+    };
+    // The writer receipt already records the SDK outcome. Recheck the server's
+    // full per-call trace, including the executing ReadIndex and its reply.
+    let checked = validate_server(
+        attempt,
+        &RequestStages::default(),
+        invocation,
+        nodes,
+        backups,
+    )
+    .map_err(invalid)?;
+    let ServerValidation::Put {
+        execution_index: Some(proof),
+        ..
+    } = checked
+    else {
+        return Err(missing());
+    };
+    let [path] = invocation.put_path.as_slice() else {
+        return Err(missing());
+    };
+    decision_bounds(path, proof).ok_or_else(missing)
+}
+
+fn decision_bounds(path: &ServerRow<PutPath>, proof: u64) -> Option<PutBounds> {
+    let put = &path.record;
+    let confirmation = put
+        .confirmations
+        .last()
+        .filter(|attempt| attempt.outcome == ConfirmationOutcome::Confirmed)
+        .and_then(|attempt| attempt.decision.as_ref());
+    let cut = put
+        .certificate_cut
+        .as_ref()
+        .map(|cut| (cut.prefix, cut.applied))
+        .or_else(|| confirmation.map(|decision| (decision.prefix, decision.applied)))?;
+    // A continuation can prepare after the validated proof was delivered.
+    // Preserve that additional bound on its proposal.
+    let proof = put
+        .continuations
+        .last()
+        .and_then(|continuation| continuation.prepared.as_ref())
+        .map_or(proof, |prepared| proof.max(prepared.applied));
+    // Both cuts constrain the effect when both were recorded for the successful PUT.
+    let decision = confirmation.map_or(cut.1, |decision| cut.1.min(decision.applied));
+    Some(PutBounds {
+        prefix: cut.0,
+        member_slot: path.member_slot,
+        line: path.line,
+        proof,
+        decision,
+    })
+}
+
+fn check_full_history(
+    registration: &history::Registration,
+    nodes: [u64; 3],
+    records: &ReadRecords,
+    successes: &[history::SuccessfulPut],
+    stores: &[super::epoch_store::StoreReport],
+) -> Result<Value, Value> {
+    if let Some(error) = &records.epoch_log_error {
+        return Err(error.clone());
+    }
+    let successful_puts = successes
+        .iter()
+        .map(|receipt| {
+            successful_put_bounds(
+                receipt,
+                &records.calls,
+                Some(&nodes),
+                CLEAN_BACKUPS,
+                registration.forward,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    history::validate(
+        registration.profile,
+        HistoryInput {
+            run: &registration.run,
+            nodes,
+            partitions: &registration.partitions,
+            successful_puts: &successful_puts,
+        },
+        &records.epochs,
+        &records.effects,
+        stores,
+    )
+}
+
+pub(super) fn replay_full_history(
+    root: &Path,
+    stores: &[super::epoch_store::StoreReport],
+) -> io::Result<Result<Value, Value>> {
+    let registration = history::Registration::read(root)?;
+    let process_root = root.join("processes");
+    let nodes = fixture_member_nodes(&process_root, &registration.members)?;
+    let seeds: Vec<_> = registration
+        .partitions
+        .iter()
+        .map(|partition| partition.seed)
+        .collect();
+    let refreshed_slots = BTreeMap::new();
+    let records = read_owner_records(
+        &process_root,
+        &seeds,
+        Some(&nodes),
+        Some(&registration.run),
+        registration.forward.then_some(&refreshed_slots),
+        Some(registration.profile),
+    )?;
+    let successes = registration.successful_puts(root)?;
+    if let Some(error) = records.errors.first() {
+        return Ok(Err(error.clone()));
+    }
+    Ok(check_full_history(
+        &registration,
+        nodes,
+        &records,
+        &successes,
+        stores,
+    ))
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn save(
     evidence: &mut Evidence,
@@ -7735,22 +7992,42 @@ pub(super) fn save(
     writers: &[WriterSeed],
     results: &[WriterResult],
     sdk: Capture,
-    forward_writers: bool,
-    expected_run: &str,
+    registration: &history::Registration,
+    departed: bool,
 ) -> io::Result<TraceResult> {
-    let fixture_nodes = fixture_member_nodes(process_root)?;
-    let seeds: Vec<_> = writers
+    let fixture_nodes = fixture_member_nodes(process_root, &registration.members)?;
+    let seeds: Vec<_> = registration
+        .partitions
         .iter()
-        .map(|writer| writer.trace_prefix().into())
+        .map(|partition| partition.seed)
         .collect();
     let refreshed_slots = BTreeMap::new();
-    let (owner, errors) = owner_records_with_profile(
+    let forward_writers = registration.forward;
+    let mut records = read_owner_records(
         process_root,
         &seeds,
         Some(&fixture_nodes),
-        Some(expected_run),
+        Some(&registration.run),
         forward_writers.then_some(&refreshed_slots),
+        Some(registration.profile),
     )?;
+    if !departed {
+        records
+            .errors
+            .push(json!({"error":"history_departing_boundary_unverified",
+            "member_slot":0, "resolution":"stopped_history_replay"}));
+    }
+    let stores = departed
+        .then(|| super::epoch_store::departed_store(process_root, &registration.members[0]));
+    let history = registration.successful_puts(&evidence.root)
+        .map_err(|error| json!({"error":"history_invalid_writer_receipts","kind":format!("{:?}", error.kind())}))
+        .and_then(|successes| {
+            let store = stores.transpose()
+                .map_err(|error| json!({"error":"history_departing_boundary_unverified",
+                    "member_slot":0, "source":"stopped_raft_store","kind":format!("{:?}", error.kind()),
+                    "resolution":"stopped_history_replay"}))?;
+            check_full_history(registration, fixture_nodes, &records, &successes, store.as_slice())
+        });
     let attempts = writers.iter().zip(results).flat_map(|(writer, result)| {
         result.attempts.iter().map(|attempt| WriterAttempt {
             writer_slot: writer.slot,
@@ -7763,25 +8040,12 @@ pub(super) fn save(
             value_sha256: attempt["value_sha256"].as_str(),
         })
     });
-    let mut report = reconcile(
-        sdk,
-        attempts,
-        owner,
-        errors,
-        Some(fixture_nodes),
-        CLEAN_BACKUPS,
-        forward_writers,
-    );
-    report["forward_profile"] = json!(if forward_writers {
-        "plan027-b33c"
-    } else {
-        "direct"
-    });
+    let report = trace_report(sdk, attempts, records, fixture_nodes, registration, history);
     let result = TraceResult {
         complete: report["complete"] == true,
         run_passed: report["run_passed"] == true,
     };
-    std::fs::write(evidence.root.join("m3-read-index.json"), report.to_string())?;
+    write_trace_report(&evidence.root, &report)?;
     evidence.record(
         "m3_read_index",
         json!({
@@ -7794,6 +8058,46 @@ pub(super) fn save(
         }),
     );
     Ok(result)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn trace_report<'a>(
+    sdk: Capture,
+    attempts: impl IntoIterator<Item = WriterAttempt<'a>>,
+    mut records: ReadRecords,
+    nodes: [u64; 3],
+    registration: &history::Registration,
+    history: Result<Value, Value>,
+) -> Value {
+    let history = match history {
+        Ok(report) => report,
+        Err(error) => {
+            records.errors.push(error);
+            Value::Null
+        }
+    };
+    let mut report = reconcile(
+        sdk,
+        attempts,
+        records.calls,
+        records.errors,
+        Some(nodes),
+        CLEAN_BACKUPS,
+        registration.forward,
+    );
+    report["history_profile"] = json!(registration.profile);
+    report["raft_history"] = history;
+    report["forward_profile"] = json!(if registration.forward {
+        "plan027-b33c"
+    } else {
+        "direct"
+    });
+    report
+}
+
+#[cfg(any(test, target_os = "linux"))]
+pub(super) fn write_trace_report(root: &Path, report: &Value) -> io::Result<()> {
+    std::fs::write(root.join("m3-read-index.json"), report.to_string())
 }
 
 #[cfg(test)]
@@ -8046,6 +8350,167 @@ mod tests {
                 (id, rows)
             })
             .collect()
+    }
+
+    #[test]
+    fn review1_audit_failure_preserves_per_call_report() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let seed = |partition| {
+            let prefix = json!({"partition":partition, "epoch":5, "version":1,
+                "previous":vec![0; 32], "digest":vec![1; 32]});
+            json!({"partition":partition, "checkpoint":{"digests":[{"prefix":prefix},{"prefix":prefix}]}})
+        };
+        let registration = history::HistoryProfile::V1.register(json!({
+            "writers":2, "forward_profile":"direct", "members":["member-0","member-1","member-2"]
+        }));
+        let timeline = [
+            json!({"stage":"registration", "data":registration}),
+            json!({"stage":"raft_trace_run", "data":{"run":"audit-failure"}}),
+            json!({"stage":"clean_fixture", "data":{"copy":seed(10),"ranking":seed(20),"writers":[seed(30),seed(40)]}}),
+            json!({"stage":"writer_complete","data":{"writer_slot":1,"attempts":1}}),
+            json!({"stage":"writer_complete","data":{"writer_slot":2,"attempts":1}}),
+            json!({"stage":"post_drain_failed","data":{"partition":10}}),
+        ];
+        let timeline = timeline
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(root.join("timeline.jsonl"), timeline).unwrap();
+        let registration = history::Registration::read(root).unwrap();
+        let nodes = [3, 1, 2];
+        let records = ReadRecords {
+            calls: two_writers(),
+            errors: Vec::new(),
+            epoch_log_error: None,
+            epochs: Vec::new(),
+            effects: Vec::new(),
+        };
+        let history = check_full_history(&registration, nodes, &records, &[], &[]);
+        let report = trace_report(capture(0), CALLS, records, nodes, &registration, history);
+        write_trace_report(root, &report).unwrap();
+        let saved: Value =
+            serde_json::from_reader(File::open(root.join("m3-read-index.json")).unwrap()).unwrap();
+        assert_eq!(saved["calls"].as_array().unwrap().len(), 2);
+        assert_eq!(saved["calls"][0]["owner"].as_array().unwrap().len(), 3);
+        assert_eq!(saved["complete"], false);
+        assert_eq!(saved["run_passed"], false);
+        assert_eq!(
+            saved["errors"],
+            json!([{"error":"history_missing_final_checkpoint","partition":10}])
+        );
+    }
+
+    #[test]
+    fn history_uses_direct_execution_proof_and_certificate_cut() {
+        let mut records = two_writers();
+        let id = (writer_generation(1), 7);
+        let prefix = confirmation::Prefix {
+            partition: 149,
+            epoch: 5,
+            version: 2,
+            previous: [1; 32],
+            digest: [2; 32],
+        };
+        let path = &mut records.get_mut(&id).unwrap().put_path[0].record;
+        path.direct_route_epoch = Some(5);
+        path.certificate_cut = Some(confirmation::CertificateCut {
+            term: 3,
+            leader: 1,
+            epoch: 5,
+            configuration_index: 2,
+            applied: 18,
+            commit: 18,
+            generation: None,
+            prefix,
+        });
+        let bounds = decision_bounds(&records[&id].put_path[0], 17).unwrap();
+        assert_eq!(
+            (
+                bounds.proof,
+                bounds.decision,
+                bounds.member_slot,
+                bounds.line
+            ),
+            (17, 18, 1, 4)
+        );
+        assert_eq!(bounds.prefix, prefix);
+    }
+
+    #[test]
+    fn review1_replay_requires_continuation_finished() {
+        review1_replay_checks_proof("CatchupReinstallTwo", true);
+    }
+
+    #[test]
+    fn review1_replay_requires_predecessor_proof() {
+        review1_replay_checks_proof("PredecessorApplyRetried", false);
+    }
+
+    fn review1_replay_checks_proof(case: &str, remove_finished: bool) {
+        let captured = catchup_server_row(case);
+        let mut path = captured_path(&captured).unwrap();
+        let watch = path.continuity.as_ref().unwrap();
+        let proposal = &watch["proposal"];
+        let index = watch["effect_index"].as_u64().unwrap();
+        path.certificate_cut = Some(serde_json::from_value(json!({
+                "term":proposal["cut"]["term"], "leader":proposal["cut"]["leader"],
+                "epoch":proposal["cut"]["epoch"], "configuration_index":proposal["cut"]["configuration_index"],
+                "applied":index, "commit":index, "generation":0, "prefix":proposal["prefix"]
+            })).unwrap());
+        let backups = path.replication.as_ref().unwrap().roles.backups.len();
+        let owner = captured_owner_rows(&captured, &path);
+        let id = (writer_generation(1), 7);
+        let mut rows = OwnerRecords::from([(
+            id,
+            InvocationRows {
+                put_path: vec![ServerRow {
+                    member_slot: 1,
+                    line: owner.len() + 1,
+                    record: path,
+                }],
+                reply: vec![ServerRow {
+                    member_slot: 1,
+                    line: owner.len() + 2,
+                    record: reply(ReplyKind::Mutation, Some(0), Some(true)),
+                }],
+                owner,
+                ..Default::default()
+            },
+        )]);
+        let receipt = history::SuccessfulPut {
+            id,
+            slot: 1,
+            seq: 1,
+            partition: 167,
+            value_sha256: String::new(),
+        };
+        let bounds =
+            |rows: &OwnerRecords| successful_put_bounds(&receipt, rows, None, backups, false);
+        match bounds(&rows) {
+            Ok(_) => {}
+            Err(error) => panic!("{case}: {error}"),
+        }
+        let invocation = rows.get_mut(&id).unwrap();
+        let path = &mut invocation.put_path[0].record;
+        if remove_finished {
+            let context = path.continuations.last().unwrap().context.as_ref().unwrap();
+            let position = invocation.owner.iter().position(|row| {
+                    matches!(&row.event, Event::Finished { context: Some(actual), .. } if actual == context)
+                }).unwrap();
+            invocation.owner.remove(position);
+        } else {
+            path.predecessor_read.as_mut().unwrap().proof_index = Some(1);
+        }
+        let error = bounds(&rows).err().unwrap();
+        assert_eq!(
+            error["error"], "history_invalid_successful_put",
+            "{case}: {error}"
+        );
+        if !remove_finished {
+            assert_eq!(error["detail"], "invalid_predecessor_read", "{error}");
+        }
     }
 
     #[derive(Clone)]

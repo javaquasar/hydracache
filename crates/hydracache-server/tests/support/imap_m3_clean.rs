@@ -15,7 +15,7 @@ use super::writer::{run_writer, PostState, StopReason, WriterFailure, ADMIN_TIME
 use super::*;
 #[cfg(feature = "od7-read-trace")]
 use super::{
-    history::HistoryProfile,
+    history::{HistoryProfile, Registration},
     writer::{PostIntervals, WriterProgress},
 };
 
@@ -37,13 +37,6 @@ pub(super) struct WriterSeed {
     key: Bytes,
     initial_value: Bytes,
     before: ReplicaCheckpoint,
-}
-
-#[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
-impl WriterSeed {
-    pub(super) fn trace_prefix(&self) -> hydracache::PartitionValuePrefix {
-        self.before.prefix()
-    }
 }
 
 #[derive(Default)]
@@ -1026,27 +1019,28 @@ pub(super) async fn run(root: PathBuf, writer_count: usize) {
     let within_deadline = response.finished_us <= deadline_us
         && exit.is_some_and(|(status, at)| status.success() && at <= deadline_us);
     #[cfg(feature = "od7-read-trace")]
-    let process_root = cluster.spec.root.clone();
+    let (trace_complete, trace_run_passed) =
+        match Registration::read(&evidence.root).and_then(|registration| {
+            read_index_trace::save(
+                &mut evidence,
+                &cluster.spec.root,
+                &writers[..writer_count],
+                &results[..writer_count],
+                sdk_trace,
+                &registration,
+                exit.is_some(),
+            )
+        }) {
+            Ok(trace) => (trace.complete, trace.run_passed),
+            Err(error) => {
+                evidence.record(
+                    "m3_read_index",
+                    json!({"complete":false, "error":error.to_string()}),
+                );
+                (false, false)
+            }
+        };
     drop(cluster);
-    #[cfg(feature = "od7-read-trace")]
-    let (trace_complete, trace_run_passed) = match read_index_trace::save(
-        &mut evidence,
-        &process_root,
-        &writers[..writer_count],
-        &results[..writer_count],
-        sdk_trace,
-        forward_writers,
-        &raft_trace_run,
-    ) {
-        Ok(trace) => (trace.complete, trace.run_passed),
-        Err(error) => {
-            evidence.record(
-                "m3_read_index",
-                json!({"complete":false, "error":error.to_string()}),
-            );
-            (false, false)
-        }
-    };
     #[cfg(not(feature = "od7-read-trace"))]
     let trace_run_passed = true;
     let passed = complete
