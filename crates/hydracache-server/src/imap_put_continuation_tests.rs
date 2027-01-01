@@ -199,8 +199,7 @@ async fn drain_proposal_dropped(forwarded: bool) {
     );
     assert!(!entry.data.is_empty());
 
-    let target = peer.drain_transfer_target(&a.voter_ids().unwrap()).unwrap();
-    assert_eq!(target, 2);
+    let target = 2;
     let filters = cluster.filters();
     filters.add_filter(
         RaftPacketFilter::new()

@@ -1,5 +1,6 @@
 use super::*;
-use hydracache::{ClusterControlPlane, ClusterMembershipEvent};
+use chitchat::transport::ChannelTransport;
+use hydracache::{ClusterControlPlane, ClusterDiscovery, ClusterMembershipEvent};
 use hydracache_cluster_raft::InMemoryRaftMessageSink;
 use hydracache_cluster_testkit::{RaftFilterAction, RaftPacketFilter, RuntimeRaftCluster};
 use raft::eraftpb::{ConfState, Entry, EntryType, MessageType};
@@ -20,7 +21,11 @@ impl DrainCluster {
     }
 
     pub(super) async fn with_voters(count: usize) -> Self {
-        let names = ["drain-a", "drain-b", "drain-c"]
+        Self::with_named_voters(["drain-a", "drain-b", "drain-c"], count).await
+    }
+
+    async fn with_named_voters(node_names: [&str; 3], count: usize) -> Self {
+        let names = node_names
             .map(ClusterNodeId::from)
             .into_iter()
             .map(|name| (raft_node_id(&name), name))
@@ -66,6 +71,33 @@ impl DrainCluster {
     pub(super) fn grid(&self, id: u64) -> (GridDriveHandles, Arc<InMemoryRaftMessageSink>) {
         let raft = self.raft.node(id);
         let sink = Arc::new(InMemoryRaftMessageSink::default());
+        let drain_handoff = Arc::new(DrainHandoff::default());
+        let peers: BTreeMap<_, _> = self
+            .names
+            .iter()
+            .enumerate()
+            .map(|(index, (&id, name))| {
+                (
+                    id,
+                    RaftPeer {
+                        node_id: name.clone(),
+                        endpoint: format!("127.0.0.1:{}", 7000 + index),
+                    },
+                )
+            })
+            .collect();
+        let observations: DrainPeerObservations = peers
+            .values()
+            .map(|peer| {
+                (
+                    peer.node_id.clone(),
+                    DrainPeerObservation::Live {
+                        generation: ClusterGeneration::new(1),
+                        ineligible: false,
+                    },
+                )
+            })
+            .collect();
         let handles = GridDriveHandles {
             last_voters: Arc::new(RwLock::new(raft.voter_ids().unwrap().into_iter().collect())),
             last_materialized_member_voters: Arc::new(RwLock::new(
@@ -78,20 +110,8 @@ impl DrainCluster {
             raft,
             message_sink: sink.clone(),
             network_sink: None,
-            raft_peers: Arc::new(RwLock::new(
-                self.names
-                    .iter()
-                    .map(|(&id, name)| {
-                        (
-                            id,
-                            RaftPeer {
-                                node_id: name.clone(),
-                                endpoint: String::new(),
-                            },
-                        )
-                    })
-                    .collect(),
-            )),
+            raft_peers: Arc::new(RwLock::new(peers)),
+            drain_peer_observations: Arc::new(move || Some(observations.clone())),
             diagnostics: Arc::new(GridDriveDiagnostics::default()),
             suppressed_raft_promotions: Arc::new(RwLock::new(BTreeSet::new())),
             pending_voter_removals: Arc::new(RwLock::new(BTreeSet::new())),
@@ -100,9 +120,22 @@ impl DrainCluster {
             local_endpoint: String::new(),
             local_generation: ClusterGeneration::new(1),
             draining: Arc::new(AtomicBool::new(id == self.a)),
+            drain_handoff,
             drain_remove_proposed: Arc::new(AtomicBool::new(false)),
         };
         (handles, sink)
+    }
+
+    fn grid_with_handoff(&self, id: u64) -> (GridDriveHandles, Arc<InMemoryRaftMessageSink>) {
+        let (mut grid, sink) = self.grid(id);
+        grid.message_sink = Arc::new(ObservedDrainSink {
+            tracking: DrainHandoffTransport {
+                raft: grid.raft.clone(),
+                handoff: grid.drain_handoff.clone(),
+            },
+            sink: sink.clone(),
+        });
+        (grid, sink)
     }
 
     async fn leave_a(&mut self) -> u64 {
@@ -172,6 +205,31 @@ fn drain_outbox(grid: &GridDriveHandles) -> GridRaftOutbox {
     outbox
 }
 
+async fn dispatch_immediate_drain(grid: &GridDriveHandles) {
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        grid.drain_handoff.immediate_ready.notified(),
+    )
+    .await
+    .expect("the immediate handoff must wake the worker without a tick");
+    let mut outbox = GridRaftOutbox::new(grid);
+    outbox.submit_immediate_drain(grid).unwrap();
+    outbox.wait_idle().await;
+}
+
+struct ObservedDrainSink {
+    tracking: DrainHandoffTransport,
+    sink: Arc<dyn RaftMessageSink>,
+}
+
+#[async_trait::async_trait]
+impl RaftMessageSink for ObservedDrainSink {
+    async fn send(&self, message: RaftWireMessage) -> CacheResult<()> {
+        let attempt = self.tracking.start(&message);
+        DrainSendAttempt::complete(attempt, self.sink.send(message)).await
+    }
+}
+
 fn refresh_removals(grid: &GridDriveHandles) {
     refresh_pending_voter_removals(
         &grid.last_materialized_member_voters,
@@ -195,11 +253,353 @@ fn assert_voters<const N: usize>(raft: &NetworkedRaftRuntime, expected: [u64; N]
     assert_eq!(voters, expected);
 }
 
-#[tokio::test(start_paused = true)]
-async fn plan027_drain_lagging_first_voter() {
+fn immediate_drain_handle(
+    grid: &GridDriveHandles,
+    discovery: Arc<ChitchatDiscovery>,
+) -> NetworkedGridHandle {
+    let (shutdown, _) = watch::channel(false);
+    let (drive_done, drive_drained) = std::sync::mpsc::channel();
+    let (read_done, read_drained) = std::sync::mpsc::channel();
+    drive_done.send(()).unwrap();
+    read_done.send(()).unwrap();
+    NetworkedGridHandle {
+        node_id: grid.local_node_id.clone(),
+        generation: grid.local_generation,
+        raft_node_id: grid.local_raft_node_id,
+        raft_peers: grid.raft_peers.clone(),
+        raft: grid.raft.clone(),
+        _bridge: ClusterAdmissionBridge::new(discovery.clone(), grid.raft.clone()),
+        discovery,
+        _message_sink: grid.message_sink.clone(),
+        network_sink: None,
+        value_replica: Default::default(),
+        owner_service: Default::default(),
+        drive_diagnostics: grid.diagnostics.clone(),
+        draining: grid.draining.clone(),
+        drain_handoff: grid.drain_handoff.clone(),
+        drain_remove_proposed: grid.drain_remove_proposed.clone(),
+        raft_compaction_enabled: false,
+        management_transport: Arc::new(HttpManagementPeerTransport::new(
+            reqwest::Client::new(),
+            ClusterRouteAuth::missing_provider(),
+            false,
+        )),
+        shutdown,
+        // The fixture only drives Raft on explicit calls.
+        grid_drive_worker: Mutex::new(GridDriveWorker {
+            task: tokio::spawn(async {}),
+            drained: drive_drained,
+        }),
+        read_transport_worker: Mutex::new(ReadTransportWorker {
+            task: tokio::spawn(async {}),
+            drained: read_drained,
+        }),
+        _runtime: Some(DedicatedGridRuntime::new(
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap(),
+        )),
+    }
+}
+
+async fn spawn_drain_discovery(
+    transport: &ChannelTransport,
+    node: &ClusterNodeId,
+    generation: u64,
+    port: u16,
+) -> Arc<ChitchatDiscovery> {
+    Arc::new(
+        ChitchatDiscovery::spawn_with_transport(
+            ChitchatDiscoveryConfig::new(
+                DEFAULT_CLUSTER_NAME,
+                node.clone(),
+                ClusterGeneration::new(generation),
+                ([127, 0, 0, 1], port).into(),
+            )
+            .gossip_interval(Duration::from_millis(20))
+            .failure_detector_config(chitchat::FailureDetectorConfig {
+                initial_interval: Duration::from_millis(100),
+                ..Default::default()
+            }),
+            transport,
+        )
+        .await
+        .unwrap(),
+    )
+}
+
+async fn announce_drain_member(
+    observer: &ChitchatDiscovery,
+    remote: &ChitchatDiscovery,
+    candidate: ClusterCandidate,
+) {
+    remote.announce(candidate.clone()).await.unwrap();
+    remote
+        .gossip_once(observer.chitchat_id().gossip_advertise_addr)
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if observer
+                .try_drain_peer_observations()
+                .is_some_and(|members| {
+                    members.get(&candidate.node_id)
+                        == Some(&DrainPeerObservation::Live {
+                            generation: candidate.generation,
+                            ineligible: false,
+                        })
+                })
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the announcement should reach the failure detector");
+}
+
+async fn assert_dns_drain_transfer(immediate: bool, use_bind: bool) {
+    let mut group = DrainCluster::with_named_voters(["demo-0", "demo-1", "demo-2"], 3).await;
+    let (mut grid, sink) = group.grid(group.a);
+    let (a, b) = (group.a, group.b);
+    let mut config = super::tests::dns_seed_member_config();
+    config.node_id = Some(group.names[&a].as_str().to_owned());
+    config.cluster_advertise_addr = Some(format!("{}.demo-headless:7000", group.names[&a]));
+    let topology = raft_topology(&config, group.names[&a].clone(), a).unwrap();
+    let transport_endpoint = format!("{}.demo-headless:7000", group.names[&b]);
+    assert_eq!(topology.peers[&b].endpoint, transport_endpoint);
+    grid.local_endpoint = config.cluster_advertise_endpoint();
+    *grid.raft_peers.write().unwrap() = (*topology.peers).clone();
+
+    let transport = ChannelTransport::default();
+    let observer = spawn_drain_discovery(&transport, &group.names[&a], 1, 47_101).await;
+    let remote = spawn_drain_discovery(&transport, &group.names[&b], 1, 47_102).await;
+    let advertised = if use_bind {
+        config.cluster_addr.to_string()
+    } else {
+        "192.0.2.10:7000".to_owned()
+    };
+    announce_drain_member(
+        &observer,
+        &remote,
+        ClusterCandidate::member(group.names[&b].clone())
+            .generation(ClusterGeneration::new(1))
+            .endpoints(ClusterEndpoints::new().control(advertised)),
+    )
+    .await;
+    group.leave_a().await;
+    if immediate {
+        let handle = immediate_drain_handle(&grid, observer);
+        handle.begin_drain();
+        dispatch_immediate_drain(&grid).await;
+    } else {
+        grid.drain_peer_observations = Arc::new(move || observer.try_drain_peer_observations());
+        drive_once_and_deliver(&grid).await.unwrap();
+    }
+    assert_eq!(
+        grid.raft_peers.read().unwrap()[&b].endpoint,
+        transport_endpoint
+    );
+    assert!(
+        sink.messages().iter().any(|wire| {
+            wire.from == a && wire.to == b && is_kind(wire, MessageType::MsgTimeoutNow)
+        }),
+        "expected MsgTimeoutNow for the DNS transport peer"
+    );
+}
+
+#[tokio::test]
+async fn f1c_dns_transport_immediate_drain_with_bind_address() {
+    assert_dns_drain_transfer(true, true).await;
+}
+
+#[tokio::test]
+async fn f1c_dns_transport_immediate_drain_with_ip_address() {
+    assert_dns_drain_transfer(true, false).await;
+}
+
+#[tokio::test]
+async fn f1c_dns_transport_on_drive_tick_with_bind_address() {
+    assert_dns_drain_transfer(false, true).await;
+}
+
+#[tokio::test]
+async fn f1c_dns_transport_on_drive_tick_with_ip_address() {
+    assert_dns_drain_transfer(false, false).await;
+}
+
+#[tokio::test]
+async fn f1c_busy_detector_does_not_skip_immediate_handoff() {
+    let mut group = DrainCluster::new().await;
+    let (a, b) = (group.a, group.b);
+    let (grid, sink) = group.grid_with_handoff(a);
+    let transport = ChannelTransport::default();
+    let discovery = spawn_drain_discovery(&transport, &group.names[&a], 1, 47_101).await;
+    group.leave_a().await;
+    let handle = immediate_drain_handle(&grid, discovery.clone());
+    discovery
+        .with_detector_locked(|| {
+            assert!(discovery.try_drain_peer_observations().is_none());
+            handle.begin_drain();
+        })
+        .await;
+    dispatch_immediate_drain(&grid).await;
+    assert!(handle.wait_for_drain_ready(Duration::ZERO));
+    let [timeout]: [_; 1] = sink
+        .messages()
+        .try_into()
+        .expect("expected the first transfer attempt before stopping");
+    assert_eq!((timeout.from, timeout.to), (a, b));
+    assert!(is_kind(&timeout, MessageType::MsgTimeoutNow));
+}
+
+#[tokio::test]
+async fn f1c_free_detector_without_announcements_does_not_skip_immediate_handoff() {
+    let mut group = DrainCluster::new().await;
+    let (a, b) = (group.a, group.b);
+    let (grid, sink) = group.grid_with_handoff(a);
+    let transport = ChannelTransport::default();
+    let observer = spawn_drain_discovery(&transport, &group.names[&a], 1, 47_101).await;
+    group.leave_a().await;
+    let observations = observer.try_drain_peer_observations().unwrap();
+    assert!(!observations.contains_key(&group.names[&b]));
+    assert!(!observations.contains_key(&group.names[&group.c]));
+    let handle = immediate_drain_handle(&grid, observer);
+    handle.begin_drain();
+    dispatch_immediate_drain(&grid).await;
+    assert!(handle.wait_for_drain_ready(Duration::ZERO));
+    let [timeout]: [_; 1] = sink
+        .messages()
+        .try_into()
+        .expect("expected a transfer with neither remote node observed");
+    assert_eq!((timeout.from, timeout.to), (a, b));
+    assert!(is_kind(&timeout, MessageType::MsgTimeoutNow));
+}
+
+async fn assert_drain_with_dead_generation(dead_generation: u64, expect_dead_excluded: bool) {
     let mut group = DrainCluster::new().await;
     let (a, b, c) = (group.a, group.b, group.c);
-    let (outgoing, sink) = group.grid(a);
+    let (grid, sink) = group.grid(a);
+    let transport = ChannelTransport::default();
+    let observer = spawn_drain_discovery(&transport, &group.names[&a], 1, 47_101).await;
+    let dead = spawn_drain_discovery(&transport, &group.names[&b], dead_generation, 47_103).await;
+    let generation = ClusterGeneration::new(dead_generation);
+    let endpoint = grid.raft_peers.read().unwrap()[&b].endpoint.clone();
+    announce_drain_member(
+        &observer,
+        &dead,
+        ClusterCandidate::member(group.names[&b].clone())
+            .generation(generation)
+            .endpoints(ClusterEndpoints::new().control(endpoint)),
+    )
+    .await;
+    drop(dead);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while observer
+            .generation_death(&group.names[&b], generation)
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the detector must declare the advertised generation dead");
+    assert!(grid.raft.members().iter().any(|member| {
+        member.node_id == group.names[&b] && member.generation == ClusterGeneration::new(1)
+    }));
+
+    let remote = spawn_drain_discovery(&transport, &group.names[&c], 1, 47_102).await;
+    let endpoint = grid.raft_peers.read().unwrap()[&c].endpoint.clone();
+    announce_drain_member(
+        &observer,
+        &remote,
+        ClusterCandidate::member(group.names[&c].clone())
+            .generation(ClusterGeneration::new(1))
+            .endpoints(ClusterEndpoints::new().control(endpoint)),
+    )
+    .await;
+    group.leave_a().await;
+    immediate_drain_handle(&grid, observer).begin_drain();
+    dispatch_immediate_drain(&grid).await;
+    let [timeout]: [_; 1] = sink
+        .messages()
+        .try_into()
+        .expect("expected a transfer to an eligible successor");
+    assert_eq!(
+        (timeout.from, timeout.to),
+        (a, if expect_dead_excluded { c } else { b })
+    );
+    assert!(is_kind(&timeout, MessageType::MsgTimeoutNow));
+}
+
+#[tokio::test]
+async fn f1c_immediate_drain_excludes_dead_applied_generation() {
+    assert_drain_with_dead_generation(1, true).await;
+}
+
+#[tokio::test]
+async fn f1c_immediate_drain_excludes_an_applied_generation_older_than_the_dead_one() {
+    assert_drain_with_dead_generation(2, true).await;
+}
+
+#[tokio::test]
+async fn f1c_immediate_drain_accepts_newer_applied_generation_than_dead() {
+    assert_drain_with_dead_generation(0, false).await;
+}
+
+#[tokio::test]
+async fn f1c_immediate_drain_excludes_new_generation_until_applied() {
+    let mut group = DrainCluster::new().await;
+    let (a, b, c) = (group.a, group.b, group.c);
+    let (grid, sink) = group.grid(a);
+    let transport = ChannelTransport::default();
+    let observer = spawn_drain_discovery(&transport, &group.names[&a], 1, 47_101).await;
+    let remote = spawn_drain_discovery(&transport, &group.names[&b], 2, 47_102).await;
+    let endpoint = grid.raft_peers.read().unwrap()[&b].endpoint.clone();
+    announce_drain_member(
+        &observer,
+        &remote,
+        ClusterCandidate::member(group.names[&b].clone())
+            .generation(ClusterGeneration::new(2))
+            .endpoints(ClusterEndpoints::new().control(endpoint)),
+    )
+    .await;
+    group.leave_a().await;
+    assert!(grid.raft.members().iter().any(|member| {
+        member.node_id == group.names[&b] && member.generation == ClusterGeneration::new(1)
+    }));
+    immediate_drain_handle(&grid, observer).begin_drain();
+    dispatch_immediate_drain(&grid).await;
+    let [timeout]: [_; 1] = sink
+        .messages()
+        .try_into()
+        .expect("expected the eligible successor");
+    assert_eq!((timeout.from, timeout.to), (a, c));
+    assert!(is_kind(&timeout, MessageType::MsgTimeoutNow));
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan027_drain_lagging_first_voter() {
+    f1c_drain_handoff_with_lag(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn f1c_drain_unreachable_up_to_date_voter() {
+    f1c_drain_handoff_with_lag(true).await;
+}
+
+async fn f1c_drain_handoff_with_lag(ready_voter_unreachable: bool) {
+    let mut group = DrainCluster::new().await;
+    let (a, b, c) = (group.a, group.b, group.c);
+    let (mut outgoing, sink) = group.grid(a);
+    if ready_voter_unreachable {
+        let mut observations = (outgoing.drain_peer_observations)().unwrap();
+        observations.insert(
+            group.names[&c].clone(),
+            DrainPeerObservation::Dead(ClusterGeneration::new(1)),
+        );
+        outgoing.drain_peer_observations = Arc::new(move || Some(observations.clone()));
+    }
     let filters = group.raft.filters();
     filters.add_filter(
         RaftPacketFilter::new()
@@ -220,15 +620,20 @@ async fn plan027_drain_lagging_first_voter() {
             && !msg.reject
             && msg.index == last
     }));
-    let voters = outgoing.raft.voter_ids().unwrap();
-    assert_eq!(voters, [a, b, c]);
-    assert_eq!(
-        drain_leadership_transfer_target(&voters, a, &outgoing.raft_peers.read().unwrap()),
-        Some(b)
-    );
+    assert_voters(&outgoing.raft, [a, b, c]);
 
     drain_outbox(&outgoing).wait_idle().await;
     let sent = sink.messages();
+    if !ready_voter_unreachable {
+        let [timeout] = sent.as_slice() else {
+            panic!("expected an immediate transfer to the ready voter");
+        };
+        assert_eq!((timeout.from, timeout.to), (a, c));
+        assert!(is_kind(timeout, MessageType::MsgTimeoutNow));
+        group.raft.drain_until_idle(sent);
+        assert_eq!(group.raft.leader_id(), Some(c));
+        return;
+    }
     assert!(sent
         .iter()
         .any(|wire| wire.to == b && is_kind(wire, MessageType::MsgAppend)));
@@ -287,7 +692,29 @@ async fn plan027_drain_lagging_first_voter() {
     };
     assert_eq!((timeout.from, timeout.to), (a, b));
     assert!(is_kind(timeout, MessageType::MsgTimeoutNow));
-    eprintln!("first voter selected at log index {last}; MsgTimeoutNow followed its catch-up ACK");
+}
+
+#[tokio::test(start_paused = true)]
+async fn f1c_drain_waits_without_an_eligible_successor() {
+    let mut group = DrainCluster::new().await;
+    let (mut outgoing, sink) = group.grid(group.a);
+    group.leave_a().await;
+    let before = outgoing.raft.snapshot();
+    let observations = group
+        .names
+        .values()
+        .cloned()
+        .map(|name| (name, DrainPeerObservation::Dead(ClusterGeneration::new(1))))
+        .collect::<DrainPeerObservations>();
+    outgoing.drain_peer_observations = Arc::new(move || Some(observations.clone()));
+    drain_outbox(&outgoing).wait_idle().await;
+    assert!(sink.messages().is_empty());
+    assert_eq!(outgoing.raft.leader_id(), Some(group.a));
+    assert_eq!(
+        outgoing.raft.snapshot().last_log_index,
+        before.last_log_index
+    );
+    assert!(!outgoing.drain_remove_proposed.load(Ordering::SeqCst));
 }
 
 #[tokio::test(start_paused = true)]
@@ -362,6 +789,283 @@ async fn plan027_drain_timeout_now_lost() {
         assert_eq!(progress.commit_index, progress.applied_index);
     }
     eprintln!("readiness allowed A to stop in term {term}; B elected after {ticks} logical ticks");
+}
+
+async fn f1d_handle(group: &DrainCluster, grid: &GridDriveHandles) -> NetworkedGridHandle {
+    grid.draining.store(false, Ordering::SeqCst);
+    let transport = ChannelTransport::default();
+    let discovery = spawn_drain_discovery(&transport, &group.names[&group.a], 1, 47_101).await;
+    immediate_drain_handle(grid, discovery)
+}
+
+#[tokio::test]
+async fn f1d_immediate_path_waits_for_its_timeout_now() {
+    let mut group = DrainCluster::new().await;
+    let (grid, sink) = group.grid_with_handoff(group.a);
+    group.leave_a().await;
+    let handle = f1d_handle(&group, &grid).await;
+    handle.begin_drain();
+    let now = Instant::now();
+    let deadline = now + Duration::from_millis(200);
+    assert!(sink.messages().is_empty());
+    assert!(!handle.drain_ready_at(now, deadline));
+
+    dispatch_immediate_drain(&grid).await;
+    assert!(sink
+        .messages()
+        .iter()
+        .any(|wire| is_kind(wire, MessageType::MsgTimeoutNow)));
+    assert!(handle.drain_ready_at(now, deadline));
+}
+
+#[tokio::test]
+async fn f1d_tick_queued_timeout_now_keeps_leader_from_stopping() {
+    let mut group = DrainCluster::new().await;
+    let (grid, sink) = group.grid_with_handoff(group.a);
+    group.leave_a().await;
+    let handle = f1d_handle(&group, &grid).await;
+    // Let the tick win after draining is published and before the immediate path runs.
+    handle.publish_draining();
+    let mut outbox = GridRaftOutbox::new(&grid);
+    drive_grid_once(&grid, &[], &mut outbox).unwrap();
+    let now = Instant::now();
+    let deadline = now + Duration::from_millis(200);
+    assert!(sink.messages().is_empty(), "the sender task has not run");
+    assert!(!handle.drain_ready_at(now, deadline));
+
+    outbox.wait_idle().await;
+    assert!(sink
+        .messages()
+        .iter()
+        .any(|wire| is_kind(wire, MessageType::MsgTimeoutNow)));
+    assert!(handle.drain_ready_at(now, deadline));
+}
+
+#[tokio::test]
+async fn f1d_waits_for_both_lagging_successors_then_counts_handler_send() {
+    let mut group = DrainCluster::new().await;
+    let (a, b, c) = (group.a, group.b, group.c);
+    let (grid, sink) = group.grid_with_handoff(a);
+    group.leave_a().await;
+    let mut extra = std::pin::pin!(grid.raft.join_member(ClusterCandidate::member("extra")));
+    assert!(futures_util::poll!(extra.as_mut()).is_pending());
+    let appends = grid.raft.take_outbound_messages();
+    let last = grid.raft.snapshot().last_log_index;
+    assert!(group.raft.node(b).snapshot().last_log_index < last);
+    assert!(group.raft.node(c).snapshot().last_log_index < last);
+
+    let handle = f1d_handle(&group, &grid).await;
+    handle.publish_draining();
+    drain_outbox(&grid).wait_idle().await;
+    let now = Instant::now();
+    let deadline = now + Duration::from_millis(200);
+    let sent = sink.messages();
+    assert!(sent
+        .iter()
+        .any(|wire| wire.to == b && is_kind(wire, MessageType::MsgAppend)));
+    assert!(sent
+        .iter()
+        .all(|wire| !is_kind(wire, MessageType::MsgTimeoutNow)));
+    assert!(
+        !handle.drain_ready_at(now, deadline),
+        "an append cannot complete the handoff"
+    );
+
+    let append = appends
+        .into_iter()
+        .find(|wire| {
+            wire.to == b
+                && wire
+                    .decode()
+                    .unwrap()
+                    .entries
+                    .iter()
+                    .any(|entry| entry.index == last)
+        })
+        .unwrap();
+    let ack = group
+        .raft
+        .node(b)
+        .step(append)
+        .unwrap()
+        .into_iter()
+        .find(|wire| {
+            let message = wire.decode().unwrap();
+            message.get_msg_type() == MessageType::MsgAppendResponse
+                && !message.reject
+                && message.index == last
+        })
+        .unwrap();
+    let (handler, _, _reads) = test_raft_handler(
+        group.names[&a].clone(),
+        a,
+        grid.raft.clone(),
+        grid.raft_peers.clone(),
+        grid.message_sink.clone(),
+    );
+    let request = ClusterOpaqueMessage::new(
+        group.names[&b].to_string(),
+        group.names[&a].to_string(),
+        ack.term,
+        ack.payload,
+    );
+    handler
+        .handle(ClusterRoute::RaftAppend, request)
+        .await
+        .unwrap();
+    assert!(sink
+        .messages()
+        .iter()
+        .any(|wire| is_kind(wire, MessageType::MsgTimeoutNow)));
+    assert!(handle.drain_ready_at(now, deadline));
+}
+
+#[derive(Default)]
+struct FailTimeoutNow {
+    started: tokio::sync::Notify,
+    finish: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl RaftMessageSink for FailTimeoutNow {
+    async fn send(&self, message: RaftWireMessage) -> CacheResult<()> {
+        if is_kind(&message, MessageType::MsgTimeoutNow) {
+            self.started.notify_one();
+            self.finish.notified().await;
+            return Err(CacheError::Backend("fixture send failed".to_owned()));
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn f1d_failed_send_counts_once_it_finishes() {
+    let mut group = DrainCluster::new().await;
+    let (mut grid, _) = group.grid(group.a);
+    let sender = Arc::new(FailTimeoutNow::default());
+    grid.message_sink = Arc::new(ObservedDrainSink {
+        tracking: DrainHandoffTransport {
+            raft: grid.raft.clone(),
+            handoff: grid.drain_handoff.clone(),
+        },
+        sink: sender.clone(),
+    });
+    group.leave_a().await;
+    let handle = f1d_handle(&group, &grid).await;
+    handle.publish_draining();
+    let mut outbox = drain_outbox(&grid);
+    tokio::time::timeout(Duration::from_secs(2), sender.started.notified())
+        .await
+        .unwrap();
+
+    let now = Instant::now();
+    let deadline = now + Duration::from_millis(200);
+    assert!(
+        !handle.drain_ready_at(now, deadline),
+        "a pending send is still in flight"
+    );
+    sender.finish.notify_one();
+    outbox.wait_idle().await;
+    assert!(handle.drain_ready_at(now, deadline));
+}
+
+#[tokio::test]
+async fn f1d_no_eligible_target_uses_previous_readiness_at_window_end() {
+    let mut group = DrainCluster::new().await;
+    let (grid, sink) = group.grid(group.a);
+    group.leave_a().await;
+    grid.raft_peers.write().unwrap().clear();
+    let handle = f1d_handle(&group, &grid).await;
+    handle.begin_drain();
+    let now = Instant::now();
+    let deadline = now + Duration::from_millis(200);
+    assert!(!handle.drain_ready_at(now, deadline));
+    assert!(handle.drain_ready_at(deadline, deadline));
+    assert!(sink.messages().is_empty());
+}
+
+#[tokio::test]
+async fn f1d_small_remaining_budget_waits_for_only_its_tenth() {
+    let mut group = DrainCluster::new().await;
+    let (grid, _) = group.grid(group.a);
+    group.leave_a().await;
+    grid.raft_peers.write().unwrap().clear();
+    let handle = f1d_handle(&group, &grid).await;
+    handle.begin_drain();
+    let budget = Duration::from_millis(120);
+    let start = Instant::now();
+    assert!(handle.wait_for_drain_ready(budget));
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed >= budget / 10 && elapsed < budget,
+        "elapsed {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn f1d_follower_can_stop_without_waiting_for_a_send() {
+    let mut group = DrainCluster::new().await;
+    let (grid, _sink) = group.grid(group.a);
+    group.leave_a().await;
+    let transfer = grid.raft.transfer_leadership(group.b).unwrap();
+    group.raft.drain_until_idle(transfer);
+    assert_eq!(grid.raft.leader_id(), Some(group.b));
+    assert_voters(&grid.raft, [group.a, group.b, group.c]);
+
+    let handle = f1d_handle(&group, &grid).await;
+    handle.publish_draining();
+    let now = Instant::now();
+    assert!(handle.drain_ready_at(now, now + Duration::from_millis(200)));
+}
+
+#[tokio::test]
+async fn f1d_leadership_loss_releases_a_pending_wait() {
+    let mut group = DrainCluster::new().await;
+    let (grid, _sink) = group.grid(group.a);
+    group.leave_a().await;
+    let handle = f1d_handle(&group, &grid).await;
+    handle.publish_draining();
+    let now = Instant::now();
+    let deadline = now + Duration::from_millis(200);
+    assert!(!handle.drain_ready_at(now, deadline));
+
+    let transfer = grid.raft.transfer_leadership(group.b).unwrap();
+    group.raft.drain_until_idle(transfer);
+    assert_eq!(grid.raft.leader_id(), Some(group.b));
+    assert!(handle.drain_ready_at(now, deadline));
+}
+
+#[tokio::test]
+async fn f1d_applied_local_voter_removal_releases_a_pending_wait() {
+    let mut group = DrainCluster::new().await;
+    let (a, b, c) = (group.a, group.b, group.c);
+    let (grid, _sink) = group.grid(a);
+    group.leave_a().await;
+    let handle = f1d_handle(&group, &grid).await;
+    handle.publish_draining();
+    let now = Instant::now();
+    let deadline = now + Duration::from_millis(200);
+    assert!(!handle.drain_ready_at(now, deadline));
+
+    group.raft.propose_remove_voter(a, a).unwrap();
+    assert_voters(&grid.raft, [b, c]);
+    assert!(handle.drain_ready_at(now, deadline));
+}
+
+#[test]
+fn f1d_handoff_window_is_bounded_by_all_three_limits() {
+    assert_eq!(
+        drain_handoff_wait_budget(Duration::from_secs(8), Duration::from_millis(250)),
+        Duration::from_millis(200)
+    );
+    assert_eq!(
+        drain_handoff_wait_budget(Duration::from_secs(8), Duration::from_millis(100)),
+        Duration::from_millis(100)
+    );
+    assert_eq!(
+        drain_handoff_wait_budget(Duration::from_millis(45), Duration::from_millis(250)),
+        Duration::from_micros(4500)
+    );
 }
 
 #[derive(Clone, Copy, Debug)]

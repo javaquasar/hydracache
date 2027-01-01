@@ -220,6 +220,20 @@ pub struct ChitchatDiscovery {
     state: Arc<Mutex<DiscoveryState>>,
 }
 
+/// A detector observation for a potential Raft handoff target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainPeerObservation {
+    /// The detector considers this generation live.
+    Live {
+        /// Generation announced by the live instance.
+        generation: ClusterGeneration,
+        /// Whether the instance advertises a different role or is leaving.
+        ineligible: bool,
+    },
+    /// The detector considers this generation dead.
+    Dead(ClusterGeneration),
+}
+
 /// A direct `Dead` sample and gossip progress for that node. Comparing
 /// samples also detects a heartbeat or a new generation between polls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -318,6 +332,60 @@ impl ChitchatDiscovery {
             .expect("chitchat discovery state poisoned")
             .liveness
             .clone()
+    }
+
+    /// Run a test scenario while the failure detector lock is held.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub async fn with_detector_locked<R>(&self, scenario: impl FnOnce() -> R) -> R {
+        let _detector = self.chitchat.lock().await;
+        scenario()
+    }
+
+    /// Sample the latest live generation, or the latest dead generation if no
+    /// instance is live. An absent node is unknown. A busy detector returns `None`.
+    pub fn try_drain_peer_observations(
+        &self,
+    ) -> Option<BTreeMap<ClusterNodeId, DrainPeerObservation>> {
+        let chitchat = self.chitchat.try_lock().ok()?;
+        let mut latest = BTreeMap::new();
+        let instances = chitchat
+            .live_nodes()
+            .map(|id| (id, true))
+            .chain(chitchat.dead_nodes().map(|id| (id, false)));
+        for (id, live) in instances {
+            let newest = latest.entry(id.node_id.as_ref()).or_insert((id, live));
+            if (live, id.generation_id) > (newest.1, newest.0.generation_id) {
+                *newest = (id, live);
+            }
+        }
+        Some(
+            latest
+                .into_values()
+                .map(|(id, live)| {
+                    let state = chitchat.node_state(id);
+                    let generation = state
+                        .and_then(|state| parse_generation(state.get(KEY_GENERATION)))
+                        .unwrap_or_else(|| ClusterGeneration::new(id.generation_id));
+                    let observation = if live {
+                        let ineligible = state.is_some_and(|state| {
+                            state
+                                .get(KEY_ROLE)
+                                .and_then(parse_role)
+                                .is_some_and(|role| role != ClusterRole::Member)
+                                || state.get(KEY_LIFECYCLE) == Some(LIFECYCLE_LEAVING)
+                        });
+                        DrainPeerObservation::Live {
+                            generation,
+                            ineligible,
+                        }
+                    } else {
+                        DrainPeerObservation::Dead(generation)
+                    };
+                    (ClusterNodeId::from(id.node_id.as_ref()), observation)
+                })
+                .collect(),
+        )
     }
 
     /// Check the failure detector for this exact generation. A live instance
@@ -1313,6 +1381,45 @@ mod tests {
             Some("chitchat")
         );
         assert!(format!("{first:?}").contains("ChitchatDiscovery"));
+    }
+
+    #[tokio::test]
+    async fn f1c_drain_snapshot_marks_leaving_member_even_while_gossip_is_live() {
+        let transport = ChannelTransport::default();
+        let discovery =
+            ChitchatDiscovery::spawn_with_transport(config(47_031, "member-a"), &transport)
+                .await
+                .unwrap();
+        let node = ClusterNodeId::from("member-a");
+        let generation = ClusterGeneration::new(47_031);
+        discovery
+            .announce(
+                ClusterCandidate::member(node.clone())
+                    .generation(generation)
+                    .endpoints(ClusterEndpoints::new().control("127.0.0.1:47031")),
+            )
+            .await
+            .unwrap();
+        discovery.mark_live(node.clone()).await.unwrap();
+        assert_eq!(
+            discovery.try_drain_peer_observations().unwrap()[&node],
+            DrainPeerObservation::Live {
+                generation,
+                ineligible: false
+            }
+        );
+        discovery
+            .mark_leaving(node.clone(), generation, ClusterRole::Member)
+            .await
+            .unwrap();
+        assert_eq!(discovery.liveness()[&node], ClusterDiscoveryLiveness::Live);
+        assert_eq!(
+            discovery.try_drain_peer_observations().unwrap()[&node],
+            DrainPeerObservation::Live {
+                generation,
+                ineligible: true
+            }
+        );
     }
 
     async fn wait_until(timeout_after: Duration, mut condition: impl FnMut() -> bool) {

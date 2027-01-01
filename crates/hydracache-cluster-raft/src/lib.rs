@@ -98,6 +98,8 @@ use hydracache::{
     ClusterMembershipSubscriber, ClusterNodeId, ClusterRole, InMemoryCluster, RaftMetadataCommand,
     RaftMetadataSnapshot,
 };
+#[cfg(test)]
+mod drain_transfer_tests;
 mod log_store;
 #[cfg(feature = "od7-read-trace")]
 #[doc(hidden)]
@@ -497,6 +499,39 @@ pub enum RaftCommandStatus {
     Forwarded,
     /// Command id was already applied and was skipped.
     Duplicate,
+}
+
+/// A drain handoff candidate from the server's Raft transport map.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RaftDrainCandidate {
+    /// Stable node identity from the transport roster.
+    pub node_id: ClusterNodeId,
+    /// Control endpoint from the transport roster.
+    pub endpoint: String,
+    /// Latest relevant discovery observation for this node.
+    pub liveness: RaftDrainLiveness,
+}
+
+/// Discovery evidence used when matching a drain candidate to applied membership.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RaftDrainLiveness {
+    /// Discovery has no observation for this node.
+    Unknown,
+    /// Discovery considers this generation live.
+    Live(ClusterGeneration),
+    /// The newest generation that discovery considers dead. Older ones are superseded.
+    Dead(ClusterGeneration),
+}
+
+/// Applied membership and local Raft leadership for one drain readiness check.
+#[derive(Debug)]
+pub struct RaftDrainReadinessSnapshot {
+    /// Applied voters.
+    pub voters: Vec<u64>,
+    /// Applied cluster membership.
+    pub members: Vec<ClusterMember>,
+    /// Current term if this node is the leader.
+    pub local_leader_term: Option<u64>,
 }
 
 /// Serialized Raft message envelope used by network transports.
@@ -932,12 +967,20 @@ impl From<StateRole> for RaftRuntimeRole {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrainTransferObservation {
+    Unselected,
+    First { term: u64, target: u64 },
+    Superseded,
+}
+
 struct RaftRuntimeState<S>
 where
     S: RaftLogStore,
 {
     cluster: Arc<InMemoryCluster>,
     raw_node: RawNode<S>,
+    drain_transfer: DrainTransferObservation,
     commands: Vec<RaftMetadataCommandEnvelope>,
     applied_command_ids: BTreeSet<String>,
     results: Vec<RaftCommandResult>,
@@ -1232,6 +1275,7 @@ where
         let state = RaftRuntimeState {
             cluster: cluster.clone(),
             raw_node,
+            drain_transfer: DrainTransferObservation::Unselected,
             commands: Vec::new(),
             applied_command_ids: BTreeSet::new(),
             results: Vec::new(),
@@ -1443,6 +1487,118 @@ where
                 "only the current raft leader can transfer leadership".to_owned(),
             ));
         }
+        if matches!(state.drain_transfer, DrainTransferObservation::First { .. })
+            && state.raw_node.raft.lead_transferee != Some(transferee)
+        {
+            state.drain_transfer = DrainTransferObservation::Superseded;
+        }
+        self.start_leadership_transfer(state, transferee)
+    }
+
+    /// Select and start a drain handoff using the server's transport candidates,
+    /// keyed by Raft ID. Check applied membership and rank Raft progress under
+    /// the same lock that starts the transfer.
+    pub fn transfer_leadership_for_drain(
+        &self,
+        reachable: &BTreeMap<u64, RaftDrainCandidate>,
+    ) -> CacheResult<Option<(u64, Vec<RaftWireMessage>)>> {
+        let mut state = self.raft.lock().expect("raft metadata state poisoned");
+        let raft = &state.raw_node.raft;
+        if state.partition_view_fenced
+            || raft.state != StateRole::Leader
+            || raft.lead_transferee.is_some()
+            || raft.has_pending_conf()
+        {
+            return Ok(None);
+        }
+        let conf = raft.prs().conf().to_conf_state();
+        if !conf.voters_outgoing.is_empty() || !conf.voters.contains(&self.raft_node_id) {
+            return Ok(None);
+        }
+
+        let members = state.cluster.members();
+        let last_index = raft.raft_log.last_index();
+        let last_index_in_current_term = raft.raft_log.last_term() == raft.term;
+        let transferee = conf
+            .voters
+            .into_iter()
+            .filter(|id| *id != self.raft_node_id)
+            .filter_map(|id| {
+                let candidate = reachable.get(&id)?;
+                let admitted = members.iter().any(|member| {
+                    member.is_member()
+                        && member.node_id == candidate.node_id
+                        && match candidate.liveness {
+                            RaftDrainLiveness::Unknown => true,
+                            RaftDrainLiveness::Live(generation) => member.generation == generation,
+                            RaftDrainLiveness::Dead(generation) => member.generation > generation,
+                        }
+                });
+                let progress = raft.prs().get(id)?;
+                (admitted
+                    && !candidate.endpoint.is_empty()
+                    && progress.state != raft::ProgressState::Snapshot
+                    && progress.pending_snapshot == raft::INVALID_INDEX
+                    && progress.pending_request_snapshot == raft::INVALID_INDEX)
+                    .then_some((id, progress.matched))
+            })
+            // Raft resets remote progress on election and ignores old-term ACKs.
+            .max_by_key(|&(id, matched)| {
+                (
+                    last_index_in_current_term && matched == last_index,
+                    matched,
+                    std::cmp::Reverse(id),
+                )
+            })
+            .map(|(id, _)| id);
+        let Some(transferee) = transferee else {
+            return Ok(None);
+        };
+        // The server waits for the first handoff. A later Raft transfer must
+        // not let an old queued message satisfy that observation.
+        state.drain_transfer = match state.drain_transfer {
+            DrainTransferObservation::Unselected => DrainTransferObservation::First {
+                term: raft.term,
+                target: transferee,
+            },
+            _ => DrainTransferObservation::Superseded,
+        };
+        let messages = self.start_leadership_transfer(state, transferee)?;
+        Ok(Some((transferee, messages)))
+    }
+
+    /// Check that this timeout command belongs to the active local drain transfer.
+    pub fn is_current_drain_timeout_now(&self, wire: &RaftWireMessage) -> bool {
+        if wire.from != self.raft_node_id
+            || !wire
+                .decode()
+                .is_ok_and(|message| message.get_msg_type() == MessageType::MsgTimeoutNow)
+        {
+            return false;
+        }
+        let state = self.raft.lock().expect("raft metadata state poisoned");
+        let raft = &state.raw_node.raft;
+        state.drain_transfer
+            == (DrainTransferObservation::First {
+                term: wire.term,
+                target: wire.to,
+            })
+            && raft.state == StateRole::Leader
+            && raft.term == wire.term
+            && raft.lead_transferee == Some(wire.to)
+    }
+
+    /// Base election timeout in ticks, before randomization.
+    pub fn election_timeout_ticks(&self) -> usize {
+        let state = self.raft.lock().expect("raft metadata state poisoned");
+        state.raw_node.raft.election_timeout()
+    }
+
+    fn start_leadership_transfer(
+        &self,
+        mut state: std::sync::MutexGuard<'_, RaftRuntimeState<S>>,
+        transferee: u64,
+    ) -> CacheResult<Vec<RaftWireMessage>> {
         #[cfg(feature = "od7-read-trace")]
         let before = state.timing_authority();
         state.raw_node.transfer_leader(transferee);
@@ -1815,16 +1971,21 @@ where
 
     /// Return the current raft voter ids from the persisted conf state.
     pub fn voter_ids(&self) -> CacheResult<Vec<u64>> {
+        self.raft
+            .lock()
+            .expect("raft metadata state poisoned")
+            .persisted_voter_ids()
+    }
+
+    /// Capture the applied voters, members and current leadership under the Raft lock.
+    pub fn drain_readiness_snapshot(&self) -> CacheResult<RaftDrainReadinessSnapshot> {
         let state = self.raft.lock().expect("raft metadata state poisoned");
-        Ok(state
-            .raw_node
-            .raft
-            .raft_log
-            .store
-            .initial_state()
-            .map_err(to_cache_error)?
-            .conf_state
-            .voters)
+        let raft = &state.raw_node.raft;
+        Ok(RaftDrainReadinessSnapshot {
+            voters: state.persisted_voter_ids()?,
+            members: state.cluster.members(),
+            local_leader_term: (raft.state == StateRole::Leader).then_some(raft.term),
+        })
     }
 
     /// Return whether a proposed voter change may still be waiting for apply.
@@ -2656,6 +2817,18 @@ impl<S> RaftRuntimeState<S>
 where
     S: RaftLogStore,
 {
+    fn persisted_voter_ids(&self) -> CacheResult<Vec<u64>> {
+        Ok(self
+            .raw_node
+            .raft
+            .raft_log
+            .store
+            .initial_state()
+            .map_err(to_cache_error)?
+            .conf_state
+            .voters)
+    }
+
     #[cfg(feature = "od7-read-trace")]
     fn timing_authority(&self) -> Option<od7_raft_timing::ElectionState> {
         self.tick_timing

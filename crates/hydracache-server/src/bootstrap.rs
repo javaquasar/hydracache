@@ -961,13 +961,8 @@ impl ServerRuntime {
         self.graceful_shutdown()
     }
 
-    fn leave_cluster_for_shutdown(&self) {
-        if matches!(self.config.role, ServerRole::Member | ServerRole::Client) {
-            let _ = block_on_cluster_leave(&self.cache);
-        }
-    }
-
     fn prepare_cluster_drain(&self, timeout: std::time::Duration) -> bool {
+        let started = Instant::now();
         if let Some(work) = self.imap_drain_work(timeout) {
             return self.last_drain.is_some_and(|result| !result.timed_out) || work.run().0;
         }
@@ -976,9 +971,15 @@ impl ServerRuntime {
         // apply keeps a two-voter cluster live until its survivor owns a
         // single-voter configuration; surviving leaders also reconcile the
         // same committed membership if this bounded wait fails.
-        self.leave_cluster_for_shutdown();
+        let remaining = || timeout.saturating_sub(started.elapsed());
+        if matches!(self.config.role, ServerRole::Member | ServerRole::Client) {
+            let _ = block_on_cluster_leave_bounded(&self.cache, Some(remaining()));
+            if remaining().is_zero() {
+                return false;
+            }
+        }
         self.cluster_status.begin_drain();
-        self.cluster_status.wait_for_drain_ready(timeout)
+        self.cluster_status.wait_for_drain_ready(remaining())
     }
 
     pub(crate) fn has_distributed_imap(&self) -> bool {
@@ -1504,10 +1505,6 @@ fn topology_status_source(source: StatusSource) -> TopologyStatusSource {
     }
 }
 
-fn block_on_cluster_leave(cache: &HydraCache) -> hydracache::CacheResult<()> {
-    block_on_cluster_leave_bounded(cache, None)
-}
-
 fn block_on_cluster_leave_bounded(
     cache: &HydraCache,
     timeout: Option<std::time::Duration>,
@@ -1627,6 +1624,118 @@ mod shutdown_budget_tests {
                 }
             }
         }
+    }
+
+    #[derive(Debug, Default)]
+    struct SlowTransition(std::sync::Mutex<Option<Duration>>);
+
+    impl ClusterStatusProvider for SlowTransition {
+        fn cluster_status(&self, runtime: ClusterStatusRuntime) -> ClusterStatus {
+            ModeledClusterStatus.cluster_status(runtime)
+        }
+
+        fn begin_drain(&self) {
+            std::thread::sleep(Duration::from_millis(60));
+        }
+
+        fn wait_for_drain_ready(&self, remaining: Duration) -> bool {
+            *self.0.lock().unwrap() = Some(remaining);
+            true
+        }
+    }
+
+    #[test]
+    fn f1d_drain_wait_gets_only_the_remaining_budget() {
+        let status = Arc::new(SlowTransition::default());
+        let runtime = local_runtime().with_cluster_status_provider(status.clone());
+        for (budget, left) in [(1_000, 940), (50, 0)] {
+            assert!(runtime.prepare_cluster_drain(Duration::from_millis(budget)));
+            let remaining = status.0.lock().unwrap().take().unwrap();
+            assert!(remaining <= Duration::from_millis(left), "{remaining:?}");
+        }
+    }
+
+    /// A control plane whose membership removal never commits.
+    #[derive(Debug)]
+    struct StalledLeave(hydracache::InMemoryCluster);
+
+    #[async_trait::async_trait]
+    impl hydracache::ClusterControlPlane for StalledLeave {
+        fn name(&self) -> String {
+            hydracache::ClusterControlPlane::name(&self.0)
+        }
+
+        fn invalidation_bus(&self) -> Arc<dyn hydracache::CacheInvalidationBus> {
+            hydracache::ClusterControlPlane::invalidation_bus(&self.0)
+        }
+
+        async fn join_member(
+            &self,
+            candidate: hydracache::ClusterCandidate,
+        ) -> hydracache::CacheResult<hydracache::ClusterMember> {
+            hydracache::ClusterControlPlane::join_member(&self.0, candidate).await
+        }
+
+        async fn join_client(
+            &self,
+            candidate: hydracache::ClusterCandidate,
+        ) -> hydracache::CacheResult<hydracache::ClusterMember> {
+            hydracache::ClusterControlPlane::join_client(&self.0, candidate).await
+        }
+
+        async fn validate_generation(
+            &self,
+            node_id: &hydracache::ClusterNodeId,
+            generation: hydracache::ClusterGeneration,
+        ) -> hydracache::CacheResult<()> {
+            hydracache::ClusterControlPlane::validate_generation(&self.0, node_id, generation).await
+        }
+
+        async fn leave(
+            &self,
+            _node_id: &hydracache::ClusterNodeId,
+            _generation: hydracache::ClusterGeneration,
+        ) -> hydracache::CacheResult<Option<hydracache::ClusterMembershipEvent>> {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Ok(None)
+        }
+
+        fn diagnostics_for(
+            &self,
+            role: hydracache::ClusterRole,
+            node_id: hydracache::ClusterNodeId,
+            generation: hydracache::ClusterGeneration,
+            bootstrap: Vec<String>,
+        ) -> hydracache::ClusterDiagnostics {
+            hydracache::ClusterControlPlane::diagnostics_for(
+                &self.0, role, node_id, generation, bootstrap,
+            )
+        }
+    }
+
+    #[test]
+    fn f1d_stalled_membership_leave_cannot_outlive_the_drain_budget() {
+        let status = Arc::new(SlowTransition::default());
+        let mut runtime = local_runtime().with_cluster_status_provider(status.clone());
+        runtime.cache = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(
+                HydraCache::member()
+                    .cluster("stalled")
+                    .control_plane(Arc::new(StalledLeave(hydracache::InMemoryCluster::new(
+                        "stalled",
+                    ))))
+                    .node_id("member-a")
+                    .generation(hydracache::ClusterGeneration::new(1))
+                    .start(),
+            )
+            .unwrap();
+        runtime.config.role = ServerRole::Member;
+        let started = Instant::now();
+        assert!(!runtime.prepare_cluster_drain(Duration::from_millis(150)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        // Voter removal must not start before the member is known to have left.
+        assert!(status.0.lock().unwrap().is_none());
     }
 
     fn local_runtime() -> ServerRuntime {

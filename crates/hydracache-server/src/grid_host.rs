@@ -19,11 +19,13 @@ use hydracache::{
     RaftStyleMetadataControlPlane,
 };
 use hydracache_client_transport_axum::ClientSurfaceDispatcher;
-use hydracache_cluster_chitchat::{ChitchatDiscovery, ChitchatDiscoveryConfig};
+use hydracache_cluster_chitchat::{
+    ChitchatDiscovery, ChitchatDiscoveryConfig, DrainPeerObservation,
+};
 use hydracache_cluster_raft::{
-    RaftAuthorityObservation, RaftLogStore, RaftMessageSink, RaftMetadataRuntime,
-    RaftMetadataRuntimeConfig, RaftMetadataRuntimeSnapshot, RaftPartitionSnapshot, RaftRuntimeRole,
-    RaftWireMessage, SledRaftLogStore,
+    RaftAuthorityObservation, RaftDrainCandidate, RaftDrainLiveness, RaftLogStore, RaftMessageSink,
+    RaftMetadataRuntime, RaftMetadataRuntimeConfig, RaftMetadataRuntimeSnapshot,
+    RaftPartitionSnapshot, RaftRuntimeRole, RaftWireMessage, SledRaftLogStore,
 };
 use hydracache_cluster_transport_axum::{
     tls::TlsStartupPolicy, AllowAllAuthorizer, AxumClusterMessageService, ClusterMessageAck,
@@ -32,7 +34,7 @@ use hydracache_cluster_transport_axum::{
     DEFAULT_REPLICATION_PATH, MAX_CLUSTER_MESSAGE_HTTP_BODY_BYTES,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 
 use crate::cluster_status::{
     GridControlPlaneHandle, LocalConsensusStatus, RaftCompactionError, RaftCompactionStatus,
@@ -66,6 +68,7 @@ use raft_outbox::{GridRaftOutbox, OutboxMetrics};
 const DEFAULT_CLUSTER_NAME: &str = "hydracache";
 const GRID_INPROC_ENV: &str = "HYDRACACHE_GRID_INPROC";
 const GRID_DRIVE_INTERVAL: Duration = Duration::from_millis(50);
+const DRAIN_HANDOFF_MAX_WAIT: Duration = Duration::from_millis(200);
 // Strictly shorter than the minimum five-tick election timeout. A follower
 // needs current-leader commit traffic and a leader needs a current-voter
 // acknowledgement before its local metadata can be advertised as authoritative.
@@ -335,6 +338,7 @@ async fn networked_member_stack(config: &ServerConfig) -> CacheResult<NetworkedM
     let use_network_sink =
         topology.multi_voter || matches!(start_mode, ResolvedClusterStartMode::Join);
     let drive_diagnostics = Arc::new(GridDriveDiagnostics::default());
+    let drain_handoff = Arc::new(DrainHandoff::default());
     let network_sink = if use_network_sink {
         Some(Arc::new(
             HttpRaftMessageSink::new(
@@ -344,7 +348,8 @@ async fn networked_member_stack(config: &ServerConfig) -> CacheResult<NetworkedM
                 route_auth.clone(),
                 config,
             )?
-            .with_snapshot_feedback(raft.clone(), drive_diagnostics.clone()),
+            .with_snapshot_feedback(raft.clone(), drive_diagnostics.clone())
+            .with_drain_handoff(raft.clone(), drain_handoff.clone()),
         ))
     } else {
         None
@@ -382,6 +387,10 @@ async fn networked_member_stack(config: &ServerConfig) -> CacheResult<NetworkedM
             message_sink: message_sink.clone(),
             network_sink: network_sink.clone(),
             raft_peers: raft_peers.clone(),
+            drain_peer_observations: {
+                let discovery = discovery.clone();
+                Arc::new(move || discovery.try_drain_peer_observations())
+            },
             diagnostics: drive_diagnostics.clone(),
             last_voters,
             suppressed_raft_promotions,
@@ -392,6 +401,7 @@ async fn networked_member_stack(config: &ServerConfig) -> CacheResult<NetworkedM
             local_endpoint: config.cluster_advertise_endpoint(),
             local_generation: generation,
             draining: draining.clone(),
+            drain_handoff: drain_handoff.clone(),
             drain_remove_proposed: drain_remove_proposed.clone(),
         },
         discovery.clone(),
@@ -520,6 +530,7 @@ async fn networked_member_stack(config: &ServerConfig) -> CacheResult<NetworkedM
         owner_service,
         drive_diagnostics,
         draining,
+        drain_handoff,
         drain_remove_proposed,
         raft_compaction_enabled: config.raft_compaction_enabled,
         management_transport,
@@ -1103,6 +1114,7 @@ struct GridDriveHandles {
     message_sink: Arc<dyn RaftMessageSink>,
     network_sink: Option<Arc<HttpRaftMessageSink>>,
     raft_peers: SharedRaftPeers,
+    drain_peer_observations: Arc<dyn Fn() -> Option<DrainPeerObservations> + Send + Sync>,
     diagnostics: Arc<GridDriveDiagnostics>,
     last_voters: SharedRaftVoterSet,
     suppressed_raft_promotions: SharedRaftVoterSet,
@@ -1113,6 +1125,7 @@ struct GridDriveHandles {
     local_endpoint: String,
     local_generation: ClusterGeneration,
     draining: Arc<AtomicBool>,
+    drain_handoff: Arc<DrainHandoff>,
     drain_remove_proposed: Arc<AtomicBool>,
 }
 
@@ -1202,6 +1215,11 @@ fn spawn_grid_drive(
             tokio::select! {
                 biased;
                 _ = wait_for_shutdown(&mut shutdown) => break,
+                _ = handles.drain_handoff.immediate_ready.notified() => {
+                    if let Err(error) = outbox.submit_immediate_drain(&handles) {
+                        handles.diagnostics.record_drive_error(error.to_string());
+                    }
+                }
                 _deadline = interval.tick() => {
                     let candidates = discovery.candidates();
                     #[cfg(feature = "od7-read-trace")]
@@ -2267,6 +2285,7 @@ struct HttpRaftMessageSink {
     client: reqwest::Client,
     owner_client: reqwest::Client,
     snapshot_feedback: Option<SnapshotDeliveryFeedback>,
+    drain_transport: Option<DrainHandoffTransport>,
     test_outbound_faults: Option<TestRaftOutboundFaultController>,
 }
 
@@ -2421,8 +2440,18 @@ impl HttpRaftMessageSink {
             client,
             owner_client,
             snapshot_feedback: None,
+            drain_transport: None,
             test_outbound_faults,
         })
+    }
+
+    fn with_drain_handoff(
+        mut self,
+        raft: Arc<NetworkedRaftRuntime>,
+        handoff: Arc<DrainHandoff>,
+    ) -> Self {
+        self.drain_transport = Some(DrainHandoffTransport { raft, handoff });
+        self
     }
 
     fn with_snapshot_feedback(
@@ -2518,7 +2547,7 @@ impl HttpRaftMessageSink {
             self.node_id_for(message.from),
             peer.node_id.to_string(),
             message.term,
-            message.payload,
+            &message.payload,
         );
         let body = request.encode_json()?;
         if body.len() > MAX_CLUSTER_MESSAGE_HTTP_BODY_BYTES {
@@ -2534,7 +2563,11 @@ impl HttpRaftMessageSink {
         if let Some(message) = &observed {
             message.mark("http_send_submit");
         }
-        let response = self
+        let attempt = self
+            .drain_transport
+            .as_ref()
+            .and_then(|transport| transport.start(&message));
+        let send = self
             .client
             .post(format!(
                 "{}://{}{}",
@@ -2543,8 +2576,8 @@ impl HttpRaftMessageSink {
             .headers(headers)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body)
-            .send()
-            .await;
+            .send();
+        let response = DrainSendAttempt::complete(attempt, send).await;
         #[cfg(feature = "od7-read-trace")]
         if let Some(message) = &observed {
             message.mark_result(
@@ -3513,6 +3546,7 @@ struct NetworkedMemberStack {
     owner_service: OwnerService,
     drive_diagnostics: Arc<GridDriveDiagnostics>,
     draining: Arc<AtomicBool>,
+    drain_handoff: Arc<DrainHandoff>,
     drain_remove_proposed: Arc<AtomicBool>,
     raft_compaction_enabled: bool,
     management_transport: Arc<dyn ManagementPeerTransport>,
@@ -3535,6 +3569,7 @@ struct NetworkedGridHandle {
     owner_service: OwnerService,
     drive_diagnostics: Arc<GridDriveDiagnostics>,
     draining: Arc<AtomicBool>,
+    drain_handoff: Arc<DrainHandoff>,
     drain_remove_proposed: Arc<AtomicBool>,
     raft_compaction_enabled: bool,
     management_transport: Arc<dyn ManagementPeerTransport>,
@@ -3542,6 +3577,62 @@ struct NetworkedGridHandle {
     grid_drive_worker: Mutex<GridDriveWorker>,
     read_transport_worker: Mutex<ReadTransportWorker>,
     _runtime: Option<DedicatedGridRuntime>,
+}
+
+#[derive(Debug, Default)]
+struct DrainHandoff {
+    wait: OnceLock<DrainHandoffWait>,
+    // The immediate path wakes the existing grid worker without waiting for a tick.
+    immediate: Mutex<Option<(u64, Vec<RaftWireMessage>)>>,
+    immediate_ready: Notify,
+}
+
+#[derive(Debug, Default)]
+struct DrainHandoffWait {
+    leader_term: OnceLock<u64>,
+    deadline: OnceLock<Instant>,
+    first_send_started: AtomicBool,
+    first_send_finished: AtomicBool,
+    fallback_logged: AtomicBool,
+}
+
+#[derive(Debug, Clone)]
+struct DrainHandoffTransport {
+    raft: Arc<NetworkedRaftRuntime>,
+    handoff: Arc<DrainHandoff>,
+}
+
+struct DrainSendAttempt<'a>(&'a AtomicBool);
+
+impl DrainSendAttempt<'_> {
+    async fn complete<T>(attempt: Option<Self>, send: impl Future<Output = T>) -> T {
+        let result = send.await;
+        if let Some(attempt) = attempt {
+            attempt.0.store(true, Ordering::Release);
+        }
+        result
+    }
+}
+
+impl DrainHandoffTransport {
+    fn start(&self, message: &RaftWireMessage) -> Option<DrainSendAttempt<'_>> {
+        let wait = self.handoff.wait.get()?;
+        if wait.first_send_started.load(Ordering::Acquire)
+            || wait.fallback_logged.load(Ordering::Acquire)
+            || !self.raft.is_current_drain_timeout_now(message)
+            || *wait.leader_term.get_or_init(|| message.term) != message.term
+            || wait.first_send_started.swap(true, Ordering::AcqRel)
+        {
+            return None;
+        }
+        Some(DrainSendAttempt(&wait.first_send_finished))
+    }
+}
+
+fn drain_handoff_wait_budget(remaining: Duration, election_timeout: Duration) -> Duration {
+    DRAIN_HANDOFF_MAX_WAIT
+        .min(election_timeout)
+        .min(remaining / 10)
 }
 
 /// The staged value-read attachment to a member's real Raft transport.
@@ -4320,6 +4411,7 @@ impl NetworkedGridHandle {
             owner_service: stack.owner_service,
             drive_diagnostics: stack.drive_diagnostics,
             draining: stack.draining,
+            drain_handoff: stack.drain_handoff,
             drain_remove_proposed: stack.drain_remove_proposed,
             raft_compaction_enabled: stack.raft_compaction_enabled,
             management_transport: stack.management_transport,
@@ -4457,37 +4549,42 @@ impl GridControlPlaneHandle for NetworkedGridHandle {
     }
 
     fn begin_drain(&self) {
-        self.draining.store(true, Ordering::SeqCst);
+        self.publish_draining();
         self.try_remove_local_voter_for_drain();
     }
 
     fn wait_for_drain_ready(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
+        let started = Instant::now();
+        let deadline = started + timeout;
+        let handoff_deadline = self.drain_handoff.wait.get().map_or(started, |wait| {
+            (*wait.deadline.get_or_init(|| {
+                let election_timeout = GRID_DRIVE_INTERVAL.saturating_mul(
+                    u32::try_from(self.raft.election_timeout_ticks()).unwrap_or(u32::MAX),
+                );
+                started + drain_handoff_wait_budget(timeout, election_timeout)
+            }))
+            .min(deadline)
+        });
         loop {
-            if self.raft.voter_ids().is_ok_and(|voters| {
-                let members = self.raft.members();
-                let local_member_committed =
-                    members.iter().any(|member| member.node_id == self.node_id);
-                let reachable_remote_voters = voters
-                    .iter()
-                    .filter(|raft_id| **raft_id != self.raft_node_id)
-                    .filter(|raft_id| {
-                        self.raft_voter_reachability(**raft_id, &members) == Reachability::Reachable
-                    })
-                    .count();
-                local_voter_drain_ready(
-                    &voters,
-                    self.raft_node_id,
-                    local_member_committed,
-                    reachable_remote_voters,
-                )
-            }) {
+            let checked_at = Instant::now();
+            if self.drain_ready_at(checked_at, handoff_deadline) {
                 return true;
             }
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 return false;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            let next_deadline = if checked_at < handoff_deadline {
+                handoff_deadline
+            } else {
+                deadline
+            };
+            let pause = next_deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(10));
+            if !pause.is_zero() {
+                std::thread::sleep(pause);
+            }
         }
     }
 
@@ -4735,15 +4832,41 @@ fn raft_voter_node_id(
         .or_else(|| peers.get(&raft_id).map(|peer| peer.node_id.clone()))
 }
 
-fn drain_leadership_transfer_target(
-    voters: &[u64],
-    local_raft_node_id: u64,
+type DrainPeerObservations = BTreeMap<ClusterNodeId, DrainPeerObservation>;
+
+fn drain_transfer_candidates(
+    observations: Option<DrainPeerObservations>,
     peers: &BTreeMap<u64, RaftPeer>,
-) -> Option<u64> {
-    voters
+) -> BTreeMap<u64, RaftDrainCandidate> {
+    peers
         .iter()
-        .copied()
-        .find(|voter| *voter != local_raft_node_id && peers.contains_key(voter))
+        .filter_map(|(&id, peer)| {
+            let liveness = match observations
+                .as_ref()
+                .and_then(|peers| peers.get(&peer.node_id))
+            {
+                Some(DrainPeerObservation::Live {
+                    ineligible: true, ..
+                }) => return None,
+                Some(DrainPeerObservation::Live { generation, .. }) => {
+                    RaftDrainLiveness::Live(*generation)
+                }
+                Some(DrainPeerObservation::Dead(generation)) => {
+                    RaftDrainLiveness::Dead(*generation)
+                }
+                None => RaftDrainLiveness::Unknown,
+            };
+            let endpoint = valid_raft_endpoint(&peer.endpoint)?;
+            Some((
+                id,
+                RaftDrainCandidate {
+                    node_id: peer.node_id.clone(),
+                    endpoint,
+                    liveness,
+                },
+            ))
+        })
+        .collect()
 }
 
 fn raft_compaction_status(
@@ -4774,6 +4897,74 @@ fn raft_compaction_status(
 }
 
 impl NetworkedGridHandle {
+    fn publish_draining(&self) {
+        self.drain_handoff.wait.get_or_init(|| {
+            let wait = DrainHandoffWait::default();
+            let raft = self.raft.snapshot();
+            if raft.role == RaftRuntimeRole::Leader {
+                let _ = wait.leader_term.set(raft.term);
+            }
+            wait
+        });
+        self.draining.store(true, Ordering::SeqCst);
+    }
+
+    fn drain_ready_at(&self, now: Instant, handoff_deadline: Instant) -> bool {
+        let Ok(snapshot) = self.raft.drain_readiness_snapshot() else {
+            return false;
+        };
+        if local_voter_removal_applied(&snapshot.voters, self.raft_node_id) {
+            return true;
+        }
+        if let Some((wait, term)) = self
+            .drain_handoff
+            .wait
+            .get()
+            .zip(snapshot.local_leader_term)
+        {
+            if *wait.leader_term.get_or_init(|| term) == term
+                && !wait.first_send_finished.load(Ordering::Acquire)
+            {
+                if now < handoff_deadline {
+                    return false;
+                }
+                if !wait.fallback_logged.swap(true, Ordering::AcqRel) {
+                    eprintln!("HC_GRID_DRAIN_HANDOFF_WAIT_EXPIRED first_timeout_now_incomplete");
+                }
+            }
+        }
+        let liveness = self.discovery.liveness();
+        let peers = self.raft_peers.read().expect("raft peer map poisoned");
+        let local_member_committed = snapshot
+            .members
+            .iter()
+            .any(|member| member.node_id == self.node_id);
+        let reachable_remote_voters = snapshot
+            .voters
+            .iter()
+            .copied()
+            .filter(|&raft_id| raft_id != self.raft_node_id)
+            .filter_map(|raft_id| raft_voter_node_id(raft_id, &snapshot.members, &peers))
+            .filter(|node| {
+                reachability_from_discovery_liveness(liveness.get(node).copied()).map_or_else(
+                    || {
+                        snapshot
+                            .members
+                            .iter()
+                            .any(|member| member.node_id == *node)
+                    },
+                    |reachability| reachability == Reachability::Reachable,
+                )
+            })
+            .count();
+        local_voter_drain_ready(
+            &snapshot.voters,
+            self.raft_node_id,
+            local_member_committed,
+            reachable_remote_voters,
+        )
+    }
+
     fn raft_voter_reachability(&self, raft_id: u64, members: &[ClusterMember]) -> Reachability {
         if raft_id == self.raft_node_id {
             return Reachability::Reachable;
@@ -4796,23 +4987,22 @@ impl NetworkedGridHandle {
             return;
         }
         if self.raft.leader_id() == Some(self.raft_node_id) {
-            let peers = self.raft_peers.read().expect("raft peer map poisoned");
-            let Some(transferee) =
-                drain_leadership_transfer_target(&voters, self.raft_node_id, &peers)
-            else {
+            let observations = self.discovery.try_drain_peer_observations();
+            let reachable = {
+                let peers = self.raft_peers.read().expect("raft peer map poisoned");
+                drain_transfer_candidates(observations, &peers)
+            };
+            let Ok(Some(transfer)) = self.raft.transfer_leadership_for_drain(&reachable) else {
                 return;
             };
-            drop(peers);
-            let Ok(messages) = self.raft.transfer_leadership(transferee) else {
-                return;
-            };
-            if let Some(runtime) = &self._runtime {
-                let _ = runtime.block_on_from_any_thread(send_raft_messages_with_diagnostics(
-                    &self._message_sink,
-                    messages,
-                    Some(self.drive_diagnostics.as_ref()),
-                ));
-            }
+            let mut immediate = self
+                .drain_handoff
+                .immediate
+                .lock()
+                .expect("drain handoff lock poisoned");
+            immediate.get_or_insert(transfer);
+            drop(immediate);
+            self.drain_handoff.immediate_ready.notify_one();
             return;
         }
         if self.raft.leader_id().is_none() {
@@ -5259,7 +5449,6 @@ pub(crate) fn test_owner_http_transport<S: RaftLogStore>(
 pub(crate) struct RaftHttpTestPeer {
     id: u64,
     names: BTreeMap<u64, ClusterNodeId>,
-    peers: SharedRaftPeers,
     routes: axum::Router,
 }
 
@@ -5290,19 +5479,7 @@ impl RaftHttpTestPeer {
             test_raft_handler(node_id.clone(), id, raft, peers.clone(), sink);
         let auth = ClusterRouteAuth::missing_provider().acknowledge_insecure_trust_boundary(true);
         let routes = AxumClusterMessageService::new(node_id, Arc::new(handler), auth).routes();
-        (
-            Self {
-                id,
-                names,
-                peers,
-                routes,
-            },
-            read_transport,
-        )
-    }
-
-    pub(crate) fn drain_transfer_target(&self, voters: &[u64]) -> Option<u64> {
-        drain_leadership_transfer_target(voters, self.id, &self.peers.read().unwrap())
+        (Self { id, names, routes }, read_transport)
     }
 
     pub(crate) async fn exchange(&self, wire: RaftWireMessage) -> axum::response::Response {
@@ -5759,6 +5936,7 @@ mod tests {
             message_sink: message_sink.clone(),
             network_sink: None,
             raft_peers: raft_peers.clone(),
+            drain_peer_observations: Arc::new(|| Some(BTreeMap::new())),
             diagnostics: Arc::new(diagnostics),
             last_voters: Arc::new(RwLock::new(BTreeSet::new())),
             suppressed_raft_promotions: Arc::new(RwLock::new(BTreeSet::new())),
@@ -5769,6 +5947,7 @@ mod tests {
             local_endpoint: "127.0.0.1:7000".to_owned(),
             local_generation: ClusterGeneration::new(1),
             draining: Arc::new(AtomicBool::new(false)),
+            drain_handoff: Arc::new(DrainHandoff::default()),
             drain_remove_proposed: Arc::new(AtomicBool::new(false)),
         };
         drive_once_and_deliver(&handles).await.unwrap();
@@ -5899,8 +6078,7 @@ mod tests {
         assert!(topology.joiner_election_tick() > slowest_bootstrap_tick);
     }
 
-    #[test]
-    fn raft_topology_accepts_dns_seed_endpoints() {
+    pub(super) fn dns_seed_member_config() -> ServerConfig {
         let mut config = test_member_config("0.0.0.0:7000");
         config.node_id = Some("demo-0".to_owned());
         config.cluster_advertise_addr = Some("demo-0.demo-headless:7000".to_owned());
@@ -5909,6 +6087,12 @@ mod tests {
             "demo-1.demo-headless:7000".to_owned(),
             "demo-2.demo-headless:7000".to_owned(),
         ];
+        config
+    }
+
+    #[test]
+    fn raft_topology_accepts_dns_seed_endpoints() {
+        let config = dns_seed_member_config();
         let local_node = member_node_id(&config);
         let local_raft_id = raft_node_id(&local_node);
 
@@ -7442,29 +7626,41 @@ mod tests {
     }
 
     #[test]
-    fn drain_transfers_leadership_only_to_a_known_remote_voter() {
-        let peers = BTreeMap::from([
-            (
-                2,
-                RaftPeer {
-                    node_id: ClusterNodeId::from("member-2"),
-                    endpoint: "127.0.0.1:7002".to_owned(),
-                },
-            ),
-            (
-                4,
-                RaftPeer {
-                    node_id: ClusterNodeId::from("member-4"),
-                    endpoint: "127.0.0.1:7004".to_owned(),
-                },
-            ),
-        ]);
-
+    fn f1c_drain_uses_the_transport_address_for_the_live_node() {
+        let node = ClusterNodeId::from("candidate");
+        let id = raft_node_id(&node);
+        let endpoint = "127.0.0.1:7002";
+        let peers = BTreeMap::from([(
+            id,
+            RaftPeer {
+                node_id: node.clone(),
+                endpoint: endpoint.to_owned(),
+            },
+        )]);
+        let generation = ClusterGeneration::new(1);
+        let live = BTreeMap::from([(
+            node.clone(),
+            DrainPeerObservation::Live {
+                generation,
+                ineligible: false,
+            },
+        )]);
         assert_eq!(
-            drain_leadership_transfer_target(&[1, 2, 3], 1, &peers),
-            Some(2)
+            drain_transfer_candidates(Some(BTreeMap::new()), &peers)[&id].liveness,
+            RaftDrainLiveness::Unknown
         );
-        assert_eq!(drain_leadership_transfer_target(&[1, 3], 1, &peers), None);
+        assert!(drain_transfer_candidates(Some(live.clone()), &BTreeMap::new()).is_empty());
+        assert_eq!(
+            drain_transfer_candidates(Some(live), &peers),
+            BTreeMap::from([(
+                id,
+                RaftDrainCandidate {
+                    node_id: node,
+                    endpoint: endpoint.to_owned(),
+                    liveness: RaftDrainLiveness::Live(generation),
+                },
+            )])
+        );
     }
 
     #[test]

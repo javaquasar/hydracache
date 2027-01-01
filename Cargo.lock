@@ -2672,6 +2672,7 @@ dependencies = [
  "bytes",
  "fs2",
  "futures-util",
+ "hydra-chitchat",
  "hydra-raft",
  "hydra-sled",
  "hydracache",

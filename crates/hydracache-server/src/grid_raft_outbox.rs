@@ -502,6 +502,36 @@ impl GridRaftOutbox {
         }));
     }
 
+    pub(super) fn submit_immediate_drain(&mut self, handles: &GridDriveHandles) -> CacheResult<()> {
+        let transfer = handles
+            .drain_handoff
+            .immediate
+            .lock()
+            .expect("drain handoff lock poisoned")
+            .take();
+        if let Some((transferee, messages)) = transfer {
+            self.reconcile_peers(&handles.raft.voter_ids()?, &handles.raft_peers);
+            self.submit_drain_transfer(transferee, messages)?;
+        }
+        Ok(())
+    }
+
+    fn submit_drain_transfer(
+        &mut self,
+        transferee: u64,
+        messages: Vec<RaftWireMessage>,
+    ) -> CacheResult<()> {
+        for wire in messages {
+            match wire.decode()?.get_msg_type() {
+                MessageType::MsgAppend | MessageType::MsgTimeoutNow if wire.to == transferee => {
+                    self.submit_transfer(wire);
+                }
+                _ => self.submit(vec![wire]),
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn retry_local_removal(&mut self, handles: &GridDriveHandles) -> CacheResult<()> {
         if !handles.draining.load(Ordering::SeqCst)
             || handles.drain_remove_proposed.load(Ordering::SeqCst)
@@ -520,19 +550,12 @@ impl GridRaftOutbox {
                 if self.transfer.is_some() {
                     return Ok(());
                 }
-                if let Some(transferee) =
-                    drain_leadership_transfer_target(&voters, self.local, &self.roster)
+                let reachable =
+                    drain_transfer_candidates((handles.drain_peer_observations)(), &self.roster);
+                if let Some((transferee, messages)) =
+                    handles.raft.transfer_leadership_for_drain(&reachable)?
                 {
-                    for wire in handles.raft.transfer_leadership(transferee)? {
-                        match wire.decode()?.get_msg_type() {
-                            MessageType::MsgAppend | MessageType::MsgTimeoutNow
-                                if wire.to == transferee =>
-                            {
-                                self.submit_transfer(wire);
-                            }
-                            _ => self.submit(vec![wire]),
-                        }
-                    }
+                    self.submit_drain_transfer(transferee, messages)?;
                 }
                 return Ok(());
             }

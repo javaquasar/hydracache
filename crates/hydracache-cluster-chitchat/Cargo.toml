@@ -8,6 +8,9 @@ repository.workspace = true
 description = "Chitchat-backed discovery adapter for HydraCache cluster mode"
 readme = "README.md"
 
+[features]
+test-util = []
+
 [dependencies]
 async-trait.workspace = true
 chitchat.workspace = true

@@ -54,8 +54,10 @@ toml.workspace = true
 tonic.workspace = true
 
 [dev-dependencies]
+chitchat.workspace = true
 hydracache = { workspace = true, features = ["durable-value-store"] }
 hydracache-client-protocol.workspace = true
+hydracache-cluster-chitchat = { workspace = true, features = ["test-util"] }
 hydracache-cluster-testkit.workspace = true
 hydracache-sim.workspace = true
 proptest.workspace = true
