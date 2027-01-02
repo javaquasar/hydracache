@@ -1,7 +1,5 @@
 //! Owner-side path for the clean M3 fixture's anonymous PUTs.
 
-use std::io::Write;
-
 use hydracache_client_protocol::ClientErrorEnvelope;
 use hydracache_cluster_raft::{
     RaftFenceRefusal, RaftFenceTrace, RaftPartitionSnapshot, RaftPutCandidate, RaftPutDiagnostic,
@@ -900,10 +898,9 @@ impl Trace {
         if let Some(invocation) = &self.invocation {
             if let Ok(line) = serde_json::to_string(&path) {
                 // The fixture treats a missing line as a diagnostic failure.
-                let _ = writeln!(
-                    std::io::stderr().lock(),
+                hydracache_cluster_raft::od7_epoch_trace::write_row(format_args!(
                     "HYDRACACHE_M3_PUT_PATH {invocation} {line}"
-                );
+                ));
             }
         }
         #[cfg(test)]

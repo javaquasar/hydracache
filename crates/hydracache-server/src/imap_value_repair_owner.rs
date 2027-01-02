@@ -95,35 +95,46 @@ impl ValueReplica {
                 .ok_or_else(unavailable)??;
             return Ok(receipt);
         }
-        let touches_partition = matches!(
-            request.step,
-            RepairStep::Delta { .. } | RepairStep::Seal { .. }
-        );
-        let receive = |snapshot: RaftPartitionSnapshot| {
-            admit_image(&snapshot, &request.manifest)?;
+        let RepairRequest { manifest, step } = request;
+        let (delta, seal) = match &step {
+            RepairStep::Delta { mutation } => (
+                Some((
+                    mutation.certificate(),
+                    mutation.backups.clone(),
+                    self.admits_mutation(mutation),
+                )),
+                None,
+            ),
+            RepairStep::Seal { prefix } => (None, Some(*prefix)),
+            _ => (None, None),
+        };
+        let admit = |snapshot: &RaftPartitionSnapshot| {
+            admit_image(snapshot, &manifest)?;
             let latest = snapshot.value_prefixes.get(&partition).copied();
-            match &request.step {
-                RepairStep::Delta { mutation } => {
-                    if !is_prefix_at_most(Some(mutation.certificate()), latest)
-                        || self
-                            .placement(&snapshot, partition)
-                            .is_none_or(|placement| placement.backups != mutation.backups)
-                        || !self.admits_mutation(mutation)
-                    {
-                        return Err(repair_error(
-                            "delta is outside the applied certificate or placement",
-                        ));
-                    }
-                }
-                RepairStep::Seal { prefix } if *prefix != latest => {
+            if let Some((certificate, backups, valid)) = &delta {
+                if !valid
+                    || !is_prefix_at_most(Some(*certificate), latest)
+                    || self
+                        .placement(snapshot, partition)
+                        .is_none_or(|placement| placement.backups != *backups)
+                {
                     return Err(repair_error(
-                        "recipient has not applied the final Raft certificate",
+                        "delta is outside the applied certificate or placement",
                     ));
                 }
-                _ => {}
             }
-            self.journal.receive_admitted_image(
-                request,
+            if seal.is_some_and(|prefix| prefix != latest) {
+                return Err(repair_error(
+                    "recipient has not applied the final Raft certificate",
+                ));
+            }
+            Ok(())
+        };
+        let receive = |snapshot: RaftPartitionSnapshot| {
+            admit(&snapshot)?;
+            self.journal.install_received_step(
+                &manifest,
+                step,
                 |key| self.scope.admits_storage_key(key, partition),
                 |previous_partition| {
                     self.placement(&snapshot, previous_partition)
@@ -137,16 +148,23 @@ impl ValueReplica {
                 },
             )
         };
-        let received = if touches_partition {
+        let unavailable = || repair_error("recipient Raft view unavailable");
+        if delta.is_some() || seal.is_some() {
             let _storage = lane
                 .storage
                 .try_lock()
                 .map_err(|_| repair_error("recipient lane busy"))?;
-            raft.with_applied_partition_snapshot(receive)
+            let pending = raft
+                .with_applied_partition_snapshot(receive)
+                .ok_or_else(unavailable)??;
+            // Keep the staging and storage locks through flush and revalidation.
+            let receipt = pending.finish()?;
+            raft.with_applied_partition_snapshot(|snapshot| admit(&snapshot))
+                .ok_or_else(unavailable)??;
+            Ok(receipt)
         } else {
-            raft.partition_snapshot().map(receive)
-        };
-        received.ok_or_else(|| repair_error("recipient Raft view unavailable"))?
+            receive(raft.partition_snapshot().ok_or_else(unavailable)?)?.finish()
+        }
     }
 
     pub(crate) async fn repair_backup<S: RaftLogStore>(

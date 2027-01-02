@@ -10,6 +10,14 @@ use std::sync::{
 };
 use std::time::Instant;
 
+/// Write one evidence row from one buffer. Another process can append to the
+/// same log. A full write keeps its output outside the row.
+pub fn write_row(row: std::fmt::Arguments<'_>) {
+    let _ = std::io::stderr()
+        .lock()
+        .write_all(format!("{row}\n").as_bytes());
+}
+
 thread_local! { static ORIGIN: Cell<Option<&'static str>> = const {Cell::new(None)}; }
 
 /// Label just the synchronous submission. Never carry this guard over an await.
@@ -95,7 +103,7 @@ pub(super) fn put_record(event: &'static str, data: &impl Serialize) {
         return;
     }
     if let Ok(line) = serde_json::to_string(&row) {
-        let _ = writeln!(std::io::stderr().lock(), "HYDRACACHE_M3_PUT_RAFT {line}");
+        write_row(format_args!("HYDRACACHE_M3_PUT_RAFT {line}"));
     }
 }
 
@@ -187,7 +195,7 @@ impl Record {
             return;
         }
         if let Ok(line) = serde_json::to_string(&self) {
-            let _ = writeln!(std::io::stderr().lock(), "HYDRACACHE_M3_EPOCH {line}");
+            write_row(format_args!("HYDRACACHE_M3_EPOCH {line}"));
         }
     }
 }

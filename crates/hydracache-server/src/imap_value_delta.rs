@@ -72,7 +72,6 @@ impl ValueJournal {
 
     pub(crate) fn captured_transfer(&self) -> CacheResult<Option<CapturedTransfer>> {
         let capture = self
-            .0
             .get(SOURCE_STATE)
             .map_err(storage_error)?
             .map(|bytes| serde_json::from_slice::<CapturedTransfer>(&bytes).map_err(storage_error))
@@ -96,6 +95,8 @@ impl ValueJournal {
         scope: [u8; 32],
         admits_key: impl Fn(&str) -> bool,
     ) -> CacheResult<RepairManifest> {
+        #[cfg(feature = "od7-read-trace")]
+        let _timing = ValueStoreTimer::start("capture");
         self.prepare_capture()?;
         let mut writer = CaptureWriter::new(self);
         self.write_image(plan.partition, plan.required, &mut writer, admits_key)?;
@@ -123,19 +124,18 @@ impl ValueJournal {
             return Err(repair_error("invalid source transfer length"));
         }
         // Only publish the resumable manifest once every source chunk is durable.
-        self.0.flush().map_err(storage_error)?;
+        self.sync_disk()?;
         let state = CapturedTransfer {
             manifest: manifest.clone(),
             last: manifest.plan.required,
             bytes: 0,
         };
-        self.0
-            .insert(
-                SOURCE_STATE,
-                serde_json::to_vec(&state).map_err(storage_error)?,
-            )
-            .map_err(storage_error)?;
-        self.0.flush().map_err(storage_error)?;
+        self.insert(
+            SOURCE_STATE,
+            serde_json::to_vec(&state).map_err(storage_error)?,
+        )
+        .map_err(storage_error)?;
+        self.sync_disk()?;
         Ok(())
     }
 
@@ -160,12 +160,12 @@ impl ValueJournal {
         let length = manifest
             .chunk_len(index)
             .ok_or_else(|| repair_error("chunk index"))?;
-        let value = match self.0.get(source_chunk_key(index)).map_err(storage_error)? {
+        let value = match self.get(source_chunk_key(index)).map_err(storage_error)? {
             Some(bytes) => bytes.to_vec(),
             None => {
                 // Older journals stored a single image. Its historical maximum
                 // was 4 MiB. Resume without modifying the recorded manifest.
-                let legacy = self.0.get(SOURCE_IMAGE).map_err(storage_error)?;
+                let legacy = self.get(SOURCE_IMAGE).map_err(storage_error)?;
                 let legacy = legacy
                     .filter(|data| {
                         data.len() == manifest.image_len && data.len() <= 4 * 1024 * 1024
@@ -182,6 +182,8 @@ impl ValueJournal {
     }
 
     pub(crate) fn verify_capture(&self, manifest: &RepairManifest) -> CacheResult<()> {
+        #[cfg(feature = "od7-read-trace")]
+        let _timing = ValueStoreTimer::start("verify_capture");
         let mut digest = Sha256::new();
         for index in 0..manifest.chunks() {
             digest.update(self.captured_chunk(manifest, index)?);
@@ -190,7 +192,7 @@ impl ValueJournal {
             return Err(repair_error("source snapshot digest changed"));
         }
         // A retry must also complete any interrupted durability barrier.
-        self.0.flush().map_err(storage_error)?;
+        self.sync_disk()?;
         Ok(())
     }
 
@@ -209,7 +211,7 @@ impl ValueJournal {
                 .remove(key.map_err(storage_error)?)
                 .map_err(storage_error)?;
         }
-        self.0.flush().map_err(storage_error)?;
+        self.sync_disk()?;
         Ok(())
     }
 
@@ -229,8 +231,8 @@ impl ValueJournal {
         }
         batch.remove(SOURCE_IMAGE);
         batch.remove(SOURCE_STATE);
-        self.0.apply_batch(batch).map_err(storage_error)?;
-        self.0.flush().map_err(storage_error)?;
+        self.apply_batch(batch).map_err(storage_error)?;
+        self.sync_disk()?;
         self.remove_source_chunks()
     }
 
@@ -325,8 +327,8 @@ impl ValueJournal {
         if !self.append_delta(&mut batch, &mut current, pending, prefix)? {
             return Err(repair_error("source delta budget is full"));
         }
-        self.0.apply_batch(batch).map_err(storage_error)?;
-        self.0.flush().map_err(storage_error)?;
+        self.apply_batch(batch).map_err(storage_error)?;
+        self.sync_disk()?;
         Ok(())
     }
 
@@ -413,7 +415,6 @@ impl ValueJournal {
         version: u64,
     ) -> CacheResult<(Mutation, usize)> {
         let encoded = self
-            .0
             .get(delta_key(version))
             .map_err(storage_error)?
             .ok_or_else(|| repair_error("captured mutation is missing"))?;
@@ -501,7 +502,6 @@ impl<'a> CaptureWriter<'a> {
 
     fn stage_buffer(&mut self) -> io::Result<()> {
         self.journal
-            .0
             .insert(source_chunk_key(self.next), self.buffer.as_slice())
             .map_err(io::Error::other)?;
         self.buffer.clear();

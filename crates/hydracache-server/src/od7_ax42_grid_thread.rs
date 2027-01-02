@@ -1,8 +1,13 @@
-//! One-shot worker identity from the executing grid drive task.
+//! Worker identity from the executing grid drive task.
+//!
+//! The stand measures one native thread. The drive moves to another thread when
+//! the value journal waits for the disk, so such a run ends instead of reporting
+//! the processor time of the wrong thread.
 
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::thread::ThreadId;
 
 use rustix::time::{clock_gettime, ClockId};
 use serde::Serialize;
@@ -20,14 +25,47 @@ struct ThreadIdentity {
     observed_monotonic_ns: u64,
 }
 
-pub(super) fn pending() -> Option<PathBuf> {
+pub(super) struct Witness {
+    dir: PathBuf,
+    thread: Option<ThreadId>,
+}
+
+impl Witness {
+    fn new(dir: PathBuf) -> Self {
+        Self { dir, thread: None }
+    }
+
+    /// Attest the first completed drive. Report whether a later one moved, even
+    /// when that drive failed after its Raft tick.
+    fn moved(&mut self, completed: bool) -> bool {
+        let current = std::thread::current().id();
+        match self.thread {
+            None if !completed => false,
+            None => {
+                record(&self.dir);
+                self.thread = Some(current);
+                false
+            }
+            Some(attested) => attested != current,
+        }
+    }
+
+    pub(super) fn observe(&mut self, completed: bool) {
+        if self.moved(completed) {
+            eprintln!("AX42 measurement refused: the grid drive moved to another thread");
+            std::process::exit(86);
+        }
+    }
+}
+
+pub(super) fn pending() -> Option<Witness> {
     if std::env::var("HYDRACACHE_RUN_DAEMON_PROCESS_E2E").as_deref() != Ok("1")
         || std::env::var("HYDRACACHE_OD7_READ_TRACE").as_deref() != Ok("1")
     {
         return None;
     }
     let dir = PathBuf::from(std::env::var_os("HYDRACACHE_OD7_AX42_TRACE_CONTROL")?);
-    dir.is_absolute().then_some(dir)
+    dir.is_absolute().then(|| Witness::new(dir))
 }
 
 fn identity() -> Result<ThreadIdentity, &'static str> {
@@ -66,7 +104,7 @@ fn identity() -> Result<ThreadIdentity, &'static str> {
     })
 }
 
-pub(super) fn record(dir: &Path) {
+fn record(dir: &Path) {
     if let Err(error) = publish(dir, &identity()) {
         eprintln!("AX42 grid thread witness write failed: {}", error.kind());
     }
@@ -117,5 +155,39 @@ mod tests {
         assert_eq!(reactor.comm, sleeper.comm);
         assert_ne!(reactor.tid, sleeper.tid);
         assert!(reactor.start_ticks > 0 && sleeper.start_ticks > 0);
+    }
+
+    #[test]
+    fn a_disk_wait_that_moves_the_grid_drive_is_detected() {
+        let runtime = crate::grid_host::grid_runtime().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let mut witness = Witness::new(directory.path().to_path_buf());
+        let mut witness = runtime
+            .block_on(runtime.spawn(async move {
+                assert!(!witness.moved(false));
+                assert!(!witness.dir.join(FILE).exists());
+                assert!(!witness.moved(true));
+                assert!(!witness.moved(true));
+                witness
+            }))
+            .unwrap();
+        assert!(directory.path().join(FILE).is_file());
+
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let flush = runtime.spawn(async move {
+            tokio::task::block_in_place(|| {
+                entered.send(()).unwrap();
+                held.recv_timeout(std::time::Duration::from_secs(3))
+                    .unwrap();
+            });
+        });
+        waiting
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+        let moved = runtime.spawn(async move { witness.moved(false) });
+        assert!(runtime.block_on(moved).unwrap());
+        release.send(()).unwrap();
+        runtime.block_on(flush).unwrap();
     }
 }

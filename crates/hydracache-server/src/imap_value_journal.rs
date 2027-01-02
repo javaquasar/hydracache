@@ -9,6 +9,8 @@ use hydracache::{
     PartitionValuePrefix, ReplicatedSlot, ReplicatedValueRecord,
 };
 use hydracache_client_protocol::ClientResponse;
+#[cfg(feature = "od7-read-trace")]
+use hydracache_cluster_raft::od7_raft_timing::ValueStoreTimer;
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -511,6 +513,8 @@ struct JournalRuntime {
     #[cfg(test)]
     flush_hook: FlushHook,
     #[cfg(test)]
+    sync_disk_hook: FlushHook,
+    #[cfg(test)]
     unreadable: std::sync::Mutex<Option<PartitionId>>,
     views: view::ViewCache,
     install_tracker: snapshot::InstallTracker,
@@ -560,7 +564,7 @@ impl PendingFlush<'_> {
                 hook()?;
             }
         }
-        self.journal.0.flush().map(|_| ()).map_err(storage_error)
+        self.journal.sync_disk()
     }
 }
 
@@ -605,6 +609,20 @@ impl ValueJournal {
         let _ = self.1.flush_hook.lock().unwrap().take();
     }
 
+    #[cfg(test)]
+    pub(crate) fn before_disk_flush(
+        &self,
+        hook: impl FnOnce() -> CacheResult<()> + Send + 'static,
+    ) {
+        assert!(self
+            .1
+            .sync_disk_hook
+            .lock()
+            .unwrap()
+            .replace(Box::new(hook))
+            .is_none());
+    }
+
     pub(crate) fn has_value_state(&self) -> CacheResult<bool> {
         for key in self.0.iter().keys() {
             if key.map_err(storage_error)?.as_ref() != b"scope" {
@@ -625,6 +643,50 @@ impl ValueJournal {
             .collect()
     }
 
+    /// Wait for the disk without stopping the other tasks of this runtime. The
+    /// grid host has one worker, and the Raft clock runs on it.
+    pub(crate) fn sync_disk(&self) -> CacheResult<()> {
+        let flush = || {
+            #[cfg(test)]
+            {
+                let hook = self.1.sync_disk_hook.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook()?;
+                }
+            }
+            #[cfg(feature = "od7-read-trace")]
+            let _timing = ValueStoreTimer::start("flush");
+            self.0.flush().map(|_| ()).map_err(storage_error)
+        };
+        if crate::grid_host::on_grid_worker() {
+            tokio::task::block_in_place(flush)
+        } else {
+            flush()
+        }
+    }
+
+    fn get(&self, key: impl AsRef<[u8]>) -> sled::Result<Option<sled::IVec>> {
+        #[cfg(feature = "od7-read-trace")]
+        let _timing = ValueStoreTimer::start("get");
+        self.0.get(key)
+    }
+
+    fn insert(
+        &self,
+        key: impl AsRef<[u8]>,
+        value: impl Into<sled::IVec>,
+    ) -> sled::Result<Option<sled::IVec>> {
+        #[cfg(feature = "od7-read-trace")]
+        let _timing = ValueStoreTimer::start("insert");
+        self.0.insert(key, value)
+    }
+
+    fn apply_batch(&self, batch: sled::Batch) -> sled::Result<()> {
+        #[cfg(feature = "od7-read-trace")]
+        let _timing = ValueStoreTimer::start("apply_batch");
+        self.0.apply_batch(batch)
+    }
+
     pub fn bind_scope(&self, tenant: &str, namespace: &str, generation: u64) -> CacheResult<()> {
         let expected =
             serde_json::to_vec(&(1u16, tenant, namespace, generation)).map_err(storage_error)?;
@@ -636,7 +698,7 @@ impl ValueJournal {
             .compare_and_swap(b"scope", None::<&[u8]>, Some(expected.as_slice()))
             .map_err(storage_error)?
         {
-            Ok(()) => self.0.flush().map(|_| ()).map_err(storage_error),
+            Ok(()) => self.sync_disk(),
             Err(conflict) if conflict.current.as_deref() == Some(expected.as_slice()) => Ok(()),
             Err(_) => Err(storage_error("journal belongs to another format or scope")),
         }
@@ -688,7 +750,7 @@ impl ValueJournal {
         for _ in 0..2 {
             let generation = self.install_tracker().publication_generation();
             self.check_publication(partition)?;
-            let bytes = self.0.get(meta_key(partition)).map_err(storage_error)?;
+            let bytes = self.get(meta_key(partition)).map_err(storage_error)?;
             self.check_publication(partition)?;
             if generation == self.install_tracker().publication_generation() {
                 return Ok(bytes);
@@ -706,20 +768,10 @@ impl ValueJournal {
         mutation: Mutation,
         owner_request: bool,
     ) -> CacheResult<ApplyResult> {
-        self.apply_with_batch(required, mutation, owner_request, sled::Batch::default())
-    }
-
-    fn apply_with_batch(
-        &self,
-        required: Option<PartitionValuePrefix>,
-        mutation: Mutation,
-        owner_request: bool,
-        batch: sled::Batch,
-    ) -> CacheResult<ApplyResult> {
         #[cfg(feature = "od7-read-trace")]
         let backup_prefix = (!owner_request && crate::imap_od7_lane_probe::root().is_some())
             .then(|| mutation.certificate());
-        match self.install_with_batch(required, mutation, owner_request, batch)? {
+        match self.install(required, mutation, owner_request)? {
             InstallResult::Pending(pending) => {
                 #[cfg(feature = "od7-read-trace")]
                 if let Some(prefix) = backup_prefix {
@@ -862,7 +914,7 @@ impl ValueJournal {
         }
         batch.insert(meta_key(partition).as_slice(), encoded);
         self.1.views.invalidate(partition);
-        self.0.apply_batch(batch).map_err(storage_error)?;
+        self.apply_batch(batch).map_err(storage_error)?;
         Ok(InstallResult::Pending(PendingFlush { journal: self }))
     }
 
@@ -899,7 +951,6 @@ impl ValueJournal {
             }
         }
         let Some(bytes) = self
-            .0
             .get(event_key(partition, version))
             .map_err(storage_error)?
         else {
@@ -915,7 +966,6 @@ impl ValueJournal {
         };
         let value = if let Some(expected) = event.value_digest.filter(|_| include_value) {
             let value = self
-                .0
                 .get(event_value_key(partition, version))
                 .map_err(storage_error)?
                 .ok_or_else(|| storage_error("archived event value is missing"))?;
@@ -942,6 +992,8 @@ impl ValueJournal {
         meta: &PartitionJournal,
         required: Option<PartitionValuePrefix>,
     ) -> CacheResult<Option<StoredEntry>> {
+        #[cfg(feature = "od7-read-trace")]
+        let _timing = ValueStoreTimer::start("read_row");
         if let Some(mutation) = meta
             .matching_pending(required)
             .filter(|mutation| !mutation.outcome_only && mutation.key == key)
@@ -952,7 +1004,6 @@ impl ValueJournal {
             }));
         }
         let Some(bytes) = self
-            .0
             .get(record_key(partition, key))
             .map_err(storage_error)?
         else {
@@ -1060,6 +1111,8 @@ impl ValueJournal {
         lower: u64,
         limit: usize,
     ) -> CacheResult<Vec<ExpiryCandidate>> {
+        #[cfg(feature = "od7-read-trace")]
+        let _timing = ValueStoreTimer::start("read_rows");
         let start = cursor
             .take()
             .map_or(Bound::Included(vec![b'e']), Bound::Excluded);
@@ -1081,7 +1134,6 @@ impl ValueJournal {
                     if expiry.deadline <= lower
                         && self.check_publication(expiry.partition).is_ok()
                         && self
-                            .0
                             .get(meta_key(expiry.partition))
                             .map_err(storage_error)?
                             .is_some_and(|raw| raw.as_ref() != snapshot::INSTALLING)

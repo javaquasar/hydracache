@@ -1,12 +1,11 @@
 //! Process-local Raft clock diagnostics for M3.
 
 use std::fmt;
-use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use crate::{MessageType, RaftLogStore, RawNode, StateRole};
+use crate::{od7_epoch_trace::write_row, MessageType, RaftLogStore, RawNode, StateRole};
 
 static ORIGIN: OnceLock<Option<Instant>> = OnceLock::new();
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -43,11 +42,10 @@ impl Stamp {
             .and_then(Option::as_ref)
             .expect("timing enabled");
         let mono_ns = self.time.saturating_duration_since(*origin).as_nanos();
-        let _ = writeln!(
-            io::stderr().lock(),
+        write_row(format_args!(
             "HYDRACACHE_M3_RAFT_TIMING event={event} node={node} seq={} mono_ns={mono_ns} {fields}",
             self.sequence,
-        );
+        ));
     }
 }
 
@@ -65,6 +63,50 @@ pub fn record_drive(node: u64, started: Instant, send_wait: Duration, ok: bool) 
                 send_wait.as_nanos()
             ),
         );
+    }
+}
+
+/// Report a slow flush of the Raft log. The caller holds the Raft lock.
+pub(crate) fn record_flush(started: Instant) {
+    let finished = Instant::now();
+    let duration = finished.duration_since(started);
+    if enabled() && duration > LONG {
+        Stamp::new(finished).record(
+            0,
+            "log_flush",
+            format_args!("duration_ns={}", duration.as_nanos()),
+        );
+    }
+}
+
+/// Record slow journal operations using only a static operation name.
+pub struct ValueStoreTimer {
+    op: &'static str,
+    started: Option<Instant>,
+}
+
+impl ValueStoreTimer {
+    pub fn start(op: &'static str) -> Self {
+        Self {
+            op,
+            started: enabled().then(Instant::now),
+        }
+    }
+}
+
+impl Drop for ValueStoreTimer {
+    fn drop(&mut self) {
+        if let Some(started) = self.started {
+            let finished = Instant::now();
+            let duration = finished.duration_since(started);
+            if duration > LONG {
+                Stamp::new(finished).record(
+                    0,
+                    "value_store",
+                    format_args!("op={} duration_ns={}", self.op, duration.as_nanos()),
+                );
+            }
+        }
     }
 }
 

@@ -9,10 +9,11 @@ use super::*;
 use crate::imap_ops::{
     FencedInstallObservation, InstallObservation, InstallPhase, InstallProgress,
 };
+#[cfg(test)]
+use crate::imap_value_repair::RepairRequest;
 use crate::imap_value_repair::{
     bytes_digest, is_prefix_at_most, repair_error, version, RepairManifest, RepairReceipt,
-    RepairRequest, RepairStep, MAX_DELTA_ROWS, MAX_IMAGE_BYTES, MAX_IMAGE_META_BYTES,
-    MAX_IMAGE_ROW_BYTES,
+    RepairStep, MAX_DELTA_ROWS, MAX_IMAGE_BYTES, MAX_IMAGE_META_BYTES, MAX_IMAGE_ROW_BYTES,
 };
 
 const TRANSFER_KEY: &[u8] = b"repair";
@@ -22,6 +23,31 @@ const META_OPEN: &[u8] = b"{\"meta\":";
 const INSTALL_BATCH_ROWS: usize = 256;
 const INSTALL_BATCH_BYTES: usize = 1024 * 1024;
 const MAX_INSTALL_DETAILS: usize = 16;
+
+pub(crate) struct PendingRepairReceipt<'a> {
+    receipt: RepairReceipt,
+    pending: PendingFlush<'a>,
+    clear_chunks: bool,
+    #[cfg(feature = "od7-read-trace")]
+    delta: Option<PartitionValuePrefix>,
+}
+
+impl PendingRepairReceipt<'_> {
+    pub(crate) fn finish(self) -> CacheResult<RepairReceipt> {
+        let journal = self.pending.journal;
+        #[cfg(feature = "od7-read-trace")]
+        if let Some(prefix) = self.delta {
+            if crate::imap_od7_lane_probe::root().is_some() {
+                crate::imap_od7_lane_probe::prefix("h2_backup_flush_start", prefix, false);
+            }
+        }
+        self.pending.flush()?;
+        if self.clear_chunks {
+            journal.remove_received_chunks()?;
+        }
+        Ok(self.receipt)
+    }
+}
 
 #[derive(Default)]
 pub(super) struct InstallTracker {
@@ -215,7 +241,7 @@ impl<'a, F: Fn(&str) -> bool> FencedInstall<'a, F> {
             #[cfg(test)]
             journal.install_checkpoint(InstallCheckpoint::FenceInserted)?;
             // Rows may only change after the sentinel is durable.
-            journal.0.flush().map_err(storage_error)?;
+            journal.sync_disk()?;
             #[cfg(test)]
             journal.install_checkpoint(InstallCheckpoint::FenceDurable)?;
             self.progress.phase(InstallPhase::WritingRows);
@@ -236,7 +262,7 @@ impl<'a, F: Fn(&str) -> bool> FencedInstall<'a, F> {
             let mut rollback = sled::Batch::default();
             rollback.insert(meta_key(partition).as_slice(), INSTALLING);
             let budget_key = snapshot_budget_key(partition);
-            match journal.0.get(budget_key).map_err(storage_error)? {
+            match journal.get(budget_key).map_err(storage_error)? {
                 Some(budget) => rollback.insert(budget_key.as_slice(), budget),
                 None => rollback.remove(budget_key.as_slice()),
             }
@@ -276,7 +302,6 @@ impl<'a> WrittenInstall<'a> {
                 .set_publication_pending(partition, true, false);
             published.rollback = Some(rollback);
             self.journal
-                .0
                 .apply_batch(publication)
                 .map_err(storage_error)?;
         }
@@ -292,7 +317,7 @@ impl PublishedInstall<'_> {
             self.journal
                 .install_checkpoint(InstallCheckpoint::Published)?;
         }
-        self.journal.0.flush().map_err(storage_error)?;
+        self.journal.sync_disk()?;
         self.rollback = None;
         self.journal.install_tracker().set_publication_pending(
             self.receipt.manifest.plan.partition,
@@ -316,7 +341,7 @@ impl Drop for PublishedInstall<'_> {
             let partition = self.receipt.manifest.plan.partition;
             // Until this atomic re-fence succeeds, both data and receipts
             // remain denied in-process. Reopen may see either coherent batch.
-            match self.journal.0.apply_batch(rollback) {
+            match self.journal.apply_batch(rollback) {
                 Ok(()) => self
                     .journal
                     .install_tracker()
@@ -367,7 +392,6 @@ impl<'a> InstallBatches<'a> {
     fn write(&mut self) -> CacheResult<()> {
         if self.rows != 0 {
             self.journal
-                .0
                 .apply_batch(std::mem::take(&mut self.batch))
                 .map_err(storage_error)?;
             self.rows = 0;
@@ -387,8 +411,7 @@ impl ValueJournal {
     fn fence_partition(&self, partition: PartitionId) -> CacheResult<()> {
         let tracker = self.install_tracker();
         let mut state = tracker.state.lock().expect("snapshot install tracker");
-        self.0
-            .insert(meta_key(partition), INSTALLING)
+        self.insert(meta_key(partition), INSTALLING)
             .map_err(storage_error)?;
         state
             .fenced_since
@@ -530,10 +553,12 @@ impl ValueJournal {
         output: impl Write,
         admits_key: impl Fn(&str) -> bool,
     ) -> CacheResult<(usize, usize)> {
+        #[cfg(feature = "od7-read-trace")]
+        let _timing = ValueStoreTimer::start("read_rows");
         if self.install_tracker().publication_unconfirmed(partition) {
             return Err(repair_error("snapshot publication is not durable"));
         }
-        let stored = self.0.get(meta_key(partition)).map_err(storage_error)?;
+        let stored = self.get(meta_key(partition)).map_err(storage_error)?;
         if stored
             .as_ref()
             .is_some_and(|bytes| bytes.len() > MAX_IMAGE_META_BYTES + MAX_IMAGE_ROW_BYTES)
@@ -665,15 +690,31 @@ impl ValueJournal {
         })
     }
 
-    /// Receive under the staging lock. Delta and seal also take the partition
-    /// lock. The caller validates the transfer against an applied placement.
+    #[cfg(test)]
     pub(crate) fn receive_admitted_image(
         &self,
         request: RepairRequest,
         admits_key: impl Fn(&str) -> bool,
         outside_placement: impl FnOnce(PartitionId) -> bool,
     ) -> CacheResult<RepairReceipt> {
-        let RepairRequest { manifest, step } = request;
+        self.install_received_step(
+            &request.manifest,
+            request.step,
+            admits_key,
+            outside_placement,
+        )?
+        .finish()
+    }
+
+    /// Keep the staging lock through the flush. Delta and seal also require
+    /// the partition lock and an applied placement.
+    pub(crate) fn install_received_step(
+        &self,
+        manifest: &RepairManifest,
+        step: RepairStep,
+        admits_key: impl Fn(&str) -> bool,
+        outside_placement: impl FnOnce(PartitionId) -> bool,
+    ) -> CacheResult<PendingRepairReceipt<'_>> {
         if !manifest.is_bounded() {
             return Err(repair_error("invalid snapshot size"));
         }
@@ -681,18 +722,17 @@ impl ValueJournal {
         let mut batch = sled::Batch::default();
         let mut clear_chunks = false;
         let mut state = match previous {
-            Some(prior) if prior.manifest == manifest => prior,
+            Some(prior) if prior.manifest == *manifest => prior,
             prior
                 if matches!(step, RepairStep::Status)
                     && prior
                         .as_ref()
-                        .is_none_or(|prior| supersedes(prior, &manifest)) =>
+                        .is_none_or(|prior| supersedes(prior, manifest)) =>
             {
                 if let Some(prior) = prior {
                     let old_partition = prior.manifest.plan.partition;
                     if old_partition != manifest.plan.partition
                         && self
-                            .0
                             .get(meta_key(old_partition))
                             .map_err(storage_error)?
                             .as_deref()
@@ -711,7 +751,7 @@ impl ValueJournal {
                 // a validated image is installed there.
                 clear_chunks = true;
                 RepairReceipt {
-                    manifest,
+                    manifest: manifest.clone(),
                     next: 0,
                     installed: false,
                     applied: None,
@@ -746,8 +786,7 @@ impl ValueJournal {
                 if index == state.next {
                     batch.insert(&key, bytes);
                     state.next += 1;
-                } else if self.0.get(key).map_err(storage_error)?.as_deref()
-                    != Some(bytes.as_slice())
+                } else if self.get(key).map_err(storage_error)?.as_deref() != Some(bytes.as_slice())
                 {
                     return Err(repair_error("conflicting duplicate chunk"));
                 }
@@ -777,12 +816,18 @@ impl ValueJournal {
                         TRANSFER_KEY,
                         serde_json::to_vec(&state).map_err(storage_error)?,
                     );
-                    if self.apply_with_batch(prior, *mutation, false, batch)?
-                        != ApplyResult::Flushed
-                    {
+                    let InstallResult::Pending(pending) =
+                        self.install_with_batch(prior, *mutation, false, batch)?
+                    else {
                         return Err(repair_error("recipient journal refused the next delta"));
-                    }
-                    return Ok(state);
+                    };
+                    return Ok(PendingRepairReceipt {
+                        receipt: state,
+                        pending,
+                        clear_chunks: false,
+                        #[cfg(feature = "od7-read-trace")]
+                        delta: Some(next),
+                    });
                 }
                 if !self.load(plan.partition)?.covers(Some(next)) {
                     return Err(repair_error(
@@ -799,13 +844,22 @@ impl ValueJournal {
                 }
             }
         }
-        self.persist_received_cursor(&state, batch, clear_chunks)?;
-        Ok(state)
+        batch.insert(
+            TRANSFER_KEY,
+            serde_json::to_vec(&state).map_err(storage_error)?,
+        );
+        self.apply_batch(batch).map_err(storage_error)?;
+        Ok(PendingRepairReceipt {
+            receipt: state,
+            pending: PendingFlush { journal: self },
+            clear_chunks,
+            #[cfg(feature = "od7-read-trace")]
+            delta: None,
+        })
     }
 
     fn received_cursor(&self) -> CacheResult<Option<RepairReceipt>> {
         let mut previous = self
-            .0
             .get(TRANSFER_KEY)
             .map_err(storage_error)?
             .map(|bytes| serde_json::from_slice::<RepairReceipt>(&bytes).map_err(storage_error))
@@ -827,25 +881,9 @@ impl ValueJournal {
         Ok(previous)
     }
 
-    fn persist_received_cursor(
-        &self,
-        state: &RepairReceipt,
-        mut batch: sled::Batch,
-        clear_chunks: bool,
-    ) -> CacheResult<()> {
-        batch.insert(
-            TRANSFER_KEY,
-            serde_json::to_vec(state).map_err(storage_error)?,
-        );
-        self.0.apply_batch(batch).map_err(storage_error)?;
-        PendingFlush { journal: self }.flush()?;
-        if clear_chunks {
-            self.remove_received_chunks()?;
-        }
-        Ok(())
-    }
-
     fn verify_snapshot_root(&self, manifest: &RepairManifest) -> CacheResult<()> {
+        #[cfg(feature = "od7-read-trace")]
+        let _timing = ValueStoreTimer::start("verify_snapshot");
         let mut digest = Sha256::new();
         for index in 0..manifest.chunks() {
             digest.update(self.received_chunk(manifest, index)?);
@@ -862,6 +900,8 @@ impl ValueJournal {
         admits_key: &impl Fn(&str) -> bool,
         batched: bool,
     ) -> CacheResult<(PartitionJournal, usize)> {
+        #[cfg(feature = "od7-read-trace")]
+        let _timing = ValueStoreTimer::start("install");
         let partition = manifest.plan.partition;
         let mut batches = InstallBatches::new(self, if batched { INSTALL_BATCH_ROWS } else { 1 });
         for prefix in [
@@ -895,7 +935,7 @@ impl ValueJournal {
         batches.write()?;
         #[cfg(test)]
         self.install_checkpoint(InstallCheckpoint::RowsWritten)?;
-        self.0.flush().map_err(storage_error)?;
+        self.sync_disk()?;
         #[cfg(test)]
         self.install_checkpoint(InstallCheckpoint::RowsDurable)?;
         Ok(image)
@@ -903,7 +943,6 @@ impl ValueJournal {
 
     fn received_chunk(&self, manifest: &RepairManifest, index: u32) -> CacheResult<sled::IVec> {
         let chunk = self
-            .0
             .get(chunk_key(index))
             .map_err(storage_error)?
             .ok_or_else(|| repair_error("a verified chunk is missing"))?;
@@ -919,6 +958,8 @@ impl ValueJournal {
         admits_key: &impl Fn(&str) -> bool,
         mut on_row: impl FnMut(String, Vec<u8>, Option<ExpiryCandidate>) -> CacheResult<()>,
     ) -> CacheResult<(PartitionJournal, usize)> {
+        #[cfg(feature = "od7-read-trace")]
+        let _timing = ValueStoreTimer::start("read_rows");
         let mut input = ChunkReader {
             journal: self,
             manifest,
@@ -980,7 +1021,7 @@ impl ValueJournal {
             batches.write()?;
             #[cfg(test)]
             self.install_checkpoint(InstallCheckpoint::ChunksRemoved)?;
-            self.0.flush().map_err(storage_error)?;
+            self.sync_disk()?;
         }
         Ok(())
     }
@@ -1146,7 +1187,6 @@ impl ValueJournal {
         batch: &mut sled::Batch,
     ) -> CacheResult<bool> {
         let saved = self
-            .0
             .get(snapshot_budget_key(partition))
             .map_err(storage_error)?;
         let saved = saved
@@ -1187,13 +1227,14 @@ impl ValueJournal {
     }
 
     fn stored_row_size(&self, partition: PartitionId, key: &str) -> CacheResult<usize> {
-        self.0
-            .get(record_key(partition, key))
+        self.get(record_key(partition, key))
             .map_err(storage_error)?
             .map_or(Ok(0), |value| row_encoded_len(key, value.len()))
     }
 
     fn materialized_row_bytes(&self, partition: PartitionId) -> CacheResult<usize> {
+        #[cfg(feature = "od7-read-trace")]
+        let _timing = ValueStoreTimer::start("read_rows");
         let records = record_key(partition, "");
         let mut size = 0usize;
         for pair in self.0.scan_prefix(&records) {

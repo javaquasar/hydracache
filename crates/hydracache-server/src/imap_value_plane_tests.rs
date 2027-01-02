@@ -29,6 +29,8 @@ mod put_path_tests;
 #[allow(dead_code)]
 #[path = "../../hydracache/tests/support/fault_injector.rs"]
 mod repair_faults;
+#[path = "imap_value_flush_tests.rs"]
+mod value_flush;
 
 fn scope() -> ReplicaReadScope {
     ReplicaReadScope::new(

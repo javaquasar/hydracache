@@ -182,15 +182,29 @@ fn start_networked_member_stack(
     start_networked_member_stack_without_current(config)
 }
 
+thread_local! { static GRID_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+/// The grid runs on one worker: the Raft clock, messages and writes share it.
+pub(crate) fn grid_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("hydracache-grid-host")
+        .on_thread_start(|| GRID_WORKER.set(true))
+        .enable_all()
+        .build()
+}
+
+/// Whether blocking this thread would stop the grid. An application can run
+/// the value plane on its own runtime, where `block_in_place` may panic.
+pub(crate) fn on_grid_worker() -> bool {
+    GRID_WORKER.get()
+}
+
 fn start_networked_member_stack_without_current(
     config: &ServerConfig,
 ) -> Result<(NetworkedMemberStack, DedicatedGridRuntime), ServerConfigError> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .thread_name("hydracache-grid-host")
-        .enable_all()
-        .build()
-        .map_err(|error| ServerConfigError::GridHostStart(error.to_string()))?;
+    let runtime =
+        grid_runtime().map_err(|error| ServerConfigError::GridHostStart(error.to_string()))?;
     let stack = runtime
         .block_on(networked_member_stack(config))
         .map_err(|error| ServerConfigError::GridHostStart(error.to_string()))?;
@@ -648,12 +662,7 @@ fn start_inprocess_member_cache(
     }
 
     let runtime = Arc::new(
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .thread_name("hydracache-grid-host")
-            .enable_all()
-            .build()
-            .map_err(|error| ServerConfigError::GridHostStart(error.to_string()))?,
+        grid_runtime().map_err(|error| ServerConfigError::GridHostStart(error.to_string()))?,
     );
     let cache = runtime
         .block_on(inprocess_member_cache(config, control_plane))
@@ -1242,13 +1251,13 @@ fn spawn_grid_drive(
                     };
                     #[cfg(not(feature = "od7-read-trace"))]
                     let result = drive_grid_once(&handles, &candidates, &mut outbox);
+                    #[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
+                    if let Some(witness) = &mut ax42_thread_witness {
+                        witness.observe(result.is_ok());
+                    }
                     if let Err(_error) = result {
                         handles.diagnostics.record_drive_error(_error.to_string());
                         continue;
-                    }
-                    #[cfg(all(target_os = "linux", feature = "od7-read-trace"))]
-                    if let Some(output) = ax42_thread_witness.take() {
-                        ax42_grid_thread::record(&output);
                     }
                 }
             }
@@ -5633,6 +5642,20 @@ mod raft_outbox_service_tests;
 #[cfg(test)]
 #[path = "grid_drain_handoff_tests.rs"]
 mod drain_handoff_tests;
+
+#[cfg(test)]
+pub(crate) async fn value_flush_test_drive() -> (Arc<NetworkedRaftRuntime>, impl FnMut()) {
+    let cluster = drain_handoff_tests::DrainCluster::with_voters(1).await;
+    let (grid, _) = cluster.grid(cluster.a);
+    grid.draining.store(false, Ordering::Relaxed);
+    let raft = grid.raft.clone();
+    let mut outbox = GridRaftOutbox::new(&grid);
+    (raft, move || {
+        // Keep the Raft log directory alive with the driver.
+        let _cluster = &cluster;
+        drive_grid_once(&grid, &[], &mut outbox).unwrap();
+    })
+}
 
 #[cfg(test)]
 mod tests {

@@ -1253,11 +1253,15 @@ impl SledRaftLogStore {
     fn sync(&self) -> RaftStoreResult<()> {
         #[cfg(feature = "od7-read-trace")]
         let started = crate::od7_read_trace::start();
+        #[cfg(feature = "od7-read-trace")]
+        let slow = std::time::Instant::now();
         let result = self.db.flush().map(|_| ()).map_err(|error| {
             RaftStoreError::new(format!("failed to flush sled raft log: {error}"))
         });
         #[cfg(feature = "od7-read-trace")]
         crate::od7_read_trace::record_flush(started);
+        #[cfg(feature = "od7-read-trace")]
+        crate::od7_raft_timing::record_flush(slow);
         result
     }
 

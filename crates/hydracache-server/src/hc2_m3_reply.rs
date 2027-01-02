@@ -1,6 +1,5 @@
 //! Observe an HC/2 dispatch decision. Only the SDK can confirm receipt.
 use std::fmt;
-use std::io::Write;
 use std::sync::OnceLock;
 
 use super::{invocation_response, od7_invocation_identity, InvocationResponse};
@@ -74,10 +73,9 @@ impl OwnerFingerprint {
         {
             return;
         }
-        let _ = writeln!(
-            std::io::stderr().lock(),
+        hydracache_cluster_raft::od7_epoch_trace::write_row(format_args!(
             "HYDRACACHE_M3_OWNER_CALL {self} {payload}"
-        );
+        ));
     }
 }
 
@@ -157,11 +155,10 @@ impl Reply {
 
     fn emit(&mut self, response: Option<&InvocationResponse>) {
         if let Some((generation, correlation)) = self.0.take() {
-            let _ = writeln!(
-                std::io::stderr().lock(),
+            hydracache_cluster_raft::od7_epoch_trace::write_row(format_args!(
                 "HYDRACACHE_M3_REPLY {generation} {correlation} {}",
                 fields(response)
-            );
+            ));
         }
     }
 

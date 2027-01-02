@@ -1,7 +1,5 @@
 //! Owner ReadIndex evidence for the clean process fixture.
 
-use std::io::Write;
-
 use hydracache_cluster_raft::{
     ReadIndexAuthority, ReadIndexCallerOutcome, ReadIndexObservation, ReadIndexRetirementReason,
 };
@@ -223,10 +221,9 @@ impl<'a> Attempt<'a> {
     fn emit(&self, record: Value) {
         // The fixture detects missing rows, including a failed diagnostic write.
         if let Some(invocation) = &self.invocation {
-            let _ = writeln!(
-                std::io::stderr().lock(),
+            hydracache_cluster_raft::od7_epoch_trace::write_row(format_args!(
                 "HYDRACACHE_M3_READ_INDEX {invocation} {record}",
-            );
+            ));
         }
         #[cfg(test)]
         if let Some(capture) = &self.capture {
