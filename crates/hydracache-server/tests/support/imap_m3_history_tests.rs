@@ -574,6 +574,46 @@ fn plan027_6e_checks_every_stopped_store_and_its_committed_tail() {
         &stores,
     )
     .unwrap();
+    // The member exited after it printed its last apply and before it saved it.
+    stores[0].applied -= 1;
+    let report = validate(
+        HistoryProfile::V2,
+        input(),
+        &fixture.epochs,
+        &fixture.effects,
+        &stores,
+    )
+    .unwrap();
+    assert_eq!(
+        report["applied_lag"],
+        json!([{"member_slot":0, "saved":stores[0].applied}])
+    );
+    let boundary = |stores: &[StoreReport], profile| {
+        indexed.check_stores(stores, profile).unwrap_err()["error"].clone()
+    };
+    assert_eq!(
+        boundary(&stores, HistoryProfile::V1),
+        "history_stopped_apply_boundary_mismatch"
+    );
+    stores[0].applied -= 1;
+    assert_eq!(
+        boundary(&stores, HistoryProfile::V2),
+        "history_stopped_apply_boundary_mismatch"
+    );
+    stores[0].applied += 1;
+    stores[0].commit -= 1;
+    assert_eq!(
+        boundary(&stores, HistoryProfile::V2),
+        "history_stopped_apply_boundary_mismatch"
+    );
+    stores[0].applied += 2;
+    stores[0].commit += 2;
+    assert_eq!(
+        boundary(&stores, HistoryProfile::V2),
+        "history_stopped_apply_boundary_mismatch"
+    );
+    stores[0].applied -= 1;
+    stores[0].commit -= 1;
     let tail = &mut stores[2];
     let index = tail.applied + 1;
     let term = tail.entries.last().unwrap().term;

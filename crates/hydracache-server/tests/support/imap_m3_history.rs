@@ -902,7 +902,12 @@ pub(super) fn validate(
             value
         })
         .collect();
-    Ok(json!({
+    let lagging: Vec<_> = stores
+        .iter()
+        .filter(|store| store.applied < indexed.tails[store.slot])
+        .map(|store| json!({"member_slot":store.slot, "saved":store.applied}))
+        .collect();
+    let mut report = json!({
         "applied_through":indexed.tails,
         "departing_boundary_verified":stores.iter().any(|store| store.slot == 0),
         "effective_entries":count(ApplyResult::Effective),
@@ -910,7 +915,12 @@ pub(super) fn validate(
         "ineffective_entries":count(ApplyResult::Ineffective),
         "terminal":terminal,
         "prefix_entries":prefix_entries
-    }))
+    });
+    // Older bundles have no such field, and their stored reports must replay.
+    if !lagging.is_empty() {
+        report["applied_lag"] = json!(lagging);
+    }
+    Ok(report)
 }
 
 fn entry_type(kind: &Kind) -> &'static str {
@@ -932,7 +942,13 @@ impl AppliedHistory {
         for store in stores {
             let slot = store.slot as u8;
             let logged = self.tails[store.slot];
-            if store.commit < store.applied || logged != store.applied {
+            // A member prints an apply row before it saves the applied index, and
+            // it can exit in between. One such entry is allowed when the member
+            // had it committed on disk: a restart applies it again.
+            let unsaved = profile == HistoryProfile::V2
+                && logged <= store.commit
+                && store.applied.checked_add(1) == Some(logged);
+            if store.commit < store.applied || (logged != store.applied && !unsaved) {
                 return Err(json!({"error":"history_stopped_apply_boundary_mismatch",
                     "member_slot":slot, "index":store.applied, "logged":logged, "commit":store.commit}));
             }
@@ -1029,11 +1045,7 @@ impl AppliedHistory {
                     }
                 }
             }
-            for entry in store
-                .entries
-                .iter()
-                .filter(|entry| entry.index <= store.applied)
-            {
+            for entry in store.entries.iter().filter(|entry| entry.index <= logged) {
                 let Some(trace) = self.applies.get(&(slot, entry.index)) else {
                     return Err(json!({"error":"history_stopped_entry_without_apply",
                         "member_slot":slot, "index":entry.index}));
